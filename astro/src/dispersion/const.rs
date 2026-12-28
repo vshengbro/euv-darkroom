@@ -1,0 +1,29 @@
+pub(crate) const ERR_FLAT: &str = "dispersion: green channel is flat or has too few visible pixels";
+pub(crate) const ERR_SMALL: &str = "dispersion: image is too small";
+pub(crate) const FINE_STEP: f32 = 0.25;
+pub(crate) const MAX_SHIFT: i32 = 8;
+pub(crate) const ERR_LINEAR: &str =
+    "dispersion: green channel lacks reliable two-dimensional structure";
+pub(crate) const EDGE_MARGIN: usize = PATCH_RADIUS + MAX_SHIFT as usize + 2;
+pub(crate) const ERR_CHANNEL: &str =
+    "dispersion: channel is unrelated, ambiguous, or weakly correlated";
+pub(crate) const ERR_PATCHES: &str = "dispersion: too few independent textured patches";
+pub(crate) const PATCH_LIMIT: usize = 12;
+pub(crate) const ERR_BOUNDARY: &str = "dispersion: best match lies on the search boundary";
+pub(crate) const GRID_SPACING: usize = 24;
+pub(crate) const PATCH_RADIUS: usize = 7;
+pub(crate) const REFINE_STEP: f32 = 0.0625;
+pub(crate) const SNAP_EPSILON: f32 = 0.02;
+pub(crate) const REFINE_RADIUS: i32 = 4;
+pub(crate) const MIN_IMAGE_SIDE: u32 = 40;
+pub(crate) const CANDIDATE_LIMIT: usize = 384;
+pub(crate) const MIN_CORRELATION: f64 = 0.65;
+pub(crate) const PATCH_SEPARATION: usize = 14;
+pub(crate) const AMBIGUITY_MARGIN: f64 = 0.01;
+pub(crate) const MIN_PATCH_SAMPLES: usize = 48;
+pub(crate) const MIN_GRADIENT_RATIO: f64 = 0.01;
+pub(crate) const MIN_PATCH_VARIANCE: f64 = 0.00001;
+pub(crate) const MIN_VISIBLE_SAMPLES: usize = 256;
+pub(crate) const MIN_SAMPLE_ALPHA: f32 = 1.0e-4;
+pub(crate) const MIN_CURVATURE_RATIO: f64 = 0.00001;
+pub(crate) const MIN_PATCH_CORRELATION: f64 = 0.45;

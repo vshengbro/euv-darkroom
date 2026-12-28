@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1,viewport-fit=cover"
+  /><link rel="icon" href="data:," /><title>Darkroom · 摄影工作室</title>
+  <style>
+    body {
+      margin: 0;
+      background: #14161a;
+      color: #cee4ef;
+      font: 14px system-ui;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100dvh;
+      touch-action: none;
+      outline: none;
+    }
+    #wait {
+      position: absolute;
+      inset: 45% 0;
+      text-align: center;
+    }
+  </style>
+  <div id="wait">D A R K R O O M　·　正在载入影像引擎</div>
+  <canvas tabindex="0" aria-label="摄影工作室"></canvas>
+  <script type="module">
+    import init, { WebStudio } from './euv_darkroom.js';
+    const c = document.querySelector('canvas'),
+      ctx = c.getContext('2d'),
+      wait = document.querySelector('#wait');
+    try {
+      await init();
+      const app = new WebStudio(c.clientWidth, c.clientHeight);
+      window.addEventListener('beforeunload', (event) => {
+        if (!app.has_unsaved_changes()) return;
+        event.preventDefault();
+        event.returnValue = true;
+      });
+      let force = true;
+      function resize() {
+        const scale = Math.min(window.devicePixelRatio || 1, 2);
+        c.width = Math.round(c.clientWidth * scale);
+        c.height = Math.round(c.clientHeight * scale);
+        app.resize(c.clientWidth, c.clientHeight, scale);
+        force = true;
+      }
+      window.addEventListener('resize', resize);
+      resize();
+      ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(
+        (name, i) =>
+          c.addEventListener(name, (e) => {
+            if (i === 0) {
+              c.focus();
+              c.setPointerCapture(e.pointerId);
+            }
+            app.pointer(
+              i === 3 ? 4 : i,
+              e.offsetX,
+              e.offsetY,
+              e.pointerId,
+              e.pointerType === 'touch',
+            );
+            force = true;
+          }),
+      );
+      c.addEventListener(
+        'wheel',
+        (e) => {
+          e.preventDefault();
+          app.pointer(3, e.deltaX, e.deltaY, 0, false);
+          force = true;
+        },
+        { passive: false },
+      );
+      c.addEventListener('keydown', (e) => {
+        if (e.isComposing) return;
+        e.preventDefault();
+        app.key(e.key, e.shiftKey, e.ctrlKey, e.metaKey);
+        force = true;
+      });
+      function paint() {
+        const pixels = app.pixels(force);
+        force = false;
+        if (pixels.length) {
+          const data = new Uint8ClampedArray(
+            pixels.buffer,
+            pixels.byteOffset,
+            pixels.length,
+          );
+          ctx.putImageData(new ImageData(data, c.width, c.height), 0, 0);
+          c.dataset.ready = 'yes';
+          wait.hidden = true;
+        }
+        requestAnimationFrame(paint);
+      }
+      paint();
+    } catch (e) {
+      wait.textContent = String(e);
+      throw e;
+    }
+  </script>
+</html>

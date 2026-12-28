@@ -1,0 +1,10 @@
+[app]
+name = "Darkroom"
+bundle_id = "dev.euv.darkroom"
+package = "euv-darkroom"
+default_targets = ["native", "web"]
+render = "auto"
+
+[build]
+out_dir = "dist"
+base = "./"

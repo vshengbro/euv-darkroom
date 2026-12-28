@@ -1,0 +1,25 @@
+[package]
+name = "darkroom-formats"
+version.workspace = true
+edition.workspace = true
+publish = false
+exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rawler = { version = "0.8.0", optional = true }
+
+[dependencies]
+flate2 = "1.1.11"
+image = { workspace = true, features = [
+    "bmp",
+    "exr",
+    "gif",
+    "hdr",
+    "png",
+    "pnm",
+    "jpeg",
+    "tiff",
+    "webp",
+] }
+lombok-macros.workspace = true
+rayon.workspace = true

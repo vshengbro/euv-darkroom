@@ -1,0 +1,1707 @@
+use super::*;
+
+/// Constructs documents and exposes their rendered and editable state.
+impl Document {
+    /// Creates a one-layer document from a validated image.
+    ///
+    /// # Arguments
+    ///
+    /// - `Rgba32FImage` - The initial straight-alpha linear HDR image.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, String>` - The new document or a validation error.
+    pub fn new(image: Rgba32FImage) -> Result<Self, String> {
+        validate_image(&image)?;
+        let state: Arc<State> = Arc::new(State {
+            layers: vec![Layer {
+                name: "Layer 1".into(),
+                visible: true,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                clipped: false,
+                mask: None,
+                mask_enabled: true,
+                curves: IDENTITY_CURVES,
+                image: Arc::new(image),
+            }],
+            active: 0,
+            selection: None,
+        });
+        let history: History = History {
+            states: vec![Arc::clone(&state)],
+            cursor: 0,
+        };
+        Ok(Self {
+            state,
+            history: Arc::new(history),
+        })
+    }
+
+    /// Creates a document from validated layers in bottom-to-top order.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<Layer>` - Layers sharing one canvas dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, String>`: The new document or a validation error.
+    pub fn from_layers(layers: Vec<Layer>) -> Result<Self, String> {
+        if layers.is_empty() || layers.len() > MAX_LAYERS {
+            return Err("invalid layer count".into());
+        }
+        let active: usize = layers.len() - 1;
+        let state: Arc<State> = Arc::new(State {
+            layers,
+            active,
+            selection: None,
+        });
+        let previous: State = State {
+            layers: Vec::new(),
+            active: 0,
+            selection: None,
+        };
+        for layer in state.get_layers() {
+            validate_name(layer.get_name_ref())?;
+        }
+        state.validate(&previous)?;
+        let history: History = History {
+            states: vec![Arc::clone(&state)],
+            cursor: 0,
+        };
+        Ok(Self {
+            state,
+            history: Arc::new(history),
+        })
+    }
+
+    /// Composites visible layers from bottom to top.
+    ///
+    /// Clipped layers multiply their effective alpha by the immediate lower layer's
+    /// effective alpha. A clipped lower layer contributes its own clipping coverage
+    /// recursively. A first layer or a hidden immediate base renders unclipped, while
+    /// a visible base with zero opacity or transparency produces zero clip coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - The rendered straight-alpha linear HDR image.
+    pub fn render(&self) -> Rgba32FImage {
+        let state: &State = self.get_state();
+        let layers: &[Layer] = state.get_layers();
+        let (width, height): (u32, u32) = layers[0].get_image().dimensions();
+        let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+        let pixels: &mut [f32] = output.as_mut();
+        let pixel_count: usize = width as usize * height as usize;
+        let mut previous_clip: Vec<f32> = if layers.iter().any(|layer: &Layer| layer.get_clipped())
+        {
+            vec![1.0; pixel_count]
+        } else {
+            Vec::new()
+        };
+        let mut previous_clipped: bool = false;
+        for (index, layer) in layers.iter().enumerate() {
+            let clipped: bool = layer.get_clipped() && index > 0 && layers[index - 1].get_visible();
+            if !layer.get_visible() {
+                previous_clipped = false;
+                continue;
+            }
+            let opacity: f32 = layer.get_opacity();
+            if opacity == 0.0 {
+                previous_clipped = clipped;
+                continue;
+            }
+            let blend: Blend = layer.get_blend();
+            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
+            let curves: Option<[Tone; 4]> = layer.tone_table();
+            if clipped {
+                let base: &Layer = &layers[index - 1];
+                let base_mask: Option<&[f32]> =
+                    base.mask().filter(|_: &&[f32]| base.get_mask_enabled());
+                let inherit_previous: bool = previous_clipped;
+                pixels
+                    .par_chunks_exact_mut(4)
+                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
+                    .enumerate()
+                    .zip(previous_clip.par_iter_mut())
+                    .with_min_len(4096)
+                    .for_each(|((index, (out, pixel)), inherited): ClippedPixel<'_, '_>| {
+                        let base_alpha: f32 = base.get_image().as_raw()[index * 4 + 3]
+                            * base_mask.map_or(1.0, |values: &[f32]| values[index])
+                            * base.get_opacity();
+                        let clip: f32 =
+                            base_alpha * if inherit_previous { *inherited } else { 1.0 };
+                        *inherited = clip;
+                        let alpha: f32 = pixel[3]
+                            * mask.map_or(1.0, |values: &[f32]| values[index])
+                            * opacity
+                            * clip;
+                        if alpha <= 0.0 {
+                            return;
+                        }
+                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                        composite(out, [r, g, b, alpha], blend);
+                    });
+                previous_clipped = true;
+            } else {
+                previous_clipped = false;
+                pixels
+                    .par_chunks_exact_mut(4)
+                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
+                    .enumerate()
+                    .with_min_len(4096)
+                    .for_each(|(index, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
+                        let alpha: f32 =
+                            pixel[3] * mask.map_or(1.0, |values: &[f32]| values[index]) * opacity;
+                        if alpha <= 0.0 {
+                            return;
+                        }
+                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                        composite(out, [r, g, b, alpha], blend);
+                    });
+            }
+        }
+        output
+    }
+
+    /// Returns the active layer image regardless of visibility.
+    ///
+    /// # Returns
+    ///
+    /// - `&Rgba32FImage` - The active layer image.
+    pub fn active_image(&self) -> &Rgba32FImage {
+        let state: &State = self.get_state();
+        state.get_layers()[state.get_active()].get_image()
+    }
+
+    /// Returns visible layer images from bottom to top.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&Rgba32FImage>` - References to visible layer images.
+    pub fn images(&self) -> Vec<&Rgba32FImage> {
+        self.get_state()
+            .get_layers()
+            .iter()
+            .filter(|layer: &&Layer| layer.get_visible())
+            .map(|layer: &Layer| layer.get_image().as_ref())
+            .collect()
+    }
+
+    /// Returns every layer from bottom to top.
+    ///
+    /// # Returns
+    ///
+    /// - `&[Layer]` - All layers, including hidden layers.
+    pub fn layers(&self) -> &[Layer] {
+        self.get_state().get_layers()
+    }
+
+    /// Returns the zero-based active layer index.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - The active layer index.
+    pub fn active(&self) -> usize {
+        self.get_state().get_active()
+    }
+
+    /// Returns the current row-major selection coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&[f32]>` - Selection coverage, or `None` when no selection exists.
+    pub fn selection(&self) -> Option<&[f32]> {
+        self.get_state().get_selection_ref()
+    }
+
+    /// Applies one transactional edit and records it when state changes.
+    ///
+    /// # Arguments
+    ///
+    /// - `Edit` - The edit to validate and apply.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    pub fn edit(&mut self, edit: Edit) -> Result<(), String> {
+        let mut next: State = self.get_state().as_ref().clone();
+        next.apply(edit)?;
+        let previous: &State = self.get_state();
+        if next.get_active() == previous.get_active()
+            && coverage_eq(&next.selection, &previous.selection)
+            && next.layers.len() == previous.layers.len()
+            && next
+                .layers
+                .iter()
+                .zip(&previous.layers)
+                .all(|(a, b): (&Layer, &Layer)| {
+                    a.name == b.name
+                        && a.visible == b.visible
+                        && a.opacity.to_bits() == b.opacity.to_bits()
+                        && a.blend == b.blend
+                        && a.clipped == b.clipped
+                        && a.mask_enabled == b.mask_enabled
+                        && a.curves == b.curves
+                        && coverage_eq(&a.mask, &b.mask)
+                        && (Arc::ptr_eq(&a.image, &b.image) || a.image == b.image)
+                })
+        {
+            return Ok(());
+        }
+        next.validate(previous)?;
+        let mut history: History = self.get_history().as_ref().clone();
+        let cursor: usize = history.get_cursor();
+        history.get_mut_states().truncate(cursor + 1);
+        history.get_mut_states().push(Arc::new(next));
+        let state_count: usize = history.get_states().len();
+        if state_count > HISTORY_LIMIT {
+            history.get_mut_states().remove(0);
+        }
+        let cursor: usize = history.get_states().len() - 1;
+        history.set_cursor(cursor);
+        let state: Arc<State> = history
+            .get_states()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(self.get_state()));
+        self.set_state(state);
+        self.set_history(Arc::new(history));
+        Ok(())
+    }
+
+    /// Restores the preceding history snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether an undo transition occurred.
+    pub fn undo(&mut self) -> bool {
+        if self.get_history().get_cursor() == 0 {
+            return false;
+        }
+        let mut history: History = self.get_history().as_ref().clone();
+        let cursor: usize = history.get_cursor() - 1;
+        history.set_cursor(cursor);
+        let state: Arc<State> = Arc::clone(&history.get_states()[cursor]);
+        self.set_state(state);
+        self.set_history(Arc::new(history));
+        true
+    }
+
+    /// Restores the following history snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Whether a redo transition occurred.
+    pub fn redo(&mut self) -> bool {
+        let cursor: usize = self.get_history().get_cursor();
+        if cursor + 1 >= self.get_history().get_states().len() {
+            return false;
+        }
+        let mut history: History = self.get_history().as_ref().clone();
+        let cursor: usize = cursor + 1;
+        history.set_cursor(cursor);
+        let state: Arc<State> = Arc::clone(&history.get_states()[cursor]);
+        self.set_state(state);
+        self.set_history(Arc::new(history));
+        true
+    }
+}
+
+/// Provides the layer name reference required by document consumers.
+impl Layer {
+    /// Creates a validated layer without a mask or tone-curve adjustment.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Human-readable layer name.
+    /// - `bool` - Whether the layer participates in rendering.
+    /// - `f32` - Layer opacity in the inclusive range `0..=1`.
+    /// - `Blend` - Compositing mode.
+    /// - `Rgba32FImage` - Straight-alpha linear HDR pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, String>`: The new layer or a validation error.
+    pub fn new(
+        name: String,
+        visible: bool,
+        opacity: f32,
+        blend: Blend,
+        image: Rgba32FImage,
+    ) -> Result<Self, String> {
+        validate_name(&name)?;
+        validate_image(&image)?;
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(ERROR_OPACITY_RANGE.into());
+        }
+        Ok(Self {
+            name,
+            visible,
+            opacity,
+            blend,
+            clipped: false,
+            image: Arc::new(image),
+            mask: None,
+            mask_enabled: true,
+            curves: IDENTITY_CURVES,
+        })
+    }
+
+    /// Sets whether this layer is clipped to its immediate lower layer.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether clipping is enabled.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - The updated layer.
+    pub fn with_clipped(mut self, clipped: bool) -> Self {
+        self.set_clipped(clipped);
+        self
+    }
+
+    /// Installs an independently stored layer mask.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<f32>` - Row-major coverage with one value per pixel.
+    /// - `bool` - Whether the mask affects rendering immediately.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, String>` - The layer with its mask or a validation error.
+    pub fn with_mask(mut self, mask: Vec<f32>, enabled: bool) -> Result<Self, String> {
+        let (width, height): (u32, u32) = self.get_image().dimensions();
+        let pixels: usize = width as usize * height as usize;
+        if mask.len() != pixels
+            || mask
+                .iter()
+                .any(|value: &f32| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return Err(MASK_INVALID.into());
+        }
+        self.set_mask(Some(Arc::from(mask)));
+        self.set_mask_enabled(enabled);
+        Ok(self)
+    }
+
+    /// Returns independent coverage even if the mask is bypassed.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&[f32]>` - Row-major visibility, zero for hidden pixels.
+    pub fn mask(&self) -> Option<&[f32]> {
+        let Self { mask, .. } = self;
+        mask.as_deref()
+    }
+
+    /// Reads the editable layer curves.
+    ///
+    /// # Returns
+    ///
+    /// - `[[f32; 5]; 4]` - Master and channel output values at quarter intervals.
+    pub fn curves(&self) -> [[f32; 5]; 4] {
+        self.get_curves()
+    }
+
+    /// Returns the layer pixels with curves applied and alpha left independent.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Graded straight-alpha linear HDR pixels without mask coverage.
+    pub fn graded_image(&self) -> Rgba32FImage {
+        let source: &Rgba32FImage = self.get_image();
+        let mut output: Rgba32FImage = Rgba32FImage::new(source.width(), source.height());
+        let curves: Option<[Tone; 4]> = self.tone_table();
+        output
+            .as_mut()
+            .par_chunks_exact_mut(4)
+            .zip(source.as_raw().par_chunks_exact(4))
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(_, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
+                let [red, green, blue]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                out.copy_from_slice(&[red, green, blue, pixel[3]]);
+            });
+        output
+    }
+
+    /// Returns the layer pixels with curves and enabled coverage baked in.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Independent straight-alpha linear HDR pixels.
+    pub fn baked_image(&self) -> Rgba32FImage {
+        let source: &Rgba32FImage = self.get_image();
+        let mut output: Rgba32FImage = Rgba32FImage::new(source.width(), source.height());
+        let curves: Option<[Tone; 4]> = self.tone_table();
+        let mask: Option<&[f32]> = self.mask().filter(|_: &&[f32]| self.get_mask_enabled());
+        output
+            .as_mut()
+            .par_chunks_exact_mut(4)
+            .zip(source.as_raw().par_chunks_exact(4))
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(index, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
+                let [red, green, blue]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                let alpha: f32 = pixel[3] * mask.map_or(1.0, |values: &[f32]| values[index]);
+                out.copy_from_slice(&[red, green, blue, alpha]);
+            });
+        output
+    }
+
+    /// Returns the layer name without cloning it.
+    ///
+    /// # Returns
+    ///
+    /// - `&String` - The stored layer name.
+    pub fn get_name_ref(&self) -> &String {
+        &self.name
+    }
+}
+
+/// Validates and mutates individual document snapshots.
+impl State {
+    /// Returns the shared document dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `(u32, u32)` - Image width and height.
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        self.get_layers()[0].get_image().dimensions()
+    }
+
+    /// Returns the optional selection as a borrowed slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&[f32]>` - Selection coverage, or `None` when absent.
+    pub(crate) fn get_selection_ref(&self) -> Option<&[f32]> {
+        self.selection.as_deref()
+    }
+
+    /// Returns a shared copy of the optional selection storage.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<[f32]>>` - Selection storage, or `None` when absent.
+    pub(crate) fn get_selection_arc(&self) -> Option<Arc<[f32]>> {
+        self.selection.clone()
+    }
+
+    /// Validates layer counts, dimensions, samples, opacity, and selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&State` - Trusted snapshot used to skip immutable image planes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    fn validate(&self, previous: &State) -> Result<(), String> {
+        let layers: &[Layer] = self.get_layers();
+        let active: usize = self.get_active();
+        if layers.is_empty() || layers.len() > MAX_LAYERS || active >= layers.len() {
+            return Err("invalid layer count or active index".into());
+        }
+        let dimensions: (u32, u32) = self.dimensions();
+        for layer in layers {
+            if layer.get_image().dimensions() != dimensions {
+                return Err("all layers must share document dimensions".into());
+            }
+            if !previous
+                .layers
+                .iter()
+                .any(|old: &Layer| Arc::ptr_eq(&old.image, &layer.image))
+            {
+                validate_image(layer.get_image())?;
+            }
+            if let Some(mask) = &layer.mask {
+                let shared: bool = previous.layers.iter().any(|old: &Layer| {
+                    old.mask
+                        .as_ref()
+                        .is_some_and(|m: &Arc<[f32]>| Arc::ptr_eq(m, mask))
+                });
+                if mask.len() != dimensions.0 as usize * dimensions.1 as usize {
+                    return Err(MASK_INVALID.into());
+                }
+                if !shared && mask.iter().any(|value: &f32| !(0.0..=1.0).contains(value)) {
+                    return Err(MASK_INVALID.into());
+                }
+            }
+            let opacity: f32 = layer.get_opacity();
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(ERROR_OPACITY_RANGE.into());
+            }
+        }
+        if let Some(selection) = self.get_selection_ref()
+            && !coverage_eq(&self.get_selection_arc(), &previous.selection)
+        {
+            let valid: bool = selection.len() == dimensions.0 as usize * dimensions.1 as usize
+                && selection.par_chunks(16_384).all(|chunk: &[f32]| {
+                    chunk.iter().all(|value: &f32| (0.0..=1.0).contains(value))
+                });
+            if !valid {
+                return Err("invalid selection".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatches an edit to the corresponding snapshot operation.
+    ///
+    /// # Arguments
+    ///
+    /// - `Edit` - The edit to apply.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    fn apply(&mut self, edit: Edit) -> Result<(), String> {
+        match edit {
+            Edit::Add(name, image) => self.add(&name, image)?,
+            Edit::Stack(name, image) => {
+                self.add(&name, image)?;
+                self.isolate(true)?;
+            }
+            Edit::AddMany(layers) => {
+                for (name, image) in layers {
+                    self.add(&name, image)?;
+                }
+            }
+            Edit::Align(images) => self.align(&images)?,
+            Edit::Replace(image) => self.replace(&image)?,
+            Edit::Filter(image) => self.filter(image)?,
+            Edit::Select(index) => self.select(index)?,
+            Edit::Duplicate => self.duplicate()?,
+            Edit::Delete => self.delete()?,
+            Edit::Up => self.move_active(1)?,
+            Edit::Down => self.move_active(-1)?,
+            Edit::Solo => self.isolate(true)?,
+            Edit::Others => self.isolate(false)?,
+            Edit::Toggle => {
+                let active: usize = self.get_active();
+                let layer: &mut Layer = &mut self.get_mut_layers()[active];
+                let visible: bool = layer.get_visible();
+                layer.set_visible(!visible);
+            }
+            Edit::ToggleClipping => {
+                let active: usize = self.get_active();
+                let layer: &mut Layer = &mut self.get_mut_layers()[active];
+                let clipped: bool = layer.get_clipped();
+                layer.set_clipped(!clipped);
+            }
+            Edit::Opacity(opacity) => {
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(ERROR_OPACITY_RANGE.into());
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_opacity(opacity);
+            }
+            Edit::Blend(blend) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_blend(blend);
+            }
+            Edit::Rename(name) => {
+                validate_name(&name)?;
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active]
+                    .get_mut_name()
+                    .clone_from(&name);
+            }
+            Edit::Flatten => self.flatten(),
+            Edit::MergeDown => self.merge_down()?,
+            Edit::Rotate => self.rotate()?,
+            Edit::FlipX => self.flip(true)?,
+            Edit::FlipY => self.flip(false)?,
+            Edit::Resize(width, height) => self.resize(width, height)?,
+            Edit::Crop(x, y, width, height) => self.crop(x, y, width, height)?,
+            Edit::TrimOpaque => {
+                let layer: &Layer = &self.get_layers()[self.get_active()];
+                let (x, y, width, height): (u32, u32, u32, u32) = opaque_bounds(layer)?;
+                if (width, height) != self.dimensions() {
+                    self.crop(x, y, width, height)?;
+                }
+            }
+            Edit::Rect(x, y, width, height) => self.rect(x, y, width, height)?,
+            Edit::Ellipse(x, y, width, height) => self.ellipse(x, y, width, height)?,
+            Edit::GradientSelection(start, end, shape, operation) => {
+                self.gradient_selection(start, end, shape, operation)?
+            }
+            Edit::Deselect => {
+                self.set_selection(None);
+            }
+            Edit::InvertSelection => self.invert_selection(),
+            Edit::ExpandSelection(radius) => {
+                self.selection_morphology(radius, SelectionMorphology::Expand)?
+            }
+            Edit::ContractSelection(radius) => {
+                self.selection_morphology(radius, SelectionMorphology::Contract)?
+            }
+            Edit::SelectionRim(radius) => {
+                self.selection_morphology(radius, SelectionMorphology::Rim)?
+            }
+            Edit::Coverage(coverage, intersect) => self.coverage(coverage, intersect)?,
+            Edit::Luminosity(low, high, transition, intersect) => {
+                self.luminosity(low, high, transition, intersect)?
+            }
+            Edit::RevealSelection => self.reveal_selection()?,
+            Edit::LoadMask => self.load_mask()?,
+            Edit::Mask | Edit::ClearMask | Edit::InvertMask => self.mask(edit)?,
+            Edit::LayerMask
+            | Edit::ReverseMask
+            | Edit::RemoveMask
+            | Edit::ToggleMask
+            | Edit::ApplyMask => self.layer_mask(edit)?,
+            Edit::Curves(curves) => {
+                if !curves
+                    .iter()
+                    .flatten()
+                    .all(|value: &f32| (0.0..=1.0).contains(value))
+                {
+                    return Err(CURVE_INVALID.into());
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].curves = curves;
+            }
+            Edit::Move(dx, dy) => self.translate(dx, dy)?,
+            Edit::Stroke(points, radius, color, tool) => {
+                stroke(self, &points, radius, color, tool)?
+            }
+            Edit::CloneStamp(source, path, radius, hardness, opacity) => {
+                apply_clone_stamp(self, source, &path, radius, hardness, opacity)?
+            }
+            Edit::Fill(color) => fill(self, color)?,
+            Edit::Feather(radius) => self.feather(radius)?,
+            Edit::Wand(tolerance, contiguous) => self.wand(tolerance, contiguous)?,
+            Edit::LinearGradient(start, end) => gradient(self, start, end, false)?,
+            Edit::RadialGradient(inner, outer) => gradient(self, inner, outer, true)?,
+        }
+        Ok(())
+    }
+
+    /// Appends a validated layer and makes it active.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The new layer name.
+    /// - `Rgba32FImage` - The new layer image.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    fn add(&mut self, name: &str, image: Rgba32FImage) -> Result<(), String> {
+        validate_name(name)?;
+        validate_image(&image)?;
+        if image.dimensions() != self.dimensions() {
+            return Err("added image dimensions do not match the document".into());
+        }
+        if self.get_layers().len() >= MAX_LAYERS {
+            return Err(ERROR_LAYER_LIMIT.into());
+        }
+        self.get_mut_layers().push(Layer {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            clipped: false,
+            mask: None,
+            mask_enabled: true,
+            curves: IDENTITY_CURVES,
+            image: Arc::new(image),
+        });
+        let active: usize = self.get_layers().len() - 1;
+        self.set_active(active);
+        Ok(())
+    }
+
+    /// Set visibility in one history operation, retaining the current selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Show only the active layer, or only the other layers.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - An error if the document has no other layers.
+    fn isolate(&mut self, solo: bool) -> Result<(), String> {
+        if !solo && self.get_layers().len() < 2 {
+            return Err(NO_OTHER_LAYERS.into());
+        }
+        let index: usize = self.get_active();
+        for (i, layer) in self.get_mut_layers().iter_mut().enumerate() {
+            layer.set_visible((i == index) == solo);
+        }
+        Ok(())
+    }
+
+    /// Replaces visible layer images in bottom-first order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Rgba32FImage]` - One replacement image per visible layer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    fn align(&mut self, images: &[Rgba32FImage]) -> Result<(), String> {
+        if self
+            .get_layers()
+            .iter()
+            .any(|layer: &Layer| layer.get_visible() && layer.mask.is_some())
+        {
+            return Err(MASK_ALIGN.into());
+        }
+        let visible: usize = self
+            .get_layers()
+            .iter()
+            .filter(|layer: &&Layer| layer.get_visible())
+            .count();
+        if images.len() != visible {
+            return Err("alignment requires one image per visible layer".into());
+        }
+        for image in images {
+            validate_image(image)?;
+            if image.dimensions() != self.dimensions() {
+                return Err("alignment image dimensions do not match the document".into());
+            }
+        }
+        let mut index: usize = 0;
+        for layer in self.get_mut_layers() {
+            if layer.get_visible() {
+                layer.set_image(Arc::new(images[index].clone()));
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the active image directly or composites through a selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - The replacement image.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a validation error.
+    fn replace(&mut self, image: &Rgba32FImage) -> Result<(), String> {
+        validate_image(image)?;
+        if image.dimensions() != self.dimensions() {
+            return Err("replacement dimensions do not match the document".into());
+        }
+        if let Some(selection) = self.get_selection_ref() {
+            let active: usize = self.get_active();
+            let mut blended: Rgba32FImage = self.get_layers()[active].get_image().as_ref().clone();
+            for ((dst, src), mask) in blended
+                .pixels_mut()
+                .zip(image.pixels())
+                .zip(selection.iter())
+            {
+                let alpha: f32 = src.0[3] * mask;
+                let previous: [f32; 4] = dst.0;
+                let output_alpha: f32 = alpha + previous[3] * (1.0 - alpha);
+                for channel in 0..3 {
+                    dst.0[channel] = if output_alpha > f32::EPSILON {
+                        (src.0[channel] * alpha + previous[channel] * previous[3] * (1.0 - alpha))
+                            / output_alpha
+                    } else {
+                        0.0
+                    };
+                }
+                dst.0[3] = output_alpha;
+            }
+            self.get_mut_layers()[active].set_image(Arc::new(blended));
+        } else {
+            let active: usize = self.get_active();
+            self.get_mut_layers()[active].set_image(Arc::new(image.clone()));
+        }
+        Ok(())
+    }
+
+    /// Replaces the active image or interpolates filtered RGB through the selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `Rgba32FImage` - Owned replacement or filtered pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or an image validation error.
+    pub(crate) fn filter(&mut self, mut image: Rgba32FImage) -> Result<(), String> {
+        validate_image(&image)?;
+        if image.dimensions() != self.dimensions() {
+            return Err(ERROR_FILTER_DIMENSIONS.into());
+        }
+        if let Some(selection) = self.get_selection_ref() {
+            let active: usize = self.get_active();
+            let original: &[f32] = self.get_layers()[active].get_image().as_raw();
+            image
+                .as_mut()
+                .par_chunks_exact_mut(4)
+                .zip(original.par_chunks_exact(4))
+                .zip(selection.par_iter())
+                .with_min_len(4096)
+                .for_each(|((output, before), mask): ((&mut [f32], &[f32]), &f32)| {
+                    let mask: f32 = *mask;
+                    output[3] = before[3];
+                    if before[3] == 0.0 || mask == 0.0 {
+                        output[..3].copy_from_slice(&before[..3]);
+                    } else if mask != 1.0 {
+                        for channel in 0..3 {
+                            output[channel] = (f64::from(before[channel])
+                                + (f64::from(output[channel]) - f64::from(before[channel]))
+                                    * f64::from(mask))
+                                as f32;
+                        }
+                    }
+                });
+        }
+        let active: usize = self.get_active();
+        self.get_mut_layers()[active].set_image(Arc::new(image));
+        Ok(())
+    }
+
+    /// Selects a layer by index.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - The zero-based layer index.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or an out-of-bounds error.
+    fn select(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.get_layers().len() {
+            return Err("layer index out of bounds".into());
+        }
+        self.set_active(index);
+        Ok(())
+    }
+
+    /// Duplicates the active layer immediately above it.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a layer-limit error.
+    fn duplicate(&mut self) -> Result<(), String> {
+        if self.get_layers().len() >= MAX_LAYERS {
+            return Err(ERROR_LAYER_LIMIT.into());
+        }
+        let active: usize = self.get_active();
+        let mut layer: Layer = self.get_layers()[active].clone();
+        let mut name: String = format!("{} copy", layer.get_name_ref());
+        name.truncate(MAX_NAME_BYTES);
+        layer.set_name(name);
+        self.get_mut_layers().insert(active + 1, layer);
+        self.set_active(active + 1);
+        Ok(())
+    }
+
+    /// Deletes the active layer while retaining one layer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a last-layer error.
+    fn delete(&mut self) -> Result<(), String> {
+        if self.get_layers().len() == 1 {
+            return Err("cannot delete the last layer".into());
+        }
+        let active: usize = self.get_active();
+        self.get_mut_layers().remove(active);
+        let active: usize = active.min(self.get_layers().len() - 1);
+        self.set_active(active);
+        Ok(())
+    }
+
+    /// Moves the active layer by a signed offset.
+    ///
+    /// # Arguments
+    ///
+    /// - `isize` - The requested layer displacement.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success, including no-op boundary moves.
+    fn move_active(&mut self, delta: isize) -> Result<(), String> {
+        let active: usize = self.get_active();
+        let target: isize = active as isize + delta;
+        if target < 0 || target as usize >= self.get_layers().len() {
+            return Ok(());
+        }
+        let target: usize = target as usize;
+        let layer: Layer = self.get_mut_layers().remove(active);
+        self.get_mut_layers().insert(target, layer);
+        self.set_active(target);
+        Ok(())
+    }
+
+    /// Replaces all layers with one rendered layer.
+    fn flatten(&mut self) {
+        let selection: Option<Arc<[f32]>> = self.get_mut_selection().take();
+        self.set_selection(None);
+        let dims: (u32, u32) = self.dimensions();
+        let document: Document = Document {
+            state: Arc::new(self.clone()),
+            history: Arc::new(History::default()),
+        };
+        let image: Rgba32FImage = document.render();
+        self.set_layers(vec![Layer {
+            name: "Flattened".into(),
+            visible: true,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            clipped: false,
+            mask: None,
+            mask_enabled: true,
+            curves: IDENTITY_CURVES,
+            image: Arc::new(image),
+        }]);
+        self.set_active(0);
+        self.set_selection(
+            selection.filter(|selection: &Arc<[f32]>| {
+                selection.len() == dims.0 as usize * dims.1 as usize
+            }),
+        );
+    }
+
+    /// Composites the active layer onto the layer below it.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a missing-below-layer error.
+    fn merge_down(&mut self) -> Result<(), String> {
+        let active: usize = self.get_active();
+        if active == 0 {
+            return Err("no layer below the active layer".into());
+        }
+        let below: Layer = self.get_layers()[active - 1].clone();
+        let active_layer: Layer = self.get_layers()[active].clone();
+        let document: Document = Document {
+            state: Arc::new(State {
+                layers: vec![below, active_layer],
+                active: 1,
+                selection: None,
+            }),
+            history: Arc::new(History::default()),
+        };
+        let image: Rgba32FImage = document.render();
+        let below_index: usize = active - 1;
+        let below: &mut Layer = &mut self.get_mut_layers()[below_index];
+        below.set_image(Arc::new(image));
+        below.set_visible(true);
+        below.set_opacity(1.0);
+        below.set_blend(Blend::Normal);
+        below.mask = None;
+        below.mask_enabled = true;
+        below.curves = IDENTITY_CURVES;
+        self.get_mut_layers().remove(active);
+        self.set_active(below_index);
+        Ok(())
+    }
+
+    /// Rotates every layer by ninety degrees and clears the selection.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success.
+    fn rotate(&mut self) -> Result<(), String> {
+        for layer in self.get_mut_layers() {
+            let rotated: Rgba32FImage = rotate90(layer.get_image().as_ref());
+            layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| rotate90(plane))?;
+            layer.set_image(Arc::new(rotated));
+        }
+        self.set_selection(None);
+        Ok(())
+    }
+
+    /// Flips the active layer and clears the selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether to flip horizontally rather than vertically.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success.
+    fn flip(&mut self, horizontal: bool) -> Result<(), String> {
+        let active: usize = self.get_active();
+        let image: Rgba32FImage = if horizontal {
+            flip_horizontal(self.get_layers()[active].get_image().as_ref())
+        } else {
+            flip_vertical(self.get_layers()[active].get_image().as_ref())
+        };
+        self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+            if horizontal {
+                flip_horizontal(plane)
+            } else {
+                flip_vertical(plane)
+            }
+        })?;
+        self.get_mut_layers()[active].set_image(Arc::new(image));
+        self.set_selection(None);
+        Ok(())
+    }
+
+    /// Resizes every layer and clears the selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - The new width.
+    /// - `u32` - The new height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a dimension error.
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        validate_dimensions(width, height)?;
+        for layer in self.get_mut_layers() {
+            let resized: Rgba32FImage = resize(
+                layer.get_image().as_ref(),
+                width,
+                height,
+                FilterType::Triangle,
+            );
+            layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                resize(plane, width, height, FilterType::Triangle)
+            })?;
+            layer.set_image(Arc::new(resized));
+        }
+        self.set_selection(None);
+        Ok(())
+    }
+
+    /// Crops every layer to a validated rectangle and clears the selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - The crop origin x coordinate.
+    /// - `u32` - The crop origin y coordinate.
+    /// - `u32` - The crop width.
+    /// - `u32` - The crop height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a dimension error.
+    fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
+        validate_dimensions(width, height)?;
+        if u64::from(x) + u64::from(width) > u64::from(self.dimensions().0)
+            || u64::from(y) + u64::from(height) > u64::from(self.dimensions().1)
+        {
+            return Err("crop rectangle exceeds document bounds".into());
+        }
+        for layer in self.get_mut_layers() {
+            let cropped: Rgba32FImage =
+                crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image();
+            layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                ImageBuffer::from_fn(width, height, |i: u32, j: u32| {
+                    *plane.get_pixel(x + i, y + j)
+                })
+            })?;
+            layer.set_image(Arc::new(cropped));
+        }
+        self.set_selection(None);
+        Ok(())
+    }
+
+    /// Replaces the selection with a filled rectangle.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - The rectangle origin x coordinate.
+    /// - `u32` - The rectangle origin y coordinate.
+    /// - `u32` - The rectangle width.
+    /// - `u32` - The rectangle height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a rectangle error.
+    fn rect(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
+        let dims: (u32, u32) = self.dimensions();
+        let (x2, y2): (u32, u32) = rect_bounds(x, y, width, height, dims)?;
+        let mut selection: Vec<f32> = vec![0.0; dims.0 as usize * dims.1 as usize];
+        for py in y..y2 {
+            for px in x..x2 {
+                selection[py as usize * dims.0 as usize + px as usize] = 1.0;
+            }
+        }
+        self.set_selection(Some(Arc::from(selection)));
+        Ok(())
+    }
+
+    /// Replaces the selection with a filled ellipse.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - The ellipse origin x coordinate.
+    /// - `u32` - The ellipse origin y coordinate.
+    /// - `u32` - The ellipse width.
+    /// - `u32` - The ellipse height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a rectangle error.
+    fn ellipse(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
+        let dims: (u32, u32) = self.dimensions();
+        let (x2, y2): (u32, u32) = rect_bounds(x, y, width, height, dims)?;
+        let mut selection: Vec<f32> = vec![0.0; dims.0 as usize * dims.1 as usize];
+        let cx: f32 = (x as f32 + x2 as f32) * 0.5;
+        let cy: f32 = (y as f32 + y2 as f32) * 0.5;
+        let rx: f32 = (x2 - x) as f32 * 0.5;
+        let ry: f32 = (y2 - y) as f32 * 0.5;
+        for py in y..y2 {
+            for px in x..x2 {
+                let dx: f32 = (px as f32 + 0.5 - cx) / rx.max(f32::EPSILON);
+                let dy: f32 = (py as f32 + 0.5 - cy) / ry.max(f32::EPSILON);
+                selection[py as usize * dims.0 as usize + px as usize] =
+                    (1.0 - dx * dx - dy * dy).clamp(0.0, 1.0);
+            }
+        }
+        self.set_selection(Some(Arc::from(selection)));
+        Ok(())
+    }
+
+    /// Installs a soft gradient selection and optionally combines prior coverage.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u32, u32)` - Inclusive start pixel.
+    /// - `(u32, u32)` - Inclusive end pixel.
+    /// - `GradientShape` - Linear or circular radial geometry.
+    /// - `SelectionOp` - Coverage combination to apply.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a gradient validation error.
+    fn gradient_selection(
+        &mut self,
+        start: (u32, u32),
+        end: (u32, u32),
+        shape: GradientShape,
+        operation: SelectionOp,
+    ) -> Result<(), String> {
+        let (width, height): (u32, u32) = self.dimensions();
+        let previous: Option<Arc<[f32]>> = if operation == SelectionOp::Replace {
+            None
+        } else {
+            self.get_selection_arc()
+        };
+        let selection: Arc<[f32]> = gradient_selection_coverage(
+            width,
+            height,
+            start,
+            end,
+            shape,
+            operation,
+            previous.as_deref(),
+        )?;
+        self.set_selection(Some(selection));
+        Ok(())
+    }
+
+    /// Inverts all selection coverage values in place.
+    fn invert_selection(&mut self) {
+        if let Some(selection) = self.get_mut_selection() {
+            Arc::make_mut(selection)
+                .iter_mut()
+                .for_each(|value: &mut f32| *value = 1.0 - *value);
+        }
+    }
+
+    /// Applies one exact circular operation to the current selection atomically.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Closed Euclidean radius in `1..=32`.
+    /// - `SelectionMorphology` - The flat coverage operation to apply.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a selection validation error.
+    fn selection_morphology(
+        &mut self,
+        radius: u32,
+        operation: SelectionMorphology,
+    ) -> Result<(), String> {
+        let (width, height): (u32, u32) = self.dimensions();
+        let selection: Vec<f32> =
+            morphology_selection(self.get_selection_ref(), width, height, radius, operation)?;
+        self.set_selection(Some(Arc::from(selection)));
+        Ok(())
+    }
+
+    /// Installs owned row-major selection coverage.
+    ///
+    /// # Arguments
+    ///
+    /// - `Vec<f32>` - Full-canvas selection coverage.
+    /// - `bool` - Whether to multiply prior selection coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a selection error.
+    fn coverage(&mut self, mut coverage: Vec<f32>, intersect: bool) -> Result<(), String> {
+        let (width, height): (u32, u32) = self.dimensions();
+        if coverage.len() != width as usize * height as usize {
+            return Err(ERROR_COVERAGE_DIMENSIONS.into());
+        }
+        if coverage
+            .iter()
+            .any(|value: &f32| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return Err(ERROR_COVERAGE_RANGE.into());
+        }
+        if intersect {
+            let selection: &[f32] = match self.get_selection_ref() {
+                Some(selection) => selection,
+                None => return Err(ERROR_COVERAGE_SELECTION_MISSING.into()),
+            };
+            for (value, prior) in coverage.iter_mut().zip(selection) {
+                *value *= *prior;
+            }
+        }
+        self.set_selection(Some(Arc::from(coverage)));
+        Ok(())
+    }
+
+    /// Replaces the selection from the active layer's raw linear luminance.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Inclusive lower normalized luminance.
+    /// - `f32` - Inclusive upper normalized luminance.
+    /// - `f32` - Soft transition width in normalized luminance.
+    /// - `bool` - Whether to multiply prior selection coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a missing visible-sample error.
+    fn luminosity(
+        &mut self,
+        low: f32,
+        high: f32,
+        transition: f32,
+        intersect: bool,
+    ) -> Result<(), String> {
+        if !low.is_finite()
+            || !high.is_finite()
+            || !transition.is_finite()
+            || !(0.0..=1.0).contains(&low)
+            || !(0.0..=1.0).contains(&high)
+            || low > high
+            || !(0.0..=1.0).contains(&transition)
+        {
+            return Err(ERROR_LUMINOSITY_RANGE.into());
+        }
+        if intersect && self.get_selection_ref().is_none() {
+            return Err(ERROR_SELECTION_MISSING.into());
+        }
+        let active: usize = self.get_active();
+        let image: &Rgba32FImage = self.get_layers()[active].get_image();
+        let previous: Option<Arc<[f32]>> = if intersect {
+            self.get_selection_arc()
+        } else {
+            None
+        };
+        let selection: Vec<f32> =
+            luminosity_selection(image, low, high, transition, previous.as_deref())?;
+        self.set_selection(Some(Arc::from(selection)));
+        Ok(())
+    }
+
+    /// Moves the exact selection into an enabled active-layer mask.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a missing-selection error.
+    fn reveal_selection(&mut self) -> Result<(), String> {
+        let Some(selection) = self.get_selection_arc() else {
+            return Err(ERROR_REVEAL_SELECTION.into());
+        };
+        let active: usize = self.get_active();
+        let layer: &mut Layer = &mut self.get_mut_layers()[active];
+        layer.mask = Some(selection);
+        layer.mask_enabled = true;
+        self.set_selection(None);
+        Ok(())
+    }
+
+    /// Loads the active layer's saved mask as the exact selection coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a missing-mask error.
+    fn load_mask(&mut self) -> Result<(), String> {
+        let active: usize = self.get_active();
+        let Some(mask) = self.get_layers()[active].mask.clone() else {
+            return Err(MASK_MISSING.into());
+        };
+        self.set_selection(Some(mask));
+        Ok(())
+    }
+
+    /// Applies a Gaussian feather to the current selection.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - The nonnegative feather radius in pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a radius error.
+    fn feather(&mut self, radius: f32) -> Result<(), String> {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err("feather radius must be finite and nonnegative".into());
+        }
+        let Some(selection) = self.get_selection_ref() else {
+            return Ok(());
+        };
+        let dims: (u32, u32) = self.dimensions();
+        let source: Vec<f32> = selection.to_vec();
+        let mut output: Vec<f32> = vec![0.0; source.len()];
+        let sigma: f32 = (radius * 0.5).max(f32::EPSILON);
+        let extent: i32 = (sigma * 3.0).ceil() as i32;
+        let mut weights: Vec<f32> = Vec::with_capacity(extent as usize * 2 + 1);
+        for offset in -extent..=extent {
+            let x: f32 = offset as f32;
+            weights.push((-0.5 * x * x / (sigma * sigma)).exp());
+        }
+        let mut intermediate: Vec<f32> = vec![0.0; source.len()];
+        blur_pass(&source, &mut intermediate, dims, &weights, extent, false);
+        blur_pass(&intermediate, &mut output, dims, &weights, extent, true);
+        self.set_selection(Some(Arc::from(output)));
+        Ok(())
+    }
+
+    /// Selects pixels matching the active image's top-left sample.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - The per-channel tolerance in `0..=1`.
+    /// - `bool` - Whether to restrict selection to contiguous matches.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a tolerance error.
+    fn wand(&mut self, tolerance: f32, contiguous: bool) -> Result<(), String> {
+        if !tolerance.is_finite() || !(0.0..=1.0).contains(&tolerance) {
+            return Err("wand tolerance must be in 0..=1".into());
+        }
+        let dims: (u32, u32) = self.dimensions();
+        let active: usize = self.get_active();
+        let image: &Rgba32FImage = self.get_layers()[active].get_image();
+        let target: [f32; 4] = image.get_pixel(0, 0).0;
+        let matches: Vec<bool> = image
+            .pixels()
+            .map(|pixel: &Rgba<f32>| {
+                pixel
+                    .0
+                    .iter()
+                    .zip(target)
+                    .all(|(a, b): (&f32, f32)| (a - b).abs() <= tolerance)
+            })
+            .collect();
+        let mut selected: Vec<bool> = vec![false; matches.len()];
+        if contiguous {
+            let mut stack: Vec<usize> = vec![0];
+            while let Some(index) = stack.pop() {
+                if selected[index] || !matches[index] {
+                    continue;
+                }
+                selected[index] = true;
+                let x: usize = index % dims.0 as usize;
+                let y: usize = index / dims.0 as usize;
+                if x > 0 {
+                    stack.push(index - 1);
+                }
+                if x + 1 < dims.0 as usize {
+                    stack.push(index + 1);
+                }
+                if y > 0 {
+                    stack.push(index - dims.0 as usize);
+                }
+                if y + 1 < dims.1 as usize {
+                    stack.push(index + dims.0 as usize);
+                }
+            }
+        } else {
+            selected = matches;
+        }
+        self.set_selection(Some(Arc::from(
+            selected
+                .into_iter()
+                .map(|value: bool| if value { 1.0 } else { 0.0 })
+                .collect::<Vec<f32>>(),
+        )));
+        Ok(())
+    }
+
+    /// Applies an alpha mask edit to the active layer.
+    ///
+    /// # Arguments
+    ///
+    /// - `Edit` - The mask, clear-mask, or invert-mask edit.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or a missing-selection error.
+    fn mask(&mut self, edit: Edit) -> Result<(), String> {
+        let selection: Option<Arc<[f32]>> = self.get_selection_arc();
+        let active: usize = self.get_active();
+        let image: &mut Rgba32FImage = Arc::make_mut(self.get_mut_layers()[active].get_mut_image());
+        match edit {
+            Edit::Mask => {
+                let Some(selection) = selection else {
+                    return Err("mask requires a selection".into());
+                };
+                for (pixel, mask) in image.pixels_mut().zip(selection.iter()) {
+                    pixel.0[3] *= 1.0 - mask;
+                }
+            }
+            Edit::ClearMask => {
+                for pixel in image.pixels_mut() {
+                    pixel.0[3] = 1.0;
+                }
+            }
+            Edit::InvertMask => {
+                for pixel in image.pixels_mut() {
+                    pixel.0[3] = 1.0 - pixel.0[3];
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Translates the active layer without wrapping edge pixels.
+    ///
+    /// # Arguments
+    ///
+    /// - `i32` - The horizontal displacement.
+    /// - `i32` - The vertical displacement.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success.
+    fn translate(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        let dims: (u32, u32) = self.dimensions();
+        let active: usize = self.get_active();
+        let source: &Rgba32FImage = self.get_layers()[active].get_image();
+        let mut output: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
+        for y in 0..dims.1 {
+            for x in 0..dims.0 {
+                let sx: i64 = i64::from(x) - i64::from(dx);
+                let sy: i64 = i64::from(y) - i64::from(dy);
+                if sx >= 0 && sy >= 0 && sx < i64::from(dims.0) && sy < i64::from(dims.1) {
+                    output.put_pixel(x, y, *source.get_pixel(sx as u32, sy as u32));
+                }
+            }
+        }
+        self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+            ImageBuffer::from_fn(dims.0, dims.1, |x: u32, y: u32| {
+                let sx: i64 = i64::from(x) - i64::from(dx);
+                let sy: i64 = i64::from(y) - i64::from(dy);
+                if (0..i64::from(dims.0)).contains(&sx) && (0..i64::from(dims.1)).contains(&sy) {
+                    *plane.get_pixel(sx as u32, sy as u32)
+                } else {
+                    Luma([1.0])
+                }
+            })
+        })?;
+        self.get_mut_layers()[active].set_image(Arc::new(output));
+        Ok(())
+    }
+}
+
+/// Keep visibility edits and source pixel edits in separate planes.
+impl State {
+    /// Creates or modifies the selected layer's visibility plane.
+    ///
+    /// # Arguments
+    ///
+    /// - `Edit` - Visibility operation.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Reject operations that require a missing mask.
+    fn layer_mask(&mut self, edit: Edit) -> Result<(), String> {
+        let active: usize = self.get_active();
+        let selection: Option<Arc<[f32]>> = self.get_selection_arc();
+        let layer: &mut Layer = &mut self.get_mut_layers()[active];
+        if matches!(edit, Edit::LayerMask) {
+            let count: usize = layer.image.as_raw().len() / 4;
+            layer.mask = Some(match selection {
+                Some(values) => values
+                    .par_iter()
+                    .map(|v: &f32| 1.0 - v)
+                    .collect::<Vec<f32>>()
+                    .into(),
+                None => vec![1.0; count].into(),
+            });
+            layer.mask_enabled = true;
+            return Ok(());
+        }
+        let Some(mask) = layer.mask.as_mut() else {
+            return Err(MASK_MISSING.into());
+        };
+        match edit {
+            Edit::ToggleMask => layer.mask_enabled = !layer.mask_enabled,
+            Edit::ReverseMask => Arc::make_mut(mask)
+                .par_iter_mut()
+                .for_each(|value: &mut f32| *value = 1.0 - *value),
+            Edit::ApplyMask | Edit::RemoveMask => {
+                if matches!(edit, Edit::ApplyMask) {
+                    let pixels: &mut [f32] = Arc::make_mut(&mut layer.image).as_mut();
+                    pixels
+                        .par_chunks_exact_mut(4)
+                        .zip(mask.par_iter())
+                        .for_each(|(p, m): (&mut [f32], &f32)| p[3] *= m);
+                }
+                layer.mask = None;
+                layer.mask_enabled = true;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+/// Spatial coupling of source and mask, including bypassed masks.
+impl Layer {
+    /// Resample coverage from a borrowed view using the image's transform.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Function taking the old plane to its new geometry.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Whether the source plane has valid dimensions.
+    fn map_mask<F>(&mut self, op: F) -> Result<(), String>
+    where
+        F: FnOnce(&ImageBuffer<Luma<f32>, &[f32]>) -> ImageBuffer<Luma<f32>, Vec<f32>>,
+    {
+        if let Some(values) = self.mask() {
+            let (w, h): (u32, u32) = self.get_image().dimensions();
+            let plane: ImageBuffer<Luma<f32>, &[f32]> =
+                ImageBuffer::from_raw(w, h, values).ok_or(MASK_INVALID)?;
+            self.set_mask(Some(op(&plane).into_raw().into()));
+        }
+        Ok(())
+    }
+}
+
+/// Interpolate linear samples without clipping the sensor's extra headroom.
+impl Tone {
+    /// Apply the master and then the channel curves in linear light.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&[Self; 4]>` - Prepared layer curves or identity.
+    /// - `&[f32]` - One straight RGB or RGBA sample.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - The graded RGB sample without clipping HDR values.
+    pub(crate) fn rgb(curves: Option<&[Self; 4]>, pixel: &[f32]) -> [f32; 3] {
+        let mut rgb: [f32; 3] = [pixel[0], pixel[1], pixel[2]];
+        if let Some(tone) = curves {
+            for channel in 0..3 {
+                rgb[channel] = tone[channel + 1].map(tone[0].map(rgb[channel]));
+            }
+        }
+        rgb
+    }
+
+    /// Prepare a five-point monotone piecewise cubic.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 5]` - Output controls.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Coefficients shared by a whole layer.
+    fn new(y: [f32; 5]) -> Self {
+        let mut slopes: [f32; 5] = [0.0; 5];
+        slopes[0] = y[1] - y[0];
+        slopes[4] = y[4] - y[3];
+        for i in 1..4 {
+            let a: f32 = y[i] - y[i - 1];
+            let b: f32 = y[i + 1] - y[i];
+            if a * b > 0.0 {
+                slopes[i] = 2.0 * a * b / (a + b);
+            }
+        }
+        Self {
+            y,
+            slopes,
+            identity: y == IDENTITY_CURVES[0],
+        }
+    }
+
+    /// Map one linear sample with unit-slope tails beyond the control domain.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Linear input.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Interpolated value.
+    fn map(&self, input: f32) -> f32 {
+        if self.get_identity() {
+            return input;
+        }
+        if input <= 0.0 {
+            return input + self.get_y()[0];
+        }
+        if input >= 1.0 {
+            let white: f32 = self.get_y()[4];
+            if input == 1.0 {
+                return white;
+            }
+            return (f64::from(input) - 1.0 + f64::from(white)) as f32;
+        }
+        let u: f32 = input * 4.0;
+        let i: usize = u as usize;
+        let t: f32 = u - i as f32;
+        let a: f32 = self.get_y()[i];
+        let b: f32 = self.get_y()[i + 1];
+        let delta: f32 = b - a;
+        let left: f32 = self.get_slopes()[i];
+        let right: f32 = self.get_slopes()[i + 1];
+        let value: f32 = a + t
+            * (left + t * (3.0 * delta - 2.0 * left - right + t * (left + right - 2.0 * delta)));
+        value.clamp(a.min(b), a.max(b))
+    }
+}
+
+/// Shared evaluation for the curve editor and the image compositor.
+impl Layer {
+    /// Prepare curves once per layer, skipping an identity mapping entirely.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[Tone; 4]>` - Master and RGB transfer functions for the compositor.
+    pub(crate) fn tone_table(&self) -> Option<[Tone; 4]> {
+        let curves: [[f32; 5]; 4] = self.get_curves();
+        (curves != IDENTITY_CURVES).then(|| curves.map(Tone::new))
+    }
+
+    /// Samples the same smooth transfer function shown in the inspector.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 5]` - Control values at 0, 25, 50, 75 and 100 percent.
+    /// - `f32` - Linear input level.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Output level including unclamped linear tails.
+    pub fn curve_value(points: [f32; 5], input: f32) -> f32 {
+        Tone::new(points).map(input)
+    }
+}

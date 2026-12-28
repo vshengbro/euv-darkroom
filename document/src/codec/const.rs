@@ -1,0 +1,9 @@
+pub(crate) const PROJECT_VERSION_V1: u32 = 1;
+pub(crate) const PROJECT_VERSION_V2: u32 = 2;
+pub(crate) const CURVE_CHANNELS: usize = 4;
+pub(crate) const CURVE_POINTS: usize = 5;
+pub(crate) const CURVE_SAMPLES: usize = CURVE_CHANNELS * CURVE_POINTS;
+pub(crate) const ERROR_INVALID_FLAG: &str = "invalid project flag";
+pub(crate) const ERROR_MASK_SIZE: &str = "invalid layer mask size";
+pub(crate) const ERROR_MASK_SAMPLE: &str = "invalid layer mask sample";
+pub(crate) const ERROR_CURVE_SAMPLE: &str = "invalid tone curve sample";

@@ -1,0 +1,1295 @@
+use super::*;
+
+/// Split a localized option list into its labels.
+///
+/// # Arguments
+///
+/// - `&str` - Whitespace-separated labels.
+///
+/// # Returns
+///
+/// - `Vec<&str>`: Ordered labels.
+fn parts(text: &str) -> Vec<&str> {
+    text.split_whitespace().collect()
+}
+
+/// Export the document in the selected raster, layered PSD/PSB or floating-point format.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn output(d: Desk) {
+    save_as(d, parts(FORMATS)[d.output.get_untracked()]);
+}
+
+/// Create the tab strip and scrollable editing panels.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `NodeId`: Inspector container.
+pub(crate) fn inspector(d: Desk) -> NodeId {
+    let tabs_bar: NodeId = tabs(&[DEVELOP, TOOLS, LAYERS, ASTRO, DETAIL, FILE], d.tab);
+    let last: Cell<Option<(usize, WaveProfile, [f32; 17])>> = Cell::new(None);
+    canvas::watch(tabs_bar, move || {
+        let tab: usize = d.tab.get();
+        let profile: WaveProfile = d.wave_settings();
+        let params: [f32; 17] = d.params.map(|s: Signal<f32>| s.get());
+        if let Some((old_tab, old_profile, old_params)) = last.replace(Some((tab, profile, params)))
+        {
+            let grade_changed: bool =
+                (old_tab == 0 || tab == 0) && (old_tab != tab || old_params != params);
+            let wave_changed: bool = (old_tab == WAVE_TAB || tab == WAVE_TAB)
+                && (old_tab != tab || old_profile != profile);
+            if grade_changed || wave_changed {
+                if d.draft.get_untracked().is_some() {
+                    d.message(DONE);
+                }
+                d.discard_preview();
+            }
+        }
+    });
+    let page: Signal<ToolPanel> = d.tool_panel;
+    let stellar: Signal<bool> = Signal::new(false);
+    let body: NodeId = dynamic(move || {
+        let tab: usize = d.tab.get();
+        if tab != COLOR_TAB && d.rgb_panel.get_untracked() {
+            d.discard_preview();
+            d.rgb_offsets.set_if_changed([0.0; 4]);
+            d.rgb_panel.set(false);
+        }
+        if tab != COLOR_TAB && stellar.get_untracked() {
+            stellar.set(false);
+        }
+        if tab != 1 && page.get_untracked() != ToolPanel::Shelf {
+            d.trail.set(Vec::new());
+            d.stamp_origin.set_if_changed(None);
+            page.set(ToolPanel::Shelf);
+        }
+        if tab != 0 && d.curve_panel.get_untracked() {
+            d.curve_panel.set(false);
+            d.clear_draft();
+            d.message(DONE);
+        }
+        match tab {
+            0 if d.curve_panel.get() => curves::curve_panel(d),
+            0 => grade(d),
+            1 => match page.get() {
+                ToolPanel::Shelf => tools(d, page),
+                ToolPanel::Luminosity => luminosity_panel(d, page),
+                ToolPanel::Refine => refine_panel(d, page),
+                ToolPanel::Gradient => gradient_panel(d),
+                ToolPanel::Stamp => stamp_panel(d),
+            },
+            2 => layers(d),
+            COLOR_TAB if d.rgb_panel.get() => rgb_panel(d),
+            COLOR_TAB if stellar.get() => stellar_panel(d, stellar),
+            COLOR_TAB => astro(d, stellar),
+            WAVE_TAB => detail(d),
+            _ => file_settings(d),
+        }
+    });
+    let style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Width::Size(Length::Percent(100.0))
+        Flex::AlignItems(AlignItems::Stretch)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
+        Space::Padding(Edges::symmetric(6.0,8.0))
+    };
+    let scroll: NodeId = view! { scroll{ style:style {body} } };
+    let layout: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::AlignItems(AlignItems::Stretch)
+        Flex::Shrink(FlexFactor::Number(0.0))
+        Space::Gap(Length::Number(6.0))
+        Paint::Background(Color::hex(0x1a1c21))
+    };
+    let panel: NodeId = view! { column{style:layout {tabs_bar} {scroll} } };
+    let size: Signal<Size> = Context::current().get_viewport_size();
+    Context::current().bind_style(panel, move || {
+        let viewport: Size = size.get();
+        if viewport.get_width() < 780.0 {
+            style! {
+                layout
+                Width::Size(Length::Percent(100.0))
+                Height::Size(Length::Number((viewport.get_height()*0.44).max(130.0)))
+            }
+        } else {
+            style! {
+                layout
+                Width::Size(Length::Number(346.0))
+                Height::Size(Length::Percent(100.0))
+            }
+        }
+    });
+    panel
+}
+
+/// Bind development controls to draft and apply actions.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Adjustment controls.
+fn grade(d: Desk) -> Vec<NodeId> {
+    let mut nodes: Vec<NodeId> = vec![
+        graph(d),
+        group(vec![
+            button(GRADE, false, move || d.preview_grade()),
+            button(RESTORE, false, move || {
+                d.clear_draft();
+                d.message(DONE);
+            }),
+            button(APPLY, true, move || {
+                let params: Adjustments = d.settings();
+                d.filter(move |image: &Rgba32FImage| Develop::develop(image, &params));
+            }),
+        ]),
+        button(OPEN_CURVES, false, move || {
+            d.clear_draft();
+            d.curve_panel.set(true);
+        }),
+        title(LIGHT),
+    ];
+    for (i, name) in TRACKS.split_whitespace().enumerate() {
+        if i == 6 {
+            nodes.push(title(CHROMA));
+        }
+        if i == 10 {
+            nodes.push(title(PRESENCE));
+        }
+        let (a, b): (f32, f32) = match i {
+            0 => (-5.0, 5.0),
+            11 | 13..=16 => (0.0, 1.0),
+            _ => (-1.0, 1.0),
+        };
+        nodes.push(control(name, d.params[i], a, b));
+    }
+    nodes.push(group(vec![
+        button(AUTO, false, move || d.filter(Develop::auto_levels)),
+        button(BG, false, move || d.filter(Develop::remove_gradient)),
+    ]));
+    nodes.push(label(PARAMS));
+    nodes.push(label(BRACKET_HINT));
+    nodes.push(button(EXPOSURE_FUSION, false, move || {
+        d.change(|doc: &mut Document| {
+            let visible: Vec<&Rgba32FImage> = doc.images();
+            if visible.len() < 2 {
+                return Err(NEED_TWO.into());
+            }
+            let result: Rgba32FImage = Develop::exposure_fusion(&visible)?;
+            doc.edit(Edit::Add(EXPOSURE_FUSION.into(), result))?;
+            Ok(DONE.into())
+        });
+    }));
+    nodes
+}
+
+/// Fill the selection from the foreground color toward transparency.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `bool` - Use distance from the center instead of horizontal position.
+fn gradient(d: Desk, radial: bool) {
+    let from: [f32; 4] = ink(d);
+    let to: [f32; 4] = [from[0], from[1], from[2], 0.0];
+    d.edit(if radial {
+        Edit::RadialGradient(from, to)
+    } else {
+        Edit::LinearGradient(from, to)
+    });
+}
+
+/// Apply a relative linear-light range without reading back screen pixels.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `[Signal<f32>; 3]` - Lower bound, upper bound and outer falloff.
+/// - `bool` - Multiply by the current selection instead of replacing it.
+fn select_luminance(d: Desk, range: [Signal<f32>; 3], intersect: bool) {
+    let [low, high, edge]: [f32; 3] = range.map(|s: Signal<f32>| s.get_untracked());
+    if low > high {
+        d.message(LUMA_ORDER);
+        return;
+    }
+    d.change(move |doc: &mut Document| {
+        if intersect && doc.selection().is_none() {
+            return Err(LUMA_MISSING.into());
+        }
+        doc.edit(Edit::Luminosity(low, high, edge, intersect))?;
+        let empty: bool = doc
+            .selection()
+            .is_some_and(|mask: &[f32]| !mask.iter().any(|v: &f32| *v > 0.0));
+        let message: &str = if empty {
+            LUMA_EMPTY
+        } else if intersect {
+            LUMA_LIMITED
+        } else {
+            LUMA_CREATED
+        };
+        Ok(message.into())
+    });
+}
+
+/// Choose a light range in a dedicated panel with enough room for narrow windows.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `Signal<ToolPanel>` - Active tools page.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Range settings and selection actions.
+fn luminosity_panel(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
+    let low: Signal<f32> = Signal::new(LUMA_RANGES[2].0);
+    let high: Signal<f32> = Signal::new(LUMA_RANGES[2].1);
+    let edge: Signal<f32> = Signal::new(0.15);
+    let range: [Signal<f32>; 3] = [low, high, edge];
+    let presets: Vec<NodeId> = LUMA_PRESETS
+        .into_iter()
+        .zip(LUMA_RANGES)
+        .map(|(name, (start, end)): (&str, (f32, f32))| {
+            button(name, false, move || {
+                low.set(start);
+                high.set(end);
+            })
+        })
+        .collect();
+    vec![
+        button(LUMA_BACK, false, move || {
+            page.set(ToolPanel::Shelf);
+        }),
+        title(LUMA_TITLE),
+        label(LUMA_SOURCE),
+        group(presets),
+        group(vec![
+            button(LUMA_CREATE, true, move || select_luminance(d, range, false)),
+            button(LUMA_INTERSECT, false, move || {
+                select_luminance(d, range, true)
+            }),
+        ]),
+        control(LUMA_MIN, low, 0.0, 1.0),
+        control(LUMA_MAX, high, 0.0, 1.0),
+        control(LUMA_EDGE, edge, 0.0, 1.0),
+        group(vec![
+            button(INVERSE, false, move || d.edit(Edit::InvertSelection)),
+            button(DESELECT, false, move || d.edit(Edit::Deselect)),
+        ]),
+        label(LUMA_HELP),
+        label(LUMA_TIP),
+    ]
+}
+
+/// Store or load a white-reveals layer mask as a single undoable edit.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `bool` - Load the mask instead of consuming the selection.
+fn exchange_mask(d: Desk, load: bool) {
+    d.change(move |doc: &mut Document| {
+        if load {
+            doc.edit(Edit::LoadMask)?;
+            Ok(MASK_LOADED.into())
+        } else {
+            doc.edit(Edit::RevealSelection)?;
+            Ok(MASK_SHOWN.into())
+        }
+    });
+}
+
+/// Parse the shared interactive and batch radius in source pixels.
+///
+/// # Arguments
+///
+/// - `&str` - User-supplied integer.
+///
+/// # Returns
+///
+/// - `Option<u32>`: Valid radius, or no value outside the supported range.
+pub(crate) fn edge_radius(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|r: &u32| (1..=32).contains(r))
+}
+
+/// Apply one edge edit through the document history and rendering worker.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `Signal<String>` - Requested radius.
+/// - `&'static str` - Localized success message.
+/// - `fn(u32) -> Edit` - Edge operation constructor.
+fn refine(d: Desk, radius: Signal<String>, status: &'static str, action: fn(u32) -> Edit) {
+    let Some(size) = edge_radius(&radius.get_untracked()) else {
+        d.message(EDGE_INVALID);
+        return;
+    };
+    d.change(move |doc: &mut Document| {
+        if doc.selection().is_none() {
+            return Err(EDGE_MISSING.into());
+        }
+        doc.edit(action(size))
+            .map_err(|_: String| EDGE_EMPTY.to_owned())?;
+        Ok(format!("{status} · {size} px"))
+    });
+}
+
+/// Put the radius and the edge commands together on narrow screens.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `Signal<ToolPanel>` - Page to restore on return.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Radius controls and edge operations.
+fn refine_panel(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
+    let radius: Signal<String> = Signal::new(2_u32.to_string());
+    let presets: Vec<NodeId> = EDGE_PRESETS
+        .into_iter()
+        .map(|(name, size): (&str, u32)| {
+            button(name, false, move || {
+                radius.set(size.to_string());
+            })
+        })
+        .collect();
+    vec![
+        button(LUMA_BACK, false, move || {
+            page.set(ToolPanel::Shelf);
+        }),
+        label(EDGE_HINT),
+        field(radius, EDGE_FIELD),
+        group(vec![
+            button(EDGE_EXPAND, true, move || {
+                refine(d, radius, EDGE_EXPANDED, Edit::ExpandSelection)
+            }),
+            button(EDGE_CONTRACT, false, move || {
+                refine(d, radius, EDGE_CONTRACTED, Edit::ContractSelection)
+            }),
+            button(EDGE_RIM, false, move || {
+                refine(d, radius, EDGE_OUTLINED, Edit::SelectionRim)
+            }),
+        ]),
+        group(vec![
+            button(INVERSE, false, move || d.edit(Edit::InvertSelection)),
+            button(DESELECT, false, move || d.edit(Edit::Deselect)),
+        ]),
+        group(presets),
+        label(EDGE_HELP),
+        label(EDGE_TIP),
+    ]
+}
+
+/// Commit the current gradient in original image coordinates, not preview pixels.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `(u32, u32)` - Fully selected source pixel.
+/// - `(u32, u32)` - First zero-weight source pixel.
+pub(crate) fn apply_ramp(d: Desk, start: (u32, u32), end: (u32, u32)) {
+    if start == end {
+        d.message(RAMP_INVALID);
+        return;
+    }
+    let (Some(op), Some(shape)) = (
+        d.gradient_op.try_get_untracked(),
+        d.gradient_shape.try_get_untracked(),
+    ) else {
+        return;
+    };
+    d.change(move |doc: &mut Document| {
+        if op != SelectionOp::Replace && doc.selection().is_none() {
+            return Err(EDGE_MISSING.into());
+        }
+        doc.edit(Edit::GradientSelection(start, end, shape, op))
+            .map_err(|_: String| EDGE_EMPTY.to_owned())?;
+        let action: &str = match op {
+            SelectionOp::Replace => RAMP_NEW,
+            SelectionOp::Add => RAMP_ADDED,
+            SelectionOp::Intersect => RAMP_INTERSECTED,
+            SelectionOp::Subtract => RAMP_SUBTRACTED,
+        };
+        let name: &str = match shape {
+            GradientShape::Linear => RAMP_LINEAR_DONE,
+            GradientShape::Radial => RAMP_RADIAL_DONE,
+        };
+        Ok(format!(
+            "{action}{name} · {},{} → {},{}",
+            start.0, start.1, end.0, end.1
+        ))
+    });
+}
+
+/// Select a horizontal band or a central disk using the current combination mode.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `GradientShape` - A vertical ramp or centered disk.
+/// - `bool` - Flip a vertical ramp to select the lower half.
+fn ramp_preset(d: Desk, shape: GradientShape, bottom: bool) {
+    let Some(snap) = d.shot.try_get_untracked() else {
+        return;
+    };
+    let (width, height): (u32, u32) = snap.doc.active_image().dimensions();
+    let mid: (u32, u32) = (width / 2, height / 2);
+    let top: (u32, u32) = (mid.0, (height - 1) / 3);
+    let low: (u32, u32) = (mid.0, height - 1 - top.1);
+    let (a, b): ((u32, u32), (u32, u32)) = match shape {
+        GradientShape::Linear if bottom => (low, top),
+        GradientShape::Linear => (top, low),
+        GradientShape::Radial if height == 1 => (mid, (0, mid.1)),
+        GradientShape::Radial => (mid, (mid.0, mid.1 - (width.min(height) / 2).max(1))),
+    };
+    d.trail.set(Vec::new());
+    d.gradient_shape.set(shape);
+    apply_ramp(d, a, b);
+}
+
+/// Keep short gradient commands in one equal-width row on compact screens.
+///
+/// # Arguments
+///
+/// - `Vec<NodeId>` - Two to four small buttons.
+///
+/// # Returns
+///
+/// - `NodeId` - Row with equally-sized button slots.
+fn ramp_row(nodes: Vec<NodeId>) -> NodeId {
+    let style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Flex::AlignItems(AlignItems::Stretch)
+        Width::Min(Length::Number(0.0))
+    };
+    row(nodes
+        .into_iter()
+        .map(|button_node: NodeId| {
+            view! { column{style:style {button_node}} }
+        })
+        .collect())
+}
+
+/// Keep shape, coverage composition and instant presets above the narrow-screen fold.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Interactive soft-selection controls.
+fn gradient_panel(d: Desk) -> Vec<NodeId> {
+    let choices: NodeId = dynamic(move || {
+        let (Some(shape), Some(op)) = (d.gradient_shape.try_get(), d.gradient_op.try_get()) else {
+            return Vec::new();
+        };
+        let shapes: Vec<NodeId> = RAMP_SHAPES
+            .into_iter()
+            .map(|(label, kind): (&str, GradientShape)| {
+                button(label, shape == kind, move || {
+                    d.trail.set(Vec::new());
+                    d.gradient_shape.set(kind);
+                })
+            })
+            .collect();
+        let actions: Vec<NodeId> = RAMP_OPS
+            .into_iter()
+            .map(|(label, next): (&str, SelectionOp)| {
+                button(label, op == next, move || {
+                    d.trail.set(Vec::new());
+                    d.gradient_op.set(next);
+                })
+            })
+            .collect();
+        vec![group(shapes), ramp_row(actions)]
+    });
+    vec![
+        button(LUMA_BACK, false, move || {
+            d.trail.set(Vec::new());
+            d.tool_panel.set(ToolPanel::Shelf);
+        }),
+        choices,
+        ramp_row(vec![
+            button(RAMP_TOP, false, move || {
+                ramp_preset(d, GradientShape::Linear, false)
+            }),
+            button(RAMP_BOTTOM, false, move || {
+                ramp_preset(d, GradientShape::Linear, true)
+            }),
+            button(RAMP_CENTER, false, move || {
+                ramp_preset(d, GradientShape::Radial, false)
+            }),
+        ]),
+        label(RAMP_HELP),
+        label(RAMP_PRESETS),
+        group(vec![
+            button(INVERSE, false, move || d.edit(Edit::InvertSelection)),
+            button(DESELECT, false, move || d.edit(Edit::Deselect)),
+        ]),
+        label(LUMA_HELP),
+        label(LUMA_TIP),
+    ]
+}
+
+/// Keep a stamp parameter and its slider on one line, even on a phone.
+///
+/// # Arguments
+///
+/// - `&str` - Parameter caption.
+/// - `Signal<f32>` - Live value.
+/// - `f32` - Minimum accepted value.
+/// - `f32` - Maximum accepted value.
+///
+/// # Returns
+///
+/// - `NodeId` - Caption and slider with the standard numerical readout.
+fn stamp_setting(name: &str, value: Signal<f32>, low: f32, high: f32) -> NodeId {
+    let text: NodeId = label(name);
+    let slider: NodeId = EuvSlider::new(value, low, high, theme()).mount();
+    let caption: Style = style! {
+        Width::Size(Length::Number(72.0))
+        Flex::Shrink(FlexFactor::Number(0.0))
+    };
+    let track: Style = style! {
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Min(Length::Number(0.0))
+        Flex::AlignItems(AlignItems::Stretch)
+    };
+    let left: NodeId = view! { column { style:caption {text} } };
+    let right: NodeId = view! { column { style:track {slider} } };
+    row(vec![left, right])
+}
+
+/// Mount the clone stamp without changing the current image or its history.
+///
+/// # Arguments
+///
+/// - `Desk` - Live editor controls.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Controls for source, footprint and blending.
+fn stamp_panel(d: Desk) -> Vec<NodeId> {
+    let anchor: NodeId =
+        Context::current().reactive_text(label_style(13.0, Color::hex(0x76ddcd)), move || match d
+            .stamp_origin
+            .get()
+        {
+            None => STAMP_PICK.to_owned(),
+            Some((x, y)) => format!("{STAMP_POINT}   X {x}    Y {y}"),
+        });
+    vec![
+        ramp_row(vec![
+            button(LUMA_BACK, false, move || {
+                d.trail.set(Vec::new());
+                d.stamp_origin.set_if_changed(None);
+                d.tool_panel.set(ToolPanel::Shelf);
+                d.message(DONE);
+            }),
+            button(STAMP_RESET, true, move || {
+                d.trail.set(Vec::new());
+                d.stamp_origin.set_if_changed(None);
+                d.message(STAMP_PICK);
+            }),
+        ]),
+        anchor,
+        stamp_setting(RADIUS, d.radius, 1.0, 250.0),
+        stamp_setting(STAMP_HARDNESS, d.stamp_hardness, 0.0, 1.0),
+        stamp_setting(OPACITY, d.amount, 0.01, 1.0),
+        label(STAMP_HELP),
+    ]
+}
+
+/// Expose brush, text, selection and geometry settings.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Signal<ToolPanel>` - Open the selection subpanels.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Tool controls.
+fn tools(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
+    let chooser: NodeId = dynamic(move || {
+        let selected: usize = d.tool.get();
+        let keys: Vec<NodeId> = BRUSHES
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, name): (usize, &str)| {
+                button(name, i == selected, move || {
+                    d.tool.set(i);
+                    d.trail.set(Vec::new());
+                })
+            })
+            .collect();
+        keys.chunks(4)
+            .map(|r: &[NodeId]| group(r.to_vec()))
+            .collect()
+    });
+    let feather: Signal<f32> = Signal::new(8.0);
+    let color: NodeId = view! { EuvColorPicker{value:d.color tokens:theme()} };
+    vec![
+        ramp_row(vec![
+            button(LUMA_PANEL, false, move || {
+                page.set(ToolPanel::Luminosity);
+            }),
+            button(RAMP_PANEL, false, move || {
+                d.trail.set(Vec::new());
+                d.gradient_shape.set(GradientShape::Linear);
+                d.gradient_op.set(SelectionOp::Replace);
+                d.tool.set(0);
+                page.set(ToolPanel::Gradient);
+            }),
+            button(EDGE_PANEL, false, move || {
+                page.set(ToolPanel::Refine);
+            }),
+            button(STAMP_PANEL, false, move || {
+                d.trail.set(Vec::new());
+                d.stamp_origin.set_if_changed(None);
+                d.tool.set(0);
+                page.set(ToolPanel::Stamp);
+                d.message(STAMP_PICK);
+            }),
+        ]),
+        chooser,
+        label(TOOLS_HELP),
+        control(RADIUS, d.radius, 1.0, 250.0),
+        control(OPACITY, d.amount, 0.01, 1.0),
+        color,
+        field(d.label, TEXT_HINT),
+        title(SELECT_LABEL),
+        control(FEATHER_PX, feather, 0.5, 64.0),
+        button(FEATHER, false, move || {
+            d.edit(Edit::Feather(feather.get_untracked()))
+        }),
+        label(GRADIENT_HINT),
+        group(vec![
+            button(GRADIENT_LINEAR, false, move || gradient(d, false)),
+            button(GRADIENT_RADIAL, false, move || gradient(d, true)),
+        ]),
+        group(vec![
+            button(FILL, false, move || d.edit(Edit::Fill(ink(d)))),
+            button(INVERSE, false, move || d.edit(Edit::InvertSelection)),
+            button(DESELECT, false, move || d.edit(Edit::Deselect)),
+        ]),
+        group(vec![
+            button(ROTATE, false, move || d.edit(Edit::Rotate)),
+            button(FLIPX, false, move || d.edit(Edit::FlipX)),
+            button(FLIPY, false, move || d.edit(Edit::FlipY)),
+        ]),
+        button(TRIM, false, move || trim_layer(d)),
+        label(TRIM_NOTE),
+    ]
+}
+
+/// Build a reactive layer list with blending and mask controls.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Layer controls.
+fn layers(d: Desk) -> Vec<NodeId> {
+    let list: NodeId = dynamic(move || {
+        let Some(shot) = d.shot.try_get() else {
+            return Vec::new();
+        };
+        let active: usize = shot.doc.active();
+        let layer: &Layer = &shot.doc.layers()[active];
+        let opacity: Signal<f32> = Signal::new(layer.get_opacity());
+        let selected: bool = shot.doc.selection().is_some();
+        let mask_section: NodeId = if layer.mask().is_some() {
+            let enabled: bool = layer.get_mask_enabled();
+            let actions: Vec<NodeId> = vec![
+                button(if enabled { MASK_OFF } else { MASK_ON }, false, move || {
+                    d.edit(Edit::ToggleMask)
+                }),
+                button(INVERT_MASK, false, move || d.edit(Edit::ReverseMask)),
+                button(NO_MASK, false, move || d.edit(Edit::RemoveMask)),
+            ];
+            let mut block: Vec<NodeId> = vec![group(actions)];
+            let mut extra: Vec<NodeId> = Vec::new();
+            if selected {
+                extra.push(button(MASK_REPLACE, false, move || d.edit(Edit::LayerMask)));
+            }
+            if enabled {
+                extra.push(button(MASK_APPLY, false, move || d.edit(Edit::ApplyMask)));
+            }
+            if !extra.is_empty() {
+                block.push(group(extra));
+            }
+            let mut transfer: Vec<NodeId> = vec![button(MASK_TO_SELECTION, false, move || {
+                exchange_mask(d, true)
+            })];
+            if selected {
+                transfer.push(button(MASK_SHOW_REPLACE, false, move || {
+                    exchange_mask(d, false)
+                }));
+            }
+            block.push(group(transfer));
+            block.push(label(if enabled { MASK_GUIDE } else { MASK_HIDDEN }));
+            stack_panel(block)
+        } else if selected {
+            stack_panel(vec![
+                group(vec![
+                    button(MASK_SHOW, true, move || exchange_mask(d, false)),
+                    button(MASK_BUTTON, false, move || d.edit(Edit::LayerMask)),
+                ]),
+                label(MASK_SELECTION_HINT),
+            ])
+        } else {
+            stack_panel(vec![
+                button(MASK_WHITE, false, move || d.edit(Edit::LayerMask)),
+                label(MASK_GUIDE),
+            ])
+        };
+        let choices: [Blend; 12] = [
+            Blend::Normal,
+            Blend::Multiply,
+            Blend::Screen,
+            Blend::Overlay,
+            Blend::Lighten,
+            Blend::Darken,
+            Blend::Difference,
+            Blend::ColorDodge,
+            Blend::ColorBurn,
+            Blend::SoftLight,
+            Blend::HardLight,
+            Blend::Exclusion,
+        ];
+        let blend_buttons: Vec<NodeId> = SURFACES
+            .split_whitespace()
+            .zip(choices)
+            .map(|(label, mode): (&str, Blend)| {
+                button(label, mode == layer.get_blend(), move || {
+                    d.edit(Edit::Blend(mode))
+                })
+            })
+            .collect();
+        let modes: NodeId = stack_panel(
+            blend_buttons
+                .chunks(3)
+                .map(|r: &[NodeId]| group(r.to_vec()))
+                .collect(),
+        );
+        let mut nodes: Vec<NodeId> = vec![
+            group(vec![
+                button(ADD_LAYER, true, move || {
+                    d.change(|doc: &mut Document| {
+                        let (w, h): (u32, u32) = doc.active_image().dimensions();
+                        doc.edit(Edit::Add(LAYER_NAME.into(), Rgba32FImage::new(w, h)))?;
+                        Ok(DONE.into())
+                    })
+                }),
+                button(CLONE, false, move || d.edit(Edit::Duplicate)),
+                button(DELETE_LAYER, false, move || d.edit(Edit::Delete)),
+            ]),
+            group(vec![
+                button(RAISE, false, move || d.edit(Edit::Up)),
+                button(LOWER, false, move || d.edit(Edit::Down)),
+                button(VISIBLE, false, move || d.edit(Edit::Toggle)),
+                button(CLIP, layer.get_clipped(), move || {
+                    d.edit(Edit::ToggleClipping)
+                }),
+            ]),
+            title(MASK_TITLE),
+            mask_section,
+            control(OPACITY, opacity, 0.0, 1.0),
+            button(APPLY, false, move || {
+                d.edit(Edit::Opacity(opacity.get_untracked()))
+            }),
+            title(BLENDING),
+            modes,
+            button(MERGE_DOWN, false, move || d.edit(Edit::MergeDown)),
+            group(vec![
+                button(NEW_INPUT, false, move || open_dialog(d, 1)),
+                button(FLATTEN, false, move || d.edit(Edit::Flatten)),
+            ]),
+            field(d.label, TEXT_HINT),
+            button(NAME_BUTTON, false, move || {
+                d.edit(Edit::Rename(d.label.get_untracked()))
+            }),
+            title(LAYER_HINT),
+        ];
+        if shot.doc.layers().len() > 1 {
+            nodes.insert(
+                2,
+                group(vec![
+                    button(SOLO, false, move || isolate_layer(d, true)),
+                    button(SHOW_OTHERS, false, move || isolate_layer(d, false)),
+                ]),
+            );
+        }
+        for (i, entry) in shot.doc.layers().iter().enumerate().rev() {
+            let short: String = entry.get_name_ref().chars().take(18).collect();
+            let text: String = format!(
+                "{}   {:02}    {}    {:.0}%",
+                if entry.get_visible() { '●' } else { '○' },
+                i + 1,
+                short,
+                entry.get_opacity() * 100.0
+            );
+            nodes.push(button(&text, i == active, move || d.edit(Edit::Select(i))));
+        }
+        nodes
+    });
+    vec![list]
+}
+
+/// Send the requested point-source operation to the normal edit pipeline.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `[Signal<f32>; 3]` - Threshold, radius and feather width.
+/// - `StarScope` - Selection operation to apply.
+fn use_stars(d: Desk, controls: [Signal<f32>; 3], mode: StarScope) {
+    let settings: [f32; 3] = controls.map(|v: Signal<f32>| v.get_untracked());
+    d.change(move |doc: &mut Document| {
+        let count: usize = stellar_selection(doc, settings, mode)?;
+        let action: &str = match mode {
+            StarScope::Select => STELLAR_SELECTED,
+            StarScope::Protect => STELLAR_PROTECTED,
+            StarScope::Intersect => STELLAR_INTERSECTED,
+            StarScope::Exclude => STELLAR_EXCLUDED,
+        };
+        Ok(format!("{action} · {count} {STELLAR_TOTAL}"))
+    });
+}
+
+/// Offer independent star and background selections above the fold.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Signal<bool>` - Show this mode rather than the registration controls.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Star selection controls.
+fn stellar_panel(d: Desk, open: Signal<bool>) -> Vec<NodeId> {
+    let values: [Signal<f32>; 3] = [Signal::new(5.0), Signal::new(3.0), Signal::new(2.0)];
+    vec![
+        button(STELLAR_BACK, false, move || {
+            open.set(false);
+        }),
+        title(STELLAR_TITLE),
+        label(STELLAR_BASE),
+        group(vec![
+            button(STELLAR_PICK, true, move || {
+                use_stars(d, values, StarScope::Select)
+            }),
+            button(STELLAR_SKY, false, move || {
+                use_stars(d, values, StarScope::Protect)
+            }),
+        ]),
+        group(vec![
+            button(STELLAR_KEEP, false, move || {
+                use_stars(d, values, StarScope::Intersect)
+            }),
+            button(STELLAR_MINUS, false, move || {
+                use_stars(d, values, StarScope::Exclude)
+            }),
+        ]),
+        control(STELLAR_NOISE, values[0], 2.0, 12.0),
+        control(STELLAR_RADIUS, values[1], 1.0, 12.0),
+        control(STELLAR_EDGE, values[2], 0.0, 12.0),
+        button(DESELECT, false, move || d.edit(Edit::Deselect)),
+        label(STELLAR_HELP),
+        label(STELLAR_GUIDE),
+        label(LUMA_TIP),
+    ]
+}
+
+/// Nudge one channel without allowing a previously submitted preview to overwrite the change.
+///
+/// # Arguments
+///
+/// - `Desk` - Active session.
+/// - `usize` - Red or blue base index in the offset vector.
+/// - `Signal<usize>` - Selected step length.
+/// - `[&str; 4]` - Left, right, up and down labels.
+///
+/// # Returns
+///
+/// - `NodeId` - Four equal-width movement buttons.
+fn rgb_nudge(d: Desk, base: usize, step: Signal<usize>, names: [&str; 4]) -> NodeId {
+    let buttons: Vec<NodeId> = names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name): (usize, &str)| {
+            button(name, false, move || {
+                let delta: f32 = RGB_DELTA[step.get_untracked()];
+                let mut values: [f32; 4] = d.rgb_offsets.get_untracked();
+                let slot: usize = base + index / 2;
+                let moved: f32 = values[slot] + if index % 2 == 0 { -delta } else { delta };
+                values[slot] = moved.clamp(-16.0, 16.0);
+                if values[slot].abs() < 0.000001 {
+                    values[slot] = 0.0;
+                }
+                d.discard_preview();
+                d.rgb_offsets.set_if_changed(values);
+                d.message(RGB_GUIDE);
+            })
+        })
+        .collect();
+    ramp_row(buttons)
+}
+
+/// Connect the green-reference measurement, manual offsets and single-step commit.
+///
+/// # Arguments
+///
+/// - `Desk` - Live editor session.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Astronomy subpanel with source-pixel readouts.
+fn rgb_panel(d: Desk) -> Vec<NodeId> {
+    let step: Signal<usize> = Signal::new(1);
+    let mut readings: Vec<NodeId> = Vec::with_capacity(8);
+    for (index, name) in RGB_LABELS.into_iter().enumerate() {
+        readings.push(label(name));
+        readings.push(
+            Context::current().reactive_text(label_style(12.0, Color::hex(0x76ddcd)), move || {
+                format!("{:+.2}", d.rgb_offsets.get()[index])
+            }),
+        );
+    }
+    vec![
+        ramp_row(vec![
+            button(STELLAR_BACK, false, move || {
+                d.discard_preview();
+                d.rgb_offsets.set_if_changed([0.0; 4]);
+                d.rgb_panel.set(false);
+                d.message(DONE);
+            }),
+            button(RGB_MEASURE, true, move || d.preview_rgb(true)),
+            button(RGB_CLEAR, false, move || {
+                d.discard_preview();
+                d.rgb_offsets.set_if_changed([0.0; 4]);
+                d.message(DONE);
+            }),
+        ]),
+        row(readings),
+        ramp_row(vec![
+            button(RGB_TRY, false, move || d.preview_rgb(false)),
+            button(RGB_CANCEL, false, move || {
+                d.discard_preview();
+                d.message(DONE);
+            }),
+            button(RGB_APPLY, true, move || {
+                let values: [f32; 4] = d.rgb_offsets.get_untracked();
+                if values == [0.0; 4] {
+                    d.message(RGB_IDLE);
+                } else {
+                    d.change(move |doc: &mut Document| {
+                        let (_, changed): ([f32; 4], bool) = align_channels(doc, Some(values))?;
+                        if changed {
+                            Ok(RGB_COMMITTED.into())
+                        } else {
+                            Err(RGB_UNCHANGED.into())
+                        }
+                    });
+                }
+            }),
+        ]),
+        tabs(&RGB_STEPS, step),
+        rgb_nudge(d, 0, step, RGB_RED),
+        rgb_nudge(d, 2, step, RGB_BLUE),
+        label(RGB_GUIDE),
+        label(RGB_HINT),
+    ]
+}
+
+/// Connect registration, quality selection, integration and calibration controls.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Signal<bool>` - Toggle point-source selection.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Astronomy controls.
+fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
+    let expanded: Signal<bool> = Signal::new(false);
+    let range: NodeId = dynamic(move || {
+        if !expanded.get() {
+            return Vec::new();
+        }
+        vec![
+            label(SER_HELP),
+            label(SER_START),
+            field(d.ser_start, SER_START),
+            label(SER_END),
+            field(d.ser_end, SER_END),
+            label(SER_ORDER),
+            tabs(&[SER_LEGACY, SER_STANDARD], d.ser_order),
+            button(SER_OPEN, true, move || open_ser(d)),
+        ]
+    });
+    let strength: Signal<f32> = Signal::new(0.45);
+    let cutoff: Signal<f32> = Signal::new(0.12);
+    let masters: NodeId = dynamic(move || {
+        let picks: Vec<NodeId> = FLATS
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, name): (usize, &str)| {
+                button(name, d.masters[i].get().is_some(), move || {
+                    open_dialog(d, 2 + i)
+                })
+            })
+            .collect();
+        vec![group(picks)]
+    });
+    vec![
+        title(MODE),
+        label(STAR_LABEL),
+        group(vec![
+            button(OPEN_FILE, false, move || open_dialog(d, 0)),
+            button(NEW_INPUT, false, move || open_dialog(d, 1)),
+        ]),
+        ramp_row(vec![
+            button(SER_PANEL, false, move || {
+                expanded.set(!expanded.get_untracked());
+            }),
+            button(STELLAR_PANEL, false, move || {
+                stellar.set(true);
+            }),
+            button(RGB_PANEL, false, move || {
+                d.discard_preview();
+                d.rgb_panel.set(true);
+            }),
+        ]),
+        range,
+        tabs(&[PLANET, STARS, SURFACE, OFF], d.reg),
+        group(vec![
+            button(REGISTER, false, move || d.integrate(true)),
+            button(TRIM, false, move || trim_layer(d)),
+        ]),
+        label(TRIM_NOTE),
+        title(STACK),
+        control(KEEP, d.keep, 0.01, 1.0),
+        tabs(&parts(INTEGRATORS), d.combine),
+        EuvCheckbox::new(d.local, LOCAL.to_string(), theme()).mount(),
+        button(STACK, true, move || d.integrate(false)),
+        title(MASTERS),
+        label(CAL_NOTE),
+        masters,
+        group(vec![
+            button(CALIBRATE, false, move || {
+                let [dark, flat, bias]: [Option<Arc<Rgba32FImage>>; 3] = d
+                    .masters
+                    .map(|m: Signal<Option<Arc<Rgba32FImage>>>| m.get_untracked());
+                d.change(move |doc: &mut Document| {
+                    let image: Rgba32FImage = Develop::calibrate(
+                        doc.active_image(),
+                        dark.as_deref(),
+                        flat.as_deref(),
+                        bias.as_deref(),
+                    )?;
+                    doc.edit(Edit::Filter(image))?;
+                    Ok(DONE.into())
+                });
+            }),
+            button(CLEAR, false, move || {
+                for m in d.masters {
+                    m.set(None);
+                }
+            }),
+        ]),
+        button(BG, false, move || d.filter(Develop::remove_gradient)),
+        control(REDUCTION, strength, 0.0, 1.0),
+        control(STAR_THRESHOLD, cutoff, 0.0, 1.0),
+        button(REDUCE_STARS, false, move || {
+            let amount: f32 = strength.get_untracked();
+            let threshold: f32 = cutoff.get_untracked();
+            d.filter(move |image: &Rgba32FImage| Develop::reduce_stars(image, amount, threshold));
+        }),
+    ]
+}
+
+/// Load a complete six-scale profile, including the classic RGB threshold.
+///
+/// # Arguments
+///
+/// - `Desk` - Inspector signals.
+/// - `[f32; 6]` - Detail gains from fine to coarse.
+/// - `[f32; 6]` - Luminance denoising multipliers in robust sigma units.
+/// - `f32` - Local extrema protection.
+/// - `f32` - Legacy RGB threshold.
+fn wave_preset(d: Desk, gains: [f32; 6], noise: [f32; 6], guard: f32, cut: f32) {
+    for (signal, value) in d
+        .gains
+        .into_iter()
+        .zip(gains)
+        .chain(d.wave_noise.into_iter().zip(noise))
+    {
+        signal.set_if_changed(value);
+    }
+    d.wave_guard.set_if_changed(guard);
+    d.threshold.set_if_changed(cut);
+    d.discard_preview();
+    d.message(DONE);
+}
+
+/// Place trial and commit above the sliders so they remain reachable on phones.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Six-scale sharpening controls.
+fn detail(d: Desk) -> Vec<NodeId> {
+    let bank: Signal<usize> = Signal::new(0);
+    let settings: NodeId = dynamic(move || {
+        let luma: bool = d.wave_mode.get() == 0;
+        let mut nodes: Vec<NodeId> = if luma {
+            vec![
+                control(WAVE_GUARD, d.wave_guard, 0.0, 1.0),
+                label(WAVE_HELP),
+                tabs(&[WAVE_GAINS, WAVE_NOISE], bank),
+            ]
+        } else {
+            vec![control(THRESHOLD, d.threshold, 0.0, 0.04)]
+        };
+        if luma && bank.get() == 1 {
+            nodes.push(label(WAVE_SIGMA_HELP));
+            for (name, amount) in WAVE_SIGMA.into_iter().zip(d.wave_noise) {
+                nodes.push(control(name, amount, 0.0, 5.0));
+            }
+        } else {
+            nodes.push(label(WAVE_FINE_HELP));
+            for (name, gain) in WAVES.split_whitespace().zip(d.gains) {
+                nodes.push(control(name, gain, -1.0, 5.0));
+            }
+        }
+        nodes
+    });
+    vec![
+        title(SHARP),
+        tabs(&[WAVE_LUMA, WAVE_RGB], d.wave_mode),
+        group(vec![
+            button(PRESET, false, move || {
+                wave_preset(d, WAVE_PLANET_GAINS, WAVE_PLANET_NOISE, 0.8, 0.003)
+            }),
+            button(WAVE_MOON, false, move || {
+                wave_preset(d, WAVE_LUNAR_GAINS, WAVE_LUNAR_NOISE, 1.0, 0.001)
+            }),
+            button(RESTORE, false, move || {
+                wave_preset(d, [0.0; 6], [0.0; 6], 0.8, 0.0)
+            }),
+        ]),
+        group(vec![
+            button(WAVE_TRIAL, false, move || d.wavelet(false)),
+            button(WAVE_DISCARD, false, move || {
+                d.discard_preview();
+                d.message(DONE);
+            }),
+            button(SHARPEN, true, move || d.wavelet(true)),
+        ]),
+        label(LOCAL_ADJUST),
+        settings,
+    ]
+}
+
+/// Collect image sizing and file output actions.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: File controls.
+fn file_settings(d: Desk) -> Vec<NodeId> {
+    vec![
+        title(FILE_MENU),
+        group(vec![
+            button(OPEN_FILE, false, move || open_dialog(d, 0)),
+            button(NEW_INPUT, false, move || open_dialog(d, 1)),
+            button(SAVE_FILE, false, move || save_as(d, PROJECT)),
+        ]),
+        label(DOC_HINT),
+        title(EXPORT_LABEL),
+        tabs(&parts(FORMATS), d.output),
+        button(EXPORT_FILE, true, move || output(d)),
+        label(FILE_HINT),
+        title(SIZE_TITLE),
+        label(WIDTH_LABEL),
+        field(d.width, WIDTH_LABEL),
+        label(HEIGHT_LABEL),
+        field(d.height, HEIGHT_LABEL),
+        group(vec![
+            button(RESIZE, false, move || {
+                match dimensions(&d.width.get_untracked(), &d.height.get_untracked()) {
+                    Ok((w, h)) => d.edit(Edit::Resize(w, h)),
+                    Err(msg) => d.message(&msg),
+                }
+            }),
+            button(NEW_DOC, false, move || new_canvas(d)),
+        ]),
+    ]
+}
+/// Crop across the complete document only if the active layer needs it.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+fn trim_layer(d: Desk) {
+    d.change(|doc: &mut Document| {
+        let dimensions: (u32, u32) = doc.active_image().dimensions();
+        doc.edit(Edit::TrimOpaque).map_err(|_: String| TRIM_EMPTY)?;
+        if dimensions == doc.active_image().dimensions() {
+            return Err(TRIM_FULL.into());
+        }
+        Ok(TRIM_DONE.into())
+    });
+}
+
+/// Switch between the active layer and its complement without reprocessing frames.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `bool` - Display only the active layer.
+fn isolate_layer(d: Desk, solo: bool) {
+    d.change(move |doc: &mut Document| {
+        let status: &str = if solo { SOLO_DONE } else { OTHERS_DONE };
+        if doc
+            .layers()
+            .iter()
+            .enumerate()
+            .all(|(i, layer): (usize, &Layer)| layer.get_visible() == ((i == doc.active()) == solo))
+        {
+            return Err(status.into());
+        }
+        doc.edit(if solo { Edit::Solo } else { Edit::Others })?;
+        Ok(status.into())
+    });
+}

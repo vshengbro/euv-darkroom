@@ -1,0 +1,6 @@
+# Optional local verification tools. The editor does not require Python at runtime.
+astropy>=6
+numpy>=1.26
+playwright>=1.45
+psd-tools>=1.11
+tifffile>=2024.8.30

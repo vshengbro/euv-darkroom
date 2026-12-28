@@ -1,0 +1,13 @@
+pub(crate) const KERNEL: [f64; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+pub(crate) const LEVELS: usize = 6;
+pub(crate) const MAD_SCALE: f64 = 1.4826;
+pub(crate) const MAX_PIXELS: u64 = 67_108_864;
+pub(crate) const RED_WEIGHT: f64 = 0.2126;
+pub(crate) const BLUE_WEIGHT: f64 = 0.0722;
+pub(crate) const ERROR_GAINS: &str = "luma wavelet gains must be finite and in [-1, 5]";
+pub(crate) const ERROR_GUARD: &str = "luma wavelet guard must be finite and in [0, 1]";
+pub(crate) const ERROR_NOISE: &str = "luma wavelet noise must be finite and in [0, 5]";
+pub(crate) const FULL_SAMPLE: usize = 65_536;
+pub(crate) const ERROR_PIXELS: &str = "luma wavelet input exceeds 67,108,864 pixels";
+pub(crate) const GREEN_WEIGHT: f64 = 0.7152;
+pub(crate) const ERROR_BUFFER: &str = "亮度小波工作内存不足，请裁切或缩小图像后重试";

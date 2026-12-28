@@ -1,0 +1,78 @@
+[package]
+name = "euv-darkroom"
+version.workspace = true
+edition.workspace = true
+publish = false
+exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
+
+[workspace]
+members = ["astro", "develop", "document", "formats"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+rayon = "1.12.0"
+lombok-macros = "14.0.0"
+image = { version = "0.25.10", default-features = false }
+
+[features]
+raw = ["darkroom-formats/rawler"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+rfd = { version = "0.18.0", default-features = false, features = [
+    "xdg-portal",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Url",
+    "Blob",
+    "File",
+    "Window",
+    "Document",
+    "FileList",
+    "BlobPropertyBag",
+    "HtmlInputElement",
+    "HtmlAnchorElement",
+] }
+
+[dependencies]
+darkroom-astro = { path = "astro" }
+darkroom-develop = { path = "develop" }
+darkroom-formats = { path = "formats" }
+darkroom-document = { path = "document" }
+
+euv = "=0.77.15"
+euv-ui = "=0.77.15"
+image.workspace = true
+rayon.workspace = true
+lombok-macros.workspace = true
+
+[dev-dependencies]
+euv-automation = "=0.77.15"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+incremental = false

@@ -1,0 +1,9 @@
+pub(crate) const BLUE: usize = 2;
+pub(crate) const RED: usize = 0;
+pub(crate) const ALPHA: usize = 3;
+pub(crate) const CHANNELS: usize = 4;
+pub(crate) const NEIGHBORS: [(i32, i32); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
+pub(crate) const MAX_SHIFT: f32 = 16.0;
+pub(crate) const ERROR_EMPTY: &str = "channel shift input must not be empty";
+pub(crate) const ERROR_PIXELS: &str = "channel shift pixels must be finite with alpha in [0, 1]";
+pub(crate) const ERROR_OFFSETS: &str = "channel shift offsets must be finite and in [-16, 16]";

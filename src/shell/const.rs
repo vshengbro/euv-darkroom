@@ -1,0 +1,15 @@
+pub(crate) const BRAND: &str = "D A R K R O O M";
+pub(crate) const WINDOW: &str = "Darkroom   /   星空与风光摄影";
+pub(crate) const DEVELOP: &str = "调色";
+pub(crate) const ASTRO: &str = "天文";
+pub(crate) const LIGHT: &str = "光调  /  LIGHT";
+pub(crate) const MODE: &str = "配准  /  REGISTER";
+pub(crate) const PLANET: &str = "行星";
+pub(crate) const STARS: &str = "星野";
+pub(crate) const SURFACE: &str = "月面";
+pub(crate) const OFF: &str = "关闭";
+pub(crate) const STACK: &str = "质量堆栈";
+pub(crate) const KEEP: &str = "保留比例";
+pub(crate) const LOCAL: &str = "局部对齐点";
+pub(crate) const DISPLAY_STRETCH: &str = "屏显拉伸";
+pub(crate) const DISPLAY_LINEAR: &str = "关闭拉伸";

@@ -1,0 +1,15 @@
+pub(crate) const MAX_CLONE_POINTS: usize = 65_536;
+pub(crate) const MAX_CLONE_INTERVALS: usize = 1_048_576;
+pub(crate) const MAX_CLONE_PIXELS: usize = 16_777_216;
+pub(crate) const MAX_CLONE_QUERY_STEPS: usize = 67_108_864;
+pub(crate) const CLONE_RASTER_EPSILON: f64 = 1.0e-9;
+pub(crate) const ERROR_CLONE_SOURCE_BOUNDS: &str = "clone source must lie inside the document";
+pub(crate) const ERROR_CLONE_PATH_EMPTY: &str = "clone path must contain at least one point";
+pub(crate) const ERROR_CLONE_PATH_LIMIT: &str = "clone path exceeds the point limit";
+pub(crate) const ERROR_CLONE_PATH_BOUNDS: &str = "clone path vertices must lie inside the document";
+pub(crate) const ERROR_CLONE_ZERO_OFFSET: &str = "clone source and path start must differ";
+pub(crate) const ERROR_CLONE_RADIUS: &str = "clone radius must be finite and in 1..=250";
+pub(crate) const ERROR_CLONE_HARDNESS: &str = "clone hardness must be finite and in 0..=1";
+pub(crate) const ERROR_CLONE_OPACITY: &str = "clone opacity must be finite and in 0..=1";
+pub(crate) const ERROR_CLONE_NO_CHANGE: &str = "clone stamp produced no RGB change";
+pub(crate) const ERROR_CLONE_WORK_LIMIT: &str = "clone stamp exceeds the raster work limit";

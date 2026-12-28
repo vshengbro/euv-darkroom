@@ -1,0 +1,11 @@
+[package]
+name = "darkroom-document"
+version.workspace = true
+edition.workspace = true
+publish = false
+exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
+
+[dependencies]
+image.workspace = true
+rayon.workspace = true
+lombok-macros.workspace = true
