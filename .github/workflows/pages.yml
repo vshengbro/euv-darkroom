@@ -40,7 +40,7 @@ jobs:
       - name: install rust webassembly toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - name: resolve package and wasm-bindgen versions

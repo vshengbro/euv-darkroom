@@ -116,7 +116,7 @@ jobs:
       - name: install rust target
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: install cargo-zigbuild
@@ -253,7 +253,7 @@ jobs:
       - name: install rust webassembly target
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - name: resolve wasm-bindgen version
@@ -400,7 +400,7 @@ jobs:
       - name: install android rust target
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: configure android sdk and ndk toolchain
@@ -603,7 +603,7 @@ jobs:
       - name: install rust apple targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios-sim,aarch64-apple-ios,x86_64-apple-ios
 
       - name: restore euv cli
