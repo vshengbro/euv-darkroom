@@ -129,6 +129,7 @@ impl Studio {
         let _: bool = d.replace_guard.set_if_changed(None);
         if d.busy.get_untracked() {
             d.message(WAIT_MSG);
+            d.resume_job();
         } else {
             d.replace_guard.set(Some(Pending::Close));
             d.message(PROTECT);

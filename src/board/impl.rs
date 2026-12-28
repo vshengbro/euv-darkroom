@@ -21,6 +21,11 @@ impl Desk {
             rgb_offsets: Signal::new([0.0; 4]),
             preview_epoch: Signal::new(0),
             busy: Signal::new(false),
+            pending_job: Signal::new(PendingJob {
+                poll: None,
+                timer: None,
+                context: None,
+            }),
             status: Signal::new(READY.into()),
             tab: Signal::new(0),
             tool: Signal::new(0),
@@ -65,6 +70,22 @@ impl Desk {
     /// - `&str` - Status text.
     pub(crate) fn message(self, msg: &str) {
         self.get_status().set(msg.to_string());
+    }
+    /// Resume polling after the host clears timeout callbacks for a close request.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Editor signals.
+    pub(crate) fn resume_job(self) {
+        if !self.get_busy().get_untracked() {
+            return;
+        }
+        let context: Option<Context> = self
+            .pending_job
+            .with_ref(|job: &PendingJob| job.context.clone());
+        if let Some(context) = context {
+            schedule_job(context, self);
+        }
     }
     /// Reset panning and magnification to the fitted view.
     ///

@@ -8,6 +8,12 @@ pub(crate) struct Snapshot {
     pub(crate) description: String,
 }
 
+pub(crate) struct PendingJob {
+    pub(crate) poll: Option<Box<dyn FnMut() -> bool>>,
+    pub(crate) timer: Option<u64>,
+    pub(crate) context: Option<Context>,
+}
+
 #[derive(Clone, Copy, Data)]
 pub(crate) struct Desk {
     #[get(type(copy))]
@@ -32,6 +38,8 @@ pub(crate) struct Desk {
     pub(crate) preview_epoch: Signal<u64>,
     #[get(type(copy))]
     pub(crate) busy: Signal<bool>,
+    #[get(type(copy))]
+    pub(crate) pending_job: Signal<PendingJob>,
     #[get(type(copy))]
     pub(crate) status: Signal<String>,
     #[get(type(copy))]

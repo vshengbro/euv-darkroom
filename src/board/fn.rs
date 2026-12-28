@@ -188,27 +188,81 @@ where
     T: 'static,
     C: FnOnce(T) + 'static,
 {
-    let timer: Context = ctx.clone();
-    let _: u64 = ctx.schedule_timeout(15, move || {
-        if desk.busy.try_get_untracked().is_none() {
-            return;
-        }
+    let mut success: Option<C> = Some(success);
+    let poll = move || -> bool {
         match receiver.try_recv() {
             Ok(Ok(value)) => {
                 desk.busy.set(false);
                 desk.message(DONE);
-                success(value);
+                if let Some(success) = success.take() {
+                    success(value);
+                }
+                false
             }
             Ok(Err(error)) => {
                 desk.busy.set(false);
                 desk.message(&error);
+                false
             }
             Err(TryRecvError::Disconnected) => {
                 desk.busy.set(false);
                 desk.message(ABORT);
+                false
             }
-            Err(TryRecvError::Empty) => collect_job(timer, desk, receiver, success),
+            Err(TryRecvError::Empty) => true,
         }
+    };
+    desk.pending_job.update(|job: &mut PendingJob| {
+        job.poll = Some(Box::new(poll));
+        job.context = Some(ctx.clone());
+        true
+    });
+    schedule_job(ctx, desk);
+}
+/// Schedule one poll while retaining its receiver across host timeout cancellation.
+///
+/// # Arguments
+///
+/// - `Context` - Scheduling context.
+/// - `Desk` - Editor signals owning the pending job.
+pub(crate) fn schedule_job(ctx: Context, desk: Desk) {
+    let has_poll: bool = desk
+        .pending_job
+        .with_ref(|job: &PendingJob| job.poll.is_some());
+    if !has_poll {
+        return;
+    }
+    desk.pending_job.update(|job: &mut PendingJob| {
+        if let Some(timer) = job.timer.take() {
+            ctx.cancel_timeout(timer);
+        }
+        true
+    });
+    let next: Context = ctx.clone();
+    let timer: u64 = ctx.schedule_timeout(15, move || {
+        desk.pending_job.update(|job: &mut PendingJob| {
+            job.timer = None;
+            true
+        });
+        let mut poll: Option<Box<dyn FnMut() -> bool>> = None;
+        desk.pending_job.update(|job: &mut PendingJob| {
+            poll = job.poll.take();
+            true
+        });
+        let Some(mut poll) = poll else {
+            return;
+        };
+        if poll() {
+            desk.pending_job.update(|job: &mut PendingJob| {
+                job.poll = Some(poll);
+                true
+            });
+            schedule_job(next, desk);
+        }
+    });
+    desk.pending_job.update(|job: &mut PendingJob| {
+        job.timer = Some(timer);
+        true
     });
 }
 /// Build an editable point-source selection from an active linear layer.

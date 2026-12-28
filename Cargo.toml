@@ -54,14 +54,14 @@ darkroom-develop = { path = "develop" }
 darkroom-formats = { path = "formats" }
 darkroom-document = { path = "document" }
 
-euv = "=0.77.15"
-euv-ui = "=0.77.15"
+euv = "=0.77.16"
+euv-ui = "=0.77.16"
 image.workspace = true
 rayon.workspace = true
 lombok-macros.workspace = true
 
 [dev-dependencies]
-euv-automation = "=0.77.15"
+euv-automation = "=0.77.16"
 
 [profile.dev]
 debug = 0

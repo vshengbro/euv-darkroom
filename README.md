@@ -8,11 +8,13 @@
 
 ![Crates.io](https://img.shields.io/badge/crates.io-unpublished-525866?style=flat-square)
 ![Docs.rs](https://img.shields.io/badge/docs.rs-local_only-525866?style=flat-square)
-![CI](https://img.shields.io/badge/CI-local_checks-525866?style=flat-square)
+![CI](https://github.com/vshengbro/euv-darkroom/actions/workflows/ci.yml/badge.svg)
+![Pages](https://github.com/vshengbro/euv-darkroom/actions/workflows/pages.yml/badge.svg)
+![Release](https://img.shields.io/github/v/release/vshengbro/euv-darkroom?sort=semver)
 ![Edition](https://img.shields.io/badge/edition-2024-14877b?style=flat-square)
 ![License](https://img.shields.io/badge/license-not_specified-525866?style=flat-square)
 
-[Quick Start](#quick-start) · [Workspace](#workspace-architecture) · [User guide (Chinese)](docs/workflow.md) · [Validation](docs/verification.md)
+[Quick Start](#quick-start) · [Web release](#web-release) · [Downloads](#downloads) · [Workspace](#workspace-architecture) · [User guide (Chinese)](docs/workflow.md) · [Validation](docs/verification.md)
 
 </div>
 
@@ -79,6 +81,35 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory dist/web
 
 Open `http://127.0.0.1:8080/` in a browser. The static build processes photos locally. It does not include the native camera RAW decoder.
 
+### Web release
+
+The hosted WebAssembly build is available at **[https://vshengbro.github.io/euv-darkroom/](https://vshengbro.github.io/euv-darkroom/)**. It processes photos locally in the browser and uses the same default feature set as the source build; the native `raw` camera decoder is not included.
+
+Pushes to `master` and manual workflow dispatches rebuild and deploy the site. The Pages job publishes `euv-release.json`, then polls the live URL and verifies the manifest version plus the SHA-256 digest of every listed file.
+
+### Downloads
+
+Published installers, portable archives, mobile packages and the WebAssembly archive are available on the [GitHub Releases page](https://github.com/vshengbro/euv-darkroom/releases/latest). The planned first release tag is `v0.1.0`; a `v*` tag must match the `euv-darkroom` version in `Cargo.toml`.
+
+| Platform     | Architecture                                   | Release assets                                                                                                                                                                       |
+| :----------- | :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux        | `x86_64`, `aarch64`                            | `Darkroom-${VERSION}-linux-x86_64.tar.gz`, `Darkroom-${VERSION}-linux-aarch64.tar.gz`, `Darkroom-${VERSION}-linux-amd64.deb`, `Darkroom-${VERSION}-linux-arm64.deb`                  |
+| macOS        | `arm64`, `x86_64`                              | `Darkroom-${VERSION}-macos-arm64.dmg`, `Darkroom-${VERSION}-macos-x86_64.dmg`, `Darkroom-${VERSION}-macos-arm64.tar.gz`, `Darkroom-${VERSION}-macos-x86_64.tar.gz`                   |
+| Windows      | `x86_64`, `aarch64`                            | `Darkroom-${VERSION}-windows-x86_64-setup.exe`, `Darkroom-${VERSION}-windows-aarch64-setup.exe`, `Darkroom-${VERSION}-windows-x86_64.zip`, `Darkroom-${VERSION}-windows-aarch64.zip` |
+| Android      | `arm64-v8a`, `armeabi-v7a`, `x86_64`           | `Darkroom-${VERSION}-android-arm64-v8a.apk`, `Darkroom-${VERSION}-android-armeabi-v7a.apk`, `Darkroom-${VERSION}-android-x86_64.apk`                                                 |
+| iOS / iPadOS | `arm64`, simulator `arm64`, simulator `x86_64` | `Darkroom-${VERSION}-ios-arm64.tar.gz`, `Darkroom-${VERSION}-ios-sim-arm64.tar.gz`, `Darkroom-${VERSION}-ios-sim-x86_64.tar.gz`                                                      |
+| WebAssembly  | `wasm32`                                       | `Darkroom-${VERSION}-web-wasm.tar.gz`                                                                                                                                                |
+
+Desktop packages enable `raw` for native camera decoding. Linux archives target glibc 2.28 through `cargo-zigbuild`; Windows packages use the static CRT. Android, iOS and web packages keep the default feature set to avoid mobile `rawler` compatibility issues. The iOS device and Intel simulator archives contain the Rust library, while the Apple Silicon simulator archive contains the signed `.app` bundle, matching the euv release layout. macOS packages are ad-hoc signed and not notarized. Configure the optional `EUV_ANDROID_KEYSTORE_BASE64`, `EUV_ANDROID_KEYSTORE_PASS`, `EUV_ANDROID_KEY_PASS` and `EUV_ANDROID_KEY_ALIAS` repository secrets for persistent Android release signing; without them euv uses its debug keystore fallback.
+
+Each release includes `VERSION` and `SHA256SUMS.txt`. Download both alongside the assets, then verify them:
+
+```sh
+sha256sum -c SHA256SUMS.txt
+```
+
+The build workflow runs on pushes to `master`, `v*` tags and manual dispatches. Tagged runs aggregate all 19 assets, verify the exact inventory and checksums, then create or update the GitHub Release.
+
 ## Workspace Architecture
 
 | Package             | Path                            | Responsibility                                                                                         |
@@ -102,7 +133,7 @@ Run `target/release/euv-darkroom benchmark` for median development, wavelet and 
 
 ## Contributing
 
-No public pull request endpoint is configured for this local workspace.
+https://github.com/vshengbro/euv-darkroom/pulls
 
 ## License
 

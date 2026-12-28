@@ -1,0 +1,924 @@
+name: build clients
+
+on:
+  push:
+    branches: [master]
+    tags: [v*]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clients-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  setup:
+    name: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+      publish: ${{ steps.read.outputs.publish }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: read cargo metadata
+        id: read
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -B scripts/package_version.py)"
+          TAG="v$VERSION"
+          PUBLISH=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            case "$GITHUB_REF_NAME" in
+              v*) ;;
+              *) echo "Release tags must start with v" >&2; exit 1 ;;
+            esac
+            if [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match package version $TAG" >&2
+              exit 1
+            fi
+            PUBLISH=true
+          fi
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+  build-native:
+    name: build-${{ matrix.platform }}-${{ matrix.arch }}
+    needs: setup
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux
+            arch: x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            installer_arch: amd64
+            installer_suffix: .deb
+            archive_ext: tar.gz
+            ext: ''
+            smoke: 'true'
+          - platform: linux
+            arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            installer_arch: arm64
+            installer_suffix: .deb
+            archive_ext: tar.gz
+            ext: ''
+            smoke: 'true'
+          - platform: windows
+            arch: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            installer_arch: x86_64
+            installer_suffix: -setup.exe
+            archive_ext: zip
+            ext: .exe
+            smoke: 'true'
+          - platform: windows
+            arch: aarch64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            installer_arch: aarch64
+            installer_suffix: -setup.exe
+            archive_ext: zip
+            ext: .exe
+            smoke: 'false'
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: install rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: install cargo-zigbuild
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages cargo-zigbuild || python3 -m pip install --user cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cargo-zigbuild" --version
+
+      - name: restore euv cli
+        id: cache_euv
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/euv*
+          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install euv cli
+        if: steps.cache_euv.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install euv-cli --version 0.77.16 --locked
+          euv --version
+
+      - name: cache cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-clients-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-clients-${{ matrix.target }}-
+
+      - name: build native release assets
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          INSTALLER_ARCH: ${{ matrix.installer_arch }}
+          INSTALLER_SUFFIX: ${{ matrix.installer_suffix }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          EXT: ${{ matrix.ext }}
+          SMOKE: ${{ matrix.smoke }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-assets
+          if [ "$PLATFORM" = linux ]; then
+            export EUV_LINUX_GLIBC=2.28
+            cargo zigbuild --locked --release --target "${TARGET}.2.28" -p euv-darkroom --bin euv-darkroom --features raw
+            APP_BIN="target/${TARGET}/release/euv-darkroom"
+            test -s "$APP_BIN"
+            command -v objdump >/dev/null
+            MAX_GLIBC="$(objdump -T "$APP_BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+            echo "Verified Linux max GLIBC symbol: ${MAX_GLIBC:-none}"
+            python3 - "$MAX_GLIBC" <<'PY'
+          import sys
+
+          symbol = sys.argv[1] or "GLIBC_2.17"
+          version = tuple(int(part) for part in symbol.removeprefix("GLIBC_").split("."))
+          if version > (2, 28):
+              raise SystemExit(f"GLIBC too new: {symbol}")
+          PY
+          elif [ "$PLATFORM" = windows ]; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"
+            cargo build --locked --release --target "$TARGET" -p euv-darkroom --bin euv-darkroom --features raw
+            APP_BIN="target/${TARGET}/release/euv-darkroom${EXT}"
+            test -s "$APP_BIN"
+            if command -v objdump >/dev/null 2>&1; then
+              if objdump -p "$APP_BIN" | grep -iE 'DLL Name: VCRUNTIME140|GetDpiForWindow'; then
+                echo "Windows binary unexpectedly depends on dynamic CRT or DPI APIs" >&2
+                exit 1
+              fi
+            fi
+          else
+            echo "Unsupported native platform: $PLATFORM" >&2
+            exit 1
+          fi
+
+          ARCHIVE="dist/release-assets/Darkroom-${VERSION}-${PLATFORM}-${ARCH}.${ARCHIVE_EXT}"
+          INSTALLER="dist/release-assets/Darkroom-${VERSION}-${PLATFORM}-${INSTALLER_ARCH}${INSTALLER_SUFFIX}"
+          SMOKE_ARGS=()
+          if [ "$SMOKE" = true ]; then
+            SMOKE_ARGS+=(--smoke)
+          fi
+          euv build \
+            --target "$PLATFORM" \
+            --rust-target "$TARGET" \
+            --package euv-darkroom \
+            --app-name Darkroom \
+            --bundle-id dev.euv.darkroom \
+            --icon assets/icon.png \
+            --features raw \
+            --release \
+            --version "$VERSION" \
+            --out-dir "dist/client-${PLATFORM}-${ARCH}" \
+            --installer "$INSTALLER" \
+            --archive "$ARCHIVE" \
+            "${SMOKE_ARGS[@]}"
+          test -s "$ARCHIVE"
+          test -s "$INSTALLER"
+          ls -lh "$ARCHIVE" "$INSTALLER"
+
+      - name: upload native release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/release-assets/Darkroom-${{ needs.setup.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.archive_ext }}
+            dist/release-assets/Darkroom-${{ needs.setup.outputs.version }}-${{ matrix.platform }}-${{ matrix.installer_arch }}${{ matrix.installer_suffix }}
+          if-no-files-found: error
+          overwrite: true
+
+  build-web:
+    name: build-web
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: install rust webassembly target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: resolve wasm-bindgen version
+        id: versions
+        run: |
+          set -euo pipefail
+          WASM_BINDGEN_VERSION="$(python3 -B - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("Cargo.lock").read_text(encoding="utf-8")
+          match = re.search(
+              r'\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([^"]+)"',
+              text,
+          )
+          if match is None:
+              raise SystemExit("Cannot find wasm-bindgen in Cargo.lock")
+          print(match.group(1))
+          PY
+          )"
+          echo "wasm_bindgen=$WASM_BINDGEN_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: restore euv cli
+        id: cache_euv
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/euv
+          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install euv cli
+        if: steps.cache_euv.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install euv-cli --version 0.77.16 --locked
+          euv --version
+
+      - name: restore wasm-bindgen cli
+        id: cache_wasm_bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ steps.versions.outputs.wasm_bindgen }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install wasm-bindgen cli
+        if: steps.cache_wasm_bindgen.outputs.cache-hit != 'true'
+        env:
+          WASM_BINDGEN_VERSION: ${{ steps.versions.outputs.wasm_bindgen }}
+        run: cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+
+      - name: install wasm optimizer
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends binaryen
+          wasm-opt --version
+
+      - name: cache cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-clients-web-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-clients-web-
+
+      - name: build web release asset
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-assets
+          euv build \
+            --target web \
+            --package euv-darkroom \
+            --icon assets/icon.png \
+            --release \
+            --version "$VERSION" \
+            --out-dir dist/web \
+            --base /euv-darkroom/ \
+            --archive "dist/release-assets/Darkroom-${VERSION}-web-wasm.tar.gz" \
+            --manifest \
+            --verify
+          test -s "dist/release-assets/Darkroom-${VERSION}-web-wasm.tar.gz"
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(Path("dist/web/euv-release.json").read_text(encoding="utf-8"))
+          if manifest.get("format") != 1 or manifest.get("version") != os.environ["VERSION"]:
+              raise SystemExit("Unexpected web release manifest")
+          PY
+          ls -lh "dist/release-assets/Darkroom-${VERSION}-web-wasm.tar.gz"
+
+      - name: upload web release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-web-wasm
+          path: dist/release-assets/Darkroom-${{ needs.setup.outputs.version }}-web-wasm.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  build-android:
+    name: build-android-${{ matrix.abi }}
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+            clang_prefix: aarch64-linux-android
+            env_triple: aarch64_linux_android
+            linker_env: CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+            clang_prefix: armv7a-linux-androideabi
+            env_triple: armv7_linux_androideabi
+            linker_env: CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER
+          - abi: x86_64
+            target: x86_64-linux-android
+            clang_prefix: x86_64-linux-android
+            env_triple: x86_64_linux_android
+            linker_env: CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: setup java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: install android rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: configure android sdk and ndk toolchain
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          API_LEVEL=35
+          NDK_API_LEVEL=24
+          BUILD_TOOLS=35.0.0
+          SDKMANAGER=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+            "${SDK_ROOT}/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            if [ ! -f "${SDK_ROOT}/platforms/android-${API_LEVEL}/android.jar" ] || [ ! -x "${SDK_ROOT}/build-tools/${BUILD_TOOLS}/aapt2" ]; then
+              for attempt in 1 2 3; do
+                if "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-${API_LEVEL}" "build-tools;${BUILD_TOOLS}"; then
+                  break
+                fi
+                [ "$attempt" -lt 3 ] && sleep "$((attempt * 5))"
+              done
+            fi
+          fi
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          NDK_LLVM_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="${NDK_LLVM_BIN}/${{ matrix.clang_prefix }}${NDK_API_LEVEL}-clang"
+          if [ ! -x "$LINKER" ]; then
+            LINKER="$(find "${NDK_LLVM_BIN}" -maxdepth 1 -name '${{ matrix.clang_prefix }}*-clang' | sort -V | head -n 1)"
+          fi
+          test -x "$LINKER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+            echo "ANDROID_API_LEVEL=$API_LEVEL"
+            echo "ANDROID_BUILD_TOOLS=$BUILD_TOOLS"
+            echo "${{ matrix.linker_env }}=$LINKER"
+            echo "CC_${{ matrix.env_triple }}=$LINKER"
+            echo "AR_${{ matrix.env_triple }}=${NDK_LLVM_BIN}/llvm-ar"
+          } >> "$GITHUB_ENV"
+          {
+            echo "${NDK_LLVM_BIN}"
+            echo "${SDK_ROOT}/platform-tools"
+            echo "${SDK_ROOT}/build-tools/${BUILD_TOOLS}"
+          } >> "$GITHUB_PATH"
+
+      - name: restore euv cli
+        id: cache_euv
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/euv
+          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install euv cli
+        if: steps.cache_euv.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install euv-cli --version 0.77.16 --locked
+          euv --version
+
+      - name: cache cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-clients-android-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-clients-android-${{ matrix.target }}-
+
+      - name: build android release apk
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          ABI: ${{ matrix.abi }}
+          EUV_ANDROID_KEYSTORE_BASE64: ${{ secrets.EUV_ANDROID_KEYSTORE_BASE64 }}
+          EUV_ANDROID_KEYSTORE_PASS: ${{ secrets.EUV_ANDROID_KEYSTORE_PASS }}
+          EUV_ANDROID_KEY_PASS: ${{ secrets.EUV_ANDROID_KEY_PASS }}
+          EUV_ANDROID_KEY_ALIAS: ${{ secrets.EUV_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          MOBILE_ROOT="${RUNNER_TEMP}/darkroom-mobile-host"
+          rm -rf "$MOBILE_ROOT"
+          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/example/src" "$MOBILE_ROOT/assets" dist/release-assets
+          cp Cargo.lock "$MOBILE_ROOT/Cargo.lock"
+          ln -s "$GITHUB_WORKSPACE/assets/icon.png" "$MOBILE_ROOT/assets/icon.png"
+          cat > "$MOBILE_ROOT/Cargo.toml" <<EOF
+          [workspace]
+          members = ["example"]
+          resolver = "2"
+
+          [package]
+          name = "euv"
+          version = "$VERSION"
+          edition = "2024"
+
+          [lib]
+          path = "src/lib.rs"
+
+          [dependencies]
+          euv-runtime = { package = "euv", version = "=0.77.16" }
+          EOF
+          printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
+          cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF
+          [package]
+          name = "euv-example"
+          version = "$VERSION"
+          edition = "2024"
+
+          [lib]
+          path = "src/lib.rs"
+
+          [dependencies]
+          euv = { path = ".." }
+          euv-darkroom = { path = "$GITHUB_WORKSPACE" }
+          EOF
+          cat > "$MOBILE_ROOT/example/src/lib.rs" <<'EOF'
+          use euv::{App, GuestUpdaterSyncState, PlatformError, PlatformKind, RenderMode};
+
+          pub struct ShowcaseState;
+
+          impl ShowcaseState {
+              pub fn create_app_for_platform(
+                  _platform: PlatformKind,
+                  _mode: RenderMode,
+              ) -> Result<(App, Self), PlatformError> {
+                  let app = euv_darkroom::Darkroom::studio_app(1380, 888, false)
+                      .map_err(PlatformError::InitializationFailed)?;
+                  Ok((app, Self))
+              }
+
+              pub fn poll_async_loads(&self) -> bool {
+                  false
+              }
+
+              pub fn has_pending_async_work(&self) -> bool {
+                  false
+              }
+
+              pub fn build_guest_updater_sync_state(&self) -> GuestUpdaterSyncState {
+                  GuestUpdaterSyncState::default()
+              }
+          }
+          EOF
+          cargo metadata --manifest-path "$MOBILE_ROOT/Cargo.toml" --no-deps --format-version 1 >/dev/null
+          APK_PATH="$GITHUB_WORKSPACE/dist/release-assets/Darkroom-${VERSION}-android-${ABI}.apk"
+          (
+            cd "$MOBILE_ROOT"
+            euv build \
+              --target android \
+              --abi "$ABI" \
+              --package euv-example \
+              --app-name Darkroom \
+              --bundle-id dev.euv.darkroom \
+              --icon assets/icon.png \
+              --release \
+              --version "$VERSION" \
+              --out-file "$APK_PATH" \
+              --no-launch
+          )
+          test -s "$APK_PATH"
+          aapt2 dump badging "$APK_PATH" | grep -F "versionName='$VERSION'"
+          apksigner verify --print-certs "$APK_PATH"
+          ls -lh "$APK_PATH"
+
+      - name: upload android release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-android-${{ matrix.abi }}
+          path: dist/release-assets/Darkroom-${{ needs.setup.outputs.version }}-android-${{ matrix.abi }}.apk
+          if-no-files-found: error
+          overwrite: true
+
+  build-apple:
+    name: build-apple
+    needs: setup
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: install rust apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios-sim,aarch64-apple-ios,x86_64-apple-ios
+
+      - name: restore euv cli
+        id: cache_euv
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/euv
+          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+
+      - name: install euv cli
+        if: steps.cache_euv.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install euv-cli --version 0.77.16 --locked
+          euv --version
+
+      - name: cache cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-clients-apple-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-clients-apple-
+
+      - name: prepare mobile host compatibility workspace
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          MOBILE_ROOT="${RUNNER_TEMP}/darkroom-mobile-host"
+          rm -rf "$MOBILE_ROOT"
+          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/example/src" "$MOBILE_ROOT/assets"
+          cp Cargo.lock "$MOBILE_ROOT/Cargo.lock"
+          ln -s "$GITHUB_WORKSPACE/assets/icon.png" "$MOBILE_ROOT/assets/icon.png"
+          cat > "$MOBILE_ROOT/Cargo.toml" <<EOF
+          [workspace]
+          members = ["example"]
+          resolver = "2"
+
+          [package]
+          name = "euv"
+          version = "$VERSION"
+          edition = "2024"
+
+          [lib]
+          path = "src/lib.rs"
+
+          [dependencies]
+          euv-runtime = { package = "euv", version = "=0.77.16" }
+          EOF
+          printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
+          cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF
+          [package]
+          name = "euv-example"
+          version = "$VERSION"
+          edition = "2024"
+
+          [lib]
+          path = "src/lib.rs"
+
+          [dependencies]
+          euv = { path = ".." }
+          euv-darkroom = { path = "$GITHUB_WORKSPACE" }
+          EOF
+          cat > "$MOBILE_ROOT/example/src/lib.rs" <<'EOF'
+          use euv::{App, GuestUpdaterSyncState, PlatformError, PlatformKind, RenderMode};
+
+          pub struct ShowcaseState;
+
+          impl ShowcaseState {
+              pub fn create_app_for_platform(
+                  _platform: PlatformKind,
+                  _mode: RenderMode,
+              ) -> Result<(App, Self), PlatformError> {
+                  let app = euv_darkroom::Darkroom::studio_app(1380, 888, false)
+                      .map_err(PlatformError::InitializationFailed)?;
+                  Ok((app, Self))
+              }
+
+              pub fn poll_async_loads(&self) -> bool {
+                  false
+              }
+
+              pub fn has_pending_async_work(&self) -> bool {
+                  false
+              }
+
+              pub fn build_guest_updater_sync_state(&self) -> GuestUpdaterSyncState {
+                  GuestUpdaterSyncState::default()
+              }
+          }
+          EOF
+          cargo metadata --manifest-path "$MOBILE_ROOT/Cargo.toml" --no-deps --format-version 1 >/dev/null
+          echo "MOBILE_ROOT=$MOBILE_ROOT" >> "$GITHUB_ENV"
+
+      - name: build macos release assets
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-assets
+          HOST_ARCH="$(uname -m)"
+          if [ "$HOST_ARCH" = arm64 ] || [ "$HOST_ARCH" = aarch64 ]; then
+            MACOS_ENTRIES=(
+              "arm64:aarch64-apple-darwin:true"
+              "x86_64:x86_64-apple-darwin:false"
+            )
+          else
+            MACOS_ENTRIES=(
+              "x86_64:x86_64-apple-darwin:true"
+              "arm64:aarch64-apple-darwin:false"
+            )
+          fi
+          for entry in "${MACOS_ENTRIES[@]}"; do
+            IFS=':' read -r ARCH TARGET SMOKE <<< "$entry"
+            if [ "$TARGET" = x86_64-apple-darwin ]; then
+              export MACOSX_DEPLOYMENT_TARGET=10.15
+            else
+              export MACOSX_DEPLOYMENT_TARGET=11.0
+            fi
+            cargo build --locked --release --target "$TARGET" -p euv-darkroom --bin euv-darkroom --features raw
+            APP_BIN="target/${TARGET}/release/euv-darkroom"
+            test -s "$APP_BIN"
+            otool -l "$APP_BIN" | grep -E "minos ${MACOSX_DEPLOYMENT_TARGET}|version ${MACOSX_DEPLOYMENT_TARGET}"
+            ARCHIVE="dist/release-assets/Darkroom-${VERSION}-macos-${ARCH}.tar.gz"
+            INSTALLER="dist/release-assets/Darkroom-${VERSION}-macos-${ARCH}.dmg"
+            SMOKE_ARGS=()
+            if [ "$SMOKE" = true ]; then
+              SMOKE_ARGS+=(--smoke)
+            fi
+            euv build \
+              --target macos \
+              --rust-target "$TARGET" \
+              --package euv-darkroom \
+              --app-name Darkroom \
+              --bundle-id dev.euv.darkroom \
+              --icon assets/icon.png \
+              --features raw \
+              --release \
+              --version "$VERSION" \
+              --out-dir "dist/client-macos-${ARCH}" \
+              --installer "$INSTALLER" \
+              --archive "$ARCHIVE" \
+              "${SMOKE_ARGS[@]}"
+            test -s "$ARCHIVE"
+            test -s "$INSTALLER"
+            ls -lh "$ARCHIVE" "$INSTALLER"
+            rm -rf "target/${TARGET}"
+          done
+
+      - name: build ios release assets
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          IPHONEOS_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-assets dist/ios-sim
+          SIM_ARCHIVE="$GITHUB_WORKSPACE/dist/release-assets/Darkroom-${VERSION}-ios-sim-arm64.tar.gz"
+          (
+            cd "$MOBILE_ROOT"
+            euv build \
+              --target ios-sim \
+              --render hardware \
+              --package euv-example \
+              --bundle-id dev.euv.darkroom \
+              --icon assets/icon.png \
+              --release \
+              --version "$VERSION" \
+              --out-dir "$GITHUB_WORKSPACE/dist/ios-sim" \
+              --archive "$SIM_ARCHIVE" \
+              --no-launch
+          )
+          test -s "$SIM_ARCHIVE"
+          INFO_PATH="$(tar -tzf "$SIM_ARCHIVE" | grep -E '(^|/)Info\.plist$' | head -n 1)"
+          test -n "$INFO_PATH"
+          test "$(tar -xOzf "$SIM_ARCHIVE" "$INFO_PATH" | plutil -extract CFBundleShortVersionString raw -o - -)" = "$VERSION"
+          test "$(tar -xOzf "$SIM_ARCHIVE" "$INFO_PATH" | plutil -extract MinimumOSVersion raw -o - -)" = "14.0"
+          for entry in \
+            "ios-arm64:aarch64-apple-ios" \
+            "ios-sim-x86_64:x86_64-apple-ios"; do
+            IFS=':' read -r VARIANT TARGET <<< "$entry"
+            cargo build --locked --release --target "$TARGET" -p euv-darkroom --lib
+            STAGE_DIR="dist/${VARIANT}"
+            mkdir -p "$STAGE_DIR"
+            cp "target/${TARGET}/release/libeuv_darkroom.rlib" "$STAGE_DIR/"
+            cp README.md "$STAGE_DIR/README.md"
+            printf '%s\n' "$VERSION" > "$STAGE_DIR/VERSION"
+            ARCHIVE="dist/release-assets/Darkroom-${VERSION}-${VARIANT}.tar.gz"
+            tar -czf "$ARCHIVE" -C "$STAGE_DIR" .
+            test -s "$ARCHIVE"
+            ls -lh "$ARCHIVE"
+            rm -rf "$STAGE_DIR" "target/${TARGET}"
+          done
+
+      - name: upload apple release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-apple
+          path: dist/release-assets/
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: release
+    needs: [setup, build-native, build-web, build-android, build-apple]
+    if: needs.setup.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: verify release inventory and write checksums
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$VERSION" > release-assets/VERSION
+          python3 -B scripts/verify_release.py release-assets --version "$VERSION" --write-sha256sums
+
+      - name: generate release notes
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from verify_release import expected_assets
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          base = f"https://github.com/{os.environ['REPOSITORY']}/releases/download/{tag}"
+          lines = [
+              f"## Release {tag}",
+              "",
+              "Darkroom linear-light photo editor for landscapes, night skies and planetary sequences.",
+              "",
+              "### Downloads",
+              "",
+          ]
+          lines.extend(f"- [{name}]({base}/{name})" for name in expected_assets(version))
+          lines.extend(
+              [
+                  f"- [SHA256SUMS.txt]({base}/SHA256SUMS.txt)",
+                  "",
+                  "Verify downloads with `sha256sum -c SHA256SUMS.txt`.",
+                  "",
+              ]
+          )
+          Path("release-notes.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+
+      - name: create or update github release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.setup.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              --latest
+          fi
+
+      - name: verify published release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.setup.outputs.version }}
+          TAG: ${{ needs.setup.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > published-assets.txt
+          python3 -B - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from verify_release import expected_assets
+
+          expected = set(expected_assets(os.environ["VERSION"])) | {"VERSION", "SHA256SUMS.txt"}
+          actual = set(Path("published-assets.txt").read_text(encoding="utf-8").splitlines())
+          missing = sorted(expected - actual)
+          unexpected = sorted(actual - expected)
+          if missing or unexpected:
+              raise SystemExit(f"Release asset mismatch: missing={missing}, unexpected={unexpected}")
+          print(f"Verified published release assets: {len(expected)} files")
+          PY
