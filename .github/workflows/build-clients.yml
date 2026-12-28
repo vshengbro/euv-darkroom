@@ -733,9 +733,9 @@ jobs:
             otool -l "$APP_BIN" | grep -E "minos ${MACOSX_DEPLOYMENT_TARGET}|version ${MACOSX_DEPLOYMENT_TARGET}"
             ARCHIVE="dist/release-assets/Darkroom-${VERSION}-macos-${ARCH}.tar.gz"
             INSTALLER="dist/release-assets/Darkroom-${VERSION}-macos-${ARCH}.dmg"
-            SMOKE_ARGS=()
+            SMOKE_ARG=""
             if [ "$SMOKE" = true ]; then
-              SMOKE_ARGS+=(--smoke)
+              SMOKE_ARG="--smoke"
             fi
             euv build \
               --target macos \
@@ -750,7 +750,7 @@ jobs:
               --out-dir "dist/client-macos-${ARCH}" \
               --installer "$INSTALLER" \
               --archive "$ARCHIVE" \
-              "${SMOKE_ARGS[@]}"
+              ${SMOKE_ARG:+"$SMOKE_ARG"}
             test -s "$ARCHIVE"
             test -s "$INSTALLER"
             ls -lh "$ARCHIVE" "$INSTALLER"
