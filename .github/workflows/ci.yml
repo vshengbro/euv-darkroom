@@ -80,7 +80,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-linux-android,aarch64-unknown-ohos,wasm32-unknown-unknown
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-linux-android,aarch64-unknown-linux-ohos,wasm32-unknown-unknown
 
       - name: cache cargo dependencies
         uses: actions/cache@v4
