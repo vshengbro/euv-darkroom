@@ -496,12 +496,12 @@ jobs:
           set -euo pipefail
           MOBILE_ROOT="${RUNNER_TEMP}/darkroom-mobile-host"
           rm -rf "$MOBILE_ROOT"
-          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/example/src" "$MOBILE_ROOT/assets" dist/release-assets
+          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/showcase/src" "$MOBILE_ROOT/assets" dist/release-assets
           cp Cargo.lock "$MOBILE_ROOT/Cargo.lock"
           ln -s "$GITHUB_WORKSPACE/assets/icon.png" "$MOBILE_ROOT/assets/icon.png"
           cat > "$MOBILE_ROOT/Cargo.toml" <<EOF
           [workspace]
-          members = ["example"]
+          members = ["showcase"]
           resolver = "2"
 
           [package]
@@ -516,9 +516,9 @@ jobs:
           euv-runtime = { package = "euv", version = "=0.78.7" }
           EOF
           printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
-          cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF
+          cat > "$MOBILE_ROOT/showcase/Cargo.toml" <<EOF
           [package]
-          name = "euv-example"
+          name = "euv-showcase"
           version = "$VERSION"
           edition = "2024"
 
@@ -529,7 +529,7 @@ jobs:
           euv = { path = ".." }
           euv-darkroom = { path = "$GITHUB_WORKSPACE" }
           EOF
-          cat > "$MOBILE_ROOT/example/src/lib.rs" <<'EOF'
+          cat > "$MOBILE_ROOT/showcase/src/lib.rs" <<'EOF'
           use euv::{App, GuestUpdaterSyncState, PlatformError, PlatformKind, RenderMode};
 
           pub struct ShowcaseState;
@@ -564,7 +564,7 @@ jobs:
             euv build \
               --target android \
               --abi "$ABI" \
-              --package euv-example \
+              --package euv-showcase \
               --app-name Darkroom \
               --bundle-id dev.euv.darkroom \
               --icon assets/icon.png \
@@ -638,12 +638,12 @@ jobs:
           set -euo pipefail
           MOBILE_ROOT="${RUNNER_TEMP}/darkroom-mobile-host"
           rm -rf "$MOBILE_ROOT"
-          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/example/src" "$MOBILE_ROOT/assets"
+          mkdir -p "$MOBILE_ROOT/src" "$MOBILE_ROOT/showcase/src" "$MOBILE_ROOT/assets"
           cp Cargo.lock "$MOBILE_ROOT/Cargo.lock"
           ln -s "$GITHUB_WORKSPACE/assets/icon.png" "$MOBILE_ROOT/assets/icon.png"
           cat > "$MOBILE_ROOT/Cargo.toml" <<EOF
           [workspace]
-          members = ["example"]
+          members = ["showcase"]
           resolver = "2"
 
           [package]
@@ -658,9 +658,9 @@ jobs:
           euv-runtime = { package = "euv", version = "=0.78.7" }
           EOF
           printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
-          cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF
+          cat > "$MOBILE_ROOT/showcase/Cargo.toml" <<EOF
           [package]
-          name = "euv-example"
+          name = "euv-showcase"
           version = "$VERSION"
           edition = "2024"
 
@@ -671,7 +671,7 @@ jobs:
           euv = { path = ".." }
           euv-darkroom = { path = "$GITHUB_WORKSPACE" }
           EOF
-          cat > "$MOBILE_ROOT/example/src/lib.rs" <<'EOF'
+          cat > "$MOBILE_ROOT/showcase/src/lib.rs" <<'EOF'
           use euv::{App, GuestUpdaterSyncState, PlatformError, PlatformKind, RenderMode};
 
           pub struct ShowcaseState;
@@ -770,7 +770,7 @@ jobs:
             euv build \
               --target ios-sim \
               --render hardware \
-              --package euv-example \
+              --package euv-showcase \
               --bundle-id dev.euv.darkroom \
               --icon assets/icon.png \
               --release \
