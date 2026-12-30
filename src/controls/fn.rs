@@ -1,25 +1,37 @@
 use super::*;
 
-/// Split a localized option list into its labels.
-///
-/// # Arguments
-///
-/// - `&str` - Whitespace-separated labels.
-///
-/// # Returns
-///
-/// - `Vec<&str>`: Ordered labels.
-fn parts(text: &str) -> Vec<&str> {
-    text.split_whitespace().collect()
-}
-
 /// Export the document in the selected raster, layered PSD/PSB or floating-point format.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Editor signals.
 pub(crate) fn output(d: Desk) {
-    save_as(d, parts(FORMATS)[d.output.get_untracked()]);
+    save_as(d, FORMATS[d.output.get_untracked()].0);
+}
+
+/// Keep tool and export choices wide enough for their full captions.
+///
+/// # Arguments
+///
+/// - `I` - Labels in selection order.
+/// - `usize` - Current selection.
+/// - `F` - Action for a chosen index.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Responsive rows of up to four actions.
+fn choice_rows<I, F>(names: I, selected: usize, choose: F) -> Vec<NodeId>
+where
+    I: Iterator<Item = &'static str>,
+    F: Fn(usize) + Copy + 'static,
+{
+    let keys: Vec<NodeId> = names
+        .enumerate()
+        .map(|(i, name): (usize, &str)| button(name, i == selected, move || choose(i)))
+        .collect();
+    keys.chunks(4)
+        .map(|r: &[NodeId]| equal_row(r.to_vec()))
+        .collect()
 }
 
 /// Create the tab strip and scrollable editing panels.
@@ -33,11 +45,11 @@ pub(crate) fn output(d: Desk) {
 /// - `NodeId`: Inspector container.
 pub(crate) fn inspector(d: Desk) -> NodeId {
     let tabs_bar: NodeId = tabs(&[DEVELOP, TOOLS, LAYERS, ASTRO, DETAIL, FILE], d.tab);
-    let last: Cell<Option<(usize, WaveProfile, [f32; 17])>> = Cell::new(None);
+    let last: Cell<Option<(usize, WaveProfile, [f32; TRACKS.len()])>> = Cell::new(None);
     canvas::watch(tabs_bar, move || {
         let tab: usize = d.tab.get();
         let profile: WaveProfile = d.wave_settings();
-        let params: [f32; 17] = d.params.map(|s: Signal<f32>| s.get());
+        let params: [f32; TRACKS.len()] = d.params.map(|s: Signal<f32>| s.get());
         if let Some((old_tab, old_profile, old_params)) = last.replace(Some((tab, profile, params)))
         {
             let grade_changed: bool =
@@ -54,12 +66,31 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
     });
     let page: Signal<ToolPanel> = d.tool_panel;
     let stellar: Signal<bool> = Signal::new(false);
+    let channels: Signal<bool> = Signal::new(false);
     let body: NodeId = dynamic(move || {
+        match d.extras.workspace.get() {
+            WorkspaceMode::VideoStudio => return video_studio::video_inspector_panel(d),
+            WorkspaceMode::Scopes => return scopes_ui::scopes_workspace_panel(d),
+            WorkspaceMode::Agent => return agent_ui::agent_workspace_panel(d),
+            WorkspaceMode::Photo => {}
+        }
         let tab: usize = d.tab.get();
+        if tab != FILE_TAB {
+            d.library.set_if_changed(0);
+        }
         if tab != COLOR_TAB && d.rgb_panel.get_untracked() {
             d.discard_preview();
             d.rgb_offsets.set_if_changed([0.0; 4]);
             d.rgb_panel.set(false);
+        }
+        if tab != COLOR_TAB {
+            d.clear_source();
+            d.stack_page.set_if_changed(None);
+            d.stack_picks.set_if_changed(None);
+            d.extras.pro_astro.set_if_changed(false);
+        }
+        if tab != 2 {
+            channels.set_if_changed(false);
         }
         if tab != COLOR_TAB && stellar.get_untracked() {
             stellar.set(false);
@@ -69,27 +100,68 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
             d.stamp_origin.set_if_changed(None);
             page.set(ToolPanel::Shelf);
         }
+        if tab != 1 {
+            d.extras.pro_tools.set_if_changed(false);
+        }
         if tab != 0 && d.curve_panel.get_untracked() {
             d.curve_panel.set(false);
             d.clear_draft();
             d.message(DONE);
         }
+        if tab != 0 {
+            d.extras.pro_grade.set_if_changed(false);
+        }
         match tab {
             0 if d.curve_panel.get() => curves::curve_panel(d),
+            0 if d.extras.pro_grade.get() => pro_panels::pro_grade_panel(d),
             0 => grade(d),
+            1 if d.extras.pro_tools.get() => pro_panels::pro_tools_panel(d),
             1 => match page.get() {
                 ToolPanel::Shelf => tools(d, page),
                 ToolPanel::Luminosity => luminosity_panel(d, page),
+                ToolPanel::ColorRange => color_panel(d),
                 ToolPanel::Refine => refine_panel(d, page),
                 ToolPanel::Gradient => gradient_panel(d),
                 ToolPanel::Stamp => stamp_panel(d),
             },
-            2 => layers(d),
+            2 if channels.get() => layer_channels(d, channels),
+            2 => layers(d, channels),
             COLOR_TAB if d.rgb_panel.get() => rgb_panel(d),
             COLOR_TAB if stellar.get() => stellar_panel(d, stellar),
-            COLOR_TAB => astro(d, stellar),
+            COLOR_TAB if d.extras.pro_astro.get() => pro_panels::pro_astro_panel(d),
+            COLOR_TAB => {
+                if let Some(page) = d.stack_page.get()
+                    && let Some(shot) = d.shot.try_get()
+                    && let Some(report) = &shot.stack
+                {
+                    return stack_results(d, report, page);
+                }
+                astro(d, stellar)
+            }
             WAVE_TAB => detail(d),
-            _ => file_settings(d),
+            _ => vec![
+                tabs(
+                    &[
+                        FILE_MENU,
+                        DATA_PANEL,
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "windows",
+                            target_os = "linux"
+                        ))]
+                        #[cfg(not(target_env = "ohos"))]
+                        cut::LABEL,
+                    ],
+                    d.library,
+                ),
+                dynamic(move || match d.library.get() {
+                    DATA_PAGE => information::panel(d),
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    #[cfg(not(target_env = "ohos"))]
+                    cut::PAGE => cut::panel(d),
+                    _ => file_settings(d),
+                }),
+            ],
         }
     });
     let style: Style = style! {
@@ -102,6 +174,34 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
         Space::Padding(Edges::symmetric(6.0,8.0))
     };
     let scroll: NodeId = view! { scroll{ style:style {body} } };
+    let scene: SceneHandle = Context::current().get_scene().clone();
+    canvas::watch(scroll, move || {
+        let _: (usize, usize, Option<usize>) = (d.tab.get(), d.library.get(), d.stack_page.get());
+        let _: WorkspaceMode = d.extras.workspace.get();
+        let _: (bool, bool, bool) = (
+            d.extras.pro_grade.get(),
+            d.extras.pro_tools.get(),
+            d.extras.pro_astro.get(),
+        );
+        // A subpanel must not inherit the shelf offset and hide its first row.
+        let _: ToolPanel = page.get();
+        let _: bool = channels.get();
+        if d.tab.get_untracked() != FILE_TAB
+            || d.library.get_untracked() != DATA_PAGE
+            || d.metric_tab.get() != 0
+        {
+            d.close_gray();
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if d.library.get_untracked() != cut::PAGE && d.cut.preview.get_untracked().is_some() {
+            cut::invalidate(d.cut);
+        }
+        scene.with_write(
+            |tree: &mut SceneTree| tree.set_scroll_offset(scroll, Point::default()),
+            (),
+        );
+    });
     let layout: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::AlignItems(AlignItems::Stretch)
@@ -113,15 +213,28 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
     let size: Signal<Size> = Context::current().get_viewport_size();
     Context::current().bind_style(panel, move || {
         let viewport: Size = size.get();
+        let bg: Color = if d.extras.light_theme.get() {
+            Color::hex(0xf4f6f9)
+        } else {
+            Color::hex(0x1a1c21)
+        };
         if viewport.get_width() < 780.0 {
+            // Leave one complete action row below both levels of inspector navigation.
+            let minimum: f32 = if d.library.get() == DATA_PAGE {
+                188.0
+            } else {
+                130.0
+            };
             style! {
                 layout
+                Paint::Background(bg)
                 Width::Size(Length::Percent(100.0))
-                Height::Size(Length::Number((viewport.get_height()*0.44).max(130.0)))
+                Height::Size(Length::Number((viewport.get_height()*0.44).max(minimum)))
             }
         } else {
             style! {
                 layout
+                Paint::Background(bg)
                 Width::Size(Length::Number(346.0))
                 Height::Size(Length::Percent(100.0))
             }
@@ -141,7 +254,6 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
 /// - `Vec<NodeId>`: Adjustment controls.
 fn grade(d: Desk) -> Vec<NodeId> {
     let mut nodes: Vec<NodeId> = vec![
-        graph(d),
         group(vec![
             button(GRADE, false, move || d.preview_grade()),
             button(RESTORE, false, move || {
@@ -153,24 +265,37 @@ fn grade(d: Desk) -> Vec<NodeId> {
                 d.filter(move |image: &Rgba32FImage| Develop::develop(image, &params));
             }),
         ]),
-        button(OPEN_CURVES, false, move || {
-            d.clear_draft();
-            d.curve_panel.set(true);
-        }),
+        equal_row(vec![
+            button(OPEN_CURVES, false, move || {
+                d.clear_draft();
+                d.curve_panel.set(true);
+            }),
+            button(HOT_PREVIEW, false, move || {
+                for ((_, key, _, _, _), param) in TRACKS.into_iter().zip(d.params) {
+                    if key == HOT_KEY {
+                        param.set(1.0);
+                    }
+                }
+                d.preview_grade();
+            }),
+            button(HIGH_ISO, false, move || {
+                for ((_, _, _, _, preset), param) in TRACKS.into_iter().zip(d.params) {
+                    if let Some(value) = preset {
+                        param.set(value);
+                    }
+                }
+            }),
+        ]),
+        graph(d),
         title(LIGHT),
     ];
-    for (i, name) in TRACKS.split_whitespace().enumerate() {
+    for (i, (name, _, (a, b), _, _)) in TRACKS.into_iter().enumerate() {
         if i == 6 {
             nodes.push(title(CHROMA));
         }
         if i == 10 {
             nodes.push(title(PRESENCE));
         }
-        let (a, b): (f32, f32) = match i {
-            0 => (-5.0, 5.0),
-            11 | 13..=16 => (0.0, 1.0),
-            _ => (-1.0, 1.0),
-        };
         nodes.push(control(name, d.params[i], a, b));
     }
     nodes.push(group(vec![
@@ -189,6 +314,10 @@ fn grade(d: Desk) -> Vec<NodeId> {
             doc.edit(Edit::Add(EXPOSURE_FUSION.into(), result))?;
             Ok(DONE.into())
         });
+    }));
+    nodes.push(button(pro_panels::PRO_GRADE_BTN, false, move || {
+        d.clear_draft();
+        d.extras.pro_grade.set(true);
     }));
     nodes
 }
@@ -408,7 +537,7 @@ pub(crate) fn apply_ramp(d: Desk, start: (u32, u32), end: (u32, u32)) {
         return;
     }
     let (Some(op), Some(shape)) = (
-        d.gradient_op.try_get_untracked(),
+        d.selection_op.try_get_untracked(),
         d.gradient_shape.try_get_untracked(),
     ) else {
         return;
@@ -419,12 +548,7 @@ pub(crate) fn apply_ramp(d: Desk, start: (u32, u32), end: (u32, u32)) {
         }
         doc.edit(Edit::GradientSelection(start, end, shape, op))
             .map_err(|_: String| EDGE_EMPTY.to_owned())?;
-        let action: &str = match op {
-            SelectionOp::Replace => RAMP_NEW,
-            SelectionOp::Add => RAMP_ADDED,
-            SelectionOp::Intersect => RAMP_INTERSECTED,
-            SelectionOp::Subtract => RAMP_SUBTRACTED,
-        };
+        let action: &str = selection_verb(op);
         let name: &str = match shape {
             GradientShape::Linear => RAMP_LINEAR_DONE,
             GradientShape::Radial => RAMP_RADIAL_DONE,
@@ -462,29 +586,157 @@ fn ramp_preset(d: Desk, shape: GradientShape, bottom: bool) {
     apply_ramp(d, a, b);
 }
 
-/// Keep short gradient commands in one equal-width row on compact screens.
+/// Describe the last successful selection operation.
 ///
 /// # Arguments
 ///
-/// - `Vec<NodeId>` - Two to four small buttons.
+/// - `SelectionOp` - Operation applied to the previous selection.
 ///
 /// # Returns
 ///
-/// - `NodeId` - Row with equally-sized button slots.
-fn ramp_row(nodes: Vec<NodeId>) -> NodeId {
-    let style: Style = style! {
-        Flex::Direction(FlexDirection::Column)
-        Flex::Grow(FlexFactor::One)
-        Flex::Basis(Length::Number(0.0))
-        Flex::AlignItems(AlignItems::Stretch)
-        Width::Min(Length::Number(0.0))
-    };
-    row(nodes
+/// - `&'static str` - Localized action verb.
+fn selection_verb(op: SelectionOp) -> &'static str {
+    match op {
+        SelectionOp::Replace => RAMP_NEW,
+        SelectionOp::Add => RAMP_ADDED,
+        SelectionOp::Intersect => RAMP_INTERSECTED,
+        SelectionOp::Subtract => RAMP_SUBTRACTED,
+    }
+}
+
+/// Show the same combination modes for all sampled and gradient masks.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `SelectionOp` - Selected combination.
+///
+/// # Returns
+///
+/// - `NodeId` - Operation buttons.
+fn selection_actions(d: Desk, op: SelectionOp) -> NodeId {
+    let actions: Vec<NodeId> = SELECTION_OPS
         .into_iter()
-        .map(|button_node: NodeId| {
-            view! { column{style:style {button_node}} }
+        .map(|(label, next): (&str, SelectionOp)| {
+            button(label, op == next, move || {
+                d.trail.set(Vec::new());
+                d.selection_op.set(next);
+            })
         })
-        .collect())
+        .collect();
+    equal_row(actions)
+}
+
+/// Keep the selected operation in sync without resetting other controls.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+///
+/// # Returns
+///
+/// - `NodeId` - Reactive operation buttons.
+fn combination_row(d: Desk) -> NodeId {
+    dynamic(move || {
+        let Some(op) = d.selection_op.try_get() else {
+            return Vec::new();
+        };
+        vec![selection_actions(d, op)]
+    })
+}
+
+/// Commit a color selection only after an explicit scope choice.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `[Signal<f32>; 2]` - Inclusive tolerance and outer falloff.
+/// - `ColorScope` - Global or four-connected search.
+fn pick_range(d: Desk, widths: [Signal<f32>; 2], scope: ColorScope) {
+    let Some(point) = d.probe.get_untracked() else {
+        d.message(RANGE_PICK);
+        return;
+    };
+    let [tolerance, edge]: [f32; 2] = widths.map(|v: Signal<f32>| v.get_untracked());
+    let Some(op) = d.selection_op.try_get_untracked() else {
+        return;
+    };
+    d.change(move |doc: &mut Document| {
+        if op != SelectionOp::Replace && doc.selection().is_none() {
+            return Err(EDGE_MISSING.into());
+        }
+        if !doc
+            .sample_composite(point.0, point.1)
+            .is_some_and(|p: [f32; 4]| p[3] > 0.0 && p.iter().all(|v: &f32| v.is_finite()))
+        {
+            return Err(RANGE_VISIBLE.into());
+        }
+        doc.edit(Edit::ColorRange(point, tolerance, edge, scope, op))
+            .map_err(|_: String| EDGE_EMPTY.to_owned())?;
+        let verb: &str = selection_verb(op);
+        let name: &str = match scope {
+            ColorScope::All => RANGE_ALL_DONE,
+            ColorScope::Connected => RANGE_LOCAL_DONE,
+        };
+        Ok(format!("{verb}{name} · {},{}", point.0, point.1))
+    });
+}
+
+/// Show the current sample and let users compare separate islands with the wand.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Scope, operation and color distance controls.
+fn color_panel(d: Desk) -> Vec<NodeId> {
+    let widths: [Signal<f32>; 2] = RANGE_WIDTHS.map(Signal::new);
+    let point: NodeId = dynamic(move || {
+        let Some(Some((x, y))) = d.probe.try_get() else {
+            return vec![label(RANGE_PICK)];
+        };
+        let Some(snap) = d.shot.try_get() else {
+            return Vec::new();
+        };
+        let text: String = match snap.doc.sample_composite(x, y) {
+            Some([r, g, b, a]) if a > 0.0 => {
+                format!("{RANGE_POINT} {x},{y}  ·  {r:.3}  {g:.3}  {b:.3}")
+            }
+            _ => format!("{RANGE_POINT} {x},{y}  ·  {RANGE_VISIBLE}"),
+        };
+        vec![label(&text)]
+    });
+    vec![
+        equal_row(vec![
+            button(LUMA_BACK, false, move || {
+                d.tool_panel.set(ToolPanel::Shelf);
+            }),
+            button(RANGE_GLOBAL, true, move || {
+                pick_range(d, widths, ColorScope::All)
+            }),
+            button(RANGE_WAND, true, move || {
+                pick_range(d, widths, ColorScope::Connected)
+            }),
+        ]),
+        combination_row(d),
+        point,
+        control(RANGE_TOLERANCE, widths[0], 0.0, 1.0),
+        control(RANGE_EDGE, widths[1], 0.0, 1.0),
+        equal_row(vec![
+            button(RANGE_EXACT, false, move || {
+                widths[0].set(0.0);
+                widths[1].set(0.0);
+            }),
+            button(RANGE_DEFAULT, false, move || {
+                widths[0].set(RANGE_WIDTHS[0]);
+                widths[1].set(RANGE_WIDTHS[1]);
+            }),
+        ]),
+        label(RANGE_HELP),
+        label(RANGE_HINT),
+    ]
 }
 
 /// Keep shape, coverage composition and instant presets above the narrow-screen fold.
@@ -498,7 +750,7 @@ fn ramp_row(nodes: Vec<NodeId>) -> NodeId {
 /// - `Vec<NodeId>` - Interactive soft-selection controls.
 fn gradient_panel(d: Desk) -> Vec<NodeId> {
     let choices: NodeId = dynamic(move || {
-        let (Some(shape), Some(op)) = (d.gradient_shape.try_get(), d.gradient_op.try_get()) else {
+        let (Some(shape), Some(op)) = (d.gradient_shape.try_get(), d.selection_op.try_get()) else {
             return Vec::new();
         };
         let shapes: Vec<NodeId> = RAMP_SHAPES
@@ -510,16 +762,7 @@ fn gradient_panel(d: Desk) -> Vec<NodeId> {
                 })
             })
             .collect();
-        let actions: Vec<NodeId> = RAMP_OPS
-            .into_iter()
-            .map(|(label, next): (&str, SelectionOp)| {
-                button(label, op == next, move || {
-                    d.trail.set(Vec::new());
-                    d.gradient_op.set(next);
-                })
-            })
-            .collect();
-        vec![group(shapes), ramp_row(actions)]
+        vec![group(shapes), selection_actions(d, op)]
     });
     vec![
         button(LUMA_BACK, false, move || {
@@ -527,7 +770,7 @@ fn gradient_panel(d: Desk) -> Vec<NodeId> {
             d.tool_panel.set(ToolPanel::Shelf);
         }),
         choices,
-        ramp_row(vec![
+        equal_row(vec![
             button(RAMP_TOP, false, move || {
                 ramp_preset(d, GradientShape::Linear, false)
             }),
@@ -598,7 +841,7 @@ fn stamp_panel(d: Desk) -> Vec<NodeId> {
             Some((x, y)) => format!("{STAMP_POINT}   X {x}    Y {y}"),
         });
     vec![
-        ramp_row(vec![
+        equal_row(vec![
             button(LUMA_BACK, false, move || {
                 d.trail.set(Vec::new());
                 d.stamp_origin.set_if_changed(None);
@@ -631,32 +874,22 @@ fn stamp_panel(d: Desk) -> Vec<NodeId> {
 /// - `Vec<NodeId>`: Tool controls.
 fn tools(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
     let chooser: NodeId = dynamic(move || {
-        let selected: usize = d.tool.get();
-        let keys: Vec<NodeId> = BRUSHES
-            .split_whitespace()
-            .enumerate()
-            .map(|(i, name): (usize, &str)| {
-                button(name, i == selected, move || {
-                    d.tool.set(i);
-                    d.trail.set(Vec::new());
-                })
-            })
-            .collect();
-        keys.chunks(4)
-            .map(|r: &[NodeId]| group(r.to_vec()))
-            .collect()
+        choice_rows(BRUSHES.split_whitespace(), d.tool.get(), move |i: usize| {
+            d.tool.set(i);
+            d.trail.set(Vec::new());
+        })
     });
     let feather: Signal<f32> = Signal::new(8.0);
     let color: NodeId = view! { EuvColorPicker{value:d.color tokens:theme()} };
     vec![
-        ramp_row(vec![
+        equal_row(vec![
             button(LUMA_PANEL, false, move || {
                 page.set(ToolPanel::Luminosity);
             }),
             button(RAMP_PANEL, false, move || {
                 d.trail.set(Vec::new());
                 d.gradient_shape.set(GradientShape::Linear);
-                d.gradient_op.set(SelectionOp::Replace);
+                d.selection_op.set(SelectionOp::Replace);
                 d.tool.set(0);
                 page.set(ToolPanel::Gradient);
             }),
@@ -672,6 +905,12 @@ fn tools(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
             }),
         ]),
         chooser,
+        button(RANGE_PANEL, false, move || {
+            d.trail.set(Vec::new());
+            d.selection_op.set(SelectionOp::Replace);
+            d.tool.set(0);
+            page.set(ToolPanel::ColorRange);
+        }),
         label(TOOLS_HELP),
         control(RADIUS, d.radius, 1.0, 250.0),
         control(OPACITY, d.amount, 0.01, 1.0),
@@ -699,6 +938,78 @@ fn tools(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
         ]),
         button(TRIM, false, move || trim_layer(d)),
         label(TRIM_NOTE),
+        button(pro_panels::PRO_TOOLS_BTN, false, move || {
+            d.extras.pro_tools.set(true);
+        }),
+    ]
+}
+
+/// Load the active layer's stored coverage, leaving display settings alone.
+///
+/// # Arguments
+///
+/// - `Desk` - Current editor signals.
+/// - `SelectionSource` - Original alpha or the white-reveals mask.
+fn load_channel(d: Desk, source: SelectionSource) {
+    let Some(op) = d.selection_op.try_get_untracked() else {
+        return;
+    };
+    d.change(move |doc: &mut Document| {
+        if source == SelectionSource::Mask && doc.layers()[doc.active()].mask().is_none() {
+            return Err(CHANNEL_MISSING.into());
+        }
+        if op != SelectionOp::Replace && doc.selection().is_none() {
+            return Err(EDGE_MISSING.into());
+        }
+        doc.edit(Edit::LayerSelection(source, op))
+            .map_err(|_: String| EDGE_EMPTY.to_owned())?;
+        let name: &str = match source {
+            SelectionSource::Alpha => CHANNEL_ALPHA_DONE,
+            SelectionSource::Mask => CHANNEL_MASK_DONE,
+        };
+        Ok(format!("{}{name}", selection_verb(op)))
+    });
+}
+
+/// Keep both channel choices and all operations above the fold.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Signal<bool>` - Return to the current layer list.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Channel controls with an active-layer label.
+fn layer_channels(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
+    let current: NodeId = dynamic(move || {
+        let Some(shot) = d.shot.try_get() else {
+            return Vec::new();
+        };
+        let active: usize = shot.doc.active();
+        let name: String = shot.doc.layers()[active]
+            .get_name_ref()
+            .chars()
+            .take(18)
+            .collect();
+        vec![title(&format!("{:02}  ·  {name}", active + 1))]
+    });
+    vec![
+        equal_row(vec![
+            button(CHANNEL_BACK, false, move || {
+                channels.set(false);
+            }),
+            button(CHANNEL_ALPHA, true, move || {
+                load_channel(d, SelectionSource::Alpha)
+            }),
+            button(CHANNEL_MASK, true, move || {
+                load_channel(d, SelectionSource::Mask)
+            }),
+        ]),
+        combination_row(d),
+        current,
+        label(CHANNEL_ALPHA_HINT),
+        label(CHANNEL_MASK_HINT),
     ]
 }
 
@@ -707,11 +1018,12 @@ fn tools(d: Desk, page: Signal<ToolPanel>) -> Vec<NodeId> {
 /// # Arguments
 ///
 /// - `Desk` - Editor signals.
+/// - `Signal<bool>` - Open the layer selection controls.
 ///
 /// # Returns
 ///
 /// - `Vec<NodeId>`: Layer controls.
-fn layers(d: Desk) -> Vec<NodeId> {
+fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
     let list: NodeId = dynamic(move || {
         let Some(shot) = d.shot.try_get() else {
             return Vec::new();
@@ -795,7 +1107,11 @@ fn layers(d: Desk) -> Vec<NodeId> {
                 .collect(),
         );
         let mut nodes: Vec<NodeId> = vec![
-            group(vec![
+            equal_row(vec![
+                button(CHANNEL_PANEL, false, move || {
+                    d.selection_op.set(SelectionOp::Replace);
+                    channels.set(true);
+                }),
                 button(ADD_LAYER, true, move || {
                     d.change(|doc: &mut Document| {
                         let (w, h): (u32, u32) = doc.active_image().dimensions();
@@ -822,6 +1138,7 @@ fn layers(d: Desk) -> Vec<NodeId> {
             }),
             title(BLENDING),
             modes,
+            stack_panel(pro_panels::pro_layer_extras(d, layer)),
             button(MERGE_DOWN, false, move || d.edit(Edit::MergeDown)),
             group(vec![
                 button(NEW_INPUT, false, move || open_dialog(d, 1)),
@@ -955,7 +1272,7 @@ fn rgb_nudge(d: Desk, base: usize, step: Signal<usize>, names: [&str; 4]) -> Nod
             })
         })
         .collect();
-    ramp_row(buttons)
+    equal_row(buttons)
 }
 
 /// Connect the green-reference measurement, manual offsets and single-step commit.
@@ -979,7 +1296,7 @@ fn rgb_panel(d: Desk) -> Vec<NodeId> {
         );
     }
     vec![
-        ramp_row(vec![
+        equal_row(vec![
             button(STELLAR_BACK, false, move || {
                 d.discard_preview();
                 d.rgb_offsets.set_if_changed([0.0; 4]);
@@ -994,7 +1311,7 @@ fn rgb_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         row(readings),
-        ramp_row(vec![
+        equal_row(vec![
             button(RGB_TRY, false, move || d.preview_rgb(false)),
             button(RGB_CANCEL, false, move || {
                 d.discard_preview();
@@ -1022,6 +1339,198 @@ fn rgb_panel(d: Desk) -> Vec<NodeId> {
         label(RGB_GUIDE),
         label(RGB_HINT),
     ]
+}
+
+/// Present a bounded page of input measurements without keeping source pixels alive.
+///
+/// # Arguments
+///
+/// - `Desk` - Active session with a transient cross-page frame selection.
+/// - `&StackReport` - Immutable diagnostics from the committed result.
+/// - `usize` - Zero-based page.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>` - Navigation and visible frame records.
+fn stack_results(d: Desk, report: &StackReport, page: usize) -> Vec<NodeId> {
+    let current: Signal<Option<usize>> = d.stack_page;
+    let picks: Option<Vec<bool>> = d.stack_picks.get();
+    let inspecting: Option<usize> = d
+        .stack_view
+        .get()
+        .map(|(layer, _): (usize, ImageBuffer)| layer);
+    let registered: bool = report.options.get_registration() != Registration::None;
+    let count: usize = report.frames.len();
+    let pages: usize = count.div_ceil(ROWS_PER_PAGE);
+    let first: usize = page * ROWS_PER_PAGE;
+    let mut actions: Vec<NodeId> = vec![button(STELLAR_BACK, false, move || {
+        d.clear_source();
+        d.stack_picks.set_if_changed(None);
+        current.set(None);
+    })];
+    if pages > 1 {
+        actions.extend([
+            button(PREVIOUS_STACK, false, move || {
+                d.clear_source();
+                current.set_if_changed(Some(page.saturating_sub(1)));
+            }),
+            button(NEXT_STACK, false, move || {
+                d.clear_source();
+                current.set_if_changed(Some((page + 1).min(pages - 1)));
+            }),
+        ]);
+    }
+    let mut nodes: Vec<NodeId> = vec![group(actions)];
+    let number: NodeId = label(&format!("{} / {pages}", page + 1));
+    let export: NodeId = button(SAVE_REPORT, false, move || save_as(d, STACK_CSV_EXT));
+    if let Some(selected) = &picks {
+        let chosen: usize = selected.iter().filter(|&&on: &&bool| on).count();
+        nodes.extend([
+            row(vec![
+                title(&format!("待合成 {chosen} / {count} 帧")),
+                spacer(),
+                number,
+                export,
+            ]),
+            equal_row(vec![
+                button(APPLY_PICKS, true, move || d.restack()),
+                button(CANCEL_PICKS, false, move || {
+                    d.clear_source();
+                    d.stack_picks.set(None);
+                }),
+            ]),
+            if selected.iter().copied().eq(report.committed_picks()) {
+                label(PICK_HINT)
+            } else {
+                label(&format!(
+                    "CSV 记录上次合成 · 入选 {} / {count} 帧",
+                    report.get_used()
+                ))
+            },
+        ]);
+    } else {
+        let omitted: &str = if report.manual { EXCLUDED } else { DROPPED };
+        nodes.extend([
+            row(vec![
+                title(STACK_REPORT),
+                number,
+                spacer(),
+                button(MANUAL_PICKS, false, move || {
+                    if let Some(shot) = d.shot.try_get_untracked()
+                        && let Some(stack) = &shot.stack
+                    {
+                        d.stack_picks.set(Some(stack.committed_picks().collect()));
+                    }
+                }),
+                export,
+            ]),
+            title(&format!(
+                "入选 {} / {count}    {omitted} {}    空白 {}",
+                report.used,
+                count - report.used - report.blank,
+                report.blank
+            )),
+            label(&format!(
+                "{}  ·  配准：{}",
+                report.method.0, report.registration.0
+            )),
+            label(match report.scope {
+                StackScope::FullFrame => STACK_FULL_SCOPE,
+                StackScope::OriginalSelection => STACK_SELECTION_SCOPE,
+            }),
+            label(QUALITY_NOTE),
+        ]);
+        if registered {
+            nodes.push(label(OFFSET_NOTE));
+        }
+    }
+    for (i, frame) in report
+        .frames
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(ROWS_PER_PAGE)
+    {
+        let reference: bool = registered && i == 0;
+        if let Some(selected) = &picks {
+            let layer: usize = frame.layer;
+            let tag: &str = if reference { "参考帧 · " } else { "" };
+            nodes.push(title(&format!("#{layer}  {tag}{}", frame.name)));
+            let proof: NodeId = if inspecting == Some(layer) {
+                button(SHOW_COMPOSITE, true, move || d.clear_source())
+            } else {
+                button(&format!("查看 #{layer}"), false, move || {
+                    d.inspect_source(layer)
+                })
+            };
+            if frame.decision == FrameDecision::Blank {
+                nodes.push(row(vec![proof, spacer(), label(NO_DETAIL)]));
+            } else {
+                let on: bool = selected[i];
+                let (action, status): (&str, &str) = if on {
+                    ("移除", "已选")
+                } else {
+                    ("加入", "未选")
+                };
+                let switch: NodeId = button(&format!("{action} #{layer}"), on, move || {
+                    if !d.busy.get_untracked() {
+                        d.stack_picks.update(|choices: &mut Option<Vec<bool>>| {
+                            let Some(item) =
+                                choices.as_mut().and_then(|v: &mut Vec<bool>| v.get_mut(i))
+                            else {
+                                return false;
+                            };
+                            *item = !*item;
+                            true
+                        });
+                    }
+                });
+                nodes.push(row(vec![
+                    switch,
+                    proof,
+                    spacer(),
+                    label(&format!("{status} · {:.1}%", frame.quality * 100.0)),
+                ]));
+            }
+            continue;
+        }
+        nodes.push(title(&format!("#{}  {}", frame.layer, frame.name)));
+        let state: &str = match frame.decision {
+            FrameDecision::Excluded => EXCLUDED,
+            FrameDecision::Used => KEPT,
+            FrameDecision::BelowCut => DROPPED,
+            FrameDecision::Blank => NO_DETAIL,
+        };
+        if frame.decision == FrameDecision::Blank {
+            nodes.push(label(state));
+            continue;
+        }
+        let quality: String = format!("{:.1}%", frame.quality * 100.0);
+        if reference {
+            nodes.push(row(vec![
+                label(&format!("{REFERENCE} · {state}")),
+                spacer(),
+                label(&quality),
+            ]));
+        } else {
+            nodes.push(label(&format!("{state} · {quality}")));
+            if registered {
+                let offset: Offset = frame.offset;
+                nodes.push(label(&format!(
+                    "X {:+.2}   Y {:+.2} px",
+                    offset.get_dx(),
+                    offset.get_dy()
+                )));
+                if offset.get_rotation() != 0.0 {
+                    nodes.push(label(&format!(
+                        "旋转 {:+.3}°",
+                        offset.get_rotation().to_degrees()
+                    )));
+                }
+            }
+        }
+    }
+    nodes
 }
 
 /// Connect registration, quality selection, integration and calibration controls.
@@ -1066,13 +1575,24 @@ fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
         vec![group(picks)]
     });
     vec![
-        title(MODE),
+        dynamic(move || {
+            if d.shot
+                .try_get()
+                .is_some_and(|snap: Arc<Snapshot>| snap.stack.is_some())
+            {
+                vec![button(STACK_REPORT, true, move || {
+                    d.stack_page.set(Some(0));
+                })]
+            } else {
+                vec![title(MODE)]
+            }
+        }),
         label(STAR_LABEL),
         group(vec![
             button(OPEN_FILE, false, move || open_dialog(d, 0)),
             button(NEW_INPUT, false, move || open_dialog(d, 1)),
         ]),
-        ramp_row(vec![
+        equal_row(vec![
             button(SER_PANEL, false, move || {
                 expanded.set(!expanded.get_untracked());
             }),
@@ -1085,17 +1605,40 @@ fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
             }),
         ]),
         range,
-        tabs(&[PLANET, STARS, SURFACE, OFF], d.reg),
+        tabs(
+            &ALIGNMENTS.map(|entry: (&str, &str, Registration)| entry.0),
+            d.reg,
+        ),
         group(vec![
-            button(REGISTER, false, move || d.integrate(true)),
+            button(REGISTER, false, move || d.integrate(Integration::AlignOnly)),
             button(TRIM, false, move || trim_layer(d)),
         ]),
         label(TRIM_NOTE),
-        title(STACK),
+        title(SELECTION_SETTINGS),
         control(KEEP, d.keep, 0.01, 1.0),
-        tabs(&parts(INTEGRATORS), d.combine),
+        tabs(
+            &INTEGRATORS.map(|entry: (&str, &str, Combine)| entry.0),
+            d.combine,
+        ),
+        label(TRAIL_HINT),
         EuvCheckbox::new(d.local, LOCAL.to_string(), theme()).mount(),
-        button(STACK, true, move || d.integrate(false)),
+        dynamic(move || {
+            let mut actions: Vec<NodeId> = vec![button(STACK, true, move || {
+                d.integrate(Integration::Quality)
+            })];
+            if d.shot
+                .try_get()
+                .is_some_and(|shot: Arc<Snapshot>| shot.doc.selection().is_some())
+            {
+                actions.extend([
+                    button(STACK_SELECTION, true, move || {
+                        d.integrate(Integration::Selection)
+                    }),
+                    label(STACK_SELECTION_HINT),
+                ]);
+            }
+            actions
+        }),
         title(MASTERS),
         label(CAL_NOTE),
         masters,
@@ -1128,6 +1671,29 @@ fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
             let amount: f32 = strength.get_untracked();
             let threshold: f32 = cutoff.get_untracked();
             d.filter(move |image: &Rgba32FImage| Develop::reduce_stars(image, amount, threshold));
+        }),
+        title(PRO_COMBINERS_TITLE),
+        dynamic(move || {
+            let active: usize = d.combine.get();
+            let btns: Vec<NodeId> = pro_panels::PRO_EXTRA_COMBINERS
+                .into_iter()
+                .enumerate()
+                .map(|(i, (lbl, _)): (usize, (&str, Combine))| {
+                    let target: usize = INTEGRATORS.len() + i;
+                    button(lbl, active == target, move || {
+                        d.combine.set_if_changed(target);
+                    })
+                })
+                .collect();
+            vec![
+                equal_row(btns[0..2].to_vec()),
+                equal_row(btns[2..4].to_vec()),
+            ]
+        }),
+        tabs(&pro_panels::PRO_SKY_NORMS, d.extras.sky_norm),
+        tabs(&pro_panels::PRO_RESAMPLERS, d.extras.resample),
+        button(pro_panels::PRO_ASTRO_BTN, false, move || {
+            d.extras.pro_astro.set(true);
         }),
     ]
 }
@@ -1168,7 +1734,8 @@ fn wave_preset(d: Desk, gains: [f32; 6], noise: [f32; 6], guard: f32, cut: f32) 
 fn detail(d: Desk) -> Vec<NodeId> {
     let bank: Signal<usize> = Signal::new(0);
     let settings: NodeId = dynamic(move || {
-        let luma: bool = d.wave_mode.get() == 0;
+        let mode: usize = d.wave_mode.get();
+        let luma: bool = mode == 0 || mode == 2;
         let mut nodes: Vec<NodeId> = if luma {
             vec![
                 control(WAVE_GUARD, d.wave_guard, 0.0, 1.0),
@@ -1193,7 +1760,7 @@ fn detail(d: Desk) -> Vec<NodeId> {
     });
     vec![
         title(SHARP),
-        tabs(&[WAVE_LUMA, WAVE_RGB], d.wave_mode),
+        tabs(&[WAVE_LUMA, WAVE_RGB, WAVE_OKLAB], d.wave_mode),
         group(vec![
             button(PRESET, false, move || {
                 wave_preset(d, WAVE_PLANET_GAINS, WAVE_PLANET_NOISE, 0.8, 0.003)
@@ -1228,18 +1795,33 @@ fn detail(d: Desk) -> Vec<NodeId> {
 ///
 /// - `Vec<NodeId>`: File controls.
 fn file_settings(d: Desk) -> Vec<NodeId> {
+    let rate: Signal<usize> = Signal::new(1);
     vec![
-        title(FILE_MENU),
-        group(vec![
+        equal_row(vec![
             button(OPEN_FILE, false, move || open_dialog(d, 0)),
             button(NEW_INPUT, false, move || open_dialog(d, 1)),
             button(SAVE_FILE, false, move || save_as(d, PROJECT)),
         ]),
-        label(DOC_HINT),
-        title(EXPORT_LABEL),
-        tabs(&parts(FORMATS), d.output),
-        button(EXPORT_FILE, true, move || output(d)),
-        label(FILE_HINT),
+        dynamic(move || {
+            let active: usize = d.output.get();
+            let (ext, detail): (&str, &str) = FORMATS[active];
+            let action: String = format!("{EXPORT_FILE} {}", ext.to_ascii_uppercase());
+            let mut rows: Vec<NodeId> =
+                vec![row(vec![title(EXPORT_LABEL), spacer(), label(detail)])];
+            rows.extend(choice_rows(
+                FORMATS.into_iter().map(|(ext, _): (&str, &str)| ext),
+                active,
+                move |i: usize| {
+                    d.output.set_if_changed(i);
+                },
+            ));
+            rows.push(row(vec![
+                label(DOC_HINT),
+                spacer(),
+                button(&action, true, move || output(d)),
+            ]));
+            rows
+        }),
         title(SIZE_TITLE),
         label(WIDTH_LABEL),
         field(d.width, WIDTH_LABEL),
@@ -1253,6 +1835,32 @@ fn file_settings(d: Desk) -> Vec<NodeId> {
                 }
             }),
             button(NEW_DOC, false, move || new_canvas(d)),
+        ]),
+        title(filmstrip::ANIMATION),
+        label(filmstrip::ORDER),
+        tabs(&filmstrip::RATES, rate),
+        button(filmstrip::EXPORT_GIF, false, move || {
+            save_media(d, filmstrip::GIF, [200, 100, 50][rate.get_untracked()]);
+        }),
+        title(PRO_WORKSPACE_TITLE),
+        equal_row(vec![
+            button(OPEN_VIDEO_STUDIO, false, move || {
+                d.extras.workspace.set(WorkspaceMode::VideoStudio);
+                video_studio::refresh_video_frame(d);
+            }),
+            button(OPEN_SCOPES_WS, false, move || {
+                d.extras.workspace.set(WorkspaceMode::Scopes);
+                scopes_ui::refresh_scopes(d);
+            }),
+        ]),
+        equal_row(vec![
+            button(OPEN_AGENT_WS, false, move || {
+                d.extras.workspace.set(WorkspaceMode::Agent);
+            }),
+            button(TOGGLE_THEME_BTN, false, move || {
+                let cur: bool = d.extras.light_theme.get_untracked();
+                d.extras.light_theme.set(!cur);
+            }),
         ]),
     ]
 }
@@ -1292,4 +1900,21 @@ fn isolate_layer(d: Desk, solo: bool) {
         doc.edit(if solo { Edit::Solo } else { Edit::Others })?;
         Ok(status.into())
     });
+}
+
+/// Map the shared slider and batch registry into linear development settings.
+///
+/// # Arguments
+///
+/// - `[f32; TRACKS.len()]` - Validated controls, including independent chroma filtering.
+///
+/// # Returns
+///
+/// - `Adjustments` - Settings shared by previews and full-resolution rendering.
+pub(crate) fn grade_settings(values: [f32; TRACKS.len()]) -> Adjustments {
+    let mut settings: Adjustments = Adjustments::default();
+    for ((_, _, _, set, _), value) in TRACKS.into_iter().zip(values) {
+        set(&mut settings, value);
+    }
+    settings
 }

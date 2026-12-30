@@ -15,6 +15,12 @@ pub(crate) struct Field {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct FrameAdjust {
+    pub(crate) slope: [f32; 3],
+    pub(crate) offset: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Patch<'a> {
     pub(crate) reference: &'a [f32],
     pub(crate) target: &'a [f32],

@@ -60,6 +60,21 @@ pub(crate) fn blend_id(blend: Blend) -> u8 {
         Blend::SoftLight => 9,
         Blend::HardLight => 10,
         Blend::Exclusion => 11,
+        Blend::Dissolve => 12,
+        Blend::LinearBurn => 13,
+        Blend::DarkerColor => 14,
+        Blend::LinearDodge => 15,
+        Blend::LighterColor => 16,
+        Blend::VividLight => 17,
+        Blend::LinearLight => 18,
+        Blend::PinLight => 19,
+        Blend::HardMix => 20,
+        Blend::Subtract => 21,
+        Blend::Divide => 22,
+        Blend::Hue => 23,
+        Blend::Saturation => 24,
+        Blend::Color => 25,
+        Blend::Luminosity => 26,
     }
 }
 
@@ -86,8 +101,48 @@ pub(crate) fn blend_from_id(id: u8) -> Result<Blend, String> {
         9 => Ok(Blend::SoftLight),
         10 => Ok(Blend::HardLight),
         11 => Ok(Blend::Exclusion),
-        _ => Err("unknown blend mode".into()),
+        12 => Ok(Blend::Dissolve),
+        13 => Ok(Blend::LinearBurn),
+        14 => Ok(Blend::DarkerColor),
+        15 => Ok(Blend::LinearDodge),
+        16 => Ok(Blend::LighterColor),
+        17 => Ok(Blend::VividLight),
+        18 => Ok(Blend::LinearLight),
+        19 => Ok(Blend::PinLight),
+        20 => Ok(Blend::HardMix),
+        21 => Ok(Blend::Subtract),
+        22 => Ok(Blend::Divide),
+        23 => Ok(Blend::Hue),
+        24 => Ok(Blend::Saturation),
+        25 => Ok(Blend::Color),
+        26 => Ok(Blend::Luminosity),
+        _ => Err(ERROR_UNKNOWN_BLEND.into()),
     }
+}
+
+/// Check whether a document snapshot requires the v4 extended project format.
+///
+/// # Arguments
+///
+/// - `&State` - Document snapshot to inspect.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any layer or channel uses v4-only features.
+pub(crate) fn requires_v4(state: &State) -> bool {
+    if !state.get_channels().is_empty() {
+        return true;
+    }
+    state.get_layers().iter().any(|layer: &Layer| {
+        blend_id(layer.get_blend()) >= 12
+            || (layer.get_fill_opacity() - 1.0).abs() > 1.0e-6
+            || layer.get_lock_alpha()
+            || layer.get_lock_pixels()
+            || layer.get_blend_if().is_some()
+            || layer.get_group_id().is_some()
+            || layer.get_adjustment().is_some()
+            || layer.get_style().is_some()
+    })
 }
 
 /// Validates a project's pixel dimensions and returns the sample count.

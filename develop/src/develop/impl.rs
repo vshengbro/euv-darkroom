@@ -30,6 +30,66 @@ impl Develop {
         true
     }
 
+    /// Estimate absolute temperature and tint for a neutral scene reference.
+    ///
+    /// A majority of the clipped 5 × 5 footprint must agree in both controls.
+    /// The sample must be visible and above the black floor. Values over one
+    /// remain valid; no assumption is made about the camera's clipping point.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear source before development and display mapping.
+    /// - `u32` - Reference column in the original image.
+    /// - `u32` - Reference row in the original image.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[f32; 2]>` - Temperature and tint in slider units or no usable correction.
+    pub fn gray_card(image: &Rgba32FImage, x: u32, y: u32) -> Option<[f32; 2]> {
+        neutral_gains(image.get_pixel_checked(x, y)?.0)?;
+        let mut samples: [[f64; 2]; CARD_SIDE * CARD_SIDE] = [[0.0; 2]; CARD_SIDE * CARD_SIDE];
+        let mut valid: usize = 0;
+        let mut area: usize = 0;
+        for row in
+            y.saturating_sub(CARD_RADIUS)..=y.saturating_add(CARD_RADIUS).min(image.height() - 1)
+        {
+            for col in
+                x.saturating_sub(CARD_RADIUS)..=x.saturating_add(CARD_RADIUS).min(image.width() - 1)
+            {
+                area += 1;
+                if let Some(pair) = neutral_gains(image.get_pixel(col, row).0) {
+                    samples[valid] = pair;
+                    valid += 1;
+                }
+            }
+        }
+        if valid <= area / 2 {
+            return None;
+        }
+        let reference: &mut [[f64; 2]] = &mut samples[..valid];
+        let gains: [f64; 2] = [0, 1].map(|axis: usize| {
+            reference.sort_unstable_by(|a: &[f64; 2], b: &[f64; 2]| a[axis].total_cmp(&b[axis]));
+            (reference[(valid - 1) / 2][axis] + reference[valid / 2][axis]) * 0.5
+        });
+        let consistent: usize = reference
+            .iter()
+            .filter(|pair: &&[f64; 2]| {
+                (pair[0] - gains[0]).abs() <= CARD_TOLERANCE
+                    && (pair[1] - gains[1]).abs() <= CARD_TOLERANCE
+            })
+            .count();
+        if consistent <= area / 2 {
+            return None;
+        }
+        if gains
+            .iter()
+            .any(|v: &f64| v.abs() > f64::from(MAX_SIGNED + EPSILON))
+        {
+            return None;
+        }
+        Some(gains.map(|value: f64| (value as f32).clamp(MIN_SIGNED, MAX_SIGNED)))
+    }
+
     /// Develops a scene-referred linear sRGB image without clipping HDR values.
     ///
     /// # Arguments
@@ -41,12 +101,16 @@ impl Develop {
     ///
     /// - `Rgba32FImage` - A newly allocated image with its original alpha channel.
     pub fn develop(image: &Rgba32FImage, settings: &Adjustments) -> Rgba32FImage {
-        if is_neutral(settings) {
-            return image.clone();
+        let mut output: Rgba32FImage = image.clone();
+        let repair: f32 = bounded(settings.get_hot_pixel(), 0.0, UNIT_MAX);
+        if repair > 0.0 {
+            repair_hot_pixels(image, &mut output, repair);
+        }
+        if grade_is_neutral(settings) {
+            return output;
         }
         let exposure_gain: f32 =
             bounded(settings.get_exposure(), MIN_EXPOSURE_EV, MAX_EXPOSURE_EV).exp2();
-        let mut output: Rgba32FImage = image.clone();
         output
             .as_mut()
             .par_chunks_exact_mut(4)
@@ -65,6 +129,10 @@ impl Develop {
         }
         if settings.get_denoise() != 0.0 {
             output = apply_denoise(&output, bounded(settings.get_denoise(), 0.0, UNIT_MAX));
+        }
+        if settings.get_chroma_noise() != 0.0 {
+            output =
+                apply_chroma_noise(&output, bounded(settings.get_chroma_noise(), 0.0, UNIT_MAX));
         }
         if settings.get_sharpen() != 0.0 {
             output = apply_sharpen(&output, bounded(settings.get_sharpen(), 0.0, UNIT_MAX));

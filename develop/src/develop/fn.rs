@@ -1,6 +1,133 @@
 use super::*;
 
-/// Implements the `is_neutral` operation on [`Develop`].
+/// Solve the two stop-domain gains independently of the sample's brightness.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - One unassociated scene-linear RGBA pixel.
+///
+/// # Returns
+///
+/// - `Option<[f64; 2]>` - Unbounded temperature and tint, or no usable reference.
+pub(crate) fn neutral_gains([r, g, b, alpha]: [f32; 4]) -> Option<[f64; 2]> {
+    if ![r, g, b, alpha]
+        .into_iter()
+        .all(|v: f32| v.is_finite() && v > EPSILON)
+    {
+        return None;
+    }
+    let red: f64 = (f64::from(r) / f64::from(g)).log2();
+    let blue: f64 = (f64::from(b) / f64::from(g)).log2();
+    Some([
+        (blue - red) / (2.0 * f64::from(TEMPERATURE_GAIN)),
+        -(red + blue) / (4.0 * f64::from(TINT_GAIN)),
+    ])
+}
+
+/// Repair isolated color spikes against the immutable source before any tone mapping.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Input in straight linear light.
+/// - `&mut Rgba32FImage` - Copy of the source to update.
+/// - `f32` - Fraction of the outlier replaced by the same-channel local median.
+pub(crate) fn repair_hot_pixels(image: &Rgba32FImage, output: &mut Rgba32FImage, amount: f32) {
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    if width < 2 || height < 2 {
+        return;
+    }
+    let source: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..width * height];
+    output.as_mut().as_chunks_mut::<4>().0[..source.len()]
+        .par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let [r, g, b, alpha]: [f32; 4] = *pixel;
+                if alpha <= 0.0 || !pixel.iter().copied().all(f32::is_finite) {
+                    continue;
+                }
+                let channel: usize = if r >= g && r >= b {
+                    0
+                } else if g >= b {
+                    1
+                } else {
+                    2
+                };
+                let peak: f32 = pixel[channel];
+                let other: f32 = pixel[(channel + 1) % 3].max(pixel[(channel + 2) % 3]);
+                let limit: f32 = (peak * HOT_RATIO).min(peak - HOT_DELTA);
+                if peak < HOT_DELTA || other > limit {
+                    continue;
+                }
+                let Some(median) = isolated_median(source, width, x, y, channel, limit) else {
+                    continue;
+                };
+                let mix: f64 = f64::from(amount);
+                pixel[channel] = (f64::from(peak) * (1.0 - mix) + f64::from(median) * mix) as f32;
+            }
+        });
+}
+
+/// Reject connected dots and multi-channel highlights before replacing one channel.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Original pixels, excluding any storage beyond the raster.
+/// - `usize` - Nonzero row width.
+/// - `usize` - Column of the candidate.
+/// - `usize` - Row of the candidate.
+/// - `usize` - Dominant RGB channel.
+/// - `f32` - Largest neighboring RGB component consistent with an isolated spike.
+///
+/// # Returns
+///
+/// - `Option<f32>` - Local median for an isolated defect, otherwise no correction.
+fn isolated_median(
+    source: &[[f32; 4]],
+    width: usize,
+    x: usize,
+    y: usize,
+    channel: usize,
+    limit: f32,
+) -> Option<f32> {
+    let mut samples: [[f32; 8]; 3] = [[0.0; 8]; 3];
+    let mut count: usize = 0;
+    for ny in y.saturating_sub(1)..=(y + 1).min(source.len() / width - 1) {
+        for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+            let sample: &[f32; 4] = &source[ny * width + nx];
+            if (nx == x && ny == y)
+                || sample[3] <= 0.0
+                || !sample.iter().copied().all(f32::is_finite)
+            {
+                continue;
+            }
+            for c in 0..3 {
+                if sample[c] > limit {
+                    return None;
+                }
+                samples[c][count] = sample[c];
+            }
+            count += 1;
+        }
+    }
+    if count < HOT_SUPPORT {
+        return None;
+    }
+    let median: [f32; 3] = samples.map(|mut values: [f32; 8]| {
+        values[..count].sort_unstable_by(f32::total_cmp);
+        values[(count - 1) / 2].midpoint(values[count / 2])
+    });
+    let pixel: &[f32; 4] = &source[y * width + x];
+    let rise: [f64; 3] = [0, 1, 2].map(|c: usize| f64::from(pixel[c]) - f64::from(median[c]));
+    let guard: f64 = rise[channel] * HOT_COMPANION;
+    if rise[(channel + 1) % 3] > guard || rise[(channel + 2) % 3] > guard {
+        return None;
+    }
+    Some(median[channel])
+}
+
+/// Check whether further processing is needed after source-pixel repair.
 ///
 /// # Arguments
 ///
@@ -9,7 +136,7 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - A boolean.
-pub(crate) fn is_neutral(settings: &Adjustments) -> bool {
+pub(crate) fn grade_is_neutral(settings: &Adjustments) -> bool {
     settings.get_exposure() == 0.0
         && settings.get_contrast() == 0.0
         && settings.get_highlights() == 0.0
@@ -25,6 +152,7 @@ pub(crate) fn is_neutral(settings: &Adjustments) -> bool {
         && settings.get_vignette() == 0.0
         && settings.get_sharpen() == 0.0
         && settings.get_denoise() == 0.0
+        && settings.get_chroma_noise() == 0.0
         && settings.get_stretch() == 0.0
         && settings.get_gradient() == 0.0
 }
@@ -75,6 +203,9 @@ pub(crate) fn detect_display_counts(image: &Rgba32FImage) -> bool {
 /// - `&Adjustments` - Shared reference to a `Adjustments`.
 /// - `f32` - A 32-bit float (`f32`).
 pub(crate) fn develop_global_pixel(pixel: &mut [f32], settings: &Adjustments, exposure_gain: f32) {
+    if pixel[3] <= 0.0 {
+        return;
+    }
     let mut rgb: [f32; 3] = [0.0; 3];
     for channel in 0..3 {
         rgb[channel] = finite_nonnegative(pixel[channel]) * exposure_gain;
@@ -229,24 +360,33 @@ pub(crate) fn apply_dehaze(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
 ///
 /// - `Rgba32FImage` - A `Rgba32FImage` value.
 pub(crate) fn apply_denoise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
-    let width: u32 = image.width();
-    let height: u32 = image.height();
-    let plane: Vec<f32> = luma_plane(image);
-    let minima: Vec<f32> = extreme_filter_plane(&plane, width, height, 1, false);
-    let maxima: Vec<f32> = extreme_filter_plane(&plane, width, height, 1, true);
+    if !image
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel: &[f32; 4]| pixel[3] > 0.0)
+    {
+        return image.clone();
+    }
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
     let mut output: Rgba32FImage = image.clone();
     output
         .as_mut()
         .par_chunks_exact_mut(4)
         .enumerate()
         .for_each(|(index, pixel): (usize, &mut [f32])| {
-            let column: usize = index % width as usize;
-            let row: usize = index / width as usize;
-            let luma: f32 = plane[index];
-            let sigma: f32 =
-                ((maxima[index] - minima[index]) * DENOISE_RANGE_GAIN).max(DENOISE_MIN_SIGMA);
-            let mut sums: [f32; 3] = [0.0; 3];
-            let mut weight_sum: f32 = 0.0;
+            if pixel[3] <= 0.0 {
+                return;
+            }
+            let column: usize = index % width;
+            let row: usize = index / width;
+            let luma: f32 = luminance([pixel[0], pixel[1], pixel[2]]);
+            let mut minimum: f32 = f32::MAX;
+            let mut maximum: f32 = f32::NEG_INFINITY;
+            let mut neighborhood: [(usize, f32); 9] = [(0, 0.0); 9];
+            let mut count: usize = 0;
             for delta_y in -1_i32..=1_i32 {
                 for delta_x in -1_i32..=1_i32 {
                     let neighbor_x: i32 = column as i32 + delta_x;
@@ -258,18 +398,34 @@ pub(crate) fn apply_denoise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
                     {
                         continue;
                     }
-                    let neighbor: usize =
-                        neighbor_y as usize * width as usize + neighbor_x as usize;
-                    let distance: f32 = (plane[neighbor] - luma) / sigma;
-                    let weight: f32 = if distance.abs() > 8.0 {
-                        0.0
-                    } else {
-                        (-0.5 * distance * distance).exp()
-                    };
-                    weight_sum += weight;
-                    for (channel, sum) in sums.iter_mut().enumerate() {
-                        *sum += image.as_raw()[neighbor * 4 + channel] * weight;
+                    let neighbor: usize = neighbor_y as usize * width + neighbor_x as usize;
+                    let source: &[f32] = &image.as_raw()[neighbor * 4..neighbor * 4 + 4];
+                    let neighbor_luma: f32 = luminance([source[0], source[1], source[2]]);
+                    neighborhood[count] = (neighbor, neighbor_luma);
+                    count += 1;
+                    // Preserve the existing forward-biased radius-one extrema window.
+                    if delta_y >= 0 && delta_x >= 0 && source[3] > 0.0 {
+                        minimum = minimum.min(neighbor_luma);
+                        maximum = maximum.max(neighbor_luma);
                     }
+                }
+            }
+            let sigma: f32 = ((maximum - minimum) * DENOISE_RANGE_GAIN).max(DENOISE_MIN_SIGMA);
+            let mut sums: [f32; 3] = [0.0; 3];
+            let mut weight_sum: f32 = 0.0;
+            for &(neighbor, neighbor_luma) in neighborhood.iter().take(count) {
+                if image.as_raw()[neighbor * 4 + 3] <= 0.0 {
+                    continue;
+                }
+                let distance: f32 = (neighbor_luma - luma) / sigma;
+                let weight: f32 = if distance.abs() > 8.0 {
+                    0.0
+                } else {
+                    (-0.5 * distance * distance).exp()
+                };
+                weight_sum += weight;
+                for (channel, sum) in sums.iter_mut().enumerate() {
+                    *sum += image.as_raw()[neighbor * 4 + channel] * weight;
                 }
             }
             if weight_sum > EPSILON {
@@ -278,6 +434,141 @@ pub(crate) fn apply_denoise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
                     pixel[channel] =
                         finite_nonnegative(pixel[channel] * (1.0 - amount) + averaged * amount);
                 }
+            }
+        });
+    output
+}
+
+/// Applies edge-aware chroma-only bilateral filtering without extra image planes.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear sRGB RGBA image.
+/// - `f32` - Chroma denoising strength in `0..=1`.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Filtered image with source luminance, alpha and hidden RGB preserved.
+pub(crate) fn apply_chroma_noise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let mut output: Rgba32FImage = image.clone();
+    output
+        .as_mut()
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(index, pixel): (usize, &mut [f32])| {
+            if pixel[3] <= 0.0 {
+                return;
+            }
+            let column: usize = index % width;
+            let row: usize = index / width;
+            let mut lumas: [f32; 9] = [0.0; 9];
+            let mut chromas: [[f32; 3]; 9] = [[0.0; 3]; 9];
+            let mut count: usize = 0;
+            for delta_y in -1_i32..=1_i32 {
+                for delta_x in -1_i32..=1_i32 {
+                    let neighbor_x: i32 = column as i32 + delta_x;
+                    let neighbor_y: i32 = row as i32 + delta_y;
+                    if neighbor_x < 0
+                        || neighbor_y < 0
+                        || neighbor_x >= width as i32
+                        || neighbor_y >= height as i32
+                    {
+                        continue;
+                    }
+                    let neighbor: usize = neighbor_y as usize * width + neighbor_x as usize;
+                    let source: &[f32] = &image.as_raw()[neighbor * 4..neighbor * 4 + 4];
+                    if source[3] <= 0.0 {
+                        continue;
+                    }
+                    let luma: f32 = luminance([source[0], source[1], source[2]]);
+                    lumas[count] = luma;
+                    for channel in 0..3 {
+                        chromas[count][channel] = source[channel] - luma;
+                    }
+                    count += 1;
+                }
+            }
+            let center_luma: f32 = luminance([pixel[0], pixel[1], pixel[2]]);
+            let center_chromas: [f32; 3] = [
+                pixel[0] - center_luma,
+                pixel[1] - center_luma,
+                pixel[2] - center_luma,
+            ];
+            if lumas
+                .iter()
+                .take(count)
+                .all(|sample: &f32| (*sample - center_luma).abs() <= EPSILON)
+                && chromas.iter().take(count).all(|sample: &[f32; 3]| {
+                    sample
+                        .iter()
+                        .zip(center_chromas.iter())
+                        .all(|(actual, center): (&f32, &f32)| (*actual - *center).abs() <= EPSILON)
+                })
+            {
+                return;
+            }
+            let mut luma_min: f32 = center_luma;
+            let mut luma_max: f32 = center_luma;
+            for sample in lumas.iter().take(count) {
+                luma_min = luma_min.min(*sample);
+                luma_max = luma_max.max(*sample);
+            }
+            let mut chroma_extent: f32 = 0.0;
+            for channel in 0..3 {
+                let mut chroma_min: f32 = center_chromas[channel];
+                let mut chroma_max: f32 = center_chromas[channel];
+                for sample in chromas.iter().take(count) {
+                    chroma_min = chroma_min.min(sample[channel]);
+                    chroma_max = chroma_max.max(sample[channel]);
+                }
+                chroma_extent = chroma_extent.max(chroma_max - chroma_min);
+            }
+            let luma_sigma: f32 =
+                ((luma_max - luma_min) * DENOISE_RANGE_GAIN).max(DENOISE_MIN_SIGMA);
+            let chroma_sigma: f32 = (chroma_extent * DENOISE_RANGE_GAIN).max(DENOISE_MIN_SIGMA);
+            let mut sums: [f32; 3] = [0.0; 3];
+            let mut weight_sum: f32 = 0.0;
+            for sample in 0..count {
+                let luma_distance: f32 = (lumas[sample] - center_luma) / luma_sigma;
+                let mut chroma_distance_squared: f32 = 0.0;
+                for channel in 0..3 {
+                    let distance: f32 =
+                        (chromas[sample][channel] - center_chromas[channel]) / chroma_sigma;
+                    chroma_distance_squared += distance * distance;
+                }
+                let distance: f32 = luma_distance * luma_distance + chroma_distance_squared;
+                let weight: f32 = if distance > 128.0 {
+                    0.0
+                } else {
+                    (-0.5 * distance).exp()
+                };
+                weight_sum += weight;
+                for channel in 0..3 {
+                    sums[channel] += chromas[sample][channel] * weight;
+                }
+            }
+            let mut filtered: [f32; 3] = [0.0; 3];
+            if weight_sum > EPSILON {
+                for channel in 0..3 {
+                    filtered[channel] = sums[channel] / weight_sum;
+                }
+            }
+            let negative_scale: f32 = (0..3)
+                .map(|channel: usize| {
+                    if filtered[channel] < 0.0 {
+                        (center_luma / -filtered[channel]).min(1.0)
+                    } else {
+                        1.0
+                    }
+                })
+                .fold(1.0, f32::min);
+            for channel in 0..3 {
+                let target: f32 =
+                    finite_nonnegative(center_luma + filtered[channel] * negative_scale);
+                pixel[channel] =
+                    finite_nonnegative(pixel[channel] * (1.0 - amount) + target * amount);
             }
         });
     output

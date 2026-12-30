@@ -18,6 +18,50 @@ pub(crate) fn apply_luma_wavelets(
     noise: [f32; 6],
     guard: f32,
 ) -> Result<Rgba32FImage, String> {
+    apply_luma_wavelets_mode(image, gains, noise, guard, false)
+}
+
+/// Filters six coverage-aware luminance wavelet bands while preserving OKLab hue.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear straight-alpha source image.
+/// - `[f32; 6]` - Additive detail gains per scale.
+/// - `[f32; 6]` - Robust noise multipliers per scale.
+/// - `f32` - Local-range guard blend.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Filtered image or a validation/allocation error.
+pub(crate) fn apply_luma_wavelets_oklab(
+    image: &Rgba32FImage,
+    gains: [f32; 6],
+    noise: [f32; 6],
+    guard: f32,
+) -> Result<Rgba32FImage, String> {
+    apply_luma_wavelets_mode(image, gains, noise, guard, true)
+}
+
+/// Executes luminance wavelet filtering with either additive or OKLab reconstruction.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear straight-alpha source image.
+/// - `[f32; 6]` - Additive detail gains per scale.
+/// - `[f32; 6]` - Robust noise multipliers per scale.
+/// - `f32` - Local-range guard blend.
+/// - `bool` - Use OKLab chroma-preserving reconstruction when true.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Filtered image or an error.
+fn apply_luma_wavelets_mode(
+    image: &Rgba32FImage,
+    gains: [f32; 6],
+    noise: [f32; 6],
+    guard: f32,
+    oklab_chroma: bool,
+) -> Result<Rgba32FImage, String> {
     validate(image, gains, noise, guard)?;
     let last: usize = (0..LEVELS)
         .rev()
@@ -103,8 +147,28 @@ pub(crate) fn apply_luma_wavelets(
             }
             let delta: f64 = filtered - original;
             if delta != 0.0 {
-                for channel in 0..3 {
-                    slot[channel] = finite_f32(f64::from(source.0[channel]) + delta);
+                if oklab_chroma && original > 0.0 && filtered >= 0.0 {
+                    let src_rgb: [f32; 3] = [
+                        source.0[0].max(0.0),
+                        source.0[1].max(0.0),
+                        source.0[2].max(0.0),
+                    ];
+                    let lab: [f32; 3] = ColorMath::linear_to_oklab(src_rgb);
+                    let ratio: f32 = ((filtered / original).clamp(0.0, 16.0) as f32).cbrt();
+                    let new_l: f32 = (lab[0] * ratio).max(0.0);
+                    let chroma_scale: f32 = ratio.min(1.0);
+                    let rgb: [f32; 3] = ColorMath::oklab_to_linear([
+                        new_l,
+                        lab[1] * chroma_scale,
+                        lab[2] * chroma_scale,
+                    ]);
+                    for channel in 0..3 {
+                        slot[channel] = finite_f32(f64::from(rgb[channel].max(0.0)));
+                    }
+                } else {
+                    for channel in 0..3 {
+                        slot[channel] = finite_f32(f64::from(source.0[channel]) + delta);
+                    }
                 }
             }
         },
@@ -370,23 +434,6 @@ fn sample_indices(image: &Rgba32FImage, visible: usize) -> Result<Vec<usize>, St
         }
     }
     Ok(indices)
-}
-
-/// Computes a deterministic 64-bit mixer for sample jitter.
-///
-/// # Arguments
-///
-/// - `u64` - Input ordinal.
-///
-/// # Returns
-///
-/// - `u64` - Mixed ordinal.
-fn mix64(mut value: u64) -> u64 {
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
 }
 
 /// Selects the deterministic lower median in place.

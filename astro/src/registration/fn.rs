@@ -1,114 +1,538 @@
 use super::*;
 
-/// Validates, registers, quality-selects and combines input frames.
+/// Validate and measure every input once, then consume the ranked indices.
 ///
 /// # Arguments
 ///
-/// - `&[&Rgba32FImage]` - Function parameter.
-/// - `&StackOptions` - Function parameter.
+/// - `&[&Rgba32FImage]` - Frames in original order.
+/// - `&StackOptions` - Registration, selection and combination settings.
+/// - `Option<&[f32]>` - Optional weights for scoring in original pixel coordinates.
+/// - `Option<&[bool]>` - Optional manual picks in original frame order.
+/// - `F` - Output builder receiving ranked picks, global offsets and quality scores.
 ///
 /// # Returns
 ///
-/// - `Result<StackResult, String>` - Computed result.
-pub(crate) fn stack_frames(
+/// - `Result<StackResult<T>, String>` - Requested output with per-input diagnostics.
+pub(crate) fn evaluate_stack<T, F>(
     frames: &[&Rgba32FImage],
     options: &StackOptions,
-) -> Result<StackResult, String> {
-    let (width, height): (u32, u32) = validate(frames)?;
+    selection: Option<&[f32]>,
+    picks: Option<&[bool]>,
+    finish: F,
+) -> Result<StackResult<T>, String>
+where
+    F: FnOnce(&[usize], &[Offset], &[f32]) -> T,
+{
+    validate(frames)?;
+    if let Some(picks) = picks {
+        if picks.len() != frames.len() {
+            return Err(String::from(PICKS_LENGTH_ERROR));
+        }
+        if !picks.iter().any(|picked: &bool| *picked) {
+            return Err(String::from(NO_PICKS_ERROR));
+        }
+    }
     if !options.get_keep().is_finite() || !(0.0..=1.0).contains(&options.get_keep()) {
         return Err(String::from(KEEP_ERROR));
     }
     if options.get_grid_size() == 0 || options.get_grid_size() > 16 {
         return Err(String::from(GRID_ERROR));
     }
-    let quality: Vec<f32> = quality_scores(frames);
-    if options.get_registration() != Registration::None && is_blank(frames[0]) {
+    let kappa_valid: bool = options.get_kappa_low().is_finite()
+        && options.get_kappa_high().is_finite()
+        && (0.5..=10.0).contains(&options.get_kappa_low())
+        && (0.5..=10.0).contains(&options.get_kappa_high());
+    if !kappa_valid {
+        return Err(String::from(KAPPA_ERROR));
+    }
+    let mode: Registration = options.get_registration();
+    if mode != Registration::None && is_blank(frames[0]) {
         return Err(String::from(BLANK_ERROR));
     }
-    let mut selected: Vec<usize> = (0..frames.len())
-        .filter(|index: &usize| {
-            options.get_registration() == Registration::None
-                || *index == 0
-                || !is_blank(frames[*index])
-        })
-        .collect();
+    let mut decisions: Vec<FrameDecision> = vec![FrameDecision::BelowCut; frames.len()];
+    let mut selected: Vec<usize> = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        if mode != Registration::None && index != 0 && is_blank(frame) {
+            decisions[index] = FrameDecision::Blank;
+            if picks.is_some_and(|picks: &[bool]| picks[index]) {
+                return Err(String::from(PICKED_BLANK_ERROR));
+            }
+            continue;
+        }
+        if picks.is_some_and(|picks: &[bool]| !picks[index]) {
+            decisions[index] = FrameDecision::Excluded;
+            continue;
+        }
+        selected.push(index);
+    }
+    let quality: Vec<f32> = quality_scores(frames, &decisions, selection)?;
     selected.sort_by(|left: &usize, right: &usize| quality[*right].total_cmp(&quality[*left]));
-    let count: usize = (selected.len() as f32 * options.get_keep()).ceil() as usize;
-    selected.truncate(count.max(1).min(selected.len()));
-    let options_ref: StackOptions = options.clone();
-    let fields: Vec<Field> = frames
+    if picks.is_none() {
+        let count: usize = (selected.len() as f32 * options.get_keep()).ceil() as usize;
+        selected.truncate(count.max(1));
+    }
+    for &index in &selected {
+        decisions[index] = FrameDecision::Used;
+    }
+    let ref_model: RefModel = build_ref_model(frames[0], mode);
+    let offsets: Vec<Offset> = frames
         .par_iter()
         .enumerate()
         .map(|(index, frame): (usize, &&Rgba32FImage)| {
-            if index == 0 || options_ref.get_registration() == Registration::None {
-                return Field {
-                    global: Offset::default(),
-                    grid: Vec::new(),
-                    size: options_ref.get_grid_size(),
-                };
+            if index == 0 || decisions[index] == FrameDecision::Blank {
+                return Offset::default();
             }
-            if is_blank(frame) {
-                return Field {
-                    global: Offset::default(),
-                    grid: Vec::new(),
-                    size: options_ref.get_grid_size(),
-                };
-            }
-            build_field(
-                frames[0],
+            global_offset_with_model(
+                frames[0].dimensions(),
+                &ref_model,
                 frame,
-                options_ref.get_registration(),
-                &options_ref,
+                options.get_search_radius(),
             )
         })
         .collect();
-    let refs: Vec<&Rgba32FImage> = selected
-        .iter()
-        .map(|index: &usize| frames[*index])
-        .collect();
-    let fields_ref: Vec<&Field> = selected
-        .iter()
-        .map(|index: &usize| &fields[*index])
-        .collect();
+    Ok(StackResult {
+        image: finish(&selected, &offsets, &quality),
+        used: selected.len(),
+        rejected: frames.len() - selected.len(),
+        quality,
+        decisions,
+        offsets,
+    })
+}
+
+/// Validates, registers, quality-selects and combines input frames.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Input frames in original order.
+/// - `&StackOptions` - Registration, selection and combination settings.
+/// - `Option<&[f32]>` - Optional weights for scoring in original pixel coordinates.
+/// - `Option<&[bool]>` - Optional manual picks in original frame order.
+///
+/// # Returns
+///
+/// - `Result<StackResult, String>` - Combined frame and per-input diagnostics.
+pub(crate) fn stack_frames(
+    frames: &[&Rgba32FImage],
+    options: &StackOptions,
+    selection: Option<&[f32]>,
+    picks: Option<&[bool]>,
+) -> Result<StackResult, String> {
+    evaluate_stack(
+        frames,
+        options,
+        selection,
+        picks,
+        |selected: &[usize], offsets: &[Offset], quality: &[f32]| {
+            render_stack(frames, options, selected, offsets, quality)
+        },
+    )
+}
+
+/// Computes global offsets for every frame against frame zero.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Validated frames in original order.
+/// - `Registration` - Registration model.
+/// - `usize` - Search radius for surface correlation.
+///
+/// # Returns
+///
+/// - `Result<Vec<Offset>, String>` - Measured offsets in input order.
+pub(crate) fn measure_global_offsets(
+    frames: &[&Rgba32FImage],
+    mode: Registration,
+    search_radius: usize,
+) -> Result<Vec<Offset>, String> {
+    validate(frames)?;
+    if mode != Registration::None && is_blank(frames[0]) {
+        return Err(String::from(BLANK_ERROR));
+    }
+    let ref_model: RefModel = build_ref_model(frames[0], mode);
+    Ok(frames
+        .par_iter()
+        .enumerate()
+        .map(|(index, frame): (usize, &&Rgba32FImage)| {
+            if index == 0 || mode == Registration::None || is_blank(frame) {
+                return Offset::default();
+            }
+            global_offset_with_model(frames[0].dimensions(), &ref_model, frame, search_radius)
+        })
+        .collect())
+}
+
+/// Validates frames and returns their common dimensions.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Input frames.
+///
+/// # Returns
+///
+/// - `Result<(u32, u32), String>` - Validated width and height or an error.
+pub(crate) fn validate_frames(frames: &[&Rgba32FImage]) -> Result<(u32, u32), String> {
+    validate(frames)
+}
+
+/// Computes per-frame sky normalization parameters relative to frame zero.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Validated frames.
+/// - `SkyNormalization` - Normalization policy.
+///
+/// # Returns
+///
+/// - `Vec<([f32; 3], [f32; 3])>` - Per-frame `(slope, offset)` adjustments.
+pub(crate) fn compute_sky_adjustments(
+    frames: &[&Rgba32FImage],
+    mode: SkyNormalization,
+) -> Vec<([f32; 3], [f32; 3])> {
+    if mode == SkyNormalization::None || frames.len() <= 1 {
+        return vec![([1.0; 3], [0.0; 3]); frames.len()];
+    }
+    let ref_sky: [f64; 3] = estimate_sky_rgb(frames[0]);
+    frames
+        .par_iter()
+        .enumerate()
+        .map(|(idx, frame): (usize, &&Rgba32FImage)| {
+            if idx == 0 {
+                return ([1.0; 3], [0.0; 3]);
+            }
+            let sky: [f64; 3] = estimate_sky_rgb(frame);
+            let mut slope: [f32; 3] = [1.0; 3];
+            let mut offset: [f32; 3] = [0.0; 3];
+            for ch in 0..3 {
+                match mode {
+                    SkyNormalization::None => {}
+                    SkyNormalization::Additive => {
+                        offset[ch] = (ref_sky[ch] - sky[ch]) as f32;
+                    }
+                    SkyNormalization::Multiplicative => {
+                        if sky[ch].abs() > f64::from(EPSILON) {
+                            slope[ch] = (ref_sky[ch] / sky[ch]).clamp(0.1, 10.0) as f32;
+                        }
+                    }
+                }
+            }
+            (slope, offset)
+        })
+        .collect()
+}
+
+/// Refine local motion only for retained frames and combine in stable quality order.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Validated frames in original order.
+/// - `&StackOptions` - Alignment grid and combination settings.
+/// - `&[usize]` - Indices of retained frames, ordered by quality.
+/// - `&[Offset]` - Global transforms in original order, including excluded frames.
+/// - `&[f32]` - Per-frame relative quality scores in original order.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Full-size registered stack.
+fn render_stack(
+    frames: &[&Rgba32FImage],
+    options: &StackOptions,
+    selected: &[usize],
+    offsets: &[Offset],
+    quality: &[f32],
+) -> Rgba32FImage {
+    let (width, height): (u32, u32) = frames[0].dimensions();
     let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+    let no_norm: bool = options.get_sky_norm() == SkyNormalization::None;
+    if options.get_combine() == Combine::Mean
+        && options.get_registration() == Registration::None
+        && no_norm
+    {
+        let planes: Vec<&[[f32; 4]]> = selected
+            .iter()
+            .map(|&i: &usize| frames[i].as_raw().as_chunks::<4>().0)
+            .collect();
+        output
+            .as_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, pixel): (usize, &mut [f32; 4])| {
+                *pixel = combine::mean(planes.iter().map(|plane: &&[[f32; 4]]| plane[i])).0;
+            });
+        return output;
+    }
+    let refine: bool = options.get_local()
+        && matches!(
+            options.get_registration(),
+            Registration::Planet | Registration::Surface
+        );
+    let ref_texture: Option<Vec<f32>> = if refine {
+        Some(texture(frames[0]))
+    } else {
+        None
+    };
+    let sky_adjust: Vec<FrameAdjust> = build_frame_adjustments(frames, options, selected, offsets);
+    let refs: Vec<(&Rgba32FImage, Field, FrameAdjust, f64)> = selected
+        .par_iter()
+        .enumerate()
+        .map(|(sel_idx, &index): (usize, &usize)| {
+            let global: Offset = offsets[index];
+            let grid: Vec<GridPoint> = if refine && index != 0 {
+                match &ref_texture {
+                    Some(tex) => local_grid_with_ref(tex, frames[index], global, options),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            (
+                frames[index],
+                Field {
+                    global,
+                    grid,
+                    size: options.get_grid_size(),
+                },
+                sky_adjust[sel_idx],
+                f64::from(quality[index]).max(0.05),
+            )
+        })
+        .collect();
     let stride: usize = width as usize * 4;
+    let filter: ResampleFilter = options.get_resample();
+    let kappa_low: f64 = f64::from(options.get_kappa_low());
+    let kappa_high: f64 = f64::from(options.get_kappa_high());
+    let combine_mode: Combine = options.get_combine();
     output
         .as_mut()
         .par_chunks_mut(stride)
         .enumerate()
         .for_each(|(y, row): (usize, &mut [f32])| {
             let mut samples: Vec<[f32; 4]> = Vec::with_capacity(refs.len());
-            let mut values: Vec<f32> = Vec::new();
+            let mut weights: Vec<f64> = Vec::with_capacity(refs.len());
+            let mut values: Vec<f64> = if matches!(combine_mode, Combine::Mean | Combine::Trail) {
+                Vec::new()
+            } else {
+                Vec::with_capacity(refs.len())
+            };
             for x in 0..width as usize {
                 samples.clear();
-                for (frame, field) in refs.iter().zip(fields_ref.iter()) {
-                    samples.push(mapped(frame, field, x as u32, y as u32));
+                weights.clear();
+                for (frame, field, adj, q_weight) in &refs {
+                    let mut p: [f32; 4] = mapped(frame, field, x as u32, y as u32, filter);
+                    if p[3] > 0.0 {
+                        for ch in 0..3 {
+                            p[ch] = p[ch] * adj.slope[ch] + adj.offset[ch];
+                        }
+                    }
+                    samples.push(p);
+                    weights.push(*q_weight);
                 }
-                let pixel: Rgba<f32> =
-                    combine::pixel(&mut samples, &mut values, options_ref.get_combine());
+                let pixel: Rgba<f32> = combine::pixel(
+                    &mut samples,
+                    &mut weights,
+                    &mut values,
+                    combine_mode,
+                    kappa_low,
+                    kappa_high,
+                );
                 row[x * 4..x * 4 + 4].copy_from_slice(&pixel.0);
             }
         });
-    let offsets: Vec<Offset> = fields.iter().map(|field: &Field| field.global).collect();
-    Ok(StackResult {
-        image: output,
-        used: selected.len(),
-        rejected: frames.len() - selected.len(),
-        quality,
-        offsets,
-    })
+    output
+}
+
+/// Computes per-selected-frame radiometric adjustments for sky normalization or LinearFit.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Input frames.
+/// - `&StackOptions` - Stack configuration.
+/// - `&[usize]` - Retained frame indices.
+/// - `&[Offset]` - Global registration offsets.
+///
+/// # Returns
+///
+/// - `Vec<FrameAdjust>` - Linear gain and offset per selected frame.
+fn build_frame_adjustments(
+    frames: &[&Rgba32FImage],
+    options: &StackOptions,
+    selected: &[usize],
+    offsets: &[Offset],
+) -> Vec<FrameAdjust> {
+    let identity: FrameAdjust = FrameAdjust {
+        slope: [1.0; 3],
+        offset: [0.0; 3],
+    };
+    if selected.len() <= 1 {
+        return vec![identity; selected.len()];
+    }
+    if options.get_combine() == Combine::LinearFit {
+        let ref_frame: &Rgba32FImage = frames[0];
+        let ref_offset: Offset = offsets[0];
+        return selected
+            .par_iter()
+            .map(|&frame_idx: &usize| {
+                if frame_idx == 0 {
+                    return identity;
+                }
+                linear_fit_frame(ref_frame, ref_offset, frames[frame_idx], offsets[frame_idx])
+            })
+            .collect();
+    }
+    if options.get_sky_norm() == SkyNormalization::None {
+        return vec![identity; selected.len()];
+    }
+    let ref_sky: [f64; 3] = estimate_sky_rgb(frames[0]);
+    selected
+        .par_iter()
+        .map(|&frame_idx: &usize| {
+            if frame_idx == 0 {
+                return identity;
+            }
+            let sky: [f64; 3] = estimate_sky_rgb(frames[frame_idx]);
+            let mut adj: FrameAdjust = identity;
+            for ch in 0..3 {
+                match options.get_sky_norm() {
+                    SkyNormalization::None => {}
+                    SkyNormalization::Additive => {
+                        adj.offset[ch] = (ref_sky[ch] - sky[ch]) as f32;
+                    }
+                    SkyNormalization::Multiplicative => {
+                        if sky[ch].abs() > f64::from(EPSILON) {
+                            adj.slope[ch] = (ref_sky[ch] / sky[ch]).clamp(0.1, 10.0) as f32;
+                        }
+                    }
+                }
+            }
+            adj
+        })
+        .collect()
+}
+
+/// Estimates per-channel sky background median using stratified visible samples.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear frame.
+///
+/// # Returns
+///
+/// - `[f64; 3]` - Per-channel sky median.
+fn estimate_sky_rgb(image: &Rgba32FImage) -> [f64; 3] {
+    let total: usize = image.width() as usize * image.height() as usize;
+    let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..total];
+    let step: usize = (total / SKY_SAMPLES).max(1);
+    let mut channels: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut idx: usize = 0;
+    while idx < total {
+        let p: [f32; 4] = pixels[idx];
+        if p[3] > 0.5 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            channels[0].push(f64::from(p[0]));
+            channels[1].push(f64::from(p[1]));
+            channels[2].push(f64::from(p[2]));
+        }
+        idx += step;
+    }
+    let mut sky: [f64; 3] = [0.0; 3];
+    for ch in 0..3 {
+        if !channels[ch].is_empty() {
+            sky[ch] = combine::median(&mut channels[ch]);
+        }
+    }
+    sky
+}
+
+/// Fits a per-channel linear transform `ref ≈ slope * frame + offset` via sampled regression.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Reference frame.
+/// - `Offset` - Reference global offset.
+/// - `&Rgba32FImage` - Target frame to normalize.
+/// - `Offset` - Target global offset.
+///
+/// # Returns
+///
+/// - `FrameAdjust` - Fitted slope and intercept per RGB channel.
+fn linear_fit_frame(
+    reference: &Rgba32FImage,
+    ref_offset: Offset,
+    frame: &Rgba32FImage,
+    frame_offset: Offset,
+) -> FrameAdjust {
+    let (width, height): (u32, u32) = reference.dimensions();
+    let total: usize = width as usize * height as usize;
+    let step: usize = (total / SKY_SAMPLES).max(1);
+    let ref_field: Field = Field {
+        global: ref_offset,
+        grid: Vec::new(),
+        size: DEFAULT_GRID,
+    };
+    let tgt_field: Field = Field {
+        global: frame_offset,
+        grid: Vec::new(),
+        size: DEFAULT_GRID,
+    };
+    let mut sx: [f64; 3] = [0.0; 3];
+    let mut sy: [f64; 3] = [0.0; 3];
+    let mut sxx: [f64; 3] = [0.0; 3];
+    let mut sxy: [f64; 3] = [0.0; 3];
+    let mut count: f64 = 0.0;
+    let mut idx: usize = 0;
+    while idx < total {
+        let x: u32 = (idx % width as usize) as u32;
+        let y: u32 = (idx / width as usize) as u32;
+        let r: [f32; 4] = mapped(reference, &ref_field, x, y, ResampleFilter::Bilinear);
+        let t: [f32; 4] = mapped(frame, &tgt_field, x, y, ResampleFilter::Bilinear);
+        if r[3] > 0.5 && t[3] > 0.5 {
+            count += 1.0;
+            for ch in 0..3 {
+                let xv: f64 = f64::from(t[ch]);
+                let yv: f64 = f64::from(r[ch]);
+                sx[ch] += xv;
+                sy[ch] += yv;
+                sxx[ch] += xv * xv;
+                sxy[ch] += xv * yv;
+            }
+        }
+        idx += step;
+    }
+    let mut adj: FrameAdjust = FrameAdjust {
+        slope: [1.0; 3],
+        offset: [0.0; 3],
+    };
+    if count < 4.0 {
+        return adj;
+    }
+    for ch in 0..3 {
+        let mean_x: f64 = sx[ch] / count;
+        let mean_y: f64 = sy[ch] / count;
+        let var_x: f64 = sxx[ch] - count * mean_x * mean_x;
+        let cov: f64 = sxy[ch] - count * mean_x * mean_y;
+        let slope: f64 = if var_x > 1.0e-9 {
+            (cov / var_x).clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        let intercept: f64 = mean_y - slope * mean_x;
+        adj.slope[ch] = slope as f32;
+        adj.offset[ch] = intercept as f32;
+    }
+    adj
 }
 
 /// Registers every frame to the reference coordinate system.
 ///
 /// # Arguments
 ///
-/// - `&[&Rgba32FImage]` - Function parameter.
-/// - `Registration` - Function parameter.
+/// - `&[&Rgba32FImage]` - Input frames.
+/// - `Registration` - Registration model.
 ///
 /// # Returns
 ///
-/// - `Result<Vec<Rgba32FImage>, String>` - Computed result.
+/// - `Result<Vec<Rgba32FImage>, String>` - Aligned images in input order.
 pub(crate) fn align_frames(
     frames: &[&Rgba32FImage],
     mode: Registration,
@@ -117,79 +541,113 @@ pub(crate) fn align_frames(
     if mode != Registration::None && is_blank(frames[0]) {
         return Err(String::from(BLANK_ERROR));
     }
-    let options: StackOptions = StackOptions {
-        registration: mode,
-        local: false,
-        ..StackOptions::default()
-    };
-    let registered: Vec<(usize, Field)> = frames
+    let radius: usize = StackOptions::default().get_search_radius();
+    let ref_model: RefModel = build_ref_model(frames[0], mode);
+    Ok(frames
         .par_iter()
         .enumerate()
         .map(|(index, frame): (usize, &&Rgba32FImage)| {
-            let field: Field = if index == 0 || mode == Registration::None {
-                Field {
-                    global: Offset::default(),
-                    grid: Vec::new(),
-                    size: DEFAULT_GRID,
-                }
-            } else {
-                build_field(frames[0], frame, mode, &options)
+            if index == 0 || mode == Registration::None {
+                return (*frame).clone();
+            }
+            let field: Field = Field {
+                global: global_offset_with_model((width, height), &ref_model, frame, radius),
+                grid: Vec::new(),
+                size: DEFAULT_GRID,
             };
-            (index, field)
+            warp(frame, &field, width, height, ResampleFilter::Bilinear)
         })
-        .collect();
-    let mut ordered: Vec<(usize, Field)> = registered;
-    ordered.sort_by_key(|(index, _field): &(usize, Field)| *index);
-    Ok(ordered
-        .into_iter()
-        .map(|(_index, field): (usize, Field)| warp(frames[_index], &field, width, height))
         .collect())
 }
 
-/// Builds global displacement and optional local refinement for one frame.
+/// Warps a single frame using a global offset and chosen resample kernel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Rgba32FImage` - Function parameter.
-/// - `Registration` - Function parameter.
-/// - `&StackOptions` - Function parameter.
+/// - `&Rgba32FImage` - Source frame.
+/// - `Offset` - Global offset from reference to source coordinates.
+/// - `ResampleFilter` - Resampling kernel.
 ///
 /// # Returns
 ///
-/// - `Field` - Computed result.
-fn build_field(
-    reference: &Rgba32FImage,
+/// - `Rgba32FImage` - Warped image with identical dimensions.
+pub(crate) fn warp_global(
     frame: &Rgba32FImage,
-    mode: Registration,
-    options: &StackOptions,
-) -> Field {
-    let global: Offset = match mode {
-        Registration::Planet => planet_offset(reference, frame),
-        Registration::Stars => star_offset(reference, frame),
-        Registration::Surface => surface_global(reference, frame, options.get_search_radius()),
-        Registration::None => Offset::default(),
-    };
-    let mut field: Field = Field {
-        global,
+    offset: Offset,
+    filter: ResampleFilter,
+) -> Rgba32FImage {
+    let (width, height): (u32, u32) = frame.dimensions();
+    let field: Field = Field {
+        global: offset,
         grid: Vec::new(),
-        size: options.get_grid_size(),
+        size: DEFAULT_GRID,
     };
-    if options.get_local() && matches!(mode, Registration::Planet | Registration::Surface) {
-        field.grid = local_grid(reference, frame, global, options);
+    warp(frame, &field, width, height, filter)
+}
+
+/// Precomputes the reference-frame registration features once across all target frames.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Reference frame.
+/// - `Registration` - Registration model.
+///
+/// # Returns
+///
+/// - `RefModel` - Cached reference features.
+fn build_ref_model(reference: &Rgba32FImage, mode: Registration) -> RefModel {
+    match mode {
+        Registration::None => RefModel::None,
+        Registration::Planet => RefModel::Planet(
+            planet_center_and_radius(reference).map(|(x, y, _): (f32, f32, f32)| (x, y)),
+        ),
+        Registration::Stars => RefModel::Stars(detect_stars(reference)),
+        Registration::Surface => RefModel::Surface(texture(reference)),
     }
-    field
+}
+
+/// Measure the whole-frame transform using precomputed reference features.
+///
+/// # Arguments
+///
+/// - `(u32, u32)` - Reference frame dimensions.
+/// - `&RefModel` - Precomputed reference features.
+/// - `&Rgba32FImage` - Frame to measure.
+/// - `usize` - Surface search radius in pixels.
+///
+/// # Returns
+///
+/// - `Offset` - Reference-to-input displacement and rotation.
+fn global_offset_with_model(
+    dims: (u32, u32),
+    ref_model: &RefModel,
+    frame: &Rgba32FImage,
+    radius: usize,
+) -> Offset {
+    match ref_model {
+        RefModel::None => Offset::default(),
+        RefModel::Planet(ref_center) => match (planet_center_and_radius(frame), *ref_center) {
+            (Some((fx, fy, _)), Some((rx, ry))) => Offset {
+                dx: fx - rx,
+                dy: fy - ry,
+                rotation: 0.0,
+            },
+            _ => Offset::default(),
+        },
+        RefModel::Stars(refs) => star_offset_with_refs(refs, dims, frame),
+        RefModel::Surface(ref_texture) => surface_global_with_ref(ref_texture, dims, frame, radius),
+    }
 }
 
 /// Validates frame count, dimensions and finite pixel values.
 ///
 /// # Arguments
 ///
-/// - `&[&Rgba32FImage]` - Function parameter.
+/// - `&[&Rgba32FImage]` - Input frames.
 ///
 /// # Returns
 ///
-/// - `Result<(u32, u32), String>` - Computed result.
+/// - `Result<(u32, u32), String>` - Validated width and height.
 fn validate(frames: &[&Rgba32FImage]) -> Result<(u32, u32), String> {
     if frames.is_empty() {
         return Err(String::from(EMPTY_ERROR));
@@ -198,13 +656,18 @@ fn validate(frames: &[&Rgba32FImage]) -> Result<(u32, u32), String> {
     if dimensions.0 < 2 || dimensions.1 < 2 {
         return Err(String::from(SIZE_ERROR));
     }
+    let len: usize = dimensions.0 as usize * dimensions.1 as usize * 4;
     for frame in frames {
         if frame.dimensions() != dimensions {
             return Err(String::from(DIMENSION_ERROR));
         }
-        if frame
-            .pixels()
-            .any(|pixel: &Rgba<f32>| pixel.0.iter().any(|value: &f32| !value.is_finite()))
+        if frame.as_raw()[..len]
+            .chunks(VALIDATION_BLOCK)
+            .any(|block: &[f32]| {
+                !block
+                    .iter()
+                    .fold(true, |valid: bool, value: &f32| valid & value.is_finite())
+            })
         {
             return Err(String::from(FINITE_ERROR));
         }
@@ -216,11 +679,11 @@ fn validate(frames: &[&Rgba32FImage]) -> Result<(u32, u32), String> {
 ///
 /// # Arguments
 ///
-/// - `Rgba<f32>` - Function parameter.
+/// - `Rgba<f32>` - Source pixel.
 ///
 /// # Returns
 ///
-/// - `f32` - Computed result.
+/// - `f32` - Alpha-weighted luminance.
 fn luma(pixel: Rgba<f32>) -> f32 {
     pixel.0[3] * (pixel.0[0] * 0.2126 + pixel.0[1] * 0.7152 + pixel.0[2] * 0.0722)
 }
@@ -229,11 +692,11 @@ fn luma(pixel: Rgba<f32>) -> f32 {
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
+/// - `&Rgba32FImage` - Source image.
 ///
 /// # Returns
 ///
-/// - `bool` - Computed result.
+/// - `bool` - True when luminance variation is below epsilon.
 fn is_blank(image: &Rgba32FImage) -> bool {
     let mut minimum: f32 = f32::INFINITY;
     let mut maximum: f32 = f32::NEG_INFINITY;
@@ -241,69 +704,209 @@ fn is_blank(image: &Rgba32FImage) -> bool {
         let value: f32 = luma(*pixel);
         minimum = minimum.min(value);
         maximum = maximum.max(value);
-    }
-    maximum - minimum < EPSILON
-}
-
-/// Normalizes sampled sharpness scores against the sharpest frame.
-///
-/// # Arguments
-///
-/// - `&[&Rgba32FImage]` - Function parameter.
-///
-/// # Returns
-///
-/// - `Vec<f32>` - Computed result.
-fn quality_scores(frames: &[&Rgba32FImage]) -> Vec<f32> {
-    let raw: Vec<f32> = frames
-        .iter()
-        .map(|frame: &&Rgba32FImage| sharpness(frame))
-        .collect();
-    let maximum: f32 = raw.iter().copied().fold(0.0_f32, f32::max);
-    if maximum <= EPSILON {
-        return vec![0.0; frames.len()];
-    }
-    raw.into_iter().map(|value: f32| value / maximum).collect()
-}
-
-/// Measures sampled gradient magnitude with a small luminance-energy term.
-///
-/// # Arguments
-///
-/// - `&Rgba32FImage` - Function parameter.
-///
-/// # Returns
-///
-/// - `f32` - Computed result.
-fn sharpness(image: &Rgba32FImage) -> f32 {
-    let (width, height): (u32, u32) = image.dimensions();
-    let step: u32 = width.min(height).div_ceil(128).max(1);
-    let mut gradient: f32 = 0.0;
-    let mut energy: f32 = 0.0;
-    let mut count: f32 = 0.0;
-    for y in (0..height).step_by(step as usize) {
-        for x in (0..width).step_by(step as usize) {
-            let value: f32 = luma(*image.get_pixel(x, y));
-            let dx: f32 = luma(*image.get_pixel((x + 1).min(width - 1), y)) - value;
-            let dy: f32 = luma(*image.get_pixel(x, (y + 1).min(height - 1))) - value;
-            gradient += (dx * dx + dy * dy).sqrt();
-            energy += value.abs();
-            count += 1.0;
+        if maximum - minimum >= EPSILON {
+            return false;
         }
     }
-    gradient / count + energy / count * 0.002
+    true
 }
 
-/// Estimates a compact planetary disc centroid and radius.
+/// Normalize detail scores once for both frame ranking and the report.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
+/// - `&[&Rgba32FImage]` - Validated input images.
+/// - `&[FrameDecision]` - Eligibility decisions before ranking.
+/// - `Option<&[f32]>` - Optional fixed source selection.
 ///
 /// # Returns
 ///
-/// - `Option<(f32, f32)>` - Computed result.
-fn planet_center(image: &Rgba32FImage) -> Option<(f32, f32)> {
+/// - `Result<Vec<f32>, String>` - Relative scores, or an unusable selection error.
+fn quality_scores(
+    frames: &[&Rgba32FImage],
+    decisions: &[FrameDecision],
+    selection: Option<&[f32]>,
+) -> Result<Vec<f32>, String> {
+    let raw: Vec<f64> = if let Some(weights) = selection {
+        let width: usize = frames[0].width() as usize;
+        let length: usize = width * frames[0].height() as usize;
+        let valid: bool =
+            weights.len() == length && weights.iter().all(|v: &f32| (0.0..=1.0).contains(v));
+        if !valid {
+            return Err(SELECTION_ERROR.into());
+        }
+        let Some(first) = weights.iter().position(|weight: &f32| *weight > 0.0) else {
+            return Err(NO_DETAIL_ERROR.into());
+        };
+        let last: usize = weights
+            .iter()
+            .rposition(|weight: &f32| *weight > 0.0)
+            .unwrap_or(first);
+        frames
+            .par_iter()
+            .zip(decisions)
+            .map(|(frame, decision): (&&Rgba32FImage, &FrameDecision)| {
+                if *decision == FrameDecision::Blank {
+                    0.0
+                } else {
+                    selected_detail(frame, weights, first, last)
+                }
+            })
+            .collect()
+    } else {
+        frames
+            .par_iter()
+            .with_min_len(2)
+            .map(|frame: &&Rgba32FImage| sharpness(frame))
+            .collect()
+    };
+    let maximum: f64 = raw.iter().copied().fold(0.0_f64, f64::max);
+    if selection.is_some() && maximum == 0.0 {
+        return Err(NO_DETAIL_ERROR.into());
+    }
+    if selection.is_none() && maximum <= f64::from(EPSILON) {
+        return Ok(vec![0.0; frames.len()]);
+    }
+    Ok(raw
+        .into_iter()
+        .map(|value: f64| (value / maximum) as f32)
+        .collect())
+}
+
+/// Accumulate gradients strictly inside the mask without counting mask boundaries.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - One validated source.
+/// - `&[f32]` - Coverage in source order, shared by the sequence.
+/// - `usize` - First selected source index.
+/// - `usize` - Last selected source index, inclusive.
+///
+/// # Returns
+///
+/// - `f64` - Sum of weighted gradient magnitudes on the common support.
+fn selected_detail(image: &Rgba32FImage, weights: &[f32], first: usize, last: usize) -> f64 {
+    let width: usize = image.width() as usize;
+    let mut sum: f64 = 0.0;
+    for (relative, &weight) in weights[first..=last].iter().enumerate() {
+        let index: usize = first + relative;
+        if weight == 0.0 {
+            continue;
+        }
+        let x: u32 = (index % width) as u32;
+        let y: u32 = (index / width) as u32;
+        let center: Rgba<f32> = *image.get_pixel(x, y);
+        let value: f64 = brightness(center);
+        let [dx, dy]: [f64; 2] = [(x + 1, y, index + 1), (x, y + 1, index + width)].map(
+            |(col, row, next): (u32, u32, usize)| {
+                if col >= image.width() || row >= image.height() || weights[next] == 0.0 {
+                    return 0.0;
+                }
+                let other: Rgba<f32> = *image.get_pixel(col, row);
+                let opacity: f64 = f64::from(center[3].min(other[3]).clamp(0.0, 1.0));
+                (brightness(other) - value) * opacity * f64::from(weight.min(weights[next]))
+            },
+        );
+        sum += (dx * dx + dy * dy).sqrt();
+    }
+    sum
+}
+
+/// Compute straight linear luminance before differencing HDR neighbors.
+///
+/// # Arguments
+///
+/// - `Rgba<f32>` - Linear source pixel.
+///
+/// # Returns
+///
+/// - `f64` - Luminance without coverage or clipping.
+fn brightness(pixel: Rgba<f32>) -> f64 {
+    let [r, g, b, _]: [f64; 4] = pixel.0.map(f64::from);
+    r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+/// Evaluate luma before squaring large scene-linear gradient components.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Source pixel with straight alpha.
+///
+/// # Returns
+///
+/// - `f64` - Alpha-weighted brightness for ranking.
+fn quality_luma(pixel: [f32; 4]) -> f64 {
+    f64::from(pixel[3].clamp(0.0, 1.0)) * brightness(Rgba(pixel))
+}
+
+/// Measure linear gradient magnitude with a small luminance-energy term.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - One validated source frame.
+///
+/// # Returns
+///
+/// - `f64` - Sharpness before normalization against the rest of the sequence.
+fn sharpness(image: &Rgba32FImage) -> f64 {
+    let width: usize = image.width() as usize;
+    let total: usize = width * image.height() as usize;
+    let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..total];
+    let mut gradient: f64 = 0.0;
+    let mut energy: f64 = 0.0;
+    let magnitude: fn(f64, f64, f64) -> f64 = |value: f64, right: f64, below: f64| {
+        let dx: f64 = right - value;
+        let dy: f64 = below - value;
+        (dx * dx + dy * dy).sqrt()
+    };
+    if total <= QUALITY_SAMPLES {
+        for (y, row) in pixels.chunks_exact(width).enumerate() {
+            let start: usize = ((y + 1) * width).min(total - width);
+            let mut value: f64 = quality_luma(row[0]);
+            for (x, &lower) in pixels[start..start + width].iter().enumerate() {
+                let right: f64 = quality_luma(row[(x + 1).min(width - 1)]);
+                gradient += magnitude(value, right, quality_luma(lower));
+                energy += value.abs();
+                value = right;
+            }
+        }
+    } else {
+        let stride: usize = total.div_ceil(QUALITY_SAMPLES);
+        for (bin, start) in (0..total).step_by(stride).enumerate() {
+            let area: usize = stride.min(total - start);
+            let index: usize = start + (mix64(bin as u64) % area as u64) as usize;
+            let right: usize = if (index + 1).is_multiple_of(width) {
+                index
+            } else {
+                index + 1
+            };
+            let below: usize = if index < total - width {
+                index + width
+            } else {
+                index
+            };
+            let value: f64 = quality_luma(pixels[index]);
+            gradient += magnitude(
+                value,
+                quality_luma(pixels[right]),
+                quality_luma(pixels[below]),
+            ) * area as f64;
+            energy += value.abs() * area as f64;
+        }
+    }
+    gradient / total as f64 + energy / total as f64 * 0.002
+}
+
+/// Estimates a compact planetary disc centroid and scale-invariant radius.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Planetary frame.
+///
+/// # Returns
+///
+/// - `Option<(f32, f32, f32)>` - Disc center `(cx, cy)` and effective radius in pixels.
+pub(crate) fn planet_center_and_radius(image: &Rgba32FImage) -> Option<(f32, f32, f32)> {
     let (width, height): (u32, u32) = image.dimensions();
     let mut minimum: f32 = f32::INFINITY;
     let mut maximum: f32 = f32::NEG_INFINITY;
@@ -312,7 +915,8 @@ fn planet_center(image: &Rgba32FImage) -> Option<(f32, f32)> {
         minimum = minimum.min(value);
         maximum = maximum.max(value);
     }
-    if maximum - minimum < EPSILON {
+    let span: f64 = f64::from(maximum) - f64::from(minimum);
+    if !span.is_finite() || span < f64::from(EPSILON) {
         return None;
     }
     let threshold: f32 = minimum + (maximum - minimum) * 0.15;
@@ -320,93 +924,88 @@ fn planet_center(image: &Rgba32FImage) -> Option<(f32, f32)> {
     let mut cy: f32 = height as f32 * 0.5;
     let mut radius: f32 = width.min(height) as f32 * 0.5;
     for _ in 0..4 {
-        let mut weight: f32 = 0.0;
-        let mut mx: f32 = 0.0;
-        let mut my: f32 = 0.0;
+        let mut weight: f64 = 0.0;
+        let mut mx: f64 = 0.0;
+        let mut my: f64 = 0.0;
+        let aperture_sq: f32 = (radius * 1.8).powi(2);
         for y in 0..height {
             for x in 0..width {
                 let dx: f32 = x as f32 + 0.5 - cx;
                 let dy: f32 = y as f32 + 0.5 - cy;
-                if dx * dx + dy * dy > (radius * 1.8).powi(2) {
+                if dx * dx + dy * dy > aperture_sq {
                     continue;
                 }
                 let value: f32 = luma(*image.get_pixel(x, y));
                 if value >= threshold {
-                    let w: f32 = value - minimum;
+                    let w: f64 = (f64::from(value) - f64::from(minimum)) / span;
                     weight += w;
-                    mx += w * (x as f32 + 0.5);
-                    my += w * (y as f32 + 0.5);
+                    mx += w * (f64::from(x) + 0.5);
+                    my += w * (f64::from(y) + 0.5);
                 }
             }
         }
-        if weight <= EPSILON {
+        if weight <= f64::from(EPSILON) {
             return None;
         }
-        cx = mx / weight;
-        cy = my / weight;
-        let mut variance: f32 = 0.0;
+        cx = (mx / weight) as f32;
+        cy = (my / weight) as f32;
+        let mut variance: f64 = 0.0;
+        let mut var_weight: f64 = 0.0;
         for y in 0..height {
             for x in 0..width {
+                let dx: f32 = x as f32 + 0.5 - cx;
+                let dy: f32 = y as f32 + 0.5 - cy;
+                if dx * dx + dy * dy > aperture_sq {
+                    continue;
+                }
                 let value: f32 = luma(*image.get_pixel(x, y));
                 if value >= threshold {
-                    variance += (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2);
+                    let w: f64 = (f64::from(value) - f64::from(minimum)) / span;
+                    let r2: f64 = f64::from(dx * dx + dy * dy);
+                    variance += w * r2;
+                    var_weight += w;
                 }
             }
         }
-        radius = (variance / weight * 0.5).sqrt().max(1.0);
+        if var_weight <= f64::from(EPSILON) {
+            return None;
+        }
+        radius = ((variance / var_weight * 2.0).sqrt() as f32).max(1.0);
     }
-    Some((cx, cy))
+    Some((cx, cy, radius))
 }
 
-/// Measures planetary displacement from reference to input coordinates.
+/// Builds a high-pass luma texture image for correlation in parallel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Rgba32FImage` - Function parameter.
+/// - `&Rgba32FImage` - Linear frame.
 ///
 /// # Returns
 ///
-/// - `Offset` - Computed result.
-fn planet_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
-    match (planet_center(frame), planet_center(reference)) {
-        (Some((fx, fy)), Some((rx, ry))) => Offset {
-            dx: fx - rx,
-            dy: fy - ry,
-            rotation: 0.0,
-        },
-        _ => Offset::default(),
-    }
-}
-
-/// Builds a high-pass luma texture image for correlation.
-///
-/// # Arguments
-///
-/// - `&Rgba32FImage` - Function parameter.
-///
-/// # Returns
-///
-/// - `Vec<f32>` - Computed result.
+/// - `Vec<f32>` - Row-major high-pass luma texture.
 fn texture(image: &Rgba32FImage) -> Vec<f32> {
     let (width, height): (u32, u32) = image.dimensions();
-    let mut output: Vec<f32> = vec![0.0; (width * height) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let mut mean: f32 = 0.0;
-            for oy in -1_i32..=1 {
-                for ox in -1_i32..=1 {
-                    let sx: i64 = x as i64 + ox as i64;
-                    let sy: i64 = y as i64 + oy as i64;
-                    mean += luma(*image.get_pixel(
-                        sx.clamp(0, width as i64 - 1) as u32,
-                        sy.clamp(0, height as i64 - 1) as u32,
-                    ));
+    let w_usize: usize = width as usize;
+    let mut output: Vec<f32> = vec![0.0; w_usize * height as usize];
+    output
+        .par_chunks_mut(w_usize)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let y_i64: i64 = y as i64;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let x_i64: i64 = x as i64;
+                let mut mean: f32 = 0.0;
+                for oy in -1_i64..=1 {
+                    let sy: u32 = (y_i64 + oy).clamp(0, height as i64 - 1) as u32;
+                    for ox in -1_i64..=1 {
+                        let sx: u32 = (x_i64 + ox).clamp(0, width as i64 - 1) as u32;
+                        mean += luma(*image.get_pixel(sx, sy));
+                    }
                 }
+                *slot = luma(*image.get_pixel(x as u32, y as u32)) - mean / 9.0;
             }
-            output[(y * width + x) as usize] = luma(*image.get_pixel(x, y)) - mean / 9.0;
-        }
-    }
+        });
     output
 }
 
@@ -414,17 +1013,17 @@ fn texture(image: &Rgba32FImage) -> Vec<f32> {
 ///
 /// # Arguments
 ///
-/// - `&Patch<'_>` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `i32` - Function parameter.
-/// - `i32` - Function parameter.
+/// - `&Patch<'_>` - Reference and target textures.
+/// - `f32` - Center column.
+/// - `f32` - Center row.
+/// - `f32` - Horizontal shift.
+/// - `f32` - Vertical shift.
+/// - `i32` - Patch half-width.
+/// - `i32` - Sampling stride.
 ///
 /// # Returns
 ///
-/// - `Option<f32>` - Computed result.
+/// - `Option<f32>` - Normalized cross-correlation score.
 fn correlate(
     patch: &Patch<'_>,
     x: f32,
@@ -494,13 +1093,13 @@ fn correlate(
 ///
 /// # Arguments
 ///
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
+/// - `f32` - Previous sample.
+/// - `f32` - Center sample.
+/// - `f32` - Next sample.
 ///
 /// # Returns
 ///
-/// - `f32` - Computed result.
+/// - `f32` - Bounded subpixel offset in `-1..=1`.
 fn parabolic(previous: f32, current: f32, next: f32) -> f32 {
     let denominator: f32 = previous - 2.0 * current + next;
     if denominator.abs() < EPSILON {
@@ -510,27 +1109,32 @@ fn parabolic(previous: f32, current: f32, next: f32) -> f32 {
     }
 }
 
-/// Estimates global texture displacement by correlation search.
+/// Estimates global texture displacement using a precomputed reference texture.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Rgba32FImage` - Function parameter.
-/// - `usize` - Function parameter.
+/// - `&[f32]` - Precomputed reference texture.
+/// - `(u32, u32)` - Frame dimensions.
+/// - `&Rgba32FImage` - Target frame.
+/// - `usize` - Search radius in pixels.
 ///
 /// # Returns
 ///
-/// - `Offset` - Computed result.
-fn surface_global(reference: &Rgba32FImage, frame: &Rgba32FImage, search: usize) -> Offset {
-    let ref_texture: Vec<f32> = texture(reference);
+/// - `Offset` - Global translation estimate.
+fn surface_global_with_ref(
+    ref_texture: &[f32],
+    dims: (u32, u32),
+    frame: &Rgba32FImage,
+    search: usize,
+) -> Offset {
+    let (width, height): (u32, u32) = dims;
     let target: Vec<f32> = texture(frame);
     let patch: Patch<'_> = Patch {
-        reference: &ref_texture,
+        reference: ref_texture,
         target: &target,
-        width: reference.width(),
-        height: reference.height(),
+        width,
+        height,
     };
-    let (width, height): (u32, u32) = reference.dimensions();
     let center_x: f32 = width as f32 * 0.5;
     let center_y: f32 = height as f32 * 0.5;
     let radius: i32 = (TILE_RADIUS * 2).min(width.min(height) as i32 / 4);
@@ -569,32 +1173,31 @@ fn surface_global(reference: &Rgba32FImage, frame: &Rgba32FImage, search: usize)
     }
 }
 
-/// Refines texture displacement over a regular image grid.
+/// Refines texture displacement over a regular image grid using a cached reference texture.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Rgba32FImage` - Function parameter.
-/// - `Offset` - Function parameter.
-/// - `&StackOptions` - Function parameter.
+/// - `&[f32]` - Precomputed reference texture.
+/// - `&Rgba32FImage` - Target frame.
+/// - `Offset` - Global offset estimate.
+/// - `&StackOptions` - Grid and search settings.
 ///
 /// # Returns
 ///
-/// - `Vec<GridPoint>` - Computed result.
-fn local_grid(
-    reference: &Rgba32FImage,
+/// - `Vec<GridPoint>` - Refined local displacement grid.
+fn local_grid_with_ref(
+    ref_texture: &[f32],
     frame: &Rgba32FImage,
     global: Offset,
     options: &StackOptions,
 ) -> Vec<GridPoint> {
-    let (width, height): (u32, u32) = reference.dimensions();
-    let ref_texture: Vec<f32> = texture(reference);
+    let (width, height): (u32, u32) = frame.dimensions();
     let target: Vec<f32> = texture(frame);
     let patch: Patch<'_> = Patch {
-        reference: &ref_texture,
+        reference: ref_texture,
         target: &target,
-        width: reference.width(),
-        height: reference.height(),
+        width,
+        height,
     };
     let size: usize = options.get_grid_size();
     let radius: i32 = TILE_RADIUS.min(width.min(height) as i32 / 8);
@@ -614,6 +1217,10 @@ fn local_grid(
             });
         }
     }
+    let full_search: i32 = options
+        .get_search_radius()
+        .min(width.min(height) as usize / 8) as i32;
+    let max_drift: f32 = (full_search.max(1) * 2) as f32;
     for pass in 0..2 {
         let previous: Vec<GridPoint> = points
             .iter()
@@ -625,22 +1232,36 @@ fn local_grid(
                 confidence: point.confidence,
             })
             .collect();
+        let search: i32 = if pass == 0 {
+            full_search
+        } else {
+            (full_search / 2).max(2).min(full_search.max(1))
+        };
         for gy in 0..size {
             for gx in 0..size {
                 let index: usize = gy * size + gx;
                 let x: f32 = points[index].x;
                 let y: f32 = points[index].y;
-                let search: i32 = options
-                    .get_search_radius()
-                    .min(width.min(height) as usize / 8) as i32;
+                let base_x: f32 = if pass == 0 {
+                    global.dx
+                } else {
+                    previous[index].dx.round()
+                };
+                let base_y: f32 = if pass == 0 {
+                    global.dy
+                } else {
+                    previous[index].dy.round()
+                };
                 let mut best: (f32, f32, f32) =
                     (points[index].confidence, points[index].dx, points[index].dy);
                 let mut dy: i32 = -search;
                 while dy <= search {
                     let mut dx: i32 = -search;
                     while dx <= search {
-                        let candidate_x: f32 = global.dx + dx as f32;
-                        let candidate_y: f32 = global.dy + dy as f32;
+                        let candidate_x: f32 = (base_x + dx as f32)
+                            .clamp(global.dx - max_drift, global.dx + max_drift);
+                        let candidate_y: f32 = (base_y + dy as f32)
+                            .clamp(global.dy - max_drift, global.dy + max_drift);
                         let value: f32 =
                             correlate(&patch, x, y, candidate_x, candidate_y, radius, 2)
                                 .unwrap_or(-1.0);
@@ -699,7 +1320,6 @@ fn local_grid(
             }
         }
     }
-    let mut points: Vec<GridPoint> = points;
     for point in &mut points {
         if point.confidence < 0.35 {
             point.dx = global.dx;
@@ -730,11 +1350,11 @@ fn local_grid(
 ///
 /// # Arguments
 ///
-/// - `&GridPoint` - Function parameter.
+/// - `&GridPoint` - Local grid node.
 ///
 /// # Returns
 ///
-/// - `f32` - Computed result.
+/// - `f32` - Clamped node confidence weight.
 fn point_weight(point: &GridPoint) -> f32 {
     point.confidence.max(0.05)
 }
@@ -743,13 +1363,13 @@ fn point_weight(point: &GridPoint) -> f32 {
 ///
 /// # Arguments
 ///
-/// - `&Field` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
+/// - `&Field` - Registration field.
+/// - `f32` - Pixel center X.
+/// - `f32` - Pixel center Y.
 ///
 /// # Returns
 ///
-/// - `Offset` - Computed result.
+/// - `Offset` - Residual local displacement beyond global offset.
 fn interpolate(field: &Field, x: f32, y: f32) -> Offset {
     let size: usize = field.size;
     let gx: f32 = (x / (field.grid[0].x * 2.0) - 0.5).clamp(0.0, size as f32 - 1.0);
@@ -786,18 +1406,16 @@ fn interpolate(field: &Field, x: f32, y: f32) -> Offset {
 }
 
 /// Samples one input frame with alpha-premultiplied bilinear interpolation and transparent borders.
-/// Accumulate the four weights in double precision so a fully covered neighborhood
-/// remains exactly opaque when the result is rounded back to a float pixel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
+/// - `&Rgba32FImage` - Source frame.
+/// - `f32` - Source column in index space.
+/// - `f32` - Source row in index space.
 ///
 /// # Returns
 ///
-/// - `[f32; 4]` - Computed result.
+/// - `[f32; 4]` - Interpolated straight RGBA sample.
 fn sample(image: &Rgba32FImage, x: f32, y: f32) -> [f32; 4] {
     let (width, height): (u32, u32) = image.dimensions();
     if !x.is_finite() || !y.is_finite() {
@@ -858,11 +1476,12 @@ fn sample(image: &Rgba32FImage, x: f32, y: f32) -> [f32; 4] {
 /// - `&Field` - Registering transform.
 /// - `u32` - Output column.
 /// - `u32` - Output row.
+/// - `ResampleFilter` - Resampling kernel.
 ///
 /// # Returns
 ///
 /// - `[f32; 4]` - Straight RGBA at the mapped location.
-fn mapped(frame: &Rgba32FImage, field: &Field, x: u32, y: u32) -> [f32; 4] {
+fn mapped(frame: &Rgba32FImage, field: &Field, x: u32, y: u32, filter: ResampleFilter) -> [f32; 4] {
     let offset: Offset = field.global;
     if offset == Offset::default() && field.grid.is_empty() {
         return frame.get_pixel(x, y).0;
@@ -881,134 +1500,167 @@ fn mapped(frame: &Rgba32FImage, field: &Field, x: u32, y: u32) -> [f32; 4] {
         sx += local.dx;
         sy += local.dy;
     }
-    sample(frame, sx, sy)
+    if filter == ResampleFilter::Bilinear {
+        sample(frame, sx, sy)
+    } else {
+        Resampler::sample(frame, sx, sy, filter, false)
+    }
 }
 
-/// Resamples one frame into reference coordinates.
+/// Resamples one frame into reference coordinates in parallel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Field` - Function parameter.
-/// - `u32` - Function parameter.
-/// - `u32` - Function parameter.
+/// - `&Rgba32FImage` - Source frame.
+/// - `&Field` - Registration field.
+/// - `u32` - Output width.
+/// - `u32` - Output height.
+/// - `ResampleFilter` - Resampling kernel.
 ///
 /// # Returns
 ///
-/// - `Rgba32FImage` - Computed result.
-fn warp(frame: &Rgba32FImage, field: &Field, width: u32, height: u32) -> Rgba32FImage {
+/// - `Rgba32FImage` - Warped image.
+fn warp(
+    frame: &Rgba32FImage,
+    field: &Field,
+    width: u32,
+    height: u32,
+    filter: ResampleFilter,
+) -> Rgba32FImage {
     if field.global == Offset::default() && field.grid.is_empty() {
         return frame.clone();
     }
-    Rgba32FImage::from_fn(width, height, |x: u32, y: u32| {
-        Rgba(mapped(frame, field, x, y))
-    })
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+    let stride: usize = width as usize * 4;
+    output
+        .as_mut()
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            for x in 0..width as usize {
+                let p: [f32; 4] = mapped(frame, field, x as u32, y as u32, filter);
+                row[x * 4..x * 4 + 4].copy_from_slice(&p);
+            }
+        });
+    output
 }
 
-/// Detects and refines local brightness maxima as star candidates.
+/// Detects and refines local brightness maxima as star candidates in pixel-center coordinates.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
+/// - `&Rgba32FImage` - Linear source frame.
 ///
 /// # Returns
 ///
-/// - `Vec<Star>` - Computed result.
+/// - `Vec<Star>` - Strongest detected stars sorted by brightness.
 fn detect_stars(image: &Rgba32FImage) -> Vec<Star> {
     let (width, height): (u32, u32) = image.dimensions();
+    let total: f32 = (width * height) as f32;
     let mut mean: f32 = 0.0;
     for pixel in image.pixels() {
         mean += luma(*pixel);
     }
-    mean /= (width * height) as f32;
+    mean /= total;
     let mut variance: f32 = 0.0;
     for pixel in image.pixels() {
         variance += (luma(*pixel) - mean).powi(2);
     }
-    let threshold: f32 = mean + 5.0 * (variance / (width * height) as f32).sqrt();
-    let mut stars: Vec<Star> = Vec::new();
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
-            let value: f32 = luma(*image.get_pixel(x, y));
-            if value < threshold {
-                continue;
-            }
-            let mut maximum: bool = true;
-            for oy in -2_i32..=2 {
-                for ox in -2_i32..=2 {
-                    if ox == 0 && oy == 0 {
-                        continue;
-                    }
-                    let px: i32 = x as i32 + ox;
-                    let py: i32 = y as i32 + oy;
-                    if px >= 0 && py >= 0 && px < width as i32 && py < height as i32 {
-                        let neighbor: f32 = luma(*image.get_pixel(px as u32, py as u32));
-                        let tie: bool = neighbor == value
-                            && (py * width as i32 + px) < (y as i32 * width as i32 + x as i32);
-                        if neighbor > value || tie {
-                            maximum = false;
-                        }
-                    }
+    let threshold: f32 = mean + 5.0 * (variance / total).sqrt();
+    let mut stars: Vec<Star> = (1..height.saturating_sub(1))
+        .into_par_iter()
+        .flat_map(|y: u32| {
+            let mut row_stars: Vec<Star> = Vec::new();
+            for x in 1..width.saturating_sub(1) {
+                let value: f32 = luma(*image.get_pixel(x, y));
+                if value < threshold {
+                    continue;
                 }
-            }
-            if maximum {
-                let mut sx: f32 = 0.0;
-                let mut sy: f32 = 0.0;
-                let mut weight: f32 = 0.0;
+                let mut maximum: bool = true;
                 for oy in -2_i32..=2 {
                     for ox in -2_i32..=2 {
+                        if ox == 0 && oy == 0 {
+                            continue;
+                        }
                         let px: i32 = x as i32 + ox;
                         let py: i32 = y as i32 + oy;
                         if px >= 0 && py >= 0 && px < width as i32 && py < height as i32 {
-                            let w: f32 =
-                                (luma(*image.get_pixel(px as u32, py as u32)) - mean).max(0.0);
-                            sx += w * px as f32;
-                            sy += w * py as f32;
-                            weight += w;
+                            let neighbor: f32 = luma(*image.get_pixel(px as u32, py as u32));
+                            let tie: bool = neighbor == value
+                                && (py * width as i32 + px) < (y as i32 * width as i32 + x as i32);
+                            if neighbor > value || tie {
+                                maximum = false;
+                            }
                         }
                     }
                 }
-                if weight > EPSILON {
-                    stars.push(Star {
-                        x: sx / weight,
-                        y: sy / weight,
-                        brightness: value - mean,
-                    });
+                if maximum {
+                    let mut sx: f32 = 0.0;
+                    let mut sy: f32 = 0.0;
+                    let mut weight: f32 = 0.0;
+                    for oy in -2_i32..=2 {
+                        for ox in -2_i32..=2 {
+                            let px: i32 = x as i32 + ox;
+                            let py: i32 = y as i32 + oy;
+                            if px >= 0 && py >= 0 && px < width as i32 && py < height as i32 {
+                                let w: f32 =
+                                    (luma(*image.get_pixel(px as u32, py as u32)) - mean).max(0.0);
+                                sx += w * (px as f32 + 0.5);
+                                sy += w * (py as f32 + 0.5);
+                                weight += w;
+                            }
+                        }
+                    }
+                    if weight > EPSILON {
+                        row_stars.push(Star {
+                            x: sx / weight,
+                            y: sy / weight,
+                            brightness: value - mean,
+                        });
+                    }
                 }
             }
-        }
-    }
-    stars.sort_by(|a: &Star, b: &Star| b.brightness.total_cmp(&a.brightness));
+            row_stars
+        })
+        .collect();
+    stars.sort_by(|a: &Star, b: &Star| {
+        b.brightness
+            .total_cmp(&a.brightness)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.x.total_cmp(&b.x))
+    });
     stars.truncate(STAR_LIMIT);
     stars
 }
 
-/// Matches invariant star descriptors and refines a similarity transform.
+/// Matches invariant star descriptors across full 360-degree rotations and refines a rigid transform.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Function parameter.
-/// - `&Rgba32FImage` - Function parameter.
+/// - `&[Star]` - Precomputed reference stars.
+/// - `(u32, u32)` - Frame dimensions.
+/// - `&Rgba32FImage` - Target frame.
 ///
 /// # Returns
 ///
-/// - `Offset` - Computed result.
-fn star_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
-    let refs: Vec<Star> = detect_stars(reference);
+/// - `Offset` - Refined translation and full-circle rotation.
+fn star_offset_with_refs(refs: &[Star], dims: (u32, u32), frame: &Rgba32FImage) -> Offset {
     let targets: Vec<Star> = detect_stars(frame);
     if refs.len() < 3 || targets.len() < 3 {
         return Offset::default();
     }
-    let (width, height): (u32, u32) = reference.dimensions();
+    let (width, height): (u32, u32) = dims;
     let cx: f32 = width as f32 * 0.5;
     let cy: f32 = height as f32 * 0.5;
     let minimum: f32 = width.min(height) as f32 * 0.025;
-    let maximum: f32 = width.min(height) as f32 * 0.4;
+    let maximum: f32 = width.min(height) as f32 * 0.65;
     let mut best_score: f32 = 0.0;
     let mut best: Offset = Offset::default();
     for i in 0..refs.len().min(24) {
         for j in (i + 1)..refs.len().min(24) {
-            let ref_distance: f32 = (refs[i].x - refs[j].x).hypot(refs[i].y - refs[j].y);
+            let rdx: f32 = refs[j].x - refs[i].x;
+            let rdy: f32 = refs[j].y - refs[i].y;
+            let ref_distance: f32 = rdx.hypot(rdy);
             if ref_distance < minimum || ref_distance > maximum {
                 continue;
             }
@@ -1018,8 +1670,9 @@ fn star_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
                     if a == b {
                         continue;
                     }
-                    let distance: f32 =
-                        (targets[a].x - targets[b].x).hypot(targets[a].y - targets[b].y);
+                    let tdx: f32 = targets[b].x - targets[a].x;
+                    let tdy: f32 = targets[b].y - targets[a].y;
+                    let distance: f32 = tdx.hypot(tdy);
                     if (distance - ref_distance).abs() > MATCH_RADIUS * 2.0 {
                         continue;
                     }
@@ -1028,16 +1681,16 @@ fn star_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
                     if (ratio - ref_ratio).abs() > 0.08 {
                         continue;
                     }
-                    let rotation: f32 = ((refs[j].x - refs[i].x) * (targets[b].y - targets[a].y)
-                        - (refs[j].y - refs[i].y) * (targets[b].x - targets[a].x))
-                        .atan2(ref_distance * distance);
+                    let cross: f32 = rdx * tdy - rdy * tdx;
+                    let dot: f32 = rdx * tdx + rdy * tdy;
+                    let rotation: f32 = cross.atan2(dot);
                     let (sin, cos): (f32, f32) = rotation.sin_cos();
                     let rx: f32 = refs[i].x - cx;
                     let ry: f32 = refs[i].y - cy;
                     let dx: f32 = targets[a].x - (cx + cos * rx - sin * ry);
                     let dy: f32 = targets[a].y - (cy + sin * rx + cos * ry);
                     let candidate: Offset = Offset { dx, dy, rotation };
-                    let score: f32 = match_score(&refs, &targets, candidate, cx, cy);
+                    let score: f32 = match_score(refs, &targets, candidate, cx, cy);
                     if score > best_score {
                         best_score = score;
                         best = candidate;
@@ -1050,7 +1703,7 @@ fn star_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
         return Offset::default();
     }
     for _ in 0..3 {
-        let refined: Option<Offset> = refine_stars(&refs, &targets, best, cx, cy);
+        let refined: Option<Offset> = refine_stars(refs, &targets, best, cx, cy);
         match refined {
             Some(value) => best = value,
             None => break,
@@ -1063,15 +1716,15 @@ fn star_offset(reference: &Rgba32FImage, frame: &Rgba32FImage) -> Offset {
 ///
 /// # Arguments
 ///
-/// - `&[Star]` - Function parameter.
-/// - `&[Star]` - Function parameter.
-/// - `Offset` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
+/// - `&[Star]` - Reference stars.
+/// - `&[Star]` - Target stars.
+/// - `Offset` - Candidate rigid transform.
+/// - `f32` - Pivot column.
+/// - `f32` - Pivot row.
 ///
 /// # Returns
 ///
-/// - `f32` - Computed result.
+/// - `f32` - Matched star count.
 fn match_score(reference: &[Star], target: &[Star], offset: Offset, cx: f32, cy: f32) -> f32 {
     let (sin, cos): (f32, f32) = offset.rotation.sin_cos();
     let mut used: Vec<bool> = vec![false; target.len()];
@@ -1103,15 +1756,15 @@ fn match_score(reference: &[Star], target: &[Star], offset: Offset, cx: f32, cy:
 ///
 /// # Arguments
 ///
-/// - `&[Star]` - Function parameter.
-/// - `&[Star]` - Function parameter.
-/// - `Offset` - Function parameter.
-/// - `f32` - Function parameter.
-/// - `f32` - Function parameter.
+/// - `&[Star]` - Reference stars.
+/// - `&[Star]` - Target stars.
+/// - `Offset` - Prior rigid transform.
+/// - `f32` - Pivot column.
+/// - `f32` - Pivot row.
 ///
 /// # Returns
 ///
-/// - `Option<Offset>` - Computed result.
+/// - `Option<Offset>` - Refined rigid transform.
 fn refine_stars(
     reference: &[Star],
     target: &[Star],
@@ -1142,57 +1795,44 @@ fn refine_stars(
     if pairs.len() < 3 {
         return None;
     }
-    let mut matrix: [[f32; 5]; 4] = [[0.0; 5]; 4];
+    let total_weight: f32 = pairs
+        .iter()
+        .map(|(a, _): &(Star, Star)| a.brightness.sqrt())
+        .sum();
+    let mut reference_center: [f32; 2] = [0.0; 2];
+    let mut target_center: [f32; 2] = [0.0; 2];
     for (a, b) in &pairs {
-        let rx: f32 = a.x - cx;
-        let ry: f32 = a.y - cy;
-        let rows: [[f32; 4]; 2] = [[1.0, rx, -ry, 0.0], [0.0, ry, rx, 1.0]];
-        let values: [f32; 2] = [b.x - a.x, b.y - a.y];
+        let weight: f32 = a.brightness.sqrt() / total_weight;
+        reference_center[0] += weight * a.x;
+        reference_center[1] += weight * a.y;
+        target_center[0] += weight * b.x;
+        target_center[1] += weight * b.y;
+    }
+    let mut cosine: f32 = 0.0;
+    let mut sine: f32 = 0.0;
+    let mut radius: f32 = 0.0;
+    for (a, b) in &pairs {
         let weight: f32 = a.brightness.sqrt();
-        for equation in 0..2 {
-            for column in 0..4 {
-                matrix[equation][column] += weight * rows[equation][column];
-            }
-            matrix[equation][4] += weight * values[equation];
-        }
+        let rx: f32 = a.x - reference_center[0];
+        let ry: f32 = a.y - reference_center[1];
+        let tx: f32 = b.x - target_center[0];
+        let ty: f32 = b.y - target_center[1];
+        cosine += weight * (rx * tx + ry * ty);
+        sine += weight * (rx * ty - ry * tx);
+        radius += weight * (rx * rx + ry * ry);
     }
-    let mut normal: [[f32; 5]; 4] = [[0.0; 5]; 4];
-    for row in matrix.iter().take(2) {
-        for column in 0..4 {
-            for equation in 0..2 {
-                normal[column][equation] += row[column] * row[equation];
-            }
-            normal[column][4] += row[column] * row[4];
-        }
+    if radius.abs() < EPSILON {
+        return None;
     }
-    for column in 0..4 {
-        let mut pivot: usize = column;
-        for row in column + 1..4 {
-            if normal[row][column].abs() > normal[pivot][column].abs() {
-                pivot = row;
-            }
-        }
-        normal.swap(column, pivot);
-        let divisor: f32 = normal[column][column];
-        if divisor.abs() < EPSILON {
-            return None;
-        }
-        for entry in &mut normal[column] {
-            *entry /= divisor;
-        }
-        for row in 0..4 {
-            if row == column {
-                continue;
-            }
-            let factor: f32 = normal[row][column];
-            for k in column..=4 {
-                normal[row][k] -= factor * normal[column][k];
-            }
-        }
-    }
+    cosine /= radius;
+    sine /= radius;
+    let rotation: f32 = sine.atan2(cosine);
+    let (sin, cos): (f32, f32) = rotation.sin_cos();
+    let rx: f32 = reference_center[0] - cx;
+    let ry: f32 = reference_center[1] - cy;
     Some(Offset {
-        dx: normal[0][4],
-        dy: normal[3][4],
-        rotation: normal[2][4].atan2(1.0 + normal[1][4]),
+        dx: target_center[0] - (cx + cos * rx - sin * ry),
+        dy: target_center[1] - (cy + sin * rx + cos * ry),
+        rotation,
     })
 }

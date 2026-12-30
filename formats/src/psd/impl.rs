@@ -223,9 +223,87 @@ impl PsdLayer {
     }
 }
 
+/// Inherent implementation of [`PsdBlend`].
+impl PsdBlend {
+    /// Converts a PSD blend mode into the core 27-mode enum.
+    ///
+    /// # Returns
+    /// - `BlendMode` - Equivalent core blend mode.
+    pub fn to_core(self) -> BlendMode {
+        match self {
+            Self::Normal => BlendMode::Normal,
+            Self::Dissolve => BlendMode::Dissolve,
+            Self::Darken => BlendMode::Darken,
+            Self::Multiply => BlendMode::Multiply,
+            Self::ColorBurn => BlendMode::ColorBurn,
+            Self::LinearBurn => BlendMode::LinearBurn,
+            Self::DarkerColor => BlendMode::DarkerColor,
+            Self::Lighten => BlendMode::Lighten,
+            Self::Screen => BlendMode::Screen,
+            Self::ColorDodge => BlendMode::ColorDodge,
+            Self::LinearDodge => BlendMode::LinearDodge,
+            Self::LighterColor => BlendMode::LighterColor,
+            Self::Overlay => BlendMode::Overlay,
+            Self::SoftLight => BlendMode::SoftLight,
+            Self::HardLight => BlendMode::HardLight,
+            Self::VividLight => BlendMode::VividLight,
+            Self::LinearLight => BlendMode::LinearLight,
+            Self::PinLight => BlendMode::PinLight,
+            Self::HardMix => BlendMode::HardMix,
+            Self::Difference => BlendMode::Difference,
+            Self::Exclusion => BlendMode::Exclusion,
+            Self::Subtract => BlendMode::Subtract,
+            Self::Divide => BlendMode::Divide,
+            Self::Hue => BlendMode::Hue,
+            Self::Saturation => BlendMode::Saturation,
+            Self::Color => BlendMode::Color,
+            Self::Luminosity => BlendMode::Luminosity,
+        }
+    }
+
+    /// Converts a core 27-mode blend enum into the corresponding PSD blend mode.
+    ///
+    /// # Arguments
+    /// - `BlendMode` - Core blend mode.
+    ///
+    /// # Returns
+    /// - `Self` - Equivalent PSD blend mode.
+    pub fn from_core(mode: BlendMode) -> Self {
+        match mode {
+            BlendMode::Normal => Self::Normal,
+            BlendMode::Dissolve => Self::Dissolve,
+            BlendMode::Darken => Self::Darken,
+            BlendMode::Multiply => Self::Multiply,
+            BlendMode::ColorBurn => Self::ColorBurn,
+            BlendMode::LinearBurn => Self::LinearBurn,
+            BlendMode::DarkerColor => Self::DarkerColor,
+            BlendMode::Lighten => Self::Lighten,
+            BlendMode::Screen => Self::Screen,
+            BlendMode::ColorDodge => Self::ColorDodge,
+            BlendMode::LinearDodge => Self::LinearDodge,
+            BlendMode::LighterColor => Self::LighterColor,
+            BlendMode::Overlay => Self::Overlay,
+            BlendMode::SoftLight => Self::SoftLight,
+            BlendMode::HardLight => Self::HardLight,
+            BlendMode::VividLight => Self::VividLight,
+            BlendMode::LinearLight => Self::LinearLight,
+            BlendMode::PinLight => Self::PinLight,
+            BlendMode::HardMix => Self::HardMix,
+            BlendMode::Difference => Self::Difference,
+            BlendMode::Exclusion => Self::Exclusion,
+            BlendMode::Subtract => Self::Subtract,
+            BlendMode::Divide => Self::Divide,
+            BlendMode::Hue => Self::Hue,
+            BlendMode::Saturation => Self::Saturation,
+            BlendMode::Color => Self::Color,
+            BlendMode::Luminosity => Self::Luminosity,
+        }
+    }
+}
+
 /// Inherent implementation of [`Formats`].
 impl Formats {
-    /// Decode a PSD v1 or PSB v2 RGB file into bottom-to-top layers.
+    /// Decode a PSD v1 or PSB v2 RGB file with strict validation into bottom-to-top layers.
     ///
     /// # Arguments
     /// - `&[u8]` - Complete PSD or PSB file contents.
@@ -234,6 +312,20 @@ impl Formats {
     /// `Result<Vec<PsdLayer>, String>` - Validated layers or a descriptive error.
     pub fn decode_psd(bytes: &[u8]) -> Result<Vec<PsdLayer>, String> {
         decode_psd(bytes)
+    }
+
+    /// Decode real-world Adobe Photoshop PSD/PSB files with permissive compatibility handling.
+    ///
+    /// Supports 3-channel RGB background layers, out-of-canvas/empty layers, unknown `8BIM`
+    /// metadata blocks, global layer masks, and 16/32-bit `Lr16`/`Lr32` layer sections.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Complete PSD or PSB file contents.
+    ///
+    /// # Returns
+    /// `Result<Vec<PsdLayer>, String>` - Decoded bottom-to-top layers or a descriptive error.
+    pub fn decode_psd_compat(bytes: &[u8]) -> Result<Vec<PsdLayer>, String> {
+        decode_psd_compat(bytes)
     }
 
     /// Encode bottom-to-top layers as a PSD v1 RGB file with 32-bit float samples.

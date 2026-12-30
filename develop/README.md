@@ -47,14 +47,27 @@ fn main() {
 }
 ```
 
+`Develop::gray_card(&image, x, y)` returns absolute `[temperature, tint]` settings for a known neutral patch, not Kelvin or an incremental shift. It samples up to 25 original pixels and rejects unsuitable or out-of-range references. It does not modify the input.
+
+`LinearRange::excursions([r, g, b, a])` classifies a single straight-alpha composite sample as `[any_below_zero, any_above_one]`. Both flags can be true. Non-finite samples and non-positive alpha return two false flags. Evaluate before display stretching or sRGB conversion.
+
 ### Public API
 
 ```text
 pub struct Develop;
 
+impl LinearRange {
+    pub fn excursions(pixel: [f32; 4]) -> [bool; 2];
+}
+
 impl Develop {
+    pub fn gray_card(image: &Rgba32FImage, x: u32, y: u32) -> Option<[f32; 2]>;
     pub fn develop(image: &Rgba32FImage, settings: &Adjustments) -> Rgba32FImage;
     pub fn histogram(image: &Rgba32FImage) -> [[u32; 256]; 3];
+    pub fn visible_histogram(image: &Rgba32FImage) -> [[u32; 256]; 3];
+    pub fn visible_levels(image: &Rgba32FImage, selection: Option<&[f32]>)
+        -> Result<([[u32; 256]; 3], LinearRange), String>;
+    pub fn range_mask(image: &Rgba32FImage, side: RangeSide) -> Vec<f32>;
     pub fn calibrate(
         light: &Rgba32FImage,
         dark: Option<&Rgba32FImage>,
@@ -69,37 +82,42 @@ impl Develop {
 }
 ```
 
-`Adjustments` implements `Clone`, `Copy`, `Debug`, `Default`, and `From<[f32; 17]>`. Every default control is `0.0`. Fields are crate-private; use typed `get_<control>()` and `set_<control>(f32)` accessors. Array conversion order is exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation, vibrance, clarity, dehaze, vignette, sharpen, denoise, stretch, gradient.
+`Adjustments` implements `Clone`, `Copy`, `Debug`, `Default`, and `From<[f32; 17]>`. Every default control is `0.0`. Fields are crate-private; use typed `get_<control>()` and `set_<control>(f32)` accessors. Array conversion order is exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation, vibrance, clarity, dehaze, vignette, sharpen, denoise, stretch, gradient. The independent `chroma_noise` control defaults to zero and is not part of the legacy array conversion.
 
 ### Adjustments
 
 All controls are clamped to their documented range. NaN settings are treated as zero. Exposure is measured in stops; all other controls are normalized strengths.
 
-| Field         | Range                      | Meaning                                                                          |
-| ------------- | -------------------------- | -------------------------------------------------------------------------------- |
-| `exposure`    | EV, effectively `-10..=10` | Multiplies linear RGB by `2^EV`.                                                 |
-| `contrast`    | `-1..=1`                   | Log-space contrast around linear scene gray `0.18`; positive increases contrast. |
-| `highlights`  | `-1..=1`                   | Positive brightens highlights; negative recovers them.                           |
-| `shadows`     | `-1..=1`                   | Positive lifts shadows without lifting exact black.                              |
-| `whites`      | `-1..=1`                   | Positive raises high luminances; negative lowers them.                           |
-| `blacks`      | `-1..=1`                   | Positive lifts the black endpoint; negative crushes it.                          |
-| `temperature` | `-1..=1`                   | Positive warms (more red, less blue); negative cools.                            |
-| `tint`        | `-1..=1`                   | Positive is magenta (less green); negative is green.                             |
-| `saturation`  | `-1..=1`                   | `-1` produces luminance gray; positive increases saturation.                     |
-| `vibrance`    | `-1..=1`                   | Boosts less-saturated colors more strongly than already saturated colors.        |
-| `clarity`     | `-1..=1`                   | Midtone local contrast using a large-scale luminance high-pass.                  |
-| `dehaze`      | `0..=1`                    | Dark-channel/transmission restoration blended by strength.                       |
-| `vignette`    | `0..=1`                    | Radial optical darkening, strongest at the corners.                              |
-| `sharpen`     | `0..=1`                    | Luminance-only unsharp mask to limit color halos.                                |
-| `denoise`     | `0..=1`                    | Edge-aware `3x3` bilateral luminance-range filter.                               |
-| `stretch`     | `0..=1`                    | Astro asinh stretch, normalized so `0 -> 0` and `1 -> 1`; HDR remains above one. |
-| `gradient`    | `0..=1`                    | Sky darkening that increases toward the top edge.                                |
+| Field          | Range                      | Meaning                                                                          |
+| -------------- | -------------------------- | -------------------------------------------------------------------------------- |
+| `exposure`     | EV, effectively `-10..=10` | Multiplies linear RGB by `2^EV`.                                                 |
+| `contrast`     | `-1..=1`                   | Log-space contrast around linear scene gray `0.18`; positive increases contrast. |
+| `highlights`   | `-1..=1`                   | Positive brightens highlights; negative recovers them.                           |
+| `shadows`      | `-1..=1`                   | Positive lifts shadows without lifting exact black.                              |
+| `whites`       | `-1..=1`                   | Positive raises high luminances; negative lowers them.                           |
+| `blacks`       | `-1..=1`                   | Positive lifts the black endpoint; negative crushes it.                          |
+| `temperature`  | `-1..=1`                   | Positive warms (more red, less blue); negative cools.                            |
+| `tint`         | `-1..=1`                   | Positive is magenta (less green); negative is green.                             |
+| `saturation`   | `-1..=1`                   | `-1` produces luminance gray; positive increases saturation.                     |
+| `vibrance`     | `-1..=1`                   | Boosts less-saturated colors more strongly than already saturated colors.        |
+| `clarity`      | `-1..=1`                   | Midtone local contrast using a large-scale luminance high-pass.                  |
+| `dehaze`       | `0..=1`                    | Dark-channel/transmission restoration blended by strength.                       |
+| `vignette`     | `0..=1`                    | Radial optical darkening, strongest at the corners.                              |
+| `sharpen`      | `0..=1`                    | Luminance-only unsharp mask to limit color halos.                                |
+| `denoise`      | `0..=1`                    | Edge-aware `3x3` bilateral luminance-range filter.                               |
+| `chroma_noise` | `0..=1`                    | Independent `3x3` chroma-only bilateral filter preserving luminance and edges.   |
+| `stretch`      | `0..=1`                    | Astro asinh stretch, normalized so `0 -> 0` and `1 -> 1`; HDR remains above one. |
+| `gradient`     | `0..=1`                    | Sky darkening that increases toward the top edge.                                |
 
-`Develop::develop` returns a bit-identical clone when every control is exactly zero. Otherwise it applies, in order: exposure, white balance, contrast, highlights/shadows/whites/blacks, saturation/vibrance, asinh stretch, clarity, dehaze, denoise, sharpen, vignette, and gradient. Alpha is copied unchanged and never participates in filtering. Empty images are supported. Negative RGB is clamped to zero during non-neutral processing; NaN RGB becomes zero and positive infinity is bounded to `f32::MAX`.
+`Develop::develop` returns a bit-identical clone when every control is exactly zero. Otherwise it applies, in order: exposure, white balance, contrast, highlights/shadows/whites/blacks, saturation/vibrance, asinh stretch, clarity, dehaze, denoise, chroma noise, sharpen, vignette, and gradient. Alpha is copied unchanged and never participates in filtering. Fully transparent pixels retain their hidden RGB exactly and are excluded from both denoising neighborhoods; an entirely transparent image skips denoising work. Chroma filtering uses local luminance/chroma ranges as bilateral sigmas and a shared weight per neighbor, then reconstructs RGB around the source luminance. Flat colors are returned unchanged. Empty images are supported. Negative RGB is clamped to zero during non-neutral processing of visible pixels; NaN RGB becomes zero and positive infinity is bounded to `f32::MAX`.
 
 ### Histogram
 
-`Develop::histogram` counts each RGB channel independently after the IEC sRGB transfer function, rounding to the nearest 8-bit bin. Linear values `<= 0` count in bin 0 and values `>= 1` count in bin 255. Alpha is ignored. The histogram is display-referred; the image itself remains linear HDR.
+`Develop::histogram` counts each RGB channel independently after the IEC sRGB transfer function, rounding to the nearest 8-bit bin. Linear values `<= 0` count in bin 0 and values `>= 1` count in bin 255. Alpha is ignored by this method. `Develop::visible_histogram` instead counts each pixel with positive coverage once, excluding fully transparent pixels. The histogram is display-referred; the image itself remains linear HDR.
+
+`Develop::visible_levels` retains the whole-image display bins and counts finite visible pixels with any linear channel below zero or above one. The optional selection must have one finite weight in `[0, 1]` per pixel, in row-major order. Every positive weight includes the pixel once. `get_below()` and `get_above()` give per-channel counts; `get_shadows()` and `get_highlights()` count each pixel once per side, even if several channels cross the same limit.
+
+`Develop::range_mask` returns a binary mask of the full composite for `RangeSide::Below` or `RangeSide::Above`. Intersect it with existing coverage to preserve feathering. Exact zero and one are in range; an excursion does not establish that a camera sensor clipped.
 
 ### Astro calibration
 

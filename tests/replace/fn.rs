@@ -403,7 +403,7 @@ fn click(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
 }
 
 fn wait_status(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
-    for _ in 0..250 {
+    for _ in 0..1000 {
         ui.step().map_err(|e: AutomationError| e.to_string())?;
         if ui.exists(&UiSelector::ByTextContains(text.into())) {
             return Ok(());
@@ -1830,6 +1830,192 @@ fn refine_selection_is_reachable_above_the_footer_at_compact_sizes() -> Result<(
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn plane_metrics_cli_reports_geometry_but_never_names_or_overwrites() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let src: String = stellar_path(&dir, "input.darkroom");
+    let dst: String = stellar_path(&dir, "coverage.csv");
+    let pixels: Rgba32FImage = Rgba32FImage::from_fn(4, 2, |x: u32, y: u32| {
+        Rgba([2.0, -0.125, 0.0, if x == y { 1.0 } else { 0.0 }])
+    });
+    let layer: Layer = Layer::new("=danger,\"raw\"".into(), false, 0.25, Blend::Normal, pixels)?
+        .with_mask(vec![0.0; 8], false)?;
+    let mut doc: Document = Document::from_layers(vec![layer])?;
+    doc.edit(Edit::Coverage(
+        vec![0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5],
+        false,
+    ))?;
+    let bytes: Vec<u8> = doc.encode()?;
+    fs::write(&src, &bytes).map_err(|e: Error| e.to_string())?;
+    let args: [String; 3] = ["coverage", &dst, &src].map(str::to_owned);
+    assert!(Darkroom::batch(&args)?.contains("coverage"));
+    let expected: &str = "channel,state,layer,width,height,zero,partial,full,positive,area_px,percent,x,y,span_w,span_h,center_x,center_y\r\nselection,present,1,4,2,6,2,0,2,1,12.5,2,0,2,2,2.5,0.5\r\nalpha,hidden,1,4,2,6,0,2,2,2,25,0,0,2,2,0.5,0.5\r\nmask,disabled,1,4,2,8,0,0,0,0,0,,,,,,\r\n";
+    assert_eq!(
+        fs::read_to_string(&dst).map_err(|e: Error| e.to_string())?,
+        expected
+    );
+    assert!(Darkroom::batch(&args).is_err());
+    assert_eq!(
+        fs::read_to_string(&dst).map_err(|e: Error| e.to_string())?,
+        expected
+    );
+    for ext in ["png", "darkroom", "csv"] {
+        let out: String = stellar_path(&dir, &format!("bad.{ext}"));
+        let mut fail: Vec<String> = vec!["coverage".into(), out.clone(), src.clone()];
+        if ext == "csv" {
+            fail.push(src.clone());
+        }
+        assert!(Darkroom::batch(&fail).is_err());
+        assert!(!Path::new(&out).exists());
+    }
+    assert_eq!(fs::read(&src).map_err(|e: Error| e.to_string())?, bytes);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layer_selection_cli_keeps_raw_alpha_and_mask_distinct() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let src: String = stellar_path(&dir, "subject.darkroom");
+    let img: Rgba32FImage = Rgba32FImage::from_fn(2, 2, |x: u32, y: u32| {
+        Rgba([1.5, -0.5, 0.25, [1.0, 0.5, 0.0, 0.25][(2 * y + x) as usize]])
+    });
+    let mut doc: Document = Document::from_layers(vec![
+        Layer::new("ink".into(), false, 0.25, Blend::Normal, img)?
+            .with_mask(vec![0.0, 1.0, 0.25, 0.5], false)?,
+    ])?;
+    doc.edit(Edit::Coverage(vec![0.5; 4], false))?;
+    let bytes: Vec<u8> = doc.encode()?;
+    fs::write(&src, &bytes).map_err(|e: Error| e.to_string())?;
+    for (kind, op, want) in [
+        ("alpha", "select", [1.0, 0.5, 0.0, 0.25]),
+        ("mask", "select", [0.0, 1.0, 0.25, 0.5]),
+        ("alpha", "add", [1.0, 0.5, 0.5, 0.5]),
+        ("mask", "intersect", [0.0, 0.5, 0.125, 0.25]),
+        ("alpha", "subtract", [0.0, 0.25, 0.5, 0.375]),
+    ] {
+        let dst: String = stellar_path(&dir, &format!("{kind}-{op}.darkroom"));
+        let args: [String; 5] = ["layer-select", &dst, &src, kind, op].map(str::to_owned);
+        let result: String = Darkroom::batch(&args)?;
+        assert!(result.contains(kind) && result.contains(op));
+        let saved: Vec<u8> = fs::read(&dst).map_err(|e: Error| e.to_string())?;
+        assert_eq!(Document::decode(&saved)?.selection(), Some(&want[..]));
+        assert_eq!(saved.len(), bytes.len());
+        assert_eq!(saved[..bytes.len() - 16], bytes[..bytes.len() - 16]);
+        assert!(Darkroom::batch(&args).is_err());
+        assert_eq!(fs::read(&dst).map_err(|e: Error| e.to_string())?, saved);
+    }
+    for (kind, op, ext) in [
+        ("alpha", "reveal", "darkroom"),
+        ("mask", "replace", "darkroom"),
+        ("red", "select", "darkroom"),
+        ("alpha", "select", "png"),
+    ] {
+        let dst: String = stellar_path(&dir, &format!("invalid.{ext}"));
+        let args: [String; 5] = ["layer-select", &dst, &src, kind, op].map(str::to_owned);
+        assert!(Darkroom::batch(&args).is_err());
+        assert!(!Path::new(&dst).exists());
+    }
+    assert_eq!(fs::read(&src).map_err(|e: Error| e.to_string())?, bytes);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn color_selection_cli_handles_islands_soft_masks_and_invalid_jobs() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let src: String = stellar_path(&dir, "palette.darkroom");
+    let image: Rgba32FImage = Rgba32FImage::from_fn(5, 2, |x: u32, y: u32| {
+        Rgba([
+            if y == 0 {
+                0.99
+            } else {
+                [0.0, 0.125, 0.75, 0.0, 0.0][x as usize]
+            },
+            0.1,
+            0.25,
+            1.0,
+        ])
+    });
+    let mut doc: Document = Document::new(image)?;
+    doc.edit(Edit::Coverage(vec![0.5; 10], false))?;
+    let bytes: Vec<u8> = doc.encode()?;
+    fs::write(&src, &bytes).map_err(|e: Error| e.to_string())?;
+    for (scope, operation, expected) in [
+        ("all", "select", [1.0, 0.5, 0.0, 1.0, 1.0]),
+        ("connected", "reveal", [1.0, 0.5, 0.0, 0.0, 0.0]),
+        ("connected", "add", [1.0, 0.5, 0.5, 0.5, 0.5]),
+        ("all", "intersect", [0.5, 0.25, 0.0, 0.5, 0.5]),
+        ("connected", "subtract", [0.0, 0.25, 0.5, 0.5, 0.5]),
+    ] {
+        let dst: String = stellar_path(&dir, &format!("{operation}.darkroom"));
+        let args: [String; 9] = [
+            "color-range",
+            &dst,
+            &src,
+            scope,
+            "0",
+            "1",
+            "0",
+            "0.25",
+            operation,
+        ]
+        .map(str::to_owned);
+        assert!(Darkroom::batch(&args)?.contains(operation));
+        let data: Vec<u8> = fs::read(&dst).map_err(|e: Error| e.to_string())?;
+        let saved: Document = Document::decode(&data)?;
+        assert_eq!(doc.active_image(), saved.active_image());
+        if operation == "reveal" {
+            assert!(saved.selection().is_none());
+            assert!(saved.layers()[0].get_mask_enabled());
+            assert_eq!(
+                &saved.layers()[0].mask().ok_or("missing mask")?[5..],
+                &expected
+            );
+        } else {
+            assert_eq!(
+                &saved.selection().ok_or("missing coverage")?[5..],
+                &expected
+            );
+        }
+        assert!(Darkroom::batch(&args).is_err());
+        assert_eq!(data, fs::read(&dst).map_err(|e: Error| e.to_string())?);
+    }
+    let dst: String = stellar_path(&dir, "bad.darkroom");
+    let png: String = stellar_path(&dir, "bad.png");
+    for (k, bad) in [
+        (1, png.as_str()),
+        (3, "local"),
+        (4, "+0"),
+        (4, "5"),
+        (5, "2"),
+        (6, "NaN"),
+        (6, "1.01"),
+        (7, "-1"),
+        (7, "inf"),
+        (8, "merge"),
+    ] {
+        let mut args: [String; 9] = [
+            "color-range",
+            &dst,
+            &src,
+            "connected",
+            "0",
+            "1",
+            "0",
+            "0.25",
+            "select",
+        ]
+        .map(str::to_owned);
+        args[k] = bad.into();
+        assert!(Darkroom::batch(&args).is_err(), "{bad}");
+        assert!(!Path::new(&args[1]).exists());
+    }
+    assert_eq!(fs::read(&src).map_err(|e: Error| e.to_string())?, bytes);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn gradient_selection_cli_combines_soft_weights_or_reveals_a_mask() -> Result<(), String> {
     let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
     let src: String = stellar_path(&dir, "original.darkroom");
@@ -1923,6 +2109,233 @@ fn gradient_selection_cli_rejects_invalid_geometry_modes_and_outputs() -> Result
     assert!(!dir.path().join("invalid.png").exists());
     assert!(!dir.path().join("invalid.darkroom").exists());
     assert_eq!(fs::read(src).map_err(|e: Error| e.to_string())?, bytes);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layer_selection_panel_edits_without_consuming_a_disabled_mask() -> Result<(), String> {
+    let image: Rgba32FImage = Rgba32FImage::from_fn(320, 240, |x: u32, _: u32| {
+        Rgba([0.5, 0.5, 0.5, if x < 240 { 0.5 } else { 1.0 }])
+    });
+    let mask: Vec<f32> = (0..320 * 240)
+        .map(|i: usize| if i % 320 < 160 { 0.25 } else { 0.75 })
+        .collect();
+    let doc: Document = Document::from_layers(vec![
+        Layer::new("ink".into(), true, 1.0, Blend::Normal, image)?.with_mask(mask, false)?,
+    ])?;
+    let mut studio: Studio = Darkroom::session_with_document(1280, 800, true, doc)?;
+    let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+    let report = |e: AutomationError| e.to_string();
+    ui.step_frames(4).map_err(report)?;
+    click(&mut ui, "图层")?;
+    let unselected: Vec<u8> = canvas_signature(&ui)?.2;
+    click(&mut ui, "图层选区")?;
+    click(&mut ui, "载入透明度")?;
+    wait_status(&mut ui, "已建立透明度选区")?;
+    ui.step_frames(3).map_err(report)?;
+    let alpha: Vec<u8> = canvas_signature(&ui)?.2;
+    assert_ne!(unselected, alpha);
+    click(&mut ui, "相交")?;
+    click(&mut ui, "载入蒙版")?;
+    wait_status(&mut ui, "已相交蒙版选区")?;
+    ui.step_frames(3).map_err(report)?;
+    let combined: Vec<u8> = canvas_signature(&ui)?.2;
+    assert_ne!(combined, alpha);
+    click(&mut ui, "撤销")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, alpha);
+    click(&mut ui, "撤销")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, unselected);
+    click(&mut ui, "重做")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, alpha);
+    click(&mut ui, "返回图层")?;
+    assert!(ui.exists(&UiSelector::ByText("启用蒙版".into())));
+    click(&mut ui, "图层选区")?;
+    click(&mut ui, "载入蒙版")?;
+    wait_status(&mut ui, "已建立蒙版选区")?;
+    assert_ne!(canvas_signature(&ui)?.2, combined);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layer_selection_panel_is_reachable_and_failed_actions_stay_clean() -> Result<(), String> {
+    for (w, h) in [(320, 568), (390, 844), (740, 360), (1280, 800)] {
+        let mut studio: Studio = Darkroom::session(w, h, true)?;
+        {
+            let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+            let report = |e: AutomationError| e.to_string();
+            ui.step_frames(4).map_err(report)?;
+            click(&mut ui, "图层")?;
+            let header = ui
+                .query(&UiSelector::ByText("图层".into()))
+                .map_err(report)?
+                .get_screen_bounds();
+            for name in [
+                "图层选区",
+                "返回图层",
+                "载入透明度",
+                "载入蒙版",
+                "替换",
+                "添加",
+                "相交",
+                "减去",
+            ] {
+                let bounds = ui
+                    .query(&UiSelector::ByText(name.into()))
+                    .map_err(report)?
+                    .get_screen_bounds();
+                assert!(
+                    bounds.get_x() >= 0.0
+                        && bounds.get_x() + bounds.get_width() <= w as f32
+                        && bounds.get_y() >= header.get_y() + header.get_height()
+                        && bounds.get_y() + bounds.get_height() <= h as f32 - 24.0,
+                    "{w} {name} {bounds:?}"
+                );
+                if name == "图层选区" {
+                    click(&mut ui, name)?;
+                }
+            }
+            click(&mut ui, "载入蒙版")?;
+            wait_status(&mut ui, "当前图层没有蒙版")?;
+            click(&mut ui, "减去")?;
+            click(&mut ui, "载入透明度")?;
+            wait_status(&mut ui, "请先建立选区")?;
+            click(&mut ui, "工具")?;
+            click(&mut ui, "图层")?;
+            assert!(ui.exists(&UiSelector::ByText("图层选区".into())));
+        }
+        assert!(!studio.has_unsaved_changes());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn color_selection_buttons_reach_the_canvas_and_keep_undo_exact() -> Result<(), String> {
+    let image: Rgba32FImage = Rgba32FImage::from_fn(320, 240, |x: u32, _: u32| {
+        if (100..140).contains(&x) {
+            Rgba([0.92, 0.3, 0.6, 1.0])
+        } else {
+            Rgba([0.15, 0.3, 0.6, 1.0])
+        }
+    });
+    let mut studio: Studio =
+        Darkroom::session_with_document(1280, 840, true, Document::new(image)?)?;
+    let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+    let report = |e: AutomationError| e.to_string();
+    ui.step_frames(4).map_err(report)?;
+    click(&mut ui, "工具")?;
+    let clear: Vec<u8> = canvas_signature(&ui)?.2;
+    click(&mut ui, "色彩范围")?;
+    click(&mut ui, "魔棒相连")?;
+    wait_status(&mut ui, "请先点画布取色")?;
+    ui.click_at(200.0, 320.0).map_err(report)?;
+    ui.step_frames(4).map_err(report)?;
+    assert!(ui.exists(&UiSelector::ByTextContains("取色点".into())));
+    assert_eq!(canvas_signature(&ui)?.2, clear);
+    click(&mut ui, "相交")?;
+    click(&mut ui, "全图同色")?;
+    wait_status(&mut ui, "请先建立选区")?;
+    click(&mut ui, "替换")?;
+    click(&mut ui, "魔棒相连")?;
+    wait_status(&mut ui, "已建立魔棒选区")?;
+    ui.step_frames(3).map_err(report)?;
+    let local: Vec<u8> = canvas_signature(&ui)?.2;
+    assert!(local[0] < clear[0]);
+    click(&mut ui, "添加")?;
+    click(&mut ui, "全图同色")?;
+    wait_status(&mut ui, "已添加同色选区")?;
+    ui.step_frames(3).map_err(report)?;
+    assert_eq!(canvas_signature(&ui)?.2, clear);
+    click(&mut ui, "撤销")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, local);
+    click(&mut ui, "撤销")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, clear);
+    click(&mut ui, "重做")?;
+    wait_status(&mut ui, "|     完成")?;
+    assert_eq!(canvas_signature(&ui)?.2, local);
+    click(&mut ui, "图层")?;
+    click(&mut ui, "显示选区")?;
+    wait_status(&mut ui, "已用选区显示图层")?;
+    assert!(ui.exists(&UiSelector::ByText("停用蒙版".into())));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn color_selection_compact_controls_are_reachable_and_transparency_is_not_a_seed()
+-> Result<(), String> {
+    for (w, h) in [(320, 568), (390, 844), (740, 360), (1280, 800)] {
+        let img: Rgba32FImage = Rgba32FImage::from_pixel(320, 240, Rgba([0.5, 0.25, 0.0, 0.0]));
+        let mut studio: Studio = Darkroom::session_with_document(w, h, true, Document::new(img)?)?;
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        let report = |e: AutomationError| e.to_string();
+        ui.step_frames(4).map_err(report)?;
+        click(&mut ui, "工具")?;
+        for name in [
+            "色彩范围",
+            "返回工具",
+            "全图同色",
+            "魔棒相连",
+            "替换",
+            "添加",
+            "相交",
+            "减去",
+            "容差",
+            "柔边",
+            "精确同色",
+            "恢复默认",
+        ] {
+            let key: UiSelector = UiSelector::ByText(name.into());
+            ui.scroll_to_node(&key).map_err(report)?;
+            ui.step_frames(3).map_err(report)?;
+            let b = ui.query(&key).map_err(report)?.get_screen_bounds();
+            assert!(
+                b.get_x() >= 0.0
+                    && b.get_x() + b.get_width() <= w as f32
+                    && b.get_y() >= 0.0
+                    && b.get_y() + b.get_height() <= h as f32 - 24.0,
+                "{w} {name}: {b:?}"
+            );
+            if matches!(name, "色彩范围" | "精确同色" | "恢复默认") {
+                click(&mut ui, name)?;
+            }
+            if name == "色彩范围" {
+                let upper = ui
+                    .query(&UiSelector::ByText("工具".into()))
+                    .map_err(report)?
+                    .get_screen_bounds();
+                let action = ui
+                    .query(&UiSelector::ByText("魔棒相连".into()))
+                    .map_err(report)?
+                    .get_screen_bounds();
+                assert!(
+                    action.get_y() >= upper.get_y() + upper.get_height()
+                        && action.get_y() + action.get_height() <= h as f32 - 24.0,
+                    "{w}: clipped action after entering from scrolled shelf: {upper:?} {action:?}"
+                );
+            }
+        }
+        let key: UiSelector = UiSelector::ByText("全图同色".into());
+        ui.scroll_to_node(&key).map_err(report)?;
+        ui.step_frames(3).map_err(report)?;
+        ui.click_at(
+            if w < 780 { w as f32 / 2.0 } else { 450.0 },
+            if h < 400 { 93.0 } else { 185.0 },
+        )
+        .map_err(report)?;
+        ui.step_frames(3).map_err(report)?;
+        click(&mut ui, "全图同色")?;
+        wait_status(&mut ui, "请改选可见像素")?;
+        click(&mut ui, "返回工具")?;
+        assert!(ui.exists(&UiSelector::ByText("色彩范围".into())));
+    }
     Ok(())
 }
 

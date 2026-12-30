@@ -1,0 +1,115 @@
+use super::*;
+
+pub(crate) const PRO_GRADE_BTN: &str = "专业降噪/调色";
+pub(crate) const PRO_TOOLS_BTN: &str = "变形/通道/渐变";
+pub(crate) const PRO_ASTRO_BTN: &str = "进阶深空/Drizzle";
+pub(crate) const PRO_BACK: &str = "返回主面板";
+pub(crate) const PRO_DENOISE_TITLE: &str = "商业多算法降噪  /  DENOISE";
+pub(crate) const PRO_DENOISE_MODES: [&str; 4] = ["NLM 均值", "小波贝叶斯", "导向滤波", "双边滤波"];
+pub(crate) const PRO_DENOISE_LUMA: &str = "亮度降噪强度";
+pub(crate) const PRO_DENOISE_CHROMA: &str = "彩度降噪强度";
+pub(crate) const PRO_DENOISE_DETAIL: &str = "细节保留";
+pub(crate) const PRO_DENOISE_APPLY: &str = "应用专业降噪";
+pub(crate) const PRO_SHARP_TITLE: &str = "专业锐化与电影色调  /  SHARP & GRADE";
+pub(crate) const PRO_USM_BTN: &str = "USM 锐化";
+pub(crate) const PRO_HP_BTN: &str = "高反差锐化";
+pub(crate) const PRO_TONE_ACES: &str = "ACES 电影";
+pub(crate) const PRO_TONE_AGX: &str = "AgX 柔光";
+pub(crate) const PRO_TONE_FILMIC: &str = "Filmic 胶片";
+pub(crate) const PRO_TONE_REINHARD: &str = "Reinhard";
+pub(crate) const PRO_SPLIT_TONE_BTN: &str = "三向电影分色";
+pub(crate) const PRO_GRAIN_BTN: &str = "添加胶片颗粒";
+pub(crate) const PRO_OPTICS_TITLE: &str = "镜头校正与计算摄影  /  OPTICS";
+pub(crate) const PRO_DISTORTION: &str = "畸变 k1";
+pub(crate) const PRO_VIGNETTE_FIX: &str = "暗角补偿";
+pub(crate) const PRO_STRAIGHTEN: &str = "水平校正°";
+pub(crate) const PRO_LENS_APPLY: &str = "应用镜头校正";
+pub(crate) const PRO_ABE_BTN: &str = "二阶多项式去背景";
+pub(crate) const PRO_FOCUS_STACK: &str = "景深合成";
+pub(crate) const PRO_HDR_MERGE: &str = "HDR 多曝光合成";
+pub(crate) const PRO_CHAN_TITLE: &str = "选区通道与修边  /  CHANNELS";
+pub(crate) const PRO_CHAN_HINT: &str = "通道名称";
+pub(crate) const PRO_CHAN_SAVE: &str = "保存通道";
+pub(crate) const PRO_CHAN_LOAD: &str = "载入通道";
+pub(crate) const PRO_CHAN_DEL: &str = "删除通道";
+pub(crate) const PRO_SEL_SMOOTH: &str = "平滑选区";
+pub(crate) const PRO_SEL_BORDER: &str = "边界选区";
+pub(crate) const PRO_SEL_EDGE: &str = "智能边缘";
+pub(crate) const PRO_LIQUIFY_TITLE: &str = "液化工具模式  /  LIQUIFY";
+pub(crate) const PRO_LIQUIFY_MODES: [&str; 5] = ["推挤", "膨胀", "褶皱", "顺旋", "逆旋"];
+pub(crate) const PRO_GRAD_TITLE: &str = "多色标渐变填充  /  GRADIENT FILL";
+pub(crate) const PRO_GRAD_LINEAR: &str = "线性多色";
+pub(crate) const PRO_GRAD_RADIAL: &str = "径向多色";
+pub(crate) const PRO_GRAD_ANGLE: &str = "角度渐变";
+pub(crate) const PRO_GRAD_DIAMOND: &str = "菱形渐变";
+pub(crate) const PRO_XFORM_TITLE: &str = "自由变换与画布尺寸  /  TRANSFORM";
+pub(crate) const PRO_SCALE: &str = "缩放比例";
+pub(crate) const PRO_ROT_DEG: &str = "旋转角度°";
+pub(crate) const PRO_FREE_XFORM: &str = "应用自由变换";
+pub(crate) const PRO_CANVAS_EXPAND: &str = "画布四周扩边 10%";
+pub(crate) const PRO_RESIZE_LANCZOS: &str = "Lanczos3 缩放";
+pub(crate) const PRO_ASTRO_TITLE: &str = "深空超采样与反卷积  /  PRO ASTRO";
+pub(crate) const PRO_DRIZZLE_2X: &str = "2× Drizzle 超采样";
+pub(crate) const PRO_DRIZZLE_3X: &str = "3× Drizzle 超采样";
+pub(crate) const PRO_RL_SIGMA: &str = "PSF 半径 σ";
+pub(crate) const PRO_RL_ITERS: &str = "迭代次数";
+pub(crate) const PRO_RL_APPLY: &str = "RL 反卷积锐化";
+pub(crate) const PRO_STAR_DIAG: &str = "测量星点 FWHM/HFR";
+pub(crate) const PRO_COMET_DX: &str = "彗星每帧 dX";
+pub(crate) const PRO_COMET_DY: &str = "彗星每帧 dY";
+pub(crate) const PRO_COMET_STACK: &str = "彗星双通道堆栈";
+pub(crate) const PRO_MASTER_BIAS: &str = "构建主偏置";
+pub(crate) const PRO_MASTER_DARK: &str = "构建主暗场";
+pub(crate) const PRO_MASTER_FLAT: &str = "构建主平场";
+pub(crate) const PRO_DEFAULT_CHAN: &str = "Alpha 1";
+pub(crate) const PRO_STACK_LABEL: &str = "ProStack";
+pub(crate) const PRO_MORE_BLENDS_BTN: &str = "全部 27 混合模式";
+pub(crate) const PRO_ADJ_TITLE: &str = "非破坏调整图层与样式  /  FX";
+pub(crate) const PRO_ADJ_EXP: &str = "+曝光层";
+pub(crate) const PRO_ADJ_HSL: &str = "+HSL层";
+pub(crate) const PRO_ADJ_BW: &str = "+黑白层";
+pub(crate) const PRO_ADJ_VIB: &str = "+鲜艳度";
+pub(crate) const PRO_ADJ_INV: &str = "+反相层";
+pub(crate) const PRO_ADJ_POST: &str = "+色调分离";
+pub(crate) const PRO_ADJ_LEVELS: &str = "+色阶层";
+pub(crate) const PRO_ADJ_BAL: &str = "+色彩平衡";
+pub(crate) const PRO_ADJ_BC: &str = "+亮度对比";
+pub(crate) const PRO_ADJ_GMAP: &str = "+渐变映射";
+pub(crate) const PRO_ADJ_THRESH: &str = "+阈值层";
+pub(crate) const PRO_FREQ_SEP_BTN: &str = "高低频分离 (4px)";
+pub(crate) const PRO_FILL_OP_LABEL: &str = "填充不透明度";
+pub(crate) const PRO_FILL_OP_APPLY: &str = "应用填充";
+pub(crate) const PRO_BLEND_IF_DARK: &str = "颜色带:透暗";
+pub(crate) const PRO_BLEND_IF_LIGHT: &str = "颜色带:透亮";
+pub(crate) const PRO_BLEND_IF_CLEAR: &str = "清除颜色带";
+pub(crate) const PRO_STYLE_SHADOW: &str = "投影样式";
+pub(crate) const PRO_STYLE_GLOW: &str = "外发光";
+pub(crate) const PRO_STYLE_STROKE: &str = "描边样式";
+pub(crate) const PRO_STYLE_CLEAR: &str = "清除样式";
+pub(crate) const PRO_LOCK_ALPHA: &str = "锁透明";
+pub(crate) const PRO_LOCK_PIXELS: &str = "锁像素";
+pub(crate) const PRO_EXT_BLENDS: [(&str, Blend); 15] = [
+    ("溶解", Blend::Dissolve),
+    ("线性加深", Blend::LinearBurn),
+    ("深色", Blend::DarkerColor),
+    ("线性减淡", Blend::LinearDodge),
+    ("浅色", Blend::LighterColor),
+    ("亮光", Blend::VividLight),
+    ("线性光", Blend::LinearLight),
+    ("点光", Blend::PinLight),
+    ("实色混合", Blend::HardMix),
+    ("减去", Blend::Subtract),
+    ("划分", Blend::Divide),
+    ("色相", Blend::Hue),
+    ("饱和度", Blend::Saturation),
+    ("颜色", Blend::Color),
+    ("明度", Blend::Luminosity),
+];
+pub(crate) const PRO_SKY_NORMS: [&str; 3] = ["归一化:关", "加法归一化", "乘法归一化"];
+pub(crate) const PRO_RESAMPLERS: [&str; 3] = ["Bilinear", "Bicubic", "Lanczos3"];
+pub(crate) const PRO_EXTRA_COMBINERS: [(&str, Combine); 4] = [
+    ("Winsorized", Combine::Winsorized),
+    ("Kappa-Sigma", Combine::KappaSigma),
+    ("线性拟合", Combine::LinearFit),
+    ("加权均值", Combine::WeightedMean),
+];

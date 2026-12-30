@@ -30,6 +30,97 @@ fn modes_combine_known_values() {
 }
 
 #[test]
+fn median_rejects_hot_channels_without_discarding_other_channels() {
+    let images: Vec<Rgba32FImage> = vec![
+        Rgba32FImage::from_pixel(8, 8, Rgba([0.0, 0.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([10.0, 1.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([30.0, 100.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([20.0, 2.0, 0.0, 1.0])),
+    ];
+    let frames: Vec<&Rgba32FImage> = images.iter().collect();
+    let mut options: StackOptions = StackOptions::default();
+    options.set_combine(Combine::Median);
+    options.set_keep(1.0);
+    let result: StackResult = Astro::stack(&frames, &options).unwrap();
+    assert_eq!(result.get_image().get_pixel(4, 4).0, [15.0, 1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn maximum_rejects_hot_channels_without_discarding_other_channels() {
+    let images: Vec<Rgba32FImage> = vec![
+        Rgba32FImage::from_pixel(8, 8, Rgba([0.0, 0.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([10.0, 1.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([30.0, 100.0, 0.0, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([20.0, 2.0, 0.0, 1.0])),
+    ];
+    let frames: Vec<&Rgba32FImage> = images.iter().collect();
+    let mut options: StackOptions = StackOptions::default();
+    options.set_combine(Combine::Maximum);
+    options.set_keep(1.0);
+    let result: StackResult = Astro::stack(&frames, &options).unwrap();
+    assert_eq!(result.get_image().get_pixel(4, 4).0, [30.0, 2.0, 0.0, 1.0]);
+}
+
+#[test]
+fn sigma_clips_rgb_without_rejecting_alpha_variation() {
+    let images: Vec<Rgba32FImage> = vec![
+        Rgba32FImage::from_pixel(8, 8, Rgba([0.0, 0.0, 0.0, 0.1])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([10.0, 10.0, 10.0, 0.2])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([20.0, 20.0, 20.0, 0.3])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([30.0, 30.0, 30.0, 1.0])),
+    ];
+    let frames: Vec<&Rgba32FImage> = images.iter().collect();
+    let mut options: StackOptions = StackOptions::default();
+    options.set_combine(Combine::Sigma);
+    options.set_keep(1.0);
+    let result: StackResult = Astro::stack(&frames, &options).unwrap();
+    let pixel: [f32; 4] = result.get_image().get_pixel(4, 4).0;
+    assert!((pixel[0] - 23.75).abs() < 1.0e-5, "{pixel:?}");
+    assert!((pixel[3] - 0.4).abs() < 1.0e-6, "{pixel:?}");
+}
+
+#[test]
+fn zero_mad_rejects_outliers_in_every_robust_mode() {
+    let images: Vec<Rgba32FImage> = vec![frame(1.0), frame(1.0), frame(1.0), frame(100.0)];
+    let frames: Vec<&Rgba32FImage> = images.iter().collect();
+    for mode in [Combine::Sigma, Combine::Median, Combine::Maximum] {
+        let mut options: StackOptions = StackOptions::default();
+        options.set_combine(mode);
+        options.set_keep(1.0);
+        let result: StackResult = Astro::stack(&frames, &options).unwrap();
+        assert_eq!(result.get_image().get_pixel(4, 4).0, [1.0; 4], "{mode:?}");
+    }
+}
+
+#[test]
+fn extreme_finite_values_do_not_disable_rgb_clipping() {
+    let cold: f32 = -2.0e38;
+    let images: Vec<Rgba32FImage> = vec![
+        Rgba32FImage::from_pixel(8, 8, Rgba([-f32::MAX, -f32::MAX, -f32::MAX, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([cold, cold, cold, 1.0])),
+        Rgba32FImage::from_pixel(8, 8, Rgba([f32::MAX, f32::MAX, f32::MAX, 1.0])),
+    ];
+    let frames: Vec<&Rgba32FImage> = images.iter().collect();
+    let retained: f32 = ((f64::from(-f32::MAX) + f64::from(cold)) / 2.0) as f32;
+    for mode in [Combine::Sigma, Combine::Median, Combine::Maximum] {
+        let mut options: StackOptions = StackOptions::default();
+        options.set_combine(mode);
+        options.set_keep(1.0);
+        let result: StackResult = Astro::stack(&frames, &options).unwrap();
+        let expected: f32 = if mode == Combine::Maximum {
+            cold
+        } else {
+            retained
+        };
+        let actual: f32 = result.get_image().get_pixel(4, 4).0[0];
+        assert!(
+            (actual - expected).abs() <= expected.abs() * 1.0e-6,
+            "{mode:?}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
 fn mean_is_arithmetic_without_sigma_clipping() {
     let images: Vec<Rgba32FImage> = vec![frame(1.0), frame(2.0), frame(3.0), frame(100.0)];
     let frames: Vec<&Rgba32FImage> = images.iter().collect();

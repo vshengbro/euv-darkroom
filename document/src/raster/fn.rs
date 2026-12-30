@@ -1,5 +1,86 @@
 use super::*;
 
+/// Preserve the source aspect and retain at least one pixel on a thin axis.
+///
+/// # Arguments
+///
+/// - `(u32, u32)` - Nonempty source dimensions.
+/// - `u32` - Positive edge limit.
+///
+/// # Returns
+///
+/// - `(u32, u32)` - Rounded dimensions without enlargement.
+pub(super) fn proxy_dimensions(source: (u32, u32), edge: u32) -> (u32, u32) {
+    let side: u32 = source.0.max(source.1);
+    if side <= edge {
+        return source;
+    }
+    let [w, h]: [u32; 2] = [source.0, source.1].map(|size: u32| -> u32 {
+        ((u64::from(size) * u64::from(edge) + u64::from(side / 2)) / u64::from(side)).max(1) as u32
+    });
+    (w, h)
+}
+
+/// Apply one projected weight per display pixel without allocating a second plane.
+///
+/// # Arguments
+///
+/// - `&mut RgbaImage` - Straight RGBA preview covering the entire source.
+/// - `(u32, u32)` - Original dimensions.
+/// - `&[f32]` - Raw weights beginning at the first sample.
+/// - `usize` - Number of floats between consecutive weights.
+/// - `F` - Display transform receiving one pixel and its mean coverage.
+pub(super) fn paint_coverage<F>(
+    output: &mut RgbaImage,
+    source: (u32, u32),
+    weights: &[f32],
+    stride: usize,
+    paint: F,
+) where
+    F: Fn(&mut [u8], f64) + Sync,
+{
+    let target: (u32, u32) = output.dimensions();
+    let count: usize = target.0 as usize * target.1 as usize;
+    output
+        .par_chunks_exact_mut(4)
+        .take(count)
+        .enumerate()
+        .with_min_len(4096)
+        .for_each(|(i, rgba): (usize, &mut [u8])| {
+            paint(rgba, coverage_mean(weights, stride, i, source, target));
+        });
+}
+
+/// Average a scalar plane over one output pixel before display quantization.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Slice beginning at the first weight.
+/// - `usize` - Sample stride for planar or interleaved weights.
+/// - `usize` - Output pixel index.
+/// - `(u32, u32)` - Original dimensions.
+/// - `(u32, u32)` - Output dimensions.
+///
+/// # Returns
+///
+/// - `f64` - Mean raw coverage in the output footprint.
+pub(super) fn coverage_mean(
+    weights: &[f32],
+    stride: usize,
+    index: usize,
+    source: (u32, u32),
+    target: (u32, u32),
+) -> f64 {
+    if source == target {
+        return f64::from(weights[index * stride]);
+    }
+    let mut sum: f64 = 0.0;
+    visit_footprint(index, source, target, |i: usize, area: f64| {
+        sum += f64::from(weights[i * stride]) * area;
+    });
+    sum / (f64::from(source.0) * f64::from(source.1))
+}
+
 /// Validates nonzero image dimensions against the pixel limit.
 ///
 /// # Arguments

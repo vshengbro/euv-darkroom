@@ -1,5 +1,20 @@
+use super::*;
+
+/// Frame-level decision, independent of per-pixel rejection by the combiner.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum FrameDecision {
+    /// Entered the final pixel combination.
+    Used,
+    /// Eligible, but outside the retained fraction after automatic quality ranking.
+    BelowCut,
+    /// Eligible, but manually unchecked before stacking.
+    Excluded,
+    /// Insufficient luminance variation for the requested registration.
+    Blank,
+}
+
 /// Registration model used to place frames in the reference coordinate system.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Registration {
     /// Centroid and limb fitting of a compact planetary disc.
     Planet,
@@ -13,15 +28,49 @@ pub enum Registration {
 }
 
 /// Per-pixel combination after quality selection and robust rejection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Combine {
     /// Arithmetic mean of retained samples.
     #[default]
     Mean,
-    /// Mean after median absolute-deviation sigma clipping.
+    /// Mean after shared RGB median absolute-deviation sigma clipping.
     Sigma,
-    /// Component-wise median of retained samples.
+    /// Component-wise median after per-channel MAD sigma clipping.
     Median,
-    /// Brightest retained sample in each color channel.
+    /// Brightest retained value per channel after MAD sigma clipping.
     Maximum,
+    /// Per-channel lightening without rejection, retaining short-lived star trails.
+    Trail,
+    /// Iterative Winsorized sigma clipping followed by coverage-weighted mean.
+    Winsorized,
+    /// Iterative asymmetric kappa-sigma clipping with configurable low and high bounds.
+    KappaSigma,
+    /// Per-frame linear-fit regression against the reference before residual clipping.
+    LinearFit,
+    /// Quality-weighted mean with robust outlier rejection.
+    WeightedMean,
+}
+
+/// Sky background normalization applied to frames before pixel rejection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SkyNormalization {
+    /// Keep original frame sky levels without normalization.
+    #[default]
+    None,
+    /// Shift each frame's sky median additively to match the reference frame.
+    Additive,
+    /// Scale each frame multiplicatively so its sky median matches the reference frame.
+    Multiplicative,
+}
+
+/// Calibration master frame category for [`Astro::build_master`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MasterKind {
+    /// Zero-exposure read-noise bias master.
+    Bias,
+    /// Thermal dark-current master.
+    #[default]
+    Dark,
+    /// Multiplicatively normalized flat-field master scaled to unit channel median.
+    Flat,
 }

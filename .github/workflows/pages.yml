@@ -70,13 +70,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/euv
-          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+          key: euv-cli-0.78.7-${{ runner.os }}-${{ runner.arch }}
 
       - name: install euv cli
         if: steps.cache_euv.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          cargo install euv-cli --version 0.77.16 --locked
+          cargo install euv-cli --version 0.78.7 --locked
           euv --version
 
       - name: restore wasm-bindgen cli

@@ -59,9 +59,10 @@ DOWNLOAD_ATTEMPTS = 6
 OPEN_XY = (565, 24)
 SAVE_XY = (680, 22)
 FILE_TAB_XY = (1243, 72)
-PSD_TAB_XY = (1205, 240)
-PSB_TAB_XY = (1240, 240)
-PANEL_EXPORT_XY = (1120, 288)
+# Below the live format hint, row two is EXR, FITS, PSD, PSB.
+PSD_TAB_XY = (1139, 265)
+PSB_TAB_XY = (1224, 265)
+PANEL_EXPORT_XY = (1241, 304)
 
 
 class JsonArgumentParser(argparse.ArgumentParser):

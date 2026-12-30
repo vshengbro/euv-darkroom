@@ -1,0 +1,35 @@
+use super::*;
+
+/// Routes a tool name to its domain handler across Photo, Develop, Astro, Video and Inspect.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&str` - Tool identifier.
+/// - `Option<&str>` - Target session ID.
+/// - `&Value` - Tool arguments object.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Affected session ID, revision and JSON result.
+pub(crate) fn route_tool(
+    engine: &mut AgentEngine,
+    tool: &str,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    if let Some(res) = photo::dispatch_photo(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = develop::dispatch_develop(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = astro::dispatch_astro(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = video::dispatch_video(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = inspect::dispatch_inspect(engine, tool, sid, args) {
+        return res;
+    }
+    Err(format!("{ERR_UNKNOWN_TOOL}: {tool}"))
+}

@@ -1,11 +1,102 @@
+use super::*;
+
 pub(crate) const MAX_LAYERS: usize = 256;
 pub(crate) const MAX_PIXELS: u64 = 67_108_864;
+/// Fixed measurement partitions preserve summation order across worker counts.
+pub(super) const METER_BLOCK: usize = 16_384;
 pub(crate) const MAX_LUMINOSITY_SAMPLES: usize = 131_072;
 pub(crate) const HISTORY_LIMIT: usize = 64;
 pub(crate) const PROJECT_MAGIC: &[u8; 8] = b"DRKDOC01";
 pub(crate) const ERROR_TRUNCATED: &str = "truncated project";
 pub(crate) const MAX_NAME_BYTES: usize = 1024;
+pub(crate) const COPY_SUFFIX: &str = " copy";
 pub(crate) const PROJECT_VERSION: u32 = 3;
+pub(crate) const PROJECT_VERSION_V4: u32 = 4;
+pub(crate) const MAX_FEATHER_RADIUS: f32 = 512.0;
+pub(crate) const HISTORY_INITIAL: &str = "Initial";
+pub(crate) const LAYER_DEFAULT_NAME: &str = "Layer 1";
+pub(crate) const LAYER_FLATTENED_NAME: &str = "Flattened";
+pub(crate) const ERROR_FEATHER_RADIUS: &str = "feather radius must be finite in 0..=512";
+pub(crate) const ERROR_BLEND_IF: &str = "blend-if stops must be finite and ordered in 0..=1";
+pub(crate) const ERROR_FILL_OPACITY: &str = "fill opacity must be in 0..=1";
+pub(crate) const HISTORY_ALIGN: &str = "Align Layers";
+pub(crate) const HISTORY_REPLACE: &str = "Replace Pixels";
+pub(crate) const HISTORY_FILTER: &str = "Filter Layer";
+pub(crate) const HISTORY_DUPLICATE: &str = "Duplicate Layer";
+pub(crate) const HISTORY_DELETE: &str = "Delete Layer";
+pub(crate) const HISTORY_UP: &str = "Move Layer Up";
+pub(crate) const HISTORY_DOWN: &str = "Move Layer Down";
+pub(crate) const HISTORY_TOGGLE: &str = "Toggle Visibility";
+pub(crate) const HISTORY_CLIPPING: &str = "Toggle Clipping";
+pub(crate) const HISTORY_SOLO: &str = "Solo Layer";
+pub(crate) const HISTORY_OTHERS: &str = "Show Other Layers";
+pub(crate) const HISTORY_FLATTEN: &str = "Flatten Image";
+pub(crate) const HISTORY_MERGE_DOWN: &str = "Merge Down";
+pub(crate) const HISTORY_ROTATE: &str = "Rotate 90";
+pub(crate) const HISTORY_FLIP_X: &str = "Flip Horizontal";
+pub(crate) const HISTORY_FLIP_Y: &str = "Flip Vertical";
+pub(crate) const HISTORY_TRIM: &str = "Trim Opaque";
+pub(crate) const HISTORY_RECT: &str = "Rectangle Selection";
+pub(crate) const HISTORY_ELLIPSE: &str = "Ellipse Selection";
+pub(crate) const HISTORY_GRADIENT_SEL: &str = "Gradient Selection";
+pub(crate) const HISTORY_COLOR_RANGE: &str = "Color Range";
+pub(crate) const HISTORY_DESELECT: &str = "Deselect";
+pub(crate) const HISTORY_INVERT_SEL: &str = "Invert Selection";
+pub(crate) const HISTORY_COVERAGE: &str = "Coverage Selection";
+pub(crate) const HISTORY_LUMINOSITY: &str = "Luminosity Selection";
+pub(crate) const HISTORY_REVEAL_SEL: &str = "Selection to Mask";
+pub(crate) const HISTORY_LOAD_MASK: &str = "Load Mask";
+pub(crate) const HISTORY_LAYER_SEL: &str = "Layer Selection";
+pub(crate) const HISTORY_ALPHA_MASK: &str = "Alpha Mask";
+pub(crate) const HISTORY_LAYER_MASK: &str = "Layer Mask";
+pub(crate) const HISTORY_CURVES: &str = "Tone Curves";
+pub(crate) const HISTORY_STROKE: &str = "Brush Stroke";
+pub(crate) const HISTORY_STAMP: &str = "Clone Stamp";
+pub(crate) const HISTORY_FILL: &str = "Fill";
+pub(crate) const HISTORY_WAND: &str = "Magic Wand";
+pub(crate) const HISTORY_GRADIENT: &str = "Gradient Fill";
+pub(crate) const HISTORY_ADJUST: &str = "Edit Adjustment";
+pub(crate) const HISTORY_STYLE: &str = "Layer Style";
+pub(crate) const HISTORY_LOCK_ALPHA: &str = "Toggle Lock Alpha";
+pub(crate) const HISTORY_LOCK_PIXELS: &str = "Toggle Lock Pixels";
+pub(crate) const HISTORY_BLEND_IF: &str = "Blend-If";
+pub(crate) const HISTORY_GROUP: &str = "Layer Group";
+pub(crate) const HISTORY_SPOT_HEAL: &str = "Spot Heal";
+pub(crate) const HISTORY_HEAL: &str = "Healing Brush";
+pub(crate) const HISTORY_RETOUCH: &str = "Retouch Stroke";
+pub(crate) const HISTORY_TRANSFORM: &str = "Free Transform";
+pub(crate) const HISTORY_PERSPECTIVE: &str = "Perspective Transform";
+pub(crate) const HISTORY_LIQUIFY: &str = "Liquify";
+pub(crate) const HISTORY_LASSO: &str = "Lasso Selection";
+pub(crate) const ALL_BLENDS: [Blend; 27] = [
+    Blend::Normal,
+    Blend::Dissolve,
+    Blend::Darken,
+    Blend::Multiply,
+    Blend::ColorBurn,
+    Blend::LinearBurn,
+    Blend::DarkerColor,
+    Blend::Lighten,
+    Blend::Screen,
+    Blend::ColorDodge,
+    Blend::LinearDodge,
+    Blend::LighterColor,
+    Blend::Overlay,
+    Blend::SoftLight,
+    Blend::HardLight,
+    Blend::VividLight,
+    Blend::LinearLight,
+    Blend::PinLight,
+    Blend::HardMix,
+    Blend::Difference,
+    Blend::Exclusion,
+    Blend::Subtract,
+    Blend::Divide,
+    Blend::Hue,
+    Blend::Saturation,
+    Blend::Color,
+    Blend::Luminosity,
+];
 pub(crate) const ERROR_LAYER_LIMIT: &str = "layer limit reached";
 pub(crate) const MAX_PROJECT_BYTES: usize = 1_073_741_824;
 pub(crate) const MAX_STROKE_POINTS: usize = 1_000_000;
@@ -13,6 +104,8 @@ pub(crate) const ERROR_PROJECT_SIZE: &str = "project exceeds the size limit";
 pub(crate) const ERROR_OPACITY_RANGE: &str = "opacity must be in 0..=1";
 pub(crate) const ERROR_RECTANGLE_OVERFLOW: &str = "rectangle overflow";
 pub(crate) const IDENTITY_CURVES: [[f32; 5]; 4] = [[0.0, 0.25, 0.5, 0.75, 1.0]; 4];
+pub(super) const LAYER_PRIOR: &str = "layer combination requires a selection";
+pub(super) const LAYER_EMPTY: &str = "layer combination produced no covered pixels";
 pub(crate) const MASK_MISSING: &str = "no mask on this layer";
 pub(crate) const MASK_INVALID: &str = "invalid layer mask";
 pub(crate) const MASK_ALIGN: &str = "请先应用或移除可见图层的蒙版，再进行配准";
@@ -29,6 +122,10 @@ pub(crate) const ERROR_COVERAGE_SELECTION_MISSING: &str =
     "coverage intersection requires a selection";
 pub(crate) const ERROR_FILTER_DIMENSIONS: &str = "filter dimensions do not match the document";
 pub(crate) const ERROR_REVEAL_SELECTION: &str = "reveal selection requires a selection";
+pub(super) const COLOR_PARAMS: &str = "color tolerance and falloff must be in 0..=1";
+pub(super) const COLOR_SAMPLE: &str = "sample a visible pixel inside the image";
+pub(super) const COLOR_PREVIOUS: &str = "color combination requires a selection";
+pub(super) const COLOR_EMPTY: &str = "color selection produced no covered pixels";
 pub(crate) const ERROR_GRADIENT_BOUNDS: &str =
     "gradient selection endpoints must lie inside the document";
 pub(crate) const ERROR_GRADIENT_IDENTICAL: &str = "gradient selection endpoints must differ";

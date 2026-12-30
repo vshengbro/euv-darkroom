@@ -41,19 +41,26 @@ pub(crate) fn star_mask(
     if width < 13 || height < 13 {
         return Ok((weights, 0));
     }
-    let mut count: usize = 0;
-    for y in 6..height - 6 {
-        for x in 6..width - 6 {
-            let i: usize = (y * width + x) as usize;
-            let value: f32 = luma[i];
-            if !value.is_finite() || value <= luma[i - 1] || value < luma[i + 1] {
-                continue;
+    let peaks: Vec<Peak> = (6..height - 6)
+        .into_par_iter()
+        .flat_map(|y: u32| {
+            let mut row_peaks: Vec<Peak> = Vec::new();
+            for x in 6..width - 6 {
+                let i: usize = (y * width + x) as usize;
+                let value: f32 = luma[i];
+                if !value.is_finite() || value <= luma[i - 1] || value < luma[i + 1] {
+                    continue;
+                }
+                if let Some(peak) = candidate(&luma, width, height, x, y, threshold) {
+                    row_peaks.push(peak);
+                }
             }
-            if let Some(peak) = candidate(&luma, width, height, x, y, threshold) {
-                rasterize(&luma, width, height, &mut weights, peak, radius, feather);
-                count += 1;
-            }
-        }
+            row_peaks
+        })
+        .collect();
+    let count: usize = peaks.len();
+    for peak in peaks {
+        rasterize(&luma, width, height, &mut weights, peak, radius, feather);
     }
     Ok((weights, count))
 }

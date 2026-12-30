@@ -1,0 +1,41 @@
+use super::*;
+
+/// Stateless namespace for linear-light color math and multi-space conversions.
+pub struct ColorMath;
+
+/// Complete multi-space pixel readout for data inspection and agent telemetry.
+#[derive(Clone, Debug, Deserialize, Getter, PartialEq, Serialize)]
+pub struct ColorSample {
+    /// Scene-referred linear RGBA32F values (unclamped HDR).
+    #[get(type(copy))]
+    pub(crate) linear_rgba: [f32; 4],
+    /// Display-encoded 8-bit sRGB channels `[R, G, B, A]`.
+    #[get(type(copy))]
+    pub(crate) srgb8: [u8; 4],
+    /// Display-encoded 16-bit sRGB channels `[R, G, B, A]`.
+    #[get(type(copy))]
+    pub(crate) srgb16: [u16; 4],
+    /// Hexadecimal `#RRGGBB` sRGB string.
+    pub(crate) hex: String,
+    /// Display sRGB converted to `[H_deg(0..360), S(0..1), L(0..1)]`.
+    #[get(type(copy))]
+    pub(crate) hsl: [f32; 3],
+    /// Display sRGB converted to `[H_deg(0..360), S(0..1), V(0..1)]`.
+    #[get(type(copy))]
+    pub(crate) hsv: [f32; 3],
+    /// Perceptual CIE 1976 `[L*(0..100+), a*, b*]` (D65).
+    #[get(type(copy))]
+    pub(crate) lab: [f32; 3],
+    /// Perceptual OKLab `[L, a, b]`.
+    #[get(type(copy))]
+    pub(crate) oklab: [f32; 3],
+    /// Process ink approximation `[C, M, Y, K]` in `0..=1`.
+    #[get(type(copy))]
+    pub(crate) cmyk: [f32; 4],
+    /// Rec. 709 linear luminance `Y`.
+    #[get(type(copy))]
+    pub(crate) luminance: f32,
+    /// Exposure stops relative to 18% middle gray when luminance is positive.
+    #[get(type(copy))]
+    pub(crate) ev_vs_gray: Option<f32>,
+}

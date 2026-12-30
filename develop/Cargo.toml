@@ -6,6 +6,9 @@ publish = false
 exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
 
 [dependencies]
-lombok-macros.workspace = true
+darkroom-core = { workspace = true }
+
 image.workspace = true
 rayon.workspace = true
+serde.workspace = true
+lombok-macros.workspace = true

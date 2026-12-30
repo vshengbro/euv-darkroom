@@ -1,36 +1,63 @@
 //! darkroom-document
 //!
-//! Linear-light HDR layer documents, selections, painting, and lossless projects.
+//! Linear-light HDR layer documents, selections, painting, retouching, transforms, and lossless projects.
 
 mod clone_stamp;
 mod codec;
 mod document;
+mod effects;
+mod lasso;
 mod morphology;
 mod paint;
 mod raster;
+mod retouch;
+mod transform;
 
-pub use document::{Blend, Document, Edit, GradientShape, Layer, PaintTool, SelectionOp};
+pub use {
+    darkroom_core::{BlendMode, ResampleFilter},
+    document::{
+        Blend, ColorScope, CoverageChannel, CoverageStats, Document, Edit, GradientShape, Layer,
+        LightMeter, LightStats, PaintTool, SelectionOp, SelectionSource,
+    },
+    effects::{DropShadowStyle, GlowStyle, LayerAdjustment, LayerStyle, StrokeStyle},
+    lasso::GradientFillShape,
+    retouch::RetouchBrush,
+    transform::{CanvasAnchor, LiquifyMode},
+};
 
 pub(crate) use {
     clone_stamp::*,
     document::{
         ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_PROJECT_SIZE,
-        ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, History, IDENTITY_CURVES, MAX_LAYERS,
-        MAX_NAME_BYTES, MAX_PIXELS, MAX_PROJECT_BYTES, MAX_STROKE_POINTS, PROJECT_MAGIC,
-        PROJECT_VERSION, State, Tone, validate_color, validate_image, validate_name,
+        ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, HISTORY_INITIAL, History, IDENTITY_CURVES,
+        MAX_LAYERS, MAX_NAME_BYTES, MAX_PIXELS, MAX_PROJECT_BYTES, MAX_STROKE_POINTS,
+        PROJECT_MAGIC, PROJECT_VERSION, PROJECT_VERSION_V4, State, Tone, validate_color,
+        validate_image, validate_name,
     },
+    effects::*,
+    lasso::*,
     morphology::{SelectionMorphology, morphology_selection},
     paint::*,
     raster::*,
+    retouch::*,
+    transform::*,
 };
 
 pub(crate) use lombok_macros::{Data, Getter};
 
 use {
+    darkroom_core::{ColorMath, Resampler},
+    flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder},
     image::{
-        ImageBuffer, Luma, Rgba, Rgba32FImage,
+        ImageBuffer, Luma, Rgba, Rgba32FImage, RgbaImage,
         imageops::{FilterType, crop_imm, flip_horizontal, flip_vertical, resize, rotate90},
     },
     rayon::prelude::*,
-    std::{collections::VecDeque, sync::Arc},
+    serde::{Deserialize, Serialize},
+    std::{
+        collections::{BTreeMap, VecDeque},
+        f32::consts::TAU,
+        io::{Read, Write},
+        sync::Arc,
+    },
 };

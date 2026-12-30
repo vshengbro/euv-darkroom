@@ -32,13 +32,18 @@ pub(crate) fn measure_rgb(image: &Rgba32FImage) -> Result<[f32; 4], String> {
     let patches: Vec<Patch> = select_patches(image, &info, range)?;
     let mut offsets: [f32; 4] = [0.0; 4];
     for (index, channel) in [0, 2].into_iter().enumerate() {
-        let mut scores: Vec<([i32; 2], f64)> =
-            Vec::with_capacity((2 * MAX_SHIFT + 1) as usize * (2 * MAX_SHIFT + 1) as usize);
-        for dy in -MAX_SHIFT..=MAX_SHIFT {
-            for dx in -MAX_SHIFT..=MAX_SHIFT {
-                scores.push(([dx, dy], score_offset(image, &patches, channel, dx, dy)));
-            }
-        }
+        let coords: Vec<[i32; 2]> = (-MAX_SHIFT..=MAX_SHIFT)
+            .flat_map(|dy: i32| (-MAX_SHIFT..=MAX_SHIFT).map(move |dx: i32| [dx, dy]))
+            .collect();
+        let scores: Vec<([i32; 2], f64)> = coords
+            .par_iter()
+            .map(|offset: &[i32; 2]| {
+                (
+                    *offset,
+                    score_offset(image, &patches, channel, offset[0], offset[1]),
+                )
+            })
+            .collect();
         let mut best_index: usize = 0;
         for index in 1..scores.len() {
             if scores[index].1 > scores[best_index].1 {
@@ -115,6 +120,28 @@ fn channel_at(image: &Rgba32FImage, x: usize, y: usize, channel: usize) -> Optio
     value.is_finite().then_some((f64::from(value), alpha))
 }
 
+/// Read an unscaled, visible green reference value from raw interleaved RGBA floats.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Interleaved RGBA32F slice.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Column.
+/// - `usize` - Row.
+///
+/// # Returns
+///
+/// - `Option<(f32, f32)>` - Finite green sample and alpha above the reliability floor.
+fn green_at_raw(raw: &[f32], stride: usize, x: usize, y: usize) -> Option<(f32, f32)> {
+    let base: usize = (y * stride + x) * 4;
+    let alpha: f32 = raw[base + 3];
+    if !alpha.is_finite() || alpha < MIN_SAMPLE_ALPHA {
+        return None;
+    }
+    let value: f32 = raw[base + 1];
+    value.is_finite().then_some((value, alpha))
+}
+
 /// Use the second extrema to keep an isolated hot or dead pixel from setting the contrast scale.
 ///
 /// # Arguments
@@ -125,6 +152,68 @@ fn channel_at(image: &Rgba32FImage, x: usize, y: usize, channel: usize) -> Optio
 ///
 /// - `GreenInfo` - Green range, texture tensor and curvature across visible pixels.
 fn green_info(image: &Rgba32FImage) -> GreenInfo {
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let raw: &[f32] = image.as_raw();
+    let rows: Vec<GreenRowAccum> = (1..height - 1)
+        .into_par_iter()
+        .map(|y: usize| -> GreenRowAccum {
+            let mut minimum: f32 = f32::INFINITY;
+            let mut maximum: f32 = f32::NEG_INFINITY;
+            let mut second_low: f32 = f32::INFINITY;
+            let mut second_high: f32 = f32::NEG_INFINITY;
+            let mut visible: usize = 0;
+            let mut gradient_x_square: f64 = 0.0;
+            let mut gradient_y_square: f64 = 0.0;
+            let mut gradient_product: f64 = 0.0;
+            let mut curvature: f64 = 0.0;
+            for x in 1..width - 1 {
+                let Some((center, alpha)): Option<(f32, f32)> = green_at_raw(raw, width, x, y)
+                else {
+                    continue;
+                };
+                second_low = second_low.min(minimum.max(center));
+                second_high = second_high.max(maximum.min(center));
+                minimum = minimum.min(center);
+                maximum = maximum.max(center);
+                visible += 1;
+                let Some((left, _)): Option<(f32, f32)> = green_at_raw(raw, width, x - 1, y) else {
+                    continue;
+                };
+                let Some((right, _)): Option<(f32, f32)> = green_at_raw(raw, width, x + 1, y)
+                else {
+                    continue;
+                };
+                let Some((up, _)): Option<(f32, f32)> = green_at_raw(raw, width, x, y - 1) else {
+                    continue;
+                };
+                let Some((down, _)): Option<(f32, f32)> = green_at_raw(raw, width, x, y + 1) else {
+                    continue;
+                };
+                let gradient_x: f64 = 0.5 * (f64::from(right) - f64::from(left));
+                let gradient_y: f64 = 0.5 * (f64::from(down) - f64::from(up));
+                let laplacian: f64 =
+                    f64::from(left) + f64::from(right) + f64::from(up) + f64::from(down)
+                        - 4.0 * f64::from(center);
+                let weight: f64 = f64::from(alpha);
+                gradient_x_square += weight * gradient_x * gradient_x;
+                gradient_y_square += weight * gradient_y * gradient_y;
+                gradient_product += weight * gradient_x * gradient_y;
+                curvature += weight * laplacian * laplacian;
+            }
+            GreenRowAccum {
+                minimum,
+                maximum,
+                second_low,
+                second_high,
+                visible,
+                gradient_x_square,
+                gradient_y_square,
+                gradient_product,
+                curvature,
+            }
+        })
+        .collect();
     let mut minimum: f32 = f32::INFINITY;
     let mut maximum: f32 = f32::NEG_INFINITY;
     let mut second_low: f32 = f32::INFINITY;
@@ -134,39 +223,29 @@ fn green_info(image: &Rgba32FImage) -> GreenInfo {
     let mut gradient_y_square: f64 = 0.0;
     let mut gradient_product: f64 = 0.0;
     let mut curvature: f64 = 0.0;
-    for y in 1..image.height() as usize - 1 {
-        for x in 1..image.width() as usize - 1 {
-            let Some((center, alpha)): Option<(f32, f32)> = green_at(image, x, y) else {
-                continue;
-            };
-            second_low = second_low.min(minimum.max(center));
-            second_high = second_high.max(maximum.min(center));
-            minimum = minimum.min(center);
-            maximum = maximum.max(center);
-            visible += 1;
-            let Some((left, _)): Option<(f32, f32)> = green_at(image, x - 1, y) else {
-                continue;
-            };
-            let Some((right, _)): Option<(f32, f32)> = green_at(image, x + 1, y) else {
-                continue;
-            };
-            let Some((up, _)): Option<(f32, f32)> = green_at(image, x, y - 1) else {
-                continue;
-            };
-            let Some((down, _)): Option<(f32, f32)> = green_at(image, x, y + 1) else {
-                continue;
-            };
-            let gradient_x: f64 = 0.5 * (f64::from(right) - f64::from(left));
-            let gradient_y: f64 = 0.5 * (f64::from(down) - f64::from(up));
-            let laplacian: f64 =
-                f64::from(left) + f64::from(right) + f64::from(up) + f64::from(down)
-                    - 4.0 * f64::from(center);
-            let weight: f64 = f64::from(alpha);
-            gradient_x_square += weight * gradient_x * gradient_x;
-            gradient_y_square += weight * gradient_y * gradient_y;
-            gradient_product += weight * gradient_x * gradient_y;
-            curvature += weight * laplacian * laplacian;
+    for row in rows {
+        if row.visible == 0 {
+            continue;
         }
+        let next_second_low: f32 = if minimum <= row.minimum {
+            second_low.min(row.minimum)
+        } else {
+            row.second_low.min(minimum)
+        };
+        let next_second_high: f32 = if maximum >= row.maximum {
+            second_high.max(row.maximum)
+        } else {
+            row.second_high.max(maximum)
+        };
+        minimum = minimum.min(row.minimum);
+        maximum = maximum.max(row.maximum);
+        second_low = next_second_low;
+        second_high = next_second_high;
+        visible += row.visible;
+        gradient_x_square += row.gradient_x_square;
+        gradient_y_square += row.gradient_y_square;
+        gradient_product += row.gradient_product;
+        curvature += row.curvature;
     }
     let gradient_determinant: f64 =
         (gradient_x_square * gradient_y_square - gradient_product * gradient_product).max(0.0);
@@ -231,42 +310,57 @@ fn push_candidate(candidates: &mut Vec<Candidate>, candidate: Candidate) {
 ///
 /// - `Vec<Candidate>` - Bounded candidates in descending intensity and stable spatial order.
 fn candidates(image: &Rgba32FImage, minimum: f32, range: f64) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = Vec::with_capacity(CANDIDATE_LIMIT);
-    for y in EDGE_MARGIN..image.height() as usize - EDGE_MARGIN {
-        for x in EDGE_MARGIN..image.width() as usize - EDGE_MARGIN {
-            let Some((center, alpha)): Option<(f32, f32)> = green_at(image, x, y) else {
-                continue;
-            };
-            let Some((left, _)): Option<(f32, f32)> = green_at(image, x - 1, y) else {
-                continue;
-            };
-            let Some((right, _)): Option<(f32, f32)> = green_at(image, x + 1, y) else {
-                continue;
-            };
-            let Some((up, _)): Option<(f32, f32)> = green_at(image, x, y - 1) else {
-                continue;
-            };
-            let Some((down, _)): Option<(f32, f32)> = green_at(image, x, y + 1) else {
-                continue;
-            };
-            if center > left && center > right && center > up && center > down {
-                push_candidate(
-                    &mut candidates,
-                    Candidate {
-                        x,
-                        y,
-                        value: (((f64::from(center) - f64::from(minimum)) / range)
-                            * f64::from(alpha)) as f32,
-                    },
-                );
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let raw: &[f32] = image.as_raw();
+    let per_row: Vec<Vec<Candidate>> = (EDGE_MARGIN..height - EDGE_MARGIN)
+        .into_par_iter()
+        .map(|y: usize| -> Vec<Candidate> {
+            let mut local: Vec<Candidate> = Vec::new();
+            for x in EDGE_MARGIN..width - EDGE_MARGIN {
+                let Some((center, alpha)): Option<(f32, f32)> = green_at_raw(raw, width, x, y)
+                else {
+                    continue;
+                };
+                let Some((left, _)): Option<(f32, f32)> = green_at_raw(raw, width, x - 1, y) else {
+                    continue;
+                };
+                let Some((right, _)): Option<(f32, f32)> = green_at_raw(raw, width, x + 1, y)
+                else {
+                    continue;
+                };
+                let Some((up, _)): Option<(f32, f32)> = green_at_raw(raw, width, x, y - 1) else {
+                    continue;
+                };
+                let Some((down, _)): Option<(f32, f32)> = green_at_raw(raw, width, x, y + 1) else {
+                    continue;
+                };
+                if center > left && center > right && center > up && center > down {
+                    push_candidate(
+                        &mut local,
+                        Candidate {
+                            x,
+                            y,
+                            value: (((f64::from(center) - f64::from(minimum)) / range)
+                                * f64::from(alpha)) as f32,
+                        },
+                    );
+                }
             }
+            local
+        })
+        .collect();
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(CANDIDATE_LIMIT);
+    for row in per_row {
+        for item in row {
+            push_candidate(&mut candidates, item);
         }
     }
     let mut y: usize = EDGE_MARGIN;
-    while y < image.height() as usize - EDGE_MARGIN {
+    while y < height - EDGE_MARGIN {
         let mut x: usize = EDGE_MARGIN;
-        while x < image.width() as usize - EDGE_MARGIN {
-            if let Some((value, alpha)) = green_at(image, x, y) {
+        while x < width - EDGE_MARGIN {
+            if let Some((value, alpha)) = green_at_raw(raw, width, x, y) {
                 push_candidate(
                     &mut candidates,
                     Candidate {

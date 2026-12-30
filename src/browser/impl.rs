@@ -24,6 +24,79 @@ impl WebStudio {
         Ok(Self { studio })
     }
 
+    /// Encode transferred layers in a worker without constructing a UI instance.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Canvas width.
+    /// - `u32` - Canvas height.
+    /// - `usize` - Visible frame count.
+    /// - `u32` - Frame duration in milliseconds.
+    /// - `Function` - Pull callback providing one frame per promise.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<u8>, String>` - Completed GIF or an encoding or transfer error.
+    pub async fn encode_gif(
+        w: u32,
+        h: u32,
+        count: usize,
+        delay: u32,
+        next: Function,
+    ) -> Result<Vec<u8>, String> {
+        filmstrip::validate(w, h, count, delay)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut encoder: GifEncoder<&mut Vec<u8>> = filmstrip::start(&mut bytes)?;
+        for _ in 0..count {
+            let request: Promise = next
+                .call0(&JsValue::UNDEFINED)
+                .and_then(JsCast::dyn_into)
+                .map_err(|_: JsValue| WEB_ERROR)?;
+            let data: Array = JsFuture::from(request)
+                .await
+                .and_then(JsCast::dyn_into)
+                .map_err(|_: JsValue| WEB_ERROR)?;
+            let layer: Layer = filmstrip::received_frame(data, w, h)?;
+            filmstrip::append(&mut encoder, &layer, delay)?;
+        }
+        drop(encoder);
+        Ok(bytes)
+    }
+    /// Returns the full self-describing 92-tool JSON Schema catalog for Web AI Agents.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - JSON array of all internal Darkroom agent tools.
+    pub fn agent_schema(&self) -> String {
+        Studio::agent_schema()
+    }
+
+    /// Dispatches an `AgentRequest` JSON payload live against this WebStudio session.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - JSON-encoded `AgentRequest` (including atomic `pipeline.run`).
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Serialized `AgentResponse` JSON.
+    pub fn agent_call(&mut self, request_json: &str) -> String {
+        self.get_mut_studio().dispatch_agent_json(request_json)
+    }
+
+    /// Handles a single MCP JSON-RPC 2.0 request line live against this WebStudio session.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming JSON-RPC 2.0 message line.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<String>` - JSON-RPC response line or `None` for notifications.
+    pub fn mcp_handle(&mut self, line: &str) -> Option<String> {
+        self.get_mut_studio().dispatch_mcp_line(line)
+    }
+
     /// Read the current unload state instead of caching the last rendered frame.
     ///
     /// # Returns

@@ -1,0 +1,14 @@
+/// Minimum waveform/parade scope trace width.
+pub(crate) const MIN_SCOPE_WIDTH: usize = 32;
+/// Maximum waveform/parade scope trace width.
+pub(crate) const MAX_SCOPE_WIDTH: usize = 512;
+/// Minimum waveform/parade scope trace height.
+pub(crate) const MIN_SCOPE_HEIGHT: usize = 16;
+/// Maximum waveform/parade scope trace height.
+pub(crate) const MAX_SCOPE_HEIGHT: usize = 256;
+/// Minimum square vectorscope grid size.
+pub(crate) const MIN_VECTOR_SIZE: usize = 32;
+/// Maximum square vectorscope grid size.
+pub(crate) const MAX_VECTOR_SIZE: usize = 256;
+/// Seven standard luminance percentiles: P01, P05, P25, P50, P75, P95, P99.
+pub(crate) const PERCENTILE_POINTS: [f64; 7] = [0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99];

@@ -63,6 +63,22 @@ fn read_header(bytes: &[u8], start: usize) -> Result<(BTreeMap<String, String>, 
     }
 }
 
+/// Extracts primary FITS header key-value cards for metadata inspection.
+///
+/// # Arguments
+/// - `&[u8]` - Encoded FITS file bytes.
+///
+/// # Returns
+/// `BTreeMap<String, String>` - Header keywords or empty map if invalid.
+pub(crate) fn parse_fits_headers(bytes: &[u8]) -> BTreeMap<String, String> {
+    if bytes.len() < FITS_CARD_SIZE || &bytes[..8] != FITS_SIMPLE {
+        return BTreeMap::new();
+    }
+    read_header(bytes, 0)
+        .map(|(headers, _): (BTreeMap<String, String>, usize)| headers)
+        .unwrap_or_default()
+}
+
 /// Read a mandatory integer header value.
 ///
 /// # Arguments
@@ -150,6 +166,24 @@ fn read_sample(data: &[u8], index: usize, bitpix: i32) -> Result<f64, String> {
         -64 => f64::from_be_bytes(array),
         _ => return Err(FITS_ERROR_BITPIX.to_string()),
     })
+}
+
+/// Maps a FITS BAYERPAT keyword value to the internal Bayer pattern code (`8..=11`).
+///
+/// # Arguments
+/// - `&BTreeMap<String, String>` - Parsed FITS header map.
+///
+/// # Returns
+/// `Option<u32>` - Bayer ID when a supported pattern is declared.
+fn fits_bayer_id(header: &BTreeMap<String, String>) -> Option<u32> {
+    let pat: String = header.get(FITS_KEY_BAYERPAT)?.trim().to_ascii_uppercase();
+    match pat.as_str() {
+        FITS_BAYER_RGGB => Some(8),
+        FITS_BAYER_GRBG => Some(9),
+        FITS_BAYER_GBRG => Some(10),
+        FITS_BAYER_BGGR => Some(11),
+        _ => None,
+    }
 }
 
 /// Decode one image HDU or skip a non-image HDU.
@@ -243,23 +277,63 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
     let pixel_count: usize = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
-    let mut pixels: Vec<f32> = vec![1.0; pixel_count * 4];
-    for channel in 0..channels {
-        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let value: f32 =
-                (read_sample(data, channel * pixel_count + index, bitpix)? * scale + zero) as f32;
-            if !value.is_finite() {
-                return Err(FITS_ERROR_SAMPLE.into());
-            }
-            if channels == 1 {
-                pixel[..3].fill(value);
+    let bottom_up: bool = header
+        .get(FITS_KEY_ROWORDER)
+        .is_some_and(|v: &String| v.trim().eq_ignore_ascii_case(FITS_ROWORDER_BOTTOM_UP));
+    let bayer: Option<u32> = if channels == 1 && width >= 2 && height >= 2 {
+        fits_bayer_id(&header)
+    } else {
+        None
+    };
+    let mut image: Rgba32FImage = if let Some(bayer_id) = bayer {
+        let mut mono: Vec<f32> = vec![0.0; pixel_count];
+        let mut valid_mask: Vec<bool> = vec![true; pixel_count];
+        for index in 0..pixel_count {
+            let raw_val: f64 = read_sample(data, index, bitpix)?;
+            if raw_val.is_nan() && bitpix < 0 {
+                valid_mask[index] = false;
+                mono[index] = 0.0;
             } else {
-                pixel[channel] = value;
+                let value: f32 = (raw_val * scale + zero) as f32;
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.into());
+                }
+                mono[index] = value;
             }
         }
+        let mut img: Rgba32FImage = expand_mono(&mono, width, height, bayer_id)
+            .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
+        for (idx, px) in img.as_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if !valid_mask[idx] {
+                *px = [0.0; 4];
+            }
+        }
+        img
+    } else {
+        let mut pixels: Vec<f32> = vec![1.0; pixel_count * 4];
+        for channel in 0..channels {
+            for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let raw_val: f64 = read_sample(data, channel * pixel_count + index, bitpix)?;
+                if raw_val.is_nan() && bitpix < 0 {
+                    *pixel = [0.0; 4];
+                    continue;
+                }
+                let value: f32 = (raw_val * scale + zero) as f32;
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.into());
+                }
+                if channels == 1 {
+                    pixel[..3].fill(value);
+                } else {
+                    pixel[channel] = value;
+                }
+            }
+        }
+        Rgba32FImage::from_raw(width, height, pixels).ok_or_else(|| FITS_ERROR_SIZE.to_string())?
+    };
+    if bottom_up {
+        image = imageops::flip_vertical(&image);
     }
-    let image: Rgba32FImage =
-        Rgba32FImage::from_raw(width, height, pixels).ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
     let next: usize = data_offset
         .checked_add(padded(data_size)?)
         .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;

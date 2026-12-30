@@ -1,7 +1,7 @@
 use super::*;
 
 /// Linear-light landscape and astrophotography controls.
-#[derive(Clone, Copy, Debug, Default, Getter, Setter)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Getter, PartialEq, Serialize, Setter)]
 pub struct Adjustments {
     /// Exposure in stops; negative darkens and positive brightens.
     #[get(type(copy))]
@@ -48,6 +48,12 @@ pub struct Adjustments {
     /// Edge-aware bilateral denoising strength.
     #[get(type(copy))]
     pub(crate) denoise: f32,
+    /// Luminance-preserving chroma-only bilateral denoising strength.
+    #[get(type(copy))]
+    pub(crate) chroma_noise: f32,
+    /// Isolated single-channel hot-pixel repair, from zero (off) to one (local median).
+    #[get(type(copy))]
+    pub(crate) hot_pixel: f32,
     /// Astrophotography asinh stretch strength.
     #[get(type(copy))]
     pub(crate) stretch: f32,

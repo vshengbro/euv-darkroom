@@ -1,0 +1,10 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const COMMAND: &str = "animate";
+pub(crate) const GIF: &str = "gif";
+pub(crate) const EXPORT_GIF: &str = "导出帧动画";
+pub(crate) const ANIMATION: &str = "图层序列  /  GIF";
+pub(crate) const ORDER: &str = "可见层从下往上逐帧输出，透明处衬黑";
+pub(crate) const RATES: [&str; 3] = ["5 fps", "10 fps", "20 fps"];
+pub(super) const DELAY_ERROR: &str = "帧间隔应为 20 至 10000 毫秒，且为 10 的倍数";
+pub(super) const NO_SEQUENCE: &str = "至少需要两个可见图层，每层对应一帧";
+pub(super) const TOO_LARGE: &str = "动画超过像素预算，请缩小画布或减少可见图层";

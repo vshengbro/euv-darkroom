@@ -8,6 +8,20 @@ pub(crate) const SINGLE: &str = "请单独打开一个工程，校准主帧只�
 pub(crate) const NO_FILES: &str = "未读取到可用帧";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PICK: &str = "打开照片或序列";
+pub(super) const COVERAGE_HEADER: &str = "channel,state,layer,width,height,zero,partial,full,positive,area_px,percent,x,y,span_w,span_h,center_x,center_y\r\n";
+pub(super) const PLANE_KEYS: [&str; 3] = ["selection", "alpha", "mask"];
+pub(super) const PLANE_STATES: [[&str; 2]; 3] = [
+    ["absent", "present"],
+    ["hidden", "visible"],
+    ["disabled", "enabled"],
+];
+pub(crate) const STACK_CSV_EXT: &str = "csv";
+pub(super) const COVERAGE_NAME: &str = "Darkroom-Coverage.csv";
+pub(crate) const STACK_CSV_NAME: &str = "Darkroom-Stack.csv";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REPORT_SAVED: &str = "已导出上次合成的报告 · 不含待选修改";
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REPORT_DOWNLOAD: &str = "已请求下载上次合成的报告 · 不含待选修改";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SAVE_TITLE: &str = "保存到…";
 #[cfg(not(target_arch = "wasm32"))]

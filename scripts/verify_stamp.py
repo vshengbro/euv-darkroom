@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from astropy.io import fits
 
-from verify_luminosity import digest, project
+from verify_luminosity import current_fixture, digest, project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -632,7 +632,7 @@ def verify_real(binary, kind, path, folder):
     if kind == "photo":
         source = run_setup(binary, "convert", folder / "real-photo-input.darkroom", path)
     else:
-        source = path
+        source = current_fixture(binary, path, folder / 'stamp-migrated.darkroom')
     shape = project_shape(source)
     height, width = shape
     layers, active, selection = project(source)

@@ -21,7 +21,7 @@ pub(crate) fn validate_frame(
         return Err(String::from(ERROR_DIMENSIONS));
     }
     for pixel in image.as_raw().as_chunks::<4>().0 {
-        if pixel[..3].iter().any(|value: &f32| !value.is_finite()) {
+        if pixel.iter().any(|value: &f32| !value.is_finite()) {
             return Err(String::from(ERROR_NONFINITE));
         }
     }

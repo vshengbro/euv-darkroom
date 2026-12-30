@@ -1,0 +1,22 @@
+[package]
+name = "darkroom-agent"
+version.workspace = true
+edition.workspace = true
+publish = false
+exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dependencies]
+darkroom-core.workspace = true
+darkroom-astro.workspace = true
+darkroom-video.workspace = true
+darkroom-develop.workspace = true
+darkroom-formats.workspace = true
+darkroom-document.workspace = true
+
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+lombok-macros.workspace = true

@@ -41,15 +41,17 @@ pub(crate) struct PsdLayerRecord {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) blend: PsdBlend,
-    pub(crate) rect: [u32; 4],
+    pub(crate) rect: [i32; 4],
     pub(crate) ids: Vec<i16>,
     pub(crate) lengths: Vec<u64>,
     pub(crate) mask: Option<PsdMaskRecord>,
     pub(crate) clipped: bool,
+    pub(crate) has_alpha: bool,
 }
 
 pub(crate) struct PsdMaskRecord {
     pub(crate) samples: Vec<f32>,
     pub(crate) enabled: bool,
-    pub(crate) rect: [u32; 4],
+    pub(crate) invert: bool,
+    pub(crate) rect: [i32; 4],
 }

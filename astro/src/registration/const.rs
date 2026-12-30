@@ -1,4 +1,12 @@
 pub(crate) const DEFAULT_GRID: usize = 4;
+pub(crate) const QUALITY_SAMPLES: usize = 16_384;
+pub(crate) const SKY_SAMPLES: usize = 8_192;
+pub(crate) const VALIDATION_BLOCK: usize = 1024;
+pub(crate) const SELECTION_ERROR: &str = "invalid selection weights";
+pub(crate) const NO_DETAIL_ERROR: &str = "selection has no visible detail";
+pub(crate) const PICKS_LENGTH_ERROR: &str = "picks length does not match frames";
+pub(crate) const NO_PICKS_ERROR: &str = "at least one frame must be picked";
+pub(crate) const PICKED_BLANK_ERROR: &str = "picked frame is blank";
 pub(crate) const STAR_LIMIT: usize = 96;
 pub(crate) const MATCH_RADIUS: f32 = 2.0;
 pub(crate) const TILE_RADIUS: i32 = 12;
