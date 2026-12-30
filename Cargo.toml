@@ -6,7 +6,7 @@ publish = false
 exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
 
 [workspace]
-members = ["astro", "develop", "document", "formats"]
+members = ["core", "astro", "develop", "document", "formats", "video", "agent"]
 resolver = "3"
 
 [workspace.package]
@@ -14,8 +14,20 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+darkroom-core = { path = "core" }
+darkroom-agent = { path = "agent" }
+darkroom-astro = { path = "astro" }
+darkroom-video = { path = "video" }
+darkroom-develop = { path = "develop" }
+darkroom-formats = { path = "formats" }
+darkroom-document = { path = "document" }
+
+flate2 = "1.2.0"
 rayon = "1.12.0"
-lombok-macros = "14.0.0"
+tempfile = "3.27.0"
+serde_json = "1.0.158"
+lombok-macros = "17.119.0"
+serde = { version = "1.0.230", features = ["derive"] }
 image = { version = "0.25.10", default-features = false }
 
 [features]
@@ -30,13 +42,13 @@ rfd = { version = "0.18.0", default-features = false, features = [
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-web-sys = { version = "0.3", features = [
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3.108", features = [
     "Url",
     "Blob",
     "File",
@@ -49,19 +61,23 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dependencies]
-darkroom-astro = { path = "astro" }
-darkroom-develop = { path = "develop" }
-darkroom-formats = { path = "formats" }
-darkroom-document = { path = "document" }
+darkroom-core.workspace = true
+darkroom-agent.workspace = true
+darkroom-astro.workspace = true
+darkroom-video.workspace = true
+darkroom-develop.workspace = true
+darkroom-formats.workspace = true
+darkroom-document.workspace = true
 
-euv = "=0.77.16"
-euv-ui = "=0.77.16"
+euv = "=0.78.7"
+euv-ui = "=0.78.7"
 image.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
 lombok-macros.workspace = true
 
 [dev-dependencies]
-euv-automation = "=0.77.16"
+euv-automation = "=0.78.7"
 
 [profile.dev]
 debug = 0

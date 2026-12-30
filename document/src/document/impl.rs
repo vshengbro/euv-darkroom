@@ -1,5 +1,186 @@
 use super::*;
 
+/// Inherent helpers for [`Blend`], bridging all 27 Photoshop modes to `darkroom-core`.
+impl Blend {
+    /// Return all 27 Photoshop blend modes in canonical UI order.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static [Blend]` - Complete ordered slice of blend modes.
+    pub fn all() -> &'static [Blend] {
+        &ALL_BLENDS
+    }
+
+    /// Convert this document blend mode to its `darkroom-core` equivalent.
+    ///
+    /// # Returns
+    ///
+    /// - `BlendMode` - Core HDR-safe blend mode.
+    pub fn to_core_mode(self) -> BlendMode {
+        match self {
+            Self::Normal => BlendMode::Normal,
+            Self::Multiply => BlendMode::Multiply,
+            Self::Screen => BlendMode::Screen,
+            Self::Overlay => BlendMode::Overlay,
+            Self::Lighten => BlendMode::Lighten,
+            Self::Darken => BlendMode::Darken,
+            Self::Difference => BlendMode::Difference,
+            Self::ColorDodge => BlendMode::ColorDodge,
+            Self::ColorBurn => BlendMode::ColorBurn,
+            Self::SoftLight => BlendMode::SoftLight,
+            Self::HardLight => BlendMode::HardLight,
+            Self::Exclusion => BlendMode::Exclusion,
+            Self::Dissolve => BlendMode::Dissolve,
+            Self::LinearBurn => BlendMode::LinearBurn,
+            Self::DarkerColor => BlendMode::DarkerColor,
+            Self::LinearDodge => BlendMode::LinearDodge,
+            Self::LighterColor => BlendMode::LighterColor,
+            Self::VividLight => BlendMode::VividLight,
+            Self::LinearLight => BlendMode::LinearLight,
+            Self::PinLight => BlendMode::PinLight,
+            Self::HardMix => BlendMode::HardMix,
+            Self::Subtract => BlendMode::Subtract,
+            Self::Divide => BlendMode::Divide,
+            Self::Hue => BlendMode::Hue,
+            Self::Saturation => BlendMode::Saturation,
+            Self::Color => BlendMode::Color,
+            Self::Luminosity => BlendMode::Luminosity,
+        }
+    }
+
+    /// Convert a `darkroom-core` blend mode to its document equivalent.
+    ///
+    /// # Arguments
+    ///
+    /// - `BlendMode` - Core HDR-safe blend mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Blend` - Document blend mode.
+    pub fn from_core_mode(mode: BlendMode) -> Blend {
+        match mode {
+            BlendMode::Normal => Self::Normal,
+            BlendMode::Multiply => Self::Multiply,
+            BlendMode::Screen => Self::Screen,
+            BlendMode::Overlay => Self::Overlay,
+            BlendMode::Lighten => Self::Lighten,
+            BlendMode::Darken => Self::Darken,
+            BlendMode::Difference => Self::Difference,
+            BlendMode::ColorDodge => Self::ColorDodge,
+            BlendMode::ColorBurn => Self::ColorBurn,
+            BlendMode::SoftLight => Self::SoftLight,
+            BlendMode::HardLight => Self::HardLight,
+            BlendMode::Exclusion => Self::Exclusion,
+            BlendMode::Dissolve => Self::Dissolve,
+            BlendMode::LinearBurn => Self::LinearBurn,
+            BlendMode::DarkerColor => Self::DarkerColor,
+            BlendMode::LinearDodge => Self::LinearDodge,
+            BlendMode::LighterColor => Self::LighterColor,
+            BlendMode::VividLight => Self::VividLight,
+            BlendMode::LinearLight => Self::LinearLight,
+            BlendMode::PinLight => Self::PinLight,
+            BlendMode::HardMix => Self::HardMix,
+            BlendMode::Subtract => Self::Subtract,
+            BlendMode::Divide => Self::Divide,
+            BlendMode::Hue => Self::Hue,
+            BlendMode::Saturation => Self::Saturation,
+            BlendMode::Color => Self::Color,
+            BlendMode::Luminosity => Self::Luminosity,
+        }
+    }
+
+    /// Return the stable snake_case machine key for this blend mode.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Machine-readable key.
+    pub fn key(self) -> &'static str {
+        self.to_core_mode().key()
+    }
+
+    /// Parse a blend mode from its case-insensitive machine key.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Blend key name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Blend>` - Parsed blend mode when recognized.
+    pub fn from_key(name: &str) -> Option<Blend> {
+        BlendMode::from_key(name).map(Self::from_core_mode)
+    }
+}
+
+/// Weighted measurements of a finite, straight-alpha composite.
+impl LightStats {
+    /// Population standard deviations for R, G, B and linear luminance.
+    ///
+    /// # Returns
+    ///
+    /// - `[f64; 4]` - Spread in linear units, zero for a single contributing sample.
+    pub fn get_stddev(&self) -> [f64; 4] {
+        if self.get_weight() == 0.0 {
+            return [0.0; 4];
+        }
+        self.get_scatter()
+            .map(|sum: f64| (sum / self.get_weight()).sqrt())
+    }
+
+    /// Incorporate one finite sample with positive weight using centered differences.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f64; 4]` - Linear RGB and luminance.
+    /// - `f64` - Effective coverage.
+    fn add(&mut self, values: [f64; 4], weight: f64) {
+        let prior: f64 = self.get_weight();
+        let combined: f64 = prior + weight;
+        let ratio: f64 = weight / combined;
+        let cross: f64 = prior * ratio;
+        for (i, x) in values.into_iter().enumerate() {
+            let delta: f64 = x - self.get_mean()[i];
+            self.get_mut_mean()[i] = if weight <= prior {
+                self.get_mean()[i] + delta * ratio
+            } else {
+                x - delta * (prior / combined)
+            };
+            self.get_mut_scatter()[i] += delta * delta * cross;
+            if self.get_count() == 0 {
+                self.get_mut_minimum()[i] = x;
+                self.get_mut_maximum()[i] = x;
+            } else {
+                self.get_mut_minimum()[i] = self.get_minimum()[i].min(x);
+                self.get_mut_maximum()[i] = self.get_maximum()[i].max(x);
+            }
+        }
+        self.set_count(self.get_count() + 1);
+        self.set_weight(combined);
+    }
+
+    /// Merge a nonempty block, including both between-block and internal variance.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Completed measurements from the next block in image order.
+    fn merge(&mut self, block: Self) {
+        if block.get_count() == 0 {
+            return;
+        }
+        if self.get_count() == 0 {
+            *self = block;
+            return;
+        }
+        self.add(block.get_mean(), block.get_weight());
+        self.set_count(self.get_count() + block.get_count() - 1);
+        for i in 0..4 {
+            self.get_mut_scatter()[i] += block.get_scatter()[i];
+            self.get_mut_minimum()[i] = self.get_minimum()[i].min(block.get_minimum()[i]);
+            self.get_mut_maximum()[i] = self.get_maximum()[i].max(block.get_maximum()[i]);
+        }
+    }
+}
+
 /// Constructs documents and exposes their rendered and editable state.
 impl Document {
     /// Creates a one-layer document from a validated image.
@@ -15,7 +196,7 @@ impl Document {
         validate_image(&image)?;
         let state: Arc<State> = Arc::new(State {
             layers: vec![Layer {
-                name: "Layer 1".into(),
+                name: LAYER_DEFAULT_NAME.into(),
                 visible: true,
                 opacity: 1.0,
                 blend: Blend::Normal,
@@ -24,12 +205,21 @@ impl Document {
                 mask_enabled: true,
                 curves: IDENTITY_CURVES,
                 image: Arc::new(image),
+                fill_opacity: 1.0,
+                lock_alpha: false,
+                lock_pixels: false,
+                blend_if: None,
+                group_id: None,
+                adjustment: None,
+                style: None,
             }],
             active: 0,
             selection: None,
+            channels: BTreeMap::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
+            labels: vec![HISTORY_INITIAL.to_owned()],
             cursor: 0,
         };
         Ok(Self {
@@ -56,11 +246,13 @@ impl Document {
             layers,
             active,
             selection: None,
+            channels: BTreeMap::new(),
         });
         let previous: State = State {
             layers: Vec::new(),
             active: 0,
             selection: None,
+            channels: BTreeMap::new(),
         };
         for layer in state.get_layers() {
             validate_name(layer.get_name_ref())?;
@@ -68,6 +260,7 @@ impl Document {
         state.validate(&previous)?;
         let history: History = History {
             states: vec![Arc::clone(&state)],
+            labels: vec![HISTORY_INITIAL.to_owned()],
             cursor: 0,
         };
         Ok(Self {
@@ -82,86 +275,115 @@ impl Document {
     /// effective alpha. A clipped lower layer contributes its own clipping coverage
     /// recursively. A first layer or a hidden immediate base renders unclipped, while
     /// a visible base with zero opacity or transparency produces zero clip coverage.
+    /// Non-destructive adjustment layers and layer styles are evaluated dynamically.
     ///
     /// # Returns
     ///
     /// - `Rgba32FImage` - The rendered straight-alpha linear HDR image.
     pub fn render(&self) -> Rgba32FImage {
-        let state: &State = self.get_state();
-        let layers: &[Layer] = state.get_layers();
-        let (width, height): (u32, u32) = layers[0].get_image().dimensions();
-        let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
-        let pixels: &mut [f32] = output.as_mut();
-        let pixel_count: usize = width as usize * height as usize;
-        let mut previous_clip: Vec<f32> = if layers.iter().any(|layer: &Layer| layer.get_clipped())
-        {
-            vec![1.0; pixel_count]
-        } else {
-            Vec::new()
-        };
-        let mut previous_clipped: bool = false;
-        for (index, layer) in layers.iter().enumerate() {
-            let clipped: bool = layer.get_clipped() && index > 0 && layers[index - 1].get_visible();
-            if !layer.get_visible() {
-                previous_clipped = false;
-                continue;
-            }
-            let opacity: f32 = layer.get_opacity();
-            if opacity == 0.0 {
-                previous_clipped = clipped;
-                continue;
-            }
-            let blend: Blend = layer.get_blend();
-            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
-            let curves: Option<[Tone; 4]> = layer.tone_table();
-            if clipped {
-                let base: &Layer = &layers[index - 1];
-                let base_mask: Option<&[f32]> =
-                    base.mask().filter(|_: &&[f32]| base.get_mask_enabled());
-                let inherit_previous: bool = previous_clipped;
-                pixels
-                    .par_chunks_exact_mut(4)
-                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
-                    .enumerate()
-                    .zip(previous_clip.par_iter_mut())
-                    .with_min_len(4096)
-                    .for_each(|((index, (out, pixel)), inherited): ClippedPixel<'_, '_>| {
-                        let base_alpha: f32 = base.get_image().as_raw()[index * 4 + 3]
-                            * base_mask.map_or(1.0, |values: &[f32]| values[index])
-                            * base.get_opacity();
-                        let clip: f32 =
-                            base_alpha * if inherit_previous { *inherited } else { 1.0 };
-                        *inherited = clip;
-                        let alpha: f32 = pixel[3]
-                            * mask.map_or(1.0, |values: &[f32]| values[index])
-                            * opacity
-                            * clip;
-                        if alpha <= 0.0 {
-                            return;
-                        }
-                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
-                        composite(out, [r, g, b, alpha], blend);
-                    });
-                previous_clipped = true;
-            } else {
-                previous_clipped = false;
-                pixels
-                    .par_chunks_exact_mut(4)
-                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
-                    .enumerate()
-                    .with_min_len(4096)
-                    .for_each(|(index, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
-                        let alpha: f32 =
-                            pixel[3] * mask.map_or(1.0, |values: &[f32]| values[index]) * opacity;
-                        if alpha <= 0.0 {
-                            return;
-                        }
-                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
-                        composite(out, [r, g, b, alpha], blend);
-                    });
-            }
+        self.get_state().render_all()
+    }
+
+    /// Sample the visible composite without allocating a canvas or changing history.
+    ///
+    /// This uses the same straight-alpha blending and layer curves as `render`.
+    /// It excludes selection overlays, preview resampling and screen mapping.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Column from the left edge.
+    /// - `u32` - Row from the top edge.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[f32; 4]>` - Linear HDR RGBA, or `None` outside the document.
+    pub fn sample_composite(&self, x: u32, y: u32) -> Option<[f32; 4]> {
+        let (width, height): (u32, u32) = self.active_image().dimensions();
+        if x >= width || y >= height {
+            return None;
         }
-        output
+        Some(
+            self.get_state()
+                .composite_at(y as usize * width as usize + x as usize),
+        )
+    }
+
+    /// Read raw coverage at full resolution without rendering or copying image planes.
+    /// Visibility, mask state, layer opacity and clipping do not change these weights.
+    ///
+    /// # Returns
+    ///
+    /// - `[Option<CoverageStats>; 3]` - Current selection, active alpha, stored mask.
+    ///   Missing channels are `None`, distinct from a present all-zero plane.
+    pub fn coverage_stats(&self) -> [Option<CoverageStats>; 3] {
+        let layer: &Layer = &self.layers()[self.active()];
+        let image: &Rgba32FImage = layer.source_image();
+        let width: u32 = image.width();
+        let count: usize = width as usize * image.height() as usize;
+        let [selection, mask]: [Option<CoverageStats>; 2] =
+            [self.selection(), layer.mask()].map(|plane: Option<&[f32]>| {
+                plane.map(|values: &[f32]| coverage_plane(width, count, |i: usize| values[i]))
+            });
+        [
+            selection,
+            Some(coverage_plane(width, count, |i: usize| {
+                image.as_raw()[4 * i + 3]
+            })),
+            mask,
+        ]
+    }
+
+    /// Measure the canvas and soft selection without allocating a rendered image.
+    /// Both use the same straight-alpha composite. Alpha weights the global reading;
+    /// the regional reading additionally applies the selection's fractional coverage.
+    ///
+    /// # Returns
+    ///
+    /// - `LightMeter` - Linear RGB and luminance statistics, excluding nonfinite and
+    ///   fully transparent pixels. Missing or empty regions have no reading.
+    pub fn meter(&self) -> LightMeter {
+        let mask: Option<&[f32]> = self.selection();
+        let (width, _): (u32, u32) = self.active_image().dimensions();
+        let size: usize = self.active_image().as_raw().len() / 4;
+        let tables: Vec<Option<[Tone; 4]>> = self
+            .get_state()
+            .get_layers()
+            .iter()
+            .map(Layer::tone_table)
+            .collect();
+        let blocks: Vec<[LightStats; 2]> = (0..size.div_ceil(METER_BLOCK))
+            .into_par_iter()
+            .map(|n: usize| {
+                let start: usize = n * METER_BLOCK;
+                let mut full: LightStats = LightStats::default();
+                let mut selected: LightStats = LightStats::default();
+                for i in start..size.min(start + METER_BLOCK) {
+                    let pixel: [f32; 4] = self.get_state().composite_at_cached(i, width, &tables);
+                    let Some(y) = linear_luminance(&pixel) else {
+                        continue;
+                    };
+                    let [r, g, b, alpha]: [f64; 4] = pixel.map(f64::from);
+                    let values: [f64; 4] = [r, g, b, y];
+                    full.add(values, alpha);
+                    if let Some(coverage) = mask
+                        && coverage[i] > 0.0
+                    {
+                        selected.add(values, alpha * f64::from(coverage[i]));
+                    }
+                }
+                [full, selected]
+            })
+            .collect();
+        let mut total: LightStats = LightStats::default();
+        let mut region: LightStats = LightStats::default();
+        for [full, selected] in blocks {
+            total.merge(full);
+            region.merge(selected);
+        }
+        LightMeter {
+            canvas: (total.get_count() > 0).then_some(total),
+            selection: (region.get_count() > 0).then_some(region),
+        }
     }
 
     /// Returns the active layer image regardless of visibility.
@@ -171,7 +393,7 @@ impl Document {
     /// - `&Rgba32FImage` - The active layer image.
     pub fn active_image(&self) -> &Rgba32FImage {
         let state: &State = self.get_state();
-        state.get_layers()[state.get_active()].get_image()
+        state.get_layers()[state.get_active()].source_image()
     }
 
     /// Returns visible layer images from bottom to top.
@@ -184,7 +406,7 @@ impl Document {
             .get_layers()
             .iter()
             .filter(|layer: &&Layer| layer.get_visible())
-            .map(|layer: &Layer| layer.get_image().as_ref())
+            .map(Layer::source_image)
             .collect()
     }
 
@@ -225,11 +447,20 @@ impl Document {
     ///
     /// - `Result<(), String>` - Success or a validation error.
     pub fn edit(&mut self, edit: Edit) -> Result<(), String> {
+        let label: String = describe_edit(&edit);
         let mut next: State = self.get_state().as_ref().clone();
         next.apply(edit)?;
         let previous: &State = self.get_state();
+        let channels_eq: bool = next.channels.len() == previous.channels.len()
+            && next.channels.iter().all(|(k, v): (&String, &Arc<[f32]>)| {
+                previous
+                    .channels
+                    .get(k)
+                    .is_some_and(|old: &Arc<[f32]>| Arc::ptr_eq(v, old) || v == old)
+            });
         if next.get_active() == previous.get_active()
             && coverage_eq(&next.selection, &previous.selection)
+            && channels_eq
             && next.layers.len() == previous.layers.len()
             && next
                 .layers
@@ -239,9 +470,16 @@ impl Document {
                     a.name == b.name
                         && a.visible == b.visible
                         && a.opacity.to_bits() == b.opacity.to_bits()
+                        && a.fill_opacity.to_bits() == b.fill_opacity.to_bits()
                         && a.blend == b.blend
                         && a.clipped == b.clipped
                         && a.mask_enabled == b.mask_enabled
+                        && a.lock_alpha == b.lock_alpha
+                        && a.lock_pixels == b.lock_pixels
+                        && a.blend_if == b.blend_if
+                        && a.group_id == b.group_id
+                        && a.adjustment == b.adjustment
+                        && a.style == b.style
                         && a.curves == b.curves
                         && coverage_eq(&a.mask, &b.mask)
                         && (Arc::ptr_eq(&a.image, &b.image) || a.image == b.image)
@@ -253,10 +491,13 @@ impl Document {
         let mut history: History = self.get_history().as_ref().clone();
         let cursor: usize = history.get_cursor();
         history.get_mut_states().truncate(cursor + 1);
+        history.get_mut_labels().truncate(cursor + 1);
         history.get_mut_states().push(Arc::new(next));
+        history.get_mut_labels().push(label);
         let state_count: usize = history.get_states().len();
         if state_count > HISTORY_LIMIT {
             history.get_mut_states().remove(0);
+            history.get_mut_labels().remove(0);
         }
         let cursor: usize = history.get_states().len() - 1;
         history.set_cursor(cursor);
@@ -270,22 +511,62 @@ impl Document {
         Ok(())
     }
 
+    /// Return ordered human-readable labels for every retained history snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `&[String]` - History snapshot descriptions from oldest to newest.
+    pub fn history_entries(&self) -> &[String] {
+        self.get_history().get_labels()
+    }
+
+    /// Return sorted names of all saved alpha channels in this document.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<String>` - Saved channel names.
+    pub fn saved_channels(&self) -> Vec<String> {
+        self.get_state().get_channels().keys().cloned().collect()
+    }
+
+    /// Locate the current snapshot in the retained undo window.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, usize)` - Zero-based cursor and number of retained states, including redo.
+    pub fn history_position(&self) -> (usize, usize) {
+        (
+            self.get_history().get_cursor(),
+            self.get_history().get_states().len(),
+        )
+    }
+
+    /// Restore a retained snapshot without appending a new edit or discarding redo.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Zero-based position relative to the oldest retained state.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - False if already selected or outside the retained window.
+    pub fn seek_history(&mut self, index: usize) -> bool {
+        let (cursor, count): (usize, usize) = self.history_position();
+        if index == cursor || index >= count {
+            return false;
+        }
+        self.set_state(Arc::clone(&self.get_history().get_states()[index]));
+        Arc::make_mut(self.get_mut_history()).set_cursor(index);
+        true
+    }
+
     /// Restores the preceding history snapshot.
     ///
     /// # Returns
     ///
     /// - `bool` - Whether an undo transition occurred.
     pub fn undo(&mut self) -> bool {
-        if self.get_history().get_cursor() == 0 {
-            return false;
-        }
-        let mut history: History = self.get_history().as_ref().clone();
-        let cursor: usize = history.get_cursor() - 1;
-        history.set_cursor(cursor);
-        let state: Arc<State> = Arc::clone(&history.get_states()[cursor]);
-        self.set_state(state);
-        self.set_history(Arc::new(history));
-        true
+        self.seek_history(self.get_history().get_cursor().saturating_sub(1))
     }
 
     /// Restores the following history snapshot.
@@ -294,17 +575,7 @@ impl Document {
     ///
     /// - `bool` - Whether a redo transition occurred.
     pub fn redo(&mut self) -> bool {
-        let cursor: usize = self.get_history().get_cursor();
-        if cursor + 1 >= self.get_history().get_states().len() {
-            return false;
-        }
-        let mut history: History = self.get_history().as_ref().clone();
-        let cursor: usize = cursor + 1;
-        history.set_cursor(cursor);
-        let state: Arc<State> = Arc::clone(&history.get_states()[cursor]);
-        self.set_state(state);
-        self.set_history(Arc::new(history));
-        true
+        self.seek_history(self.get_history().get_cursor() + 1)
     }
 }
 
@@ -345,6 +616,13 @@ impl Layer {
             mask: None,
             mask_enabled: true,
             curves: IDENTITY_CURVES,
+            fill_opacity: 1.0,
+            lock_alpha: false,
+            lock_pixels: false,
+            blend_if: None,
+            group_id: None,
+            adjustment: None,
+            style: None,
         })
     }
 
@@ -406,6 +684,15 @@ impl Layer {
         self.get_curves()
     }
 
+    /// Borrow original pixels regardless of visibility, curves, mask or opacity.
+    ///
+    /// # Returns
+    ///
+    /// - `&Rgba32FImage` - Stored straight-alpha linear pixels, without copying.
+    pub fn source_image(&self) -> &Rgba32FImage {
+        self.get_image()
+    }
+
     /// Returns the layer pixels with curves applied and alpha left independent.
     ///
     /// # Returns
@@ -464,6 +751,221 @@ impl Layer {
 
 /// Validates and mutates individual document snapshots.
 impl State {
+    /// Render all visible layers including non-destructive adjustments, layer styles, and 27 blend modes.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Rendered straight-alpha linear HDR image.
+    pub(crate) fn render_all(&self) -> Rgba32FImage {
+        let layers: &[Layer] = self.get_layers();
+        let (width, height): (u32, u32) = layers[0].get_image().dimensions();
+        let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+        let pixels: &mut [f32] = output.as_mut();
+        let pixel_count: usize = width as usize * height as usize;
+        let mut previous_clip: Vec<f32> = if layers.iter().any(|layer: &Layer| layer.get_clipped())
+        {
+            vec![1.0; pixel_count]
+        } else {
+            Vec::new()
+        };
+        let mut previous_clipped: bool = false;
+        let width_usize: usize = width as usize;
+        for (index, layer) in layers.iter().enumerate() {
+            let clipped: bool = layer.get_clipped() && index > 0 && layers[index - 1].get_visible();
+            if !layer.get_visible() {
+                previous_clipped = false;
+                continue;
+            }
+            let opacity: f32 = layer.get_opacity();
+            if opacity == 0.0 {
+                previous_clipped = clipped;
+                continue;
+            }
+            let blend: Blend = layer.get_blend();
+            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
+            let fill_opacity: f32 = layer.get_fill_opacity();
+            let blend_if: Option<[f32; 4]> = layer.get_blend_if();
+            if let Some(adjustment) = layer.get_adjustment() {
+                let base_opt: Option<&Layer> = clipped.then(|| &layers[index - 1]);
+                let base_mask: Option<&[f32]> = base_opt
+                    .and_then(|b: &Layer| b.mask().filter(|_: &&[f32]| b.get_mask_enabled()));
+                let inherit_previous: bool = previous_clipped;
+                pixels
+                    .par_chunks_exact_mut(4)
+                    .enumerate()
+                    .with_min_len(4096)
+                    .for_each(|(i, out): (usize, &mut [f32])| {
+                        let clip: f32 = if let Some(base) = base_opt {
+                            let ba: f32 = layer_alpha(
+                                base.get_image().as_raw()[i * 4 + 3],
+                                base_mask,
+                                i,
+                                base.get_opacity(),
+                            );
+                            ba * if inherit_previous {
+                                previous_clip[i]
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        let m: f32 = mask.map_or(1.0, |v: &[f32]| v[i]);
+                        let eff: f32 = opacity * fill_opacity * m * clip;
+                        if eff <= 0.0 || out[3] <= 0.0 {
+                            return;
+                        }
+                        let orig: [f32; 3] = [out[0], out[1], out[2]];
+                        let adj: [f32; 3] = apply_adjustment_rgb(adjustment, orig);
+                        let blended: [f32; 3] = blend.to_core_mode().blend_rgb(orig, adj);
+                        let bif: f32 = blend_if_weight(blend_if, orig);
+                        let w: f32 = (eff * bif).clamp(0.0, 1.0);
+                        for c in 0..3 {
+                            out[c] = orig[c] + (blended[c] - orig[c]) * w;
+                        }
+                    });
+                previous_clipped = clipped;
+                continue;
+            }
+            if let Some(style) = layer.get_style()
+                && style.is_active()
+            {
+                let raw: &[f32] = layer.get_image().as_raw();
+                let eff_alpha: Vec<f32> = (0..pixel_count)
+                    .into_par_iter()
+                    .map(|i: usize| layer_alpha(raw[i * 4 + 3], mask, i, opacity))
+                    .collect();
+                render_layer_style(pixels, &eff_alpha, (width, height), style);
+            }
+            let curves: Option<[Tone; 4]> = layer.tone_table();
+            let eff_opacity: f32 = opacity * fill_opacity;
+            if clipped {
+                let base: &Layer = &layers[index - 1];
+                let base_mask: Option<&[f32]> =
+                    base.mask().filter(|_: &&[f32]| base.get_mask_enabled());
+                let inherit_previous: bool = previous_clipped;
+                pixels
+                    .par_chunks_exact_mut(4)
+                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
+                    .enumerate()
+                    .zip(previous_clip.par_iter_mut())
+                    .with_min_len(4096)
+                    .for_each(|((i, (out, pixel)), inherited): ClippedPixel<'_, '_>| {
+                        let base_alpha: f32 = layer_alpha(
+                            base.get_image().as_raw()[i * 4 + 3],
+                            base_mask,
+                            i,
+                            base.get_opacity(),
+                        );
+                        let clip: f32 =
+                            base_alpha * if inherit_previous { *inherited } else { 1.0 };
+                        *inherited = clip;
+                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                        let bif: f32 = blend_if_weight(blend_if, [r, g, b]);
+                        let alpha: f32 = layer_alpha(pixel[3], mask, i, eff_opacity) * clip * bif;
+                        if alpha <= 0.0 {
+                            return;
+                        }
+                        let x: u32 = (i % width_usize) as u32;
+                        let y: u32 = (i / width_usize) as u32;
+                        composite_xy(out, [r, g, b, alpha], blend, x, y);
+                    });
+                previous_clipped = true;
+            } else {
+                previous_clipped = false;
+                pixels
+                    .par_chunks_exact_mut(4)
+                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
+                    .enumerate()
+                    .with_min_len(4096)
+                    .for_each(|(i, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
+                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
+                        let bif: f32 = blend_if_weight(blend_if, [r, g, b]);
+                        let alpha: f32 = layer_alpha(pixel[3], mask, i, eff_opacity) * bif;
+                        if alpha <= 0.0 {
+                            return;
+                        }
+                        let x: u32 = (i % width_usize) as u32;
+                        let y: u32 = (i / width_usize) as u32;
+                        composite_xy(out, [r, g, b, alpha], blend, x, y);
+                    });
+            }
+        }
+        output
+    }
+
+    /// Composite one validated pixel index without coordinate conversion.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Row-major offset in the shared layer dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 4]` - Linear, straight-alpha pixel.
+    fn composite_at(&self, index: usize) -> [f32; 4] {
+        let width: u32 = self.dimensions().0;
+        let tables: Vec<Option<[Tone; 4]>> =
+            self.get_layers().iter().map(Layer::tone_table).collect();
+        self.composite_at_cached(index, width, &tables)
+    }
+
+    /// Composite one validated pixel index using precomputed tone tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Row-major pixel offset.
+    /// - `u32` - Document width for spatial blend modes.
+    /// - `&[Option<[Tone; 4]>]` - Precomputed per-layer tone tables.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 4]` - Linear, straight-alpha pixel.
+    fn composite_at_cached(
+        &self,
+        index: usize,
+        width: u32,
+        tables: &[Option<[Tone; 4]>],
+    ) -> [f32; 4] {
+        let mut result: [f32; 4] = [0.0; 4];
+        let mut previous: f32 = 1.0;
+        let x: u32 = (index % width as usize) as u32;
+        let y: u32 = (index / width as usize) as u32;
+        for (layer, table) in self.get_layers().iter().zip(tables.iter()) {
+            if !layer.get_visible() {
+                previous = 1.0;
+                continue;
+            }
+            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
+            let clip: f32 = if layer.get_clipped() { previous } else { 1.0 };
+            if let Some(adjustment) = layer.get_adjustment() {
+                let m: f32 = mask.map_or(1.0, |v: &[f32]| v[index]);
+                let eff: f32 = layer.get_opacity() * layer.get_fill_opacity() * m * clip;
+                if eff > 0.0 && result[3] > 0.0 {
+                    let orig: [f32; 3] = [result[0], result[1], result[2]];
+                    let adj: [f32; 3] = apply_adjustment_rgb(adjustment, orig);
+                    let blended: [f32; 3] = layer.get_blend().to_core_mode().blend_rgb(orig, adj);
+                    let bif: f32 = blend_if_weight(layer.get_blend_if(), orig);
+                    let w: f32 = (eff * bif).clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        result[c] = orig[c] + (blended[c] - orig[c]) * w;
+                    }
+                }
+                previous = clip;
+                continue;
+            }
+            let pixel: &[f32] = &layer.get_image().as_raw()[index * 4..index * 4 + 4];
+            let [r, g, b]: [f32; 3] = Tone::rgb(table.as_ref(), pixel);
+            let bif: f32 = blend_if_weight(layer.get_blend_if(), [r, g, b]);
+            previous = layer_alpha(pixel[3], mask, index, layer.get_opacity()) * clip;
+            let eff: f32 = previous * layer.get_fill_opacity() * bif;
+            if eff > 0.0 {
+                composite_xy(&mut result, [r, g, b, eff], layer.get_blend(), x, y);
+            }
+        }
+        result
+    }
+
     /// Returns the shared document dimensions.
     ///
     /// # Returns
@@ -571,7 +1073,7 @@ impl State {
                     self.add(&name, image)?;
                 }
             }
-            Edit::Align(images) => self.align(&images)?,
+            Edit::Align(images) => self.align(images)?,
             Edit::Replace(image) => self.replace(&image)?,
             Edit::Filter(image) => self.filter(image)?,
             Edit::Select(index) => self.select(index)?,
@@ -630,6 +1132,9 @@ impl State {
             Edit::GradientSelection(start, end, shape, operation) => {
                 self.gradient_selection(start, end, shape, operation)?
             }
+            Edit::ColorRange(point, tolerance, edge, scope, operation) => {
+                self.color_range(point, tolerance, edge, scope, operation)?;
+            }
             Edit::Deselect => {
                 self.set_selection(None);
             }
@@ -648,7 +1153,8 @@ impl State {
                 self.luminosity(low, high, transition, intersect)?
             }
             Edit::RevealSelection => self.reveal_selection()?,
-            Edit::LoadMask => self.load_mask()?,
+            Edit::LoadMask => self.layer_selection(SelectionSource::Mask, SelectionOp::Replace)?,
+            Edit::LayerSelection(source, op) => self.layer_selection(source, op)?,
             Edit::Mask | Edit::ClearMask | Edit::InvertMask => self.mask(edit)?,
             Edit::LayerMask
             | Edit::ReverseMask
@@ -678,6 +1184,157 @@ impl State {
             Edit::Wand(tolerance, contiguous) => self.wand(tolerance, contiguous)?,
             Edit::LinearGradient(start, end) => gradient(self, start, end, false)?,
             Edit::RadialGradient(inner, outer) => gradient(self, inner, outer, true)?,
+            Edit::AddAdjustment(name, adjustment) => {
+                validate_name(&name)?;
+                adjustment.validate()?;
+                if self.get_layers().len() >= MAX_LAYERS {
+                    return Err(ERROR_LAYER_LIMIT.into());
+                }
+                let (w, h): (u32, u32) = self.dimensions();
+                let blank: Rgba32FImage = Rgba32FImage::new(w, h);
+                self.get_mut_layers().push(Layer {
+                    name,
+                    visible: true,
+                    opacity: 1.0,
+                    blend: Blend::Normal,
+                    clipped: false,
+                    image: Arc::new(blank),
+                    mask: None,
+                    mask_enabled: true,
+                    curves: IDENTITY_CURVES,
+                    fill_opacity: 1.0,
+                    lock_alpha: false,
+                    lock_pixels: false,
+                    blend_if: None,
+                    group_id: None,
+                    adjustment: Some(adjustment),
+                    style: None,
+                });
+                let active: usize = self.get_layers().len() - 1;
+                self.set_active(active);
+            }
+            Edit::SetAdjustment(adjustment) => {
+                if let Some(adj) = adjustment {
+                    adj.validate()?;
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_adjustment(adjustment);
+            }
+            Edit::SetLayerStyle(style) => {
+                if let Some(st) = style {
+                    st.validate()?;
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_style(style);
+            }
+            Edit::SetLockAlpha(locked) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_lock_alpha(locked);
+            }
+            Edit::SetLockPixels(locked) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_lock_pixels(locked);
+            }
+            Edit::SetFillOpacity(opacity) => {
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(ERROR_FILL_OPACITY.into());
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_fill_opacity(opacity);
+            }
+            Edit::SetBlendIf(stops) => {
+                if let Some([b0, b1, w0, w1]) = stops {
+                    let ok: bool = [b0, b1, w0, w1]
+                        .iter()
+                        .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+                        && b0 <= b1
+                        && b1 <= w0
+                        && w0 <= w1;
+                    if !ok {
+                        return Err(ERROR_BLEND_IF.into());
+                    }
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_blend_if(stops);
+            }
+            Edit::SetGroup(group_id) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_group_id(group_id);
+            }
+            Edit::SpotHeal(center, radius, hardness) => {
+                apply_spot_heal(self, center, radius, hardness)?
+            }
+            Edit::HealBrush(source, path, radius, hardness, strength, sample_all) => {
+                apply_heal_brush(self, source, &path, radius, hardness, strength, sample_all)?
+            }
+            Edit::RetouchStroke(points, radius, hardness, flow, color, brush) => {
+                apply_retouch_stroke(self, &points, radius, hardness, flow, color, brush)?
+            }
+            Edit::CloneStampAll(source, path, radius, hardness, opacity) => {
+                apply_clone_stamp_composite(self, source, &path, radius, hardness, opacity)?
+            }
+            Edit::FreeTransform(translate, scale, rotate_deg, skew_deg, filter) => {
+                apply_free_transform(self, translate, scale, rotate_deg, skew_deg, filter)?
+            }
+            Edit::PerspectiveTransform(matrix, filter) => apply_homography(self, matrix, filter)?,
+            Edit::Liquify(points, radius, strength, mode) => {
+                apply_liquify(self, &points, radius, strength, mode)?
+            }
+            Edit::CanvasSize(w, h, anchor, fill_color) => {
+                apply_canvas_size(self, w, h, anchor, fill_color)?;
+                self.get_mut_channels().clear();
+            }
+            Edit::ResizeFiltered(w, h, filter) => {
+                apply_resize_filtered(self, w, h, filter)?;
+                self.get_mut_channels().clear();
+            }
+            Edit::Lasso(vertices, op) => apply_lasso(self, &vertices, op)?,
+            Edit::MagicWand(seed, tolerance, contiguous, sample_all, op) => {
+                apply_magic_wand(self, seed, tolerance, contiguous, sample_all, op)?
+            }
+            Edit::SmoothSelection(radius) => {
+                if radius > 0 {
+                    self.selection_morphology(radius, SelectionMorphology::Expand)?;
+                    self.selection_morphology(radius, SelectionMorphology::Contract)?;
+                }
+            }
+            Edit::BorderSelection(radius) => {
+                if radius > 0 {
+                    self.selection_morphology(radius, SelectionMorphology::Rim)?;
+                }
+            }
+            Edit::SaveChannel(name) => {
+                validate_name(&name)?;
+                let Some(sel) = self.get_selection_arc() else {
+                    return Err(ERROR_REVEAL_SELECTION.into());
+                };
+                if !self.get_channels().contains_key(&name)
+                    && self.get_channels().len() >= MAX_SAVED_CHANNELS
+                {
+                    return Err(ERROR_LAYER_LIMIT.into());
+                }
+                self.get_mut_channels().insert(name, sel);
+            }
+            Edit::LoadChannel(name, op) => {
+                let Some(plane) = self.get_channels().get(&name).cloned() else {
+                    return Err(ERROR_CHANNEL_MISSING.into());
+                };
+                let merged: Vec<f32> =
+                    merge_selection_op(self.get_selection_ref(), plane.to_vec(), op)?;
+                self.set_selection(Some(Arc::from(merged)));
+            }
+            Edit::DeleteChannel(name) => {
+                if self.get_mut_channels().remove(&name).is_none() {
+                    return Err(ERROR_CHANNEL_MISSING.into());
+                }
+            }
+            Edit::GradientFill(start, end, shape, stops, opacity, blend) => {
+                apply_gradient_fill(self, start, end, shape, &stops, opacity, blend)?
+            }
+            Edit::FrequencySeparation(radius) => apply_frequency_separation(self, radius)?,
+            Edit::EdgeRefineSelection(radius, eps) => {
+                apply_edge_refine_selection(self, radius, eps)?
+            }
         }
         Ok(())
     }
@@ -711,6 +1368,13 @@ impl State {
             mask_enabled: true,
             curves: IDENTITY_CURVES,
             image: Arc::new(image),
+            fill_opacity: 1.0,
+            lock_alpha: false,
+            lock_pixels: false,
+            blend_if: None,
+            group_id: None,
+            adjustment: None,
+            style: None,
         });
         let active: usize = self.get_layers().len() - 1;
         self.set_active(active);
@@ -741,12 +1405,12 @@ impl State {
     ///
     /// # Arguments
     ///
-    /// - `&[Rgba32FImage]` - One replacement image per visible layer.
+    /// - `Vec<Rgba32FImage>` - One owned, full-frame buffer per visible layer.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success or a validation error.
-    fn align(&mut self, images: &[Rgba32FImage]) -> Result<(), String> {
+    fn align(&mut self, images: Vec<Rgba32FImage>) -> Result<(), String> {
         if self
             .get_layers()
             .iter()
@@ -762,18 +1426,17 @@ impl State {
         if images.len() != visible {
             return Err("alignment requires one image per visible layer".into());
         }
-        for image in images {
-            validate_image(image)?;
-            if image.dimensions() != self.dimensions() {
+        for (layer, image) in self
+            .get_mut_layers()
+            .iter_mut()
+            .filter(|layer: &&mut Layer| layer.get_visible())
+            .zip(images)
+        {
+            validate_image(&image)?;
+            if image.dimensions() != layer.get_image().dimensions() {
                 return Err("alignment image dimensions do not match the document".into());
             }
-        }
-        let mut index: usize = 0;
-        for layer in self.get_mut_layers() {
-            if layer.get_visible() {
-                layer.set_image(Arc::new(images[index].clone()));
-                index += 1;
-            }
+            layer.set_image(Arc::new(image));
         }
         Ok(())
     }
@@ -892,9 +1555,9 @@ impl State {
         }
         let active: usize = self.get_active();
         let mut layer: Layer = self.get_layers()[active].clone();
-        let mut name: String = format!("{} copy", layer.get_name_ref());
-        name.truncate(MAX_NAME_BYTES);
-        layer.set_name(name);
+        let source: &str = layer.get_name_ref();
+        let end: usize = source.floor_char_boundary(MAX_NAME_BYTES - COPY_SUFFIX.len());
+        layer.set_name(format!("{}{COPY_SUFFIX}", &source[..end]));
         self.get_mut_layers().insert(active + 1, layer);
         self.set_active(active + 1);
         Ok(())
@@ -949,7 +1612,7 @@ impl State {
         };
         let image: Rgba32FImage = document.render();
         self.set_layers(vec![Layer {
-            name: "Flattened".into(),
+            name: LAYER_FLATTENED_NAME.into(),
             visible: true,
             opacity: 1.0,
             blend: Blend::Normal,
@@ -958,6 +1621,13 @@ impl State {
             mask_enabled: true,
             curves: IDENTITY_CURVES,
             image: Arc::new(image),
+            fill_opacity: 1.0,
+            lock_alpha: false,
+            lock_pixels: false,
+            blend_if: None,
+            group_id: None,
+            adjustment: None,
+            style: None,
         }]);
         self.set_active(0);
         self.set_selection(
@@ -984,6 +1654,7 @@ impl State {
                 layers: vec![below, active_layer],
                 active: 1,
                 selection: None,
+                channels: BTreeMap::new(),
             }),
             history: Arc::new(History::default()),
         };
@@ -1149,17 +1820,103 @@ impl State {
         let mut selection: Vec<f32> = vec![0.0; dims.0 as usize * dims.1 as usize];
         let cx: f32 = (x as f32 + x2 as f32) * 0.5;
         let cy: f32 = (y as f32 + y2 as f32) * 0.5;
-        let rx: f32 = (x2 - x) as f32 * 0.5;
-        let ry: f32 = (y2 - y) as f32 * 0.5;
+        let rx: f32 = ((x2 - x) as f32 * 0.5).max(f32::EPSILON);
+        let ry: f32 = ((y2 - y) as f32 * 0.5).max(f32::EPSILON);
+        let offsets: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
         for py in y..y2 {
             for px in x..x2 {
-                let dx: f32 = (px as f32 + 0.5 - cx) / rx.max(f32::EPSILON);
-                let dy: f32 = (py as f32 + 0.5 - cy) / ry.max(f32::EPSILON);
-                selection[py as usize * dims.0 as usize + px as usize] =
-                    (1.0 - dx * dx - dy * dy).clamp(0.0, 1.0);
+                let mut hits: u32 = 0;
+                for &oy in &offsets {
+                    let dy: f32 = (py as f32 + oy - cy) / ry;
+                    let dy2: f32 = dy * dy;
+                    for &ox in &offsets {
+                        let dx: f32 = (px as f32 + ox - cx) / rx;
+                        if dx * dx + dy2 <= 1.0 {
+                            hits += 1;
+                        }
+                    }
+                }
+                selection[py as usize * dims.0 as usize + px as usize] = hits as f32 / 16.0;
             }
         }
         self.set_selection(Some(Arc::from(selection)));
+        Ok(())
+    }
+
+    /// Select by absolute color distance in the full-resolution visible composite.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u32, u32)` - Zero-based sample coordinate.
+    /// - `f32` - Largest linear channel difference fully selected.
+    /// - `f32` - Outer falloff width, or zero for a hard edge.
+    /// - `ColorScope` - Spatial extent of the sample.
+    /// - `SelectionOp` - Combination with the prior selection.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Invalid sample or empty result leaves the document intact.
+    fn color_range(
+        &mut self,
+        (x, y): (u32, u32),
+        tolerance: f32,
+        edge: f32,
+        scope: ColorScope,
+        operation: SelectionOp,
+    ) -> Result<(), String> {
+        let (width, height): (u32, u32) = self.dimensions();
+        if x >= width || y >= height {
+            return Err(COLOR_SAMPLE.into());
+        }
+        if !(0.0..=1.0).contains(&tolerance) || !(0.0..=1.0).contains(&edge) {
+            return Err(COLOR_PARAMS.into());
+        }
+        let prior: Option<&[f32]> = self
+            .get_selection_ref()
+            .filter(|_: &&[f32]| operation != SelectionOp::Replace);
+        if operation != SelectionOp::Replace && prior.is_none() {
+            return Err(COLOR_PREVIOUS.into());
+        }
+        let tables: Vec<Option<[Tone; 4]>> =
+            self.get_layers().iter().map(Layer::tone_table).collect();
+        let seed: usize = y as usize * width as usize + x as usize;
+        let sample: [f32; 4] = self.composite_at_cached(seed, width, &tables);
+        if !visible_color(&sample) {
+            return Err(COLOR_SAMPLE.into());
+        }
+        let count: usize = width as usize * height as usize;
+        let mut mask: Arc<[f32]> = (0..count).map(|_: usize| 0.0).collect();
+        let values: &mut [f32] = Arc::make_mut(&mut mask);
+        let [r, g, b, _]: [f64; 4] = sample.map(f64::from);
+        values
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(8192)
+            .for_each(|(i, weight): (usize, &mut f32)| {
+                let pixel: [f32; 4] = self.composite_at_cached(i, width, &tables);
+                if visible_color(&pixel) {
+                    let distance: f64 = (f64::from(pixel[0]) - r)
+                        .abs()
+                        .max((f64::from(pixel[1]) - g).abs())
+                        .max((f64::from(pixel[2]) - b).abs());
+                    let excess: f64 = distance - f64::from(tolerance);
+                    if excess <= 0.0 {
+                        *weight = 1.0;
+                    } else if excess < f64::from(edge) {
+                        *weight = gradient_weight(excess / f64::from(edge));
+                    }
+                }
+            });
+        if scope == ColorScope::Connected {
+            retain_connected(values, width as usize, seed);
+        }
+        if let Some(previous) = prior {
+            combine_weights(values, previous, operation);
+            if !values.iter().any(|&v: &f32| v > 0.0) {
+                return Err(COLOR_EMPTY.into());
+            }
+        }
+        self.set_selection(Some(mask));
         Ok(())
     }
 
@@ -1328,17 +2085,39 @@ impl State {
         Ok(())
     }
 
-    /// Loads the active layer's saved mask as the exact selection coverage.
+    /// Read one stored layer channel without rendering the document.
+    ///
+    /// # Arguments
+    ///
+    /// - `SelectionSource` - Original pixel alpha or the saved mask.
+    /// - `SelectionOp` - Replace or combine with the prior coverage.
     ///
     /// # Returns
     ///
-    /// - `Result<(), String>` - Success or a missing-mask error.
-    fn load_mask(&mut self) -> Result<(), String> {
-        let active: usize = self.get_active();
-        let Some(mask) = self.get_layers()[active].mask.clone() else {
-            return Err(MASK_MISSING.into());
+    /// - `Result<(), String>` - Missing inputs and empty combinations are rejected.
+    fn layer_selection(&mut self, source: SelectionSource, op: SelectionOp) -> Result<(), String> {
+        let prior: Option<&[f32]> = if op == SelectionOp::Replace {
+            None
+        } else {
+            Some(self.get_selection_ref().ok_or(LAYER_PRIOR)?)
         };
-        self.set_selection(Some(mask));
+        let layer: &Layer = &self.get_layers()[self.get_active()];
+        let mut weights: Arc<[f32]> = match source {
+            SelectionSource::Alpha => layer
+                .source_image()
+                .pixels()
+                .map(|pixel: &Rgba<f32>| pixel[3])
+                .collect(),
+            SelectionSource::Mask => layer.mask.clone().ok_or(MASK_MISSING)?,
+        };
+        if let Some(previous) = prior {
+            let values: &mut [f32] = Arc::make_mut(&mut weights);
+            combine_weights(values, previous, op);
+            if !values.iter().any(|&v: &f32| v > 0.0) {
+                return Err(LAYER_EMPTY.into());
+            }
+        }
+        self.set_selection(Some(weights));
         Ok(())
     }
 
@@ -1352,8 +2131,11 @@ impl State {
     ///
     /// - `Result<(), String>` - Success or a radius error.
     fn feather(&mut self, radius: f32) -> Result<(), String> {
-        if !radius.is_finite() || radius < 0.0 {
-            return Err("feather radius must be finite and nonnegative".into());
+        if !radius.is_finite() || !(0.0..=MAX_FEATHER_RADIUS).contains(&radius) {
+            return Err(ERROR_FEATHER_RADIUS.into());
+        }
+        if radius == 0.0 {
+            return Ok(());
         }
         let Some(selection) = self.get_selection_ref() else {
             return Ok(());

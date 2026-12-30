@@ -63,17 +63,22 @@ fn main() -> Result<(), String> {
 The crate root re-exports:
 
 - `Astro::align(&[&Rgba32FImage], Registration) -> Result<Vec<Rgba32FImage>, String>`
+- `Astro::analyze_stack(&[&Rgba32FImage], &StackOptions) -> Result<StackResult<()>, String>`
 - `Astro::stack(&[&Rgba32FImage], &StackOptions) -> Result<StackResult, String>`
+- `Astro::stack_in_selection(&[&Rgba32FImage], &StackOptions, &[f32]) -> Result<StackResult, String>`
+- `Astro::stack_picked(&[&Rgba32FImage], &StackOptions, Option<&[f32]>, &[bool]) -> Result<StackResult, String>`
 - `Astro::measure_rgb(&Rgba32FImage) -> Result<[f32; 4], String>`
 - `Astro::shift_rgb(&Rgba32FImage, [f32; 4]) -> Result<Rgba32FImage, String>`
 - `Astro::wavelets(&Rgba32FImage, [f32; 6], f32) -> Rgba32FImage`
 - `Astro::luma_wavelets(&Rgba32FImage, [f32; 6], [f32; 6], f32) -> Result<Rgba32FImage, String>`
 - `Registration::{Planet, Stars, Surface, None}` (`Copy + Debug`)
-- `Combine::{Mean, Sigma, Median, Maximum}` (`Copy + Debug`)
+- `Combine::{Mean, Sigma, Median, Maximum, Trail}` (`Copy + Debug`)
 - `StackOptions` (`Clone + Debug + Default`) with `get_*` accessors and
   `set_registration`, `set_combine`, `set_keep` and `set_local` setters
-- `StackResult` with `get_image`, `get_used`, `get_rejected`, `get_quality`,
-  `get_offsets` and `into_image(self) -> Rgba32FImage`
+- `StackResult<T = Rgba32FImage>` with `get_image`, `get_used`, `get_rejected`,
+  `get_quality`, `get_decisions` and `get_offsets`. Image-bearing results also
+  provide `into_image(self) -> Rgba32FImage`.
+- `FrameDecision::{Used, BelowCut, Excluded, Blank}` for each input, in original order
 - `Offset` with `get_dx`, `get_dy` and `get_rotation`
 
 Fields are not public; access through the generated methods. `into_image`
@@ -88,11 +93,41 @@ when registration is active. The first frame defines output coordinates but
 need not pass the quality cut. With registration off, each pixel is sampled at
 its original index, including the last row and column.
 
+Use `Astro::analyze_stack` to inspect a proposed full-frame integration. It
+uses the same validation, quality ranking, blank rejection and global offsets
+as `Astro::stack`, but skips local refinement, pixel combination and allocation
+of the output image. The inputs must still fit in memory. The result carries
+`()` instead of pixels; it cannot predict per-pixel Sigma rejection.
+
+`Astro::stack` scores a repeatable spread of samples across the whole frame.
+`Astro::stack_in_selection` instead examines neighboring pixels covered by one
+fixed mask in the original frame coordinates. Supply one finite weight from
+zero to one per pixel in row-major order. Each edge uses the lesser coverage
+and the lesser alpha of its endpoints. The mask does not crop or blend the
+result. An invalid mask or a selection with no visible luminance variation
+among eligible frames returns an error. Align moving subjects first.
+
+`Astro::stack_picked` takes one flag per input. Select at least one frame.
+A manual pass uses the entire chosen set, without reapplying the keep ratio.
+The optional selection still determines the scoring area; the first input is
+still the alignment reference, even if its flag is false. Explicitly selecting
+an ineligible blank frame is an error. The report distinguishes manually
+`Excluded` inputs from automatic `BelowCut` decisions and `Blank` frames.
+
+`get_decisions()` records which frames reached the combiner, not which samples
+survived per-pixel rejection. Scores are relative to the input set and are not
+confidence estimates. `Blank` means there was not enough variation to register
+the frame. Blank and unregistered frames carry identity offsets, not measured
+shifts. Other offsets describe global source sampling, not local corrections.
+
 `Mean` computes a coverage-weighted average, equivalent to the arithmetic
 mean for opaque frames. `Sigma` performs median absolute deviation clipping
-at 2.5 robust standard deviations before averaging. `Median` and `Maximum`
-apply the same rejection before selecting the median or brightest retained
-channel value. Output alpha is mean coverage across selected frames, including
+at 2.5 robust standard deviations across RGB channels before averaging; alpha
+is never clipped. `Median` and `Maximum` apply the same MAD thresholds
+independently per color channel before selecting the median or brightest
+channel value. `Trail` instead takes each channel's maximum without rejecting
+isolated bright samples. Use `Registration::None` and keep `1.0` for continuous
+fixed-tripod trails; single-frame hot pixels also survive. Output alpha is mean coverage across selected frames, including
 uncovered pixels. RGB stays straight, not multiplied by the output alpha.
 
 ### Algorithms

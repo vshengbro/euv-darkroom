@@ -1,0 +1,16 @@
+pub(crate) const ERR_NO_SESSION: &str = "no matching or active session found";
+pub(crate) const ERR_NOT_PHOTO: &str = "target session is not a photo document";
+pub(crate) const ERR_NOT_VIDEO: &str = "target session is not a video timeline";
+pub(crate) const ERR_UNKNOWN_TOOL: &str = "unknown agent tool name";
+pub(crate) const ERR_INVALID_REQUEST: &str = "invalid AgentRequest JSON payload";
+pub(crate) const ERR_PIPELINE_STEPS: &str = "pipeline.run requires a non-empty steps array";
+pub(crate) const ERR_STEP_TOOL_NAME: &str = "each pipeline step requires a tool name";
+pub(crate) const KEY_STEP_INDEX: &str = "failed_step";
+pub(crate) const KEY_STEPS: &str = "steps";
+pub(crate) const KEY_TOOL: &str = "tool";
+pub(crate) const KEY_ARGS: &str = "args";
+pub(crate) const KEY_COMPLETED: &str = "completed";
+pub(crate) const KEY_RESULTS: &str = "results";
+pub(crate) const KEY_ROLLED_BACK: &str = "rolled_back";
+pub(crate) const PREFIX_PHOTO_SESSION: &str = "photo-";
+pub(crate) const PREFIX_VIDEO_SESSION: &str = "video-";

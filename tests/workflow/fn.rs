@@ -1163,6 +1163,71 @@ fn batch_dispatch_matches_only_the_exact_first_argument() -> Result<(), String> 
 }
 
 #[test]
+fn stack_csv_protects_untrusted_names_and_never_fabricates_offset_measurements()
+-> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let source: PathBuf = dir.path().join("月面.darkroom");
+    let output: PathBuf = dir.path().join("月面.CSV");
+    let mut layers: Vec<Layer> = Vec::new();
+    for (name, v, shift) in [
+        ("hidden", 1.0, 0),
+        (" \u{feff}=SUM(1,2)", 0.25, 0),
+        ("失焦", 0.0, 0),
+        ("月,\"面\"\n1", 1.0, 4),
+        ("\t+1", 0.5, 0),
+        ("＠序列", 0.125, 0),
+    ] {
+        let image: Rgba32FImage = Rgba32FImage::from_fn(64, 64, |x: u32, y: u32| {
+            let value: f32 = if (x as i32 - 30 - shift).pow(2) + (y as i32 - 31).pow(2) < 100 {
+                v
+            } else {
+                0.0
+            };
+            Rgba([value, value, value, 1.0])
+        });
+        layers.push(Layer::new(
+            name.into(),
+            name != "hidden",
+            1.0,
+            Blend::Normal,
+            image,
+        )?);
+    }
+    let original: Vec<u8> = Document::from_layers(layers)?.encode()?;
+    fs::write(&source, &original).map_err(|e: Error| e.to_string())?;
+    Darkroom::batch(&[
+        "stack".into(),
+        output.to_string_lossy().into_owned(),
+        "planet".into(),
+        "sigma".into(),
+        "0.5".into(),
+        source.to_string_lossy().into_owned(),
+    ])?;
+    let text: String = fs::read_to_string(output).map_err(|e: Error| e.to_string())?;
+    let entries: Vec<&str> = text.split_terminator("\r\n").skip(1).collect();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(
+        entries[0],
+        "2,\"' \u{feff}=SUM(1,2)\",below_cut,25.000000,1,,,,planet,sigma,full,auto,0.5"
+    );
+    assert_eq!(
+        entries[1],
+        "3,\"失焦\",blank,,0,,,,planet,sigma,full,auto,0.5"
+    );
+    assert_eq!(
+        entries[2],
+        "4,\"月,\"\"面\"\"\n1\",used,100.000000,0,4.000000,0.000000,0.000000,planet,sigma,full,auto,0.5"
+    );
+    assert!(entries[3].starts_with("5,\"'\t+1\",used,50.000000,"));
+    assert!(entries[4].starts_with("6,\"'＠序列\",below_cut,12.500000,"));
+    assert_eq!(
+        fs::read(source).map_err(|e: Error| e.to_string())?,
+        original
+    );
+    Ok(())
+}
+
+#[test]
 fn batch_refuses_a_separate_existing_output_without_changing_either_file() -> Result<(), String> {
     let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
     let source: String = dir
@@ -1486,5 +1551,211 @@ fn psb_convert_preserves_masks_clipping_and_layer_pixels() -> Result<(), String>
         fs::read(&source).map_err(|e: Error| e.to_string())?,
         source_bytes
     );
+    Ok(())
+}
+
+#[test]
+fn animate_preserves_frame_order_and_applies_visibility_and_mask() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let src: String = dir
+        .path()
+        .join("frames.darkroom")
+        .to_string_lossy()
+        .into_owned();
+    let out: String = dir.path().join("clip.gif").to_string_lossy().into_owned();
+    let solid = |color: [f32; 4]| Rgba32FImage::from_pixel(3, 2, Rgba(color));
+    let doc: Document = Document::from_layers(vec![
+        Layer::new(
+            "red".into(),
+            true,
+            1.0,
+            Blend::Normal,
+            solid([1.0, 0.0, 0.0, 1.0]),
+        )?,
+        Layer::new(
+            "green".into(),
+            false,
+            1.0,
+            Blend::Normal,
+            solid([0.0, 1.0, 0.0, 1.0]),
+        )?,
+        Layer::new(
+            "blue".into(),
+            true,
+            0.5,
+            Blend::Normal,
+            solid([0.0, 0.0, 1.0, 1.0]),
+        )?
+        .with_mask(vec![1.0, 1.0, 0.5, 1.0, 1.0, 0.0], true)?,
+    ])?;
+    let original: Vec<u8> = doc.encode()?;
+    fs::write(&src, &original).map_err(|e: Error| e.to_string())?;
+    let run = |interval: &str| {
+        Darkroom::batch(&["animate".into(), out.clone(), src.clone(), interval.into()])
+    };
+    for bad in ["0", "19", "21", "999999"] {
+        assert!(run(bad).is_err());
+        assert!(!Path::new(&out).exists());
+    }
+    run("120")?;
+    let bytes: Vec<u8> = fs::read(&out).map_err(|e: Error| e.to_string())?;
+    let frames: Vec<Rgba32FImage> = Formats::decode(&bytes, "gif")?;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].dimensions(), (3, 2));
+    assert!(frames[0].get_pixel(2, 1)[0] > 0.99);
+    assert!((frames[1].get_pixel(0, 0)[2] - 0.5).abs() < 0.01);
+    assert!((frames[1].get_pixel(2, 0)[2] - 0.25).abs() < 0.01);
+    assert_eq!(frames[1].get_pixel(2, 1).0, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        bytes
+            .windows(8)
+            .filter(|w: &&[u8]| w[..3] == [0x21, 0xf9, 4] && w[4..6] == [12, 0])
+            .count(),
+        2
+    );
+    assert!(run("120").is_err());
+    assert_eq!(fs::read(&src).map_err(|e: Error| e.to_string())?, original);
+    Ok(())
+}
+
+#[test]
+fn grade_bounds_reject_negative_vignetting_instead_of_ignoring_it() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let out: String = dir.path().join("bad.png").to_string_lossy().into_owned();
+    let input: String = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/nocturne.jpg")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        Darkroom::batch(&["develop".into(), out.clone(), input, "vignette=-0.5".into()]).is_err()
+    );
+    assert!(!Path::new(&out).exists());
+    Ok(())
+}
+
+#[test]
+fn hot_pixel_develop_respects_fractional_selection_and_rejects_invalid_strength()
+-> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let input: String = path("source.darkroom");
+    let output: String = path("repair.darkroom");
+    let mut image: Rgba32FImage = Rgba32FImage::from_pixel(13, 5, Rgba([0.125, 0.25, 0.125, 1.0]));
+    for x in [2, 6, 10] {
+        image.put_pixel(x, 2, Rgba([0.125, 0.25, 2.125, 0.75]));
+    }
+    let mut doc: Document = Document::new(image)?;
+    doc.edit(Edit::GradientSelection(
+        (10, 2),
+        (2, 2),
+        GradientShape::Linear,
+        SelectionOp::Replace,
+    ))?;
+    let weights: &[f32] = doc.selection().ok_or("missing gradient")?;
+    assert_eq!([weights[28], weights[32], weights[36]], [0.0, 0.5, 1.0]);
+    let original: Vec<u8> = doc.encode()?;
+    fs::write(&input, &original).map_err(|e: Error| e.to_string())?;
+    let run = |amount: &str| {
+        Darkroom::batch(&[
+            "develop".into(),
+            output.clone(),
+            input.clone(),
+            format!("hot_pixel={amount}"),
+        ])
+    };
+    for invalid in ["-0.01", "1.01", "NaN", "inf"] {
+        assert!(run(invalid).is_err());
+        assert!(!Path::new(&output).exists());
+    }
+    run("0.5")?;
+    let saved: Document = Document::decode(&fs::read(&output).map_err(|e: Error| e.to_string())?)?;
+    assert_eq!(saved.selection(), doc.selection());
+    for (x, blue) in [(2, 2.125), (6, 1.625), (10, 1.125)] {
+        assert_eq!(
+            saved.active_image().get_pixel(x, 2).0,
+            [0.125, 0.25, blue, 0.75]
+        );
+    }
+    assert_eq!(fs::read(input).map_err(|e: Error| e.to_string())?, original);
+    Ok(())
+}
+
+#[test]
+fn chroma_channel_respects_soft_edits_and_preserves_unselected_hdr_pixels() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let src: String = dir
+        .path()
+        .join("scene.darkroom")
+        .to_string_lossy()
+        .into_owned();
+    let out: String = dir
+        .path()
+        .join("soft.darkroom")
+        .to_string_lossy()
+        .into_owned();
+    let mut frame: Rgba32FImage = Rgba32FImage::from_pixel(9, 5, Rgba([0.20, 0.20, 0.20, 1.0]));
+    frame.put_pixel(0, 1, Rgba([1.75, 0.4, 0.5, 0.3]));
+    frame.put_pixel(5, 2, Rgba([0.23, 0.19, 0.21, 0.75]));
+    let mut doc: Document = Document::new(frame.clone())?;
+    doc.edit(Edit::Rect(4, 0, 5, 5))?;
+    fs::write(&src, doc.encode()?).map_err(|e: Error| e.to_string())?;
+    let grade = |value: &str| {
+        Darkroom::batch(&[
+            "develop".into(),
+            out.clone(),
+            src.clone(),
+            format!("chroma_noise={value}"),
+        ])
+    };
+    for value in ["-0.1", "1.1", "NaN"] {
+        assert!(grade(value).is_err());
+        assert!(!Path::new(&out).exists());
+    }
+    grade("1")?;
+    let next: Document = Document::decode(&fs::read(&out).map_err(|e: Error| e.to_string())?)?;
+    assert_eq!(doc.selection(), next.selection());
+    let sample: [f32; 4] = next.active_image().get_pixel(5, 2).0;
+    assert!((sample[0] - sample[1]).abs() < 0.03999, "{sample:?}");
+    assert_eq!(sample[3], 0.75);
+    for y in 0..5 {
+        for x in 0..4 {
+            assert_eq!(next.active_image().get_pixel(x, y), frame.get_pixel(x, y));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trail_keeps_a_single_moving_star_while_robust_max_rejects_it() -> Result<(), String> {
+    let dir: TempDir = tempdir().map_err(|e: Error| e.to_string())?;
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut sources: Vec<String> = Vec::new();
+    for x in 2..6 {
+        let file: String = path(&format!("star-{x}.fits"));
+        let mut image: Rgba32FImage =
+            Rgba32FImage::from_pixel(12, 8, Rgba([0.25, 0.125, 0.0, 1.0]));
+        image.put_pixel(x, 1, Rgba([2.0, 1.0, 0.75, 1.0]));
+        image.put_pixel(8, 5, Rgba([8.0, 1.0, 0.75, 0.0]));
+        fs::write(&file, Formats::encode(&image, "fits")?).map_err(|e: Error| e.to_string())?;
+        sources.push(file);
+    }
+    for (method, expected) in [("max", 0.25), ("trail", 2.0)] {
+        let out: String = path(&format!("{method}.darkroom"));
+        let mut args: Vec<String> = vec![
+            "stack".into(),
+            out.clone(),
+            "none".into(),
+            method.into(),
+            "1".into(),
+        ];
+        args.extend(sources.clone());
+        Darkroom::batch(&args)?;
+        let doc: Document = Document::decode(&fs::read(&out).map_err(|e: Error| e.to_string())?)?;
+        for x in 2..6 {
+            assert_eq!(doc.active_image().get_pixel(x, 1)[0], expected);
+            assert_eq!(doc.active_image().get_pixel(1, x)[0], 0.25);
+        }
+        assert_eq!(doc.active_image().get_pixel(8, 5).0, [0.0; 4]);
+    }
     Ok(())
 }

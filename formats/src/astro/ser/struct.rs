@@ -37,3 +37,14 @@ pub(crate) struct SerSpec {
     #[get(pub(crate), type(copy))]
     pub(crate) frame_size: usize,
 }
+
+pub(crate) struct SerHeaderInfo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) frame_count: u32,
+    pub(crate) observer: String,
+    pub(crate) instrument: String,
+    pub(crate) telescope: String,
+    pub(crate) timestamps_sec: Vec<f32>,
+}

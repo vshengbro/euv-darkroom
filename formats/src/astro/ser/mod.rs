@@ -5,6 +5,10 @@ mod r#struct;
 
 pub use r#struct::SerWindow;
 
-pub(crate) use {r#const::*, r#fn::*, r#struct::SerSpec};
+pub(crate) use {
+    r#const::*,
+    r#fn::*,
+    r#struct::{SerHeaderInfo, SerSpec},
+};
 
 use super::*;

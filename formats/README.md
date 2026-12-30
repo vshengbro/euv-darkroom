@@ -101,6 +101,10 @@ impl Formats {
 
 Extensions are case-insensitive and supplied without a dot.
 
+### Capture information
+
+`Formats::camera_info(&bytes)` extracts available camera, lens, exposure, aperture, ISO, focal length and capture time as display pairs from JPEG EXIF or a classic TIFF header. It reads bounded directories, not the full raster. It does not report GPS or write metadata. Missing, unsupported or malformed fields need not prevent photo decoding. Native RAW development writes oriented samples directly to the destination image; a recognized EXIF header alone does not establish camera decoder support.
+
 ### Decode formats
 
 | Extension                                                                   | Behavior                                                                                                 |

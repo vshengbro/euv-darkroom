@@ -20,8 +20,14 @@ pub(crate) const FORMAT_ERROR_FRAMES: &str = "invalid or excessive frame count";
 pub(crate) const FORMAT_ERROR_EXTENSION: &str = "unsupported decode extension";
 pub(crate) const FORMAT_ERROR_ENCODE: &str = "unsupported encode extension";
 pub(crate) const FORMAT_ERROR_NONFINITE: &str = "image contains non-finite samples";
+pub(crate) const FORMAT_ERROR_QUALITY: &str = "jpeg_quality must be in 1..=100";
 pub(crate) const JPEG_QUALITY: u8 = 95;
 pub(crate) const SRGB_LINEAR_THRESHOLD: f32 = 0.040_45;
+pub(crate) const SRGB_KNEE: f32 = 0.003_130_8;
+pub(crate) const SRGB_SHIFT: u32 = 14;
+pub(crate) const SRGB_START: u32 = SRGB_KNEE.to_bits() >> SRGB_SHIFT;
+pub(crate) const SRGB_END: u32 = 1.0_f32.to_bits() >> SRGB_SHIFT;
+pub(crate) const SRGB_STEP: u32 = 1 << SRGB_SHIFT;
 pub(crate) const EXT_PNG: &str = "png";
 pub(crate) const EXT_TIF: &str = "tif";
 pub(crate) const EXT_TIFF: &str = "tiff";
@@ -32,10 +38,9 @@ pub(crate) const EXT_EXR: &str = "exr";
 pub(crate) const EXT_FITS: &str = "fits";
 pub(crate) const EXT_FIT: &str = "fit";
 pub(crate) const EXT_SER: &str = "ser";
+pub(crate) const EXT_DNG: &str = "dng";
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 pub(crate) const EXT_RAW: &str = "raw";
-#[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
-pub(crate) const EXT_DNG: &str = "dng";
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 pub(crate) const EXT_CR2: &str = "cr2";
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]

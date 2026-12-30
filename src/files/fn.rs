@@ -68,7 +68,7 @@ fn psd_layers(doc: &Document) -> Result<Vec<PsdLayer>, String> {
         .collect()
 }
 
-/// Translate a document blend mode into its PSD representation.
+/// Translate a document blend mode into its PSD representation across all 27 modes.
 ///
 /// # Arguments
 /// - `Blend` - Document compositing mode.
@@ -76,23 +76,10 @@ fn psd_layers(doc: &Document) -> Result<Vec<PsdLayer>, String> {
 /// # Returns
 /// `PsdBlend` - Equivalent PSD blend mode.
 fn psd_blend(blend: Blend) -> PsdBlend {
-    match blend {
-        Blend::Normal => PsdBlend::Normal,
-        Blend::Multiply => PsdBlend::Multiply,
-        Blend::Screen => PsdBlend::Screen,
-        Blend::Overlay => PsdBlend::Overlay,
-        Blend::Lighten => PsdBlend::Lighten,
-        Blend::Darken => PsdBlend::Darken,
-        Blend::Difference => PsdBlend::Difference,
-        Blend::ColorDodge => PsdBlend::ColorDodge,
-        Blend::ColorBurn => PsdBlend::ColorBurn,
-        Blend::SoftLight => PsdBlend::SoftLight,
-        Blend::HardLight => PsdBlend::HardLight,
-        Blend::Exclusion => PsdBlend::Exclusion,
-    }
+    PsdBlend::from_core(blend.to_core_mode())
 }
 
-/// Translate a PSD blend mode into its document representation.
+/// Translate a PSD blend mode into its document representation across all 27 modes.
 ///
 /// # Arguments
 /// - `PsdBlend` - PSD compositing mode.
@@ -100,20 +87,7 @@ fn psd_blend(blend: Blend) -> PsdBlend {
 /// # Returns
 /// `Blend` - Equivalent document blend mode.
 fn document_blend(blend: PsdBlend) -> Blend {
-    match blend {
-        PsdBlend::Normal => Blend::Normal,
-        PsdBlend::Multiply => Blend::Multiply,
-        PsdBlend::Screen => Blend::Screen,
-        PsdBlend::Overlay => Blend::Overlay,
-        PsdBlend::Lighten => Blend::Lighten,
-        PsdBlend::Darken => Blend::Darken,
-        PsdBlend::Difference => Blend::Difference,
-        PsdBlend::ColorDodge => Blend::ColorDodge,
-        PsdBlend::ColorBurn => Blend::ColorBurn,
-        PsdBlend::SoftLight => Blend::SoftLight,
-        PsdBlend::HardLight => Blend::HardLight,
-        PsdBlend::Exclusion => Blend::Exclusion,
-    }
+    Blend::from_core_mode(blend.to_core())
 }
 
 /// Build a document from PSD layers without flattening their metadata.
@@ -241,12 +215,45 @@ pub(crate) fn write_data(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent: &Path = path.parent().ok_or(SYNC_ERROR)?;
     let mut tmp: NamedTempFile =
         NamedTempFile::new_in(parent).map_err(|e: io::Error| e.to_string())?;
-    Write::write_all(&mut tmp, bytes).map_err(|e: io::Error| e.to_string())?;
+    io::Write::write_all(&mut tmp, bytes).map_err(|e: io::Error| e.to_string())?;
     tmp.as_file()
         .sync_all()
         .map_err(|e: io::Error| e.to_string())?;
     tmp.persist(path).map_err(|e: PersistError| e.to_string())?;
     Ok(())
+}
+
+/// Extract capture information from the same bytes as a single-file import.
+///
+/// # Arguments
+///
+/// - `I` - Files in import order, consumed once without cloning the encoded frames.
+/// - `Option<Document>` - Existing document for an append operation.
+///
+/// # Returns
+///
+/// - `Result<(Document, CameraInfo), String>` - A document and its original capture metadata, never a mixture of multiple sources.
+pub(crate) fn import_photos<I>(
+    files: I,
+    existing: Option<Document>,
+) -> Result<(Document, CameraInfo), String>
+where
+    I: Iterator<Item = Result<(PathBuf, Vec<u8>), String>>,
+{
+    let mut single: bool = existing.is_none();
+    let mut camera: CameraInfo = Vec::new();
+    let doc: Document = import_frames(
+        files.inspect(|source: &Result<(PathBuf, Vec<u8>), String>| {
+            if single && let Ok((_, bytes)) = source {
+                camera = Formats::camera_info(bytes);
+            } else {
+                camera.clear();
+            }
+            single = false;
+        }),
+        existing,
+    )?;
+    Ok((doc, camera))
 }
 
 /// Route chosen files to a master frame slot or a document transaction.
@@ -291,9 +298,15 @@ where
         };
         process(
             d,
-            move || import_frames(files, existing).map(|doc: Document| compose_for(doc, display)),
-            move |snap: Arc<Snapshot>| {
+            move || {
+                let (doc, camera): (Document, CameraInfo) = import_photos(files, existing)?;
+                Ok((compose_for(doc, display), camera))
+            },
+            move |(snap, camera): (Arc<Snapshot>, CameraInfo)| {
                 d.accept(snap, mode == 0);
+                if mode == 0 {
+                    d.camera.set_if_changed(camera);
+                }
             },
         );
     }
@@ -370,6 +383,55 @@ fn pick_files(d: Desk, mode: usize, selection: Option<SerSelection>) {
     }
 }
 
+/// Produce a machine-readable report without user-supplied layer names or paths.
+///
+/// # Arguments
+///
+/// - `&Document` - Committed source of layer state and dimensions.
+/// - `CoveragePlanes` - Measurements made from that same document.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Three CSV rows. Missing channels and undefined geometry use blank fields.
+pub(crate) fn coverage_csv(doc: &Document, planes: CoveragePlanes) -> Vec<u8> {
+    let (width, height): (u32, u32) = doc.active_image().dimensions();
+    let total: u64 = u64::from(width) * u64::from(height);
+    let layer: usize = doc.active() + 1;
+    let active: &Layer = &doc.layers()[doc.active()];
+    let flags: [bool; 3] = [true, active.get_visible(), active.get_mask_enabled()];
+    let mut output: String = String::from(COVERAGE_HEADER);
+    for (i, plane) in planes.into_iter().enumerate() {
+        let key: &str = PLANE_KEYS[i];
+        let state: &str = if plane.is_some() {
+            PLANE_STATES[i][usize::from(flags[i])]
+        } else {
+            PLANE_STATES[0][0]
+        };
+        let _: fmt::Result = write!(output, "{key},{state},{layer},{width},{height}");
+        if let Some(stats) = plane {
+            let positive: u64 = stats.get_positive();
+            let full: u64 = stats.get_full();
+            let area: f64 = stats.get_area();
+            let _: fmt::Result = write!(
+                output,
+                ",{},{},{full},{positive},{area},{}",
+                total - positive,
+                positive - full,
+                100.0 * area / total as f64
+            );
+            if let (Some([x, y, w, h]), Some([cx, cy])) = (stats.get_bounds(), stats.get_center()) {
+                let _: fmt::Result = write!(output, ",{x},{y},{w},{h},{cx},{cy}");
+            } else {
+                output.push_str(",,,,,,");
+            }
+        } else {
+            output.push_str(",,,,,,,,,,,,");
+        }
+        output.push_str("\r\n");
+    }
+    output.into_bytes()
+}
+
 /// Save a committed document as a project, layered PSD/PSB or raster export through the host.
 ///
 /// # Arguments
@@ -377,6 +439,40 @@ fn pick_files(d: Desk, mode: usize, selection: Option<SerSelection>) {
 /// - `Desk` - Editor signals.
 /// - `&'static str` - Requested file extension.
 pub(crate) fn save_as(d: Desk, extension: &'static str) {
+    save_media(d, extension, 0);
+}
+
+/// Capture an export transaction before opening the system dialog.
+///
+/// # Arguments
+///
+/// - `Desk` - Mounted editor.
+/// - `&'static str` - Requested extension.
+/// - `u32` - Milliseconds per animation frame; zero for static formats.
+pub(crate) fn save_media(d: Desk, extension: &'static str, interval: u32) {
+    export_media(d, extension, interval, None);
+}
+
+/// Save the current analysis only while it belongs to the published document.
+///
+/// # Arguments
+///
+/// - `Desk` - Mounted editor.
+pub(crate) fn save_coverage(d: Desk) {
+    if let Some(Some(Reading::Coverage(planes, _))) = d.reading.try_get_untracked() {
+        export_media(d, STACK_CSV_EXT, 0, Some(planes));
+    }
+}
+
+/// Share the host dialog, preview guard and download path for all exports.
+///
+/// # Arguments
+///
+/// - `Desk` - Mounted editor.
+/// - `&'static str` - Required file suffix.
+/// - `u32` - Animation frame interval in milliseconds.
+/// - `Option<CoveragePlanes>` - Frozen channel readings for a coverage CSV.
+fn export_media(d: Desk, extension: &'static str, interval: u32, planes: Option<CoveragePlanes>) {
     let _: bool = d.replace_guard.set_if_changed(None);
     if d.busy.get_untracked() {
         d.message(WAIT_MSG);
@@ -386,7 +482,14 @@ pub(crate) fn save_as(d: Desk, extension: &'static str) {
         d.message(PREVIEW_ONLY);
         return;
     }
-    let suggested: String = format!("Darkroom.{extension}");
+    let report: bool = extension == STACK_CSV_EXT && planes.is_none();
+    let suggested: String = if planes.is_some() {
+        COVERAGE_NAME.into()
+    } else if report {
+        STACK_CSV_NAME.into()
+    } else {
+        format!("Darkroom.{extension}")
+    };
     let Some(snap) = d.shot.try_get_untracked() else {
         return;
     };
@@ -409,22 +512,68 @@ pub(crate) fn save_as(d: Desk, extension: &'static str) {
         }
         process(
             d,
-            move || write_data(&path, &serialize(&snap.doc, extension)?),
+            move || {
+                if let Some(stats) = planes {
+                    return batch::write_new(&path, &coverage_csv(&snap.doc, stats));
+                }
+                if report {
+                    return batch::write_new(
+                        &path,
+                        &snap.stack.as_ref().ok_or(REPORT_MISSING)?.csv(),
+                    );
+                }
+                let data: Vec<u8> = if extension == filmstrip::GIF {
+                    filmstrip::encode(&snap.doc, interval)?
+                } else {
+                    serialize(&snap.doc, extension)?
+                };
+                write_data(&path, &data)
+            },
             move |(): ()| {
                 if extension == PROJECT {
                     d.dirty.set(false);
                 }
-                d.message(SAVED);
+                d.message(if report { REPORT_SAVED } else { SAVED });
             },
         );
     }
     #[cfg(target_arch = "wasm32")]
-    match serialize(&snap.doc, extension).and_then(|data: Vec<u8>| web_save(&suggested, &data)) {
+    if extension == filmstrip::GIF {
+        let ctx: Context = Context::current();
+        d.busy.set(true);
+        d.message(WORK);
+        spawn_local(async move {
+            let result: Result<Uint8Array, String> =
+                filmstrip::web_animation(&snap.doc, interval).await;
+            Context::with(ctx, move || {
+                d.busy.set(false);
+                match result.and_then(|data: Uint8Array| web_save(&suggested, &data)) {
+                    Ok(()) => d.message(SAVED),
+                    Err(error) => d.message(&error),
+                }
+            });
+            Context::notify_frame_needed();
+        });
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let bytes: Result<Vec<u8>, String> = if let Some(stats) = planes {
+        Ok(coverage_csv(&snap.doc, stats))
+    } else if report {
+        snap.stack
+            .as_ref()
+            .map(StackReport::csv)
+            .ok_or_else(|| REPORT_MISSING.into())
+    } else {
+        serialize(&snap.doc, extension)
+    };
+    #[cfg(target_arch = "wasm32")]
+    match bytes.and_then(|data: Vec<u8>| web_save(&suggested, &Uint8Array::from(data.as_slice()))) {
         Ok(()) => {
             if extension == PROJECT {
                 d.dirty.set(false);
             }
-            d.message(SAVED);
+            d.message(if report { REPORT_DOWNLOAD } else { SAVED });
         }
         Err(error) => d.message(&error),
     }
@@ -614,15 +763,15 @@ async fn web_read(files: FileList) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
 /// # Arguments
 ///
 /// - `&str` - Suggested file name.
-/// - `&[u8]` - Encoded image or project.
+/// - `&Uint8Array` - Encoded image or project.
 ///
 /// # Returns
 ///
 /// - `Result<(), String>`: Download request status.
-fn web_save(name: &str, data: &[u8]) -> Result<(), String> {
+fn web_save(name: &str, data: &Uint8Array) -> Result<(), String> {
     let link: HtmlAnchorElement = element(WEB_A)?;
     let parts: Array = Array::new();
-    parts.push(&Uint8Array::from(data));
+    parts.push(data);
     let blob: Blob = Blob::new_with_u8_array_sequence(&parts).map_err(|_: JsValue| WEB_ERROR)?;
     let url: String = Url::create_object_url_with_blob(&blob).map_err(|_: JsValue| WEB_ERROR)?;
     link.set_href(&url);
@@ -783,6 +932,25 @@ pub(crate) fn ser_selection(first: &str, last: &str, siril: bool) -> Result<SerS
     Ok((start, end, siril))
 }
 
+/// Generate source labels for both editable layers and recording-only reports.
+///
+/// # Arguments
+///
+/// - `&Path` - Recording file.
+/// - `u32` - First absolute one-based frame number.
+///
+/// # Returns
+///
+/// - `impl Iterator<Item = String>` - Labels in capture order, bounded by the frame number type.
+pub(crate) fn ser_names(path: &Path, first: u32) -> impl Iterator<Item = String> {
+    let name: String = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    (first..=u32::MAX).map(move |index: u32| format!("{name} · {index}"))
+}
+
 /// Preserve frame numbers from the original sequence in layer names.
 ///
 /// # Arguments
@@ -799,20 +967,11 @@ pub(crate) fn ser_document(
     first: u32,
     frames: Vec<Rgba32FImage>,
 ) -> Result<Document, String> {
-    let name: String = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let mut frames: IntoIter<Rgba32FImage> = frames.into_iter();
-    let image: Rgba32FImage = frames.next().ok_or(NO_FILES)?;
+    let mut sources: Zip<_, IntoIter<Rgba32FImage>> = ser_names(path, first).zip(frames);
+    let (label, image): (String, Rgba32FImage) = sources.next().ok_or(NO_FILES)?;
     let mut doc: Document = Document::new(image)?;
-    doc.edit(Edit::Rename(format!("{name} · {first}")))?;
-    let rest: Vec<(String, Rgba32FImage)> = (first..=u32::MAX)
-        .skip(1)
-        .zip(frames)
-        .map(|(index, frame): (u32, Rgba32FImage)| (format!("{name} · {index}"), frame))
-        .collect();
+    doc.edit(Edit::Rename(label))?;
+    let rest: Vec<(String, Rgba32FImage)> = sources.collect();
     if !rest.is_empty() {
         doc.edit(Edit::AddMany(rest))?;
     }

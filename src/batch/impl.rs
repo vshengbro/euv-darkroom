@@ -2,7 +2,7 @@ use super::*;
 
 /// Inherent implementation of [`Darkroom`].
 impl Darkroom {
-    /// Run one offline image job without overwriting an existing file.
+    /// Run one offline image or desktop video job without overwriting an existing file.
     ///
     /// # Arguments
     ///
@@ -21,6 +21,50 @@ impl Darkroom {
         }
         let start: Instant = Instant::now();
         let ext: String = suffix(path);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        {
+            if op == clip::RENDER
+                && let [project] = rest
+            {
+                return clip::render(Path::new(project), out);
+            }
+            if op == movie::COMMAND && matches!(rest.len(), 6 | 7) {
+                if ext == clip::EXTENSION {
+                    let head: f64 = movie::seconds(&rest[1])?;
+                    return clip::save(path, args, head, None);
+                }
+                return movie::video(&args[1..], None)
+                    .map(|(report, _): (String, movie::Probe)| report);
+            }
+        }
+        if op == filmstrip::COMMAND && ext == filmstrip::GIF && rest.len() == 2 {
+            let interval: u32 = rest[1].parse().map_err(|_: ParseIntError| INVALID)?;
+            let doc: Document = open_sequence(&rest[..1])?;
+            let data: Vec<u8> = filmstrip::encode(&doc, interval)?;
+            write_new(path, &data)?;
+            return Ok(format!(
+                "{op}   {interval} ms   {} bytes   {out}",
+                data.len()
+            ));
+        }
+        if ext == STACK_CSV_EXT && op == DO_COVERAGE && rest.len() == 1 {
+            let doc: Document = open_sequence(rest)?;
+            let data: Vec<u8> = coverage_csv(&doc, doc.coverage_stats());
+            write_new(path, &data)?;
+            return Ok(format!("{op}   {} bytes   {out}", data.len()));
+        }
+        if ext == STACK_CSV_EXT && matches!(op.as_str(), DO_STACK | DO_SER_STACK) {
+            let report: StackReport = stack_report(op, rest)?;
+            let bytes: Vec<u8> = report.csv();
+            write_new(path, &bytes)?;
+            return Ok(format!(
+                "selected {}/{}   {} bytes   {out}",
+                report.get_used(),
+                report.get_frames().len(),
+                bytes.len()
+            ));
+        }
         let (doc, summary): (Document, String) = match op.as_str() {
             SER_SOURCE if rest.len() == 4 => {
                 let (path, selection): (&Path, SerSelection) = ser_arguments(rest)?;
@@ -42,7 +86,10 @@ impl Darkroom {
             }
             DO_LUMA if rest.len() == 5 && ext == PROJECT => (luminosity(rest)?, op.clone()),
             DO_STARS if rest.len() == 5 && ext == PROJECT => star_project(rest)?,
-            DO_GRADIENT if rest.len() == 7 && ext == PROJECT => gradient_project(rest)?,
+            DO_LAYER_SELECT if rest.len() == 3 && ext == PROJECT => selection_project(op, rest)?,
+            DO_GRADIENT | DO_COLOR_RANGE if rest.len() == 7 && ext == PROJECT => {
+                selection_project(op, rest)?
+            }
             DO_STAMP if rest.len() >= 8 && rest.len() % 2 == 0 => (clone_stamp(rest)?, op.clone()),
             DO_RGB_ALIGN if rest.len() == 2 || rest.len() == 5 => rgb_align(rest)?,
             DO_REFINE if rest.len() == 3 && ext == PROJECT => refine_project(rest)?,
@@ -107,6 +154,8 @@ impl Darkroom {
         match args.first().map(String::as_str) {
             Some(HELP) => println!("{USAGE}"),
             Some(BENCH) => println!("{}", benchmark()?),
+            Some(cmd) if cmd == agent_cli::CMD_MCP => return agent_cli::run_mcp(),
+            Some(cmd) if cmd == agent_cli::CMD_AGENT => return agent_cli::run_agent(&args[1..]),
             None | Some(HEADLESS) | Some(OPEN_INPUT) => {
                 let headless: bool = args.first().is_some_and(|s: &String| s == HEADLESS);
                 let mut remaining: &[String] = &args[usize::from(headless)..];
@@ -115,9 +164,8 @@ impl Darkroom {
                 }
                 let mut studio: Studio = match remaining {
                     [] => Darkroom::session(1380, 888, headless)?,
-                    [flag, paths @ ..] if flag == OPEN_INPUT && paths.len() == 1 => {
-                        let doc: Document = open_sequence(paths)?;
-                        Darkroom::session_with_document(1380, 888, headless, doc)?
+                    [flag, path] if flag == OPEN_INPUT => {
+                        Darkroom::session_with_file(1380, 888, headless, Path::new(path))?
                     }
                     _ => return Err(INVALID.into()),
                 };
@@ -131,6 +179,13 @@ impl Darkroom {
                     }
                 }
                 if headless {
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    #[cfg(not(target_env = "ohos"))]
+                    if studio.get_desk().library.get_untracked() == cut::PAGE
+                        && let Some(info) = cut::source_summary(studio.get_desk().cut)
+                    {
+                        println!("video {info}");
+                    }
                     let frame: &Framebuffer =
                         studio.get_app().get_renderer().framebuffer().ok_or(ABORT)?;
                     println!(

@@ -1,14 +1,14 @@
 use super::*;
 
-/// Body of the `luma_plane` free function.
+/// Compute a Rec. 709 linear luminance plane in parallel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Shared reference to a `Rgba32FImage`.
+/// - `&Rgba32FImage` - Source linear RGBA32F image.
 ///
 /// # Returns
 ///
-/// - `Vec<f32>` - A `Vec<f32>` value.
+/// - `Vec<f32>` - Row-major linear luminance samples.
 pub(crate) fn luma_plane(image: &Rgba32FImage) -> Vec<f32> {
     image
         .as_raw()
@@ -17,81 +17,96 @@ pub(crate) fn luma_plane(image: &Rgba32FImage) -> Vec<f32> {
         .collect()
 }
 
-/// Body of the `box_blur_plane` free function.
+/// Apply an exact centered separable box blur in parallel using f64 prefix sums.
 ///
 /// # Arguments
 ///
-/// - `&[f32]` - Shared reference to a `[f32]`.
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
+/// - `&[f32]` - Row-major input plane.
+/// - `u32` - Plane width.
+/// - `u32` - Plane height.
+/// - `u32` - Symmetric blur radius in pixels.
 ///
 /// # Returns
 ///
-/// - `Vec<f32>` - A `Vec<f32>` value.
+/// - `Vec<f32>` - Box-blurred row-major plane without cancellation drift.
 pub(crate) fn box_blur_plane(plane: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
-    let width_usize: usize = width as usize;
-    let height_usize: usize = height as usize;
-    let radius_usize: usize = radius as usize;
+    if radius == 0 {
+        return plane.to_vec();
+    }
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    let r: usize = radius as usize;
     let mut horizontal: Vec<f32> = vec![0.0; plane.len()];
-    for row in 0..height_usize {
-        let source: &[f32] = &plane[row * width_usize..(row + 1) * width_usize];
-        let target: &mut [f32] = &mut horizontal[row * width_usize..(row + 1) * width_usize];
-        let mut sum: f32 = source[..radius_usize.saturating_add(1).min(width_usize)]
-            .iter()
-            .sum();
-        for column in 0..width_usize {
-            let left: usize = column.saturating_sub(radius_usize);
-            let right: usize = column.saturating_add(radius_usize).min(width_usize - 1);
-            let count: f32 = (right - left + 1) as f32;
-            target[column] = sum / count;
-            if column >= radius_usize {
-                sum -= source[column - radius_usize];
+    horizontal.par_chunks_exact_mut(w).enumerate().for_each(
+        |(row, dst_row): (usize, &mut [f32])| {
+            let src_row: &[f32] = &plane[row * w..(row + 1) * w];
+            let mut prefix: Vec<f64> = Vec::with_capacity(w + 1);
+            prefix.push(0.0);
+            let mut acc: f64 = 0.0;
+            for &val in src_row {
+                acc += f64::from(val);
+                prefix.push(acc);
             }
-            let add: usize = column.saturating_add(radius_usize + 1);
-            if add < width_usize {
-                sum += source[add];
+            for (col, slot) in dst_row.iter_mut().enumerate() {
+                let left: usize = col.saturating_sub(r);
+                let right: usize = (col + r).min(w - 1);
+                let count: f64 = (right - left + 1) as f64;
+                *slot = ((prefix[right + 1] - prefix[left]) / count) as f32;
             }
+        },
+    );
+    let mut transposed: Vec<f32> = vec![0.0; plane.len()];
+    for row in 0..h {
+        let base: usize = row * w;
+        for col in 0..w {
+            transposed[col * h + row] = horizontal[base + col];
         }
     }
+    let mut blurred_t: Vec<f32> = vec![0.0; plane.len()];
+    blurred_t.par_chunks_exact_mut(h).enumerate().for_each(
+        |(col, dst_col): (usize, &mut [f32])| {
+            let src_col: &[f32] = &transposed[col * h..(col + 1) * h];
+            let mut prefix: Vec<f64> = Vec::with_capacity(h + 1);
+            prefix.push(0.0);
+            let mut acc: f64 = 0.0;
+            for &val in src_col {
+                acc += f64::from(val);
+                prefix.push(acc);
+            }
+            for (row, slot) in dst_col.iter_mut().enumerate() {
+                let top: usize = row.saturating_sub(r);
+                let bottom: usize = (row + r).min(h - 1);
+                let count: f64 = (bottom - top + 1) as f64;
+                *slot = ((prefix[bottom + 1] - prefix[top]) / count) as f32;
+            }
+        },
+    );
     let mut output: Vec<f32> = vec![0.0; plane.len()];
-    for column in 0..width_usize {
-        let mut sum: f32 = (0..radius_usize.saturating_add(1).min(height_usize))
-            .map(|row: usize| horizontal[row * width_usize + column])
-            .sum();
-        for row in 0..height_usize {
-            let top: usize = row.saturating_sub(radius_usize);
-            let bottom: usize = row.saturating_add(radius_usize).min(height_usize - 1);
-            let count: f32 = (bottom - top + 1) as f32;
-            output[row * width_usize + column] = sum / count;
-            if row >= radius_usize {
-                sum -= horizontal[(row - radius_usize + 1) * width_usize + column];
-            }
-            let add: usize = row.saturating_add(radius_usize + 1);
-            if add < height_usize {
-                sum += horizontal[add * width_usize + column];
-            }
+    for col in 0..w {
+        let base: usize = col * h;
+        for row in 0..h {
+            output[row * w + col] = blurred_t[base + row];
         }
     }
     output
 }
 
-/// Body of the `extreme_filter_plane` free function.
+/// Apply an exact centered separable min/max sliding-window filter in parallel.
 ///
 /// # Arguments
 ///
-/// - `&[f32]` - Shared reference to a `[f32]`.
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `bool` - A boolean (`bool`).
+/// - `&[f32]` - Row-major input plane.
+/// - `u32` - Plane width.
+/// - `u32` - Plane height.
+/// - `u32` - Symmetric window half-width in pixels (`[c - r ..= c + r]`).
+/// - `bool` - Compute local maximum when `true`, or local minimum when `false`.
 ///
 /// # Returns
 ///
-/// - `Vec<f32>` - A `Vec<f32>` value.
+/// - `Vec<f32>` - Centered extrema-filtered plane.
 pub(crate) fn extreme_filter_plane(
     plane: &[f32],
     width: u32,
@@ -102,78 +117,98 @@ pub(crate) fn extreme_filter_plane(
     if width == 0 || height == 0 {
         return Vec::new();
     }
-    let width_usize: usize = width as usize;
-    let height_usize: usize = height as usize;
-    let radius_usize: usize = radius as usize;
+    if radius == 0 {
+        return plane.to_vec();
+    }
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    let r: usize = radius as usize;
+    let window: usize = r.saturating_mul(2);
     let mut horizontal: Vec<f32> = vec![0.0; plane.len()];
-    for row in 0..height_usize {
-        let source: &[f32] = &plane[row * width_usize..(row + 1) * width_usize];
-        let target: &mut [f32] = &mut horizontal[row * width_usize..(row + 1) * width_usize];
-        let mut queue: VecDeque<(usize, f32)> = VecDeque::new();
-        for virtual_column in 0..width_usize + radius_usize {
-            let column: usize = virtual_column.min(width_usize - 1);
-            let value: f32 = source[column];
-            while let Some(&(_, last)) = queue.back() {
-                if (maximum && last <= value) || (!maximum && last >= value) {
-                    queue.pop_back();
-                } else {
-                    break;
+    horizontal.par_chunks_exact_mut(w).enumerate().for_each(
+        |(row, dst_row): (usize, &mut [f32])| {
+            let src_row: &[f32] = &plane[row * w..(row + 1) * w];
+            let mut queue: VecDeque<(usize, f32)> = VecDeque::with_capacity(window + 2);
+            for vcol in 0..w + r {
+                let col: usize = vcol.min(w - 1);
+                let val: f32 = src_row[col];
+                while let Some(&(_, last)) = queue.back() {
+                    if (maximum && last <= val) || (!maximum && last >= val) {
+                        queue.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                queue.push_back((vcol, val));
+                while let Some(&(idx, _)) = queue.front() {
+                    if idx + window < vcol {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if vcol >= r {
+                    dst_row[vcol - r] = queue.front().map_or(0.0, |&(_, item)| item);
                 }
             }
-            queue.push_back((virtual_column, value));
-            while let Some(&(index, _)) = queue.front() {
-                if index + radius_usize < virtual_column {
-                    queue.pop_front();
-                } else {
-                    break;
-                }
-            }
-            if virtual_column >= radius_usize {
-                target[virtual_column - radius_usize] =
-                    queue.front().map_or(0.0, |&(_, item)| item);
-            }
+        },
+    );
+    let mut transposed: Vec<f32> = vec![0.0; plane.len()];
+    for row in 0..h {
+        let base: usize = row * w;
+        for col in 0..w {
+            transposed[col * h + row] = horizontal[base + col];
         }
     }
+    let mut filtered_t: Vec<f32> = vec![0.0; plane.len()];
+    filtered_t.par_chunks_exact_mut(h).enumerate().for_each(
+        |(col, dst_col): (usize, &mut [f32])| {
+            let src_col: &[f32] = &transposed[col * h..(col + 1) * h];
+            let mut queue: VecDeque<(usize, f32)> = VecDeque::with_capacity(window + 2);
+            for vrow in 0..h + r {
+                let row: usize = vrow.min(h - 1);
+                let val: f32 = src_col[row];
+                while let Some(&(_, last)) = queue.back() {
+                    if (maximum && last <= val) || (!maximum && last >= val) {
+                        queue.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                queue.push_back((vrow, val));
+                while let Some(&(idx, _)) = queue.front() {
+                    if idx + window < vrow {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if vrow >= r {
+                    dst_col[vrow - r] = queue.front().map_or(0.0, |&(_, item)| item);
+                }
+            }
+        },
+    );
     let mut output: Vec<f32> = vec![0.0; plane.len()];
-    for column in 0..width_usize {
-        let mut queue: VecDeque<(usize, f32)> = VecDeque::new();
-        for virtual_row in 0..height_usize + radius_usize {
-            let row: usize = virtual_row.min(height_usize - 1);
-            let value: f32 = horizontal[row * width_usize + column];
-            while let Some(&(_, last)) = queue.back() {
-                if (maximum && last <= value) || (!maximum && last >= value) {
-                    queue.pop_back();
-                } else {
-                    break;
-                }
-            }
-            queue.push_back((virtual_row, value));
-            while let Some(&(index, _)) = queue.front() {
-                if index + radius_usize < virtual_row {
-                    queue.pop_front();
-                } else {
-                    break;
-                }
-            }
-            if virtual_row >= radius_usize {
-                output[(virtual_row - radius_usize) * width_usize + column] =
-                    queue.front().map_or(0.0, |&(_, item)| item);
-            }
+    for col in 0..w {
+        let base: usize = col * h;
+        for row in 0..h {
+            output[row * w + col] = filtered_t[base + row];
         }
     }
     output
 }
 
-/// Body of the `local_radius` free function.
+/// Compute scale-adaptive local neighborhood radius from image dimensions.
 ///
 /// # Arguments
 ///
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
+/// - `u32` - Image width.
+/// - `u32` - Image height.
 ///
 /// # Returns
 ///
-/// - `u32` - A 32-bit unsigned integer.
+/// - `u32` - Clamped local radius in pixels.
 pub(crate) fn local_radius(width: u32, height: u32) -> u32 {
     ((width.max(height) as f32 / LOCAL_RADIUS_DIVISOR).ceil() as u32)
         .clamp(MIN_LOCAL_RADIUS, MAX_LOCAL_RADIUS)

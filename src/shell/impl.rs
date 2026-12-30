@@ -53,6 +53,39 @@ impl Darkroom {
         Self::mount_document(width, height, headless, document, DONE)
     }
 
+    /// Start a native editor with a file and its source capture information.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Window width.
+    /// - `u32` - Window height.
+    /// - `bool` - Mount an offscreen window.
+    /// - `&Path` - Local photo or project, never modified.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Studio, String>` - Initialized session or read, decode or platform error.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn session_with_file(
+        width: u32,
+        height: u32,
+        headless: bool,
+        path: &Path,
+    ) -> Result<Studio, String> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if suffix(path) == clip::EXTENSION
+            || movie::INPUT_EXTENSIONS.contains(&suffix(path).as_str())
+        {
+            return cut::open_clip(width, height, headless, path);
+        }
+        let (doc, camera): (Document, CameraInfo) =
+            import_photos([read_source(path.to_owned())].into_iter(), None)?;
+        let studio: Studio = Self::session_with_document(width, height, headless, doc)?;
+        studio.get_desk().camera.set_if_changed(camera);
+        Ok(studio)
+    }
+
     /// Mount the first snapshot and select the matching startup message.
     ///
     /// # Arguments
@@ -102,6 +135,36 @@ impl Darkroom {
 
 /// Protect windowed applications and browser sessions from accidental dismissal.
 impl Studio {
+    /// Returns the complete self-describing 92-tool JSON Schema catalog for AI Agents.
+    ///
+    /// # Returns
+    /// - `String` - JSON array of tool schemas.
+    pub fn agent_schema() -> String {
+        ToolCatalog::schema_json()
+    }
+
+    /// Executes an `AgentRequest` JSON payload live against this mounted GUI Studio session.
+    ///
+    /// # Arguments
+    /// - `&str` - JSON-encoded `AgentRequest` (including atomic `pipeline.run` transactions).
+    ///
+    /// # Returns
+    /// - `String` - Serialized JSON `AgentResponse`.
+    pub fn dispatch_agent_json(&mut self, request_json: &str) -> String {
+        agent_ui::dispatch_live_json(self.get_desk(), request_json)
+    }
+
+    /// Executes a single MCP JSON-RPC 2.0 request line live against this mounted GUI Studio session.
+    ///
+    /// # Arguments
+    /// - `&str` - Incoming JSON-RPC 2.0 line.
+    ///
+    /// # Returns
+    /// - `Option<String>` - Serialized JSON-RPC response line, or `None` for notifications.
+    pub fn dispatch_mcp_line(&mut self, line: &str) -> Option<String> {
+        agent_ui::dispatch_live_mcp(self.get_desk(), line)
+    }
+
     /// Check for edits or unfinished work before a browser or native exit.
     ///
     /// # Returns
@@ -112,6 +175,7 @@ impl Studio {
         desk.dirty.get_untracked()
             || desk.busy.get_untracked()
             || desk.draft.get_untracked().is_some()
+            || desk.extras.video.get_untracked().is_dirty()
     }
 
     /// After a close event stops the loop, resume with the same document if needed.

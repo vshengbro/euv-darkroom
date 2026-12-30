@@ -9,7 +9,12 @@ exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
 rawler = { version = "0.8.0", optional = true }
 
 [dependencies]
-flate2 = "1.1.11"
+darkroom-core.workspace = true
+
+flate2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+lombok-macros.workspace = true
 image = { workspace = true, features = [
     "bmp",
     "exr",
@@ -21,5 +26,3 @@ image = { workspace = true, features = [
     "tiff",
     "webp",
 ] }
-lombok-macros.workspace = true
-rayon.workspace = true

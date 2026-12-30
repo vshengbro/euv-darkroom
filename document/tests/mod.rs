@@ -1,6 +1,7 @@
 mod clipping;
 mod clone_stamp;
 mod codec;
+mod commercial;
 mod coverage;
 mod document;
 mod filter;
@@ -13,5 +14,5 @@ mod painting;
 
 use {
     darkroom_document::*,
-    image::{Rgba, Rgba32FImage},
+    image::{Rgba, Rgba32FImage, RgbaImage},
 };

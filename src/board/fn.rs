@@ -62,19 +62,8 @@ pub(crate) fn compose(doc: Document) -> Arc<Snapshot> {
 ///
 /// - `ImageBuffer` - Bounded canvas image.
 pub(crate) fn canvas_picture(doc: &Document, rendered: &Rgba32FImage) -> ImageBuffer {
-    let (w, h): (u32, u32) = rendered.dimensions();
     let mut p: RgbaImage = Formats::preview(rendered, 4096);
-    if let Some(selection) = doc.selection() {
-        let (pw, ph): (u32, u32) = p.dimensions();
-        for (x, y, rgba) in p.enumerate_pixels_mut() {
-            let index: usize = (y as u64 * h as u64 / ph as u64 * w as u64
-                + x as u64 * w as u64 / pw as u64) as usize;
-            let fade: f32 = 0.52 + selection[index] * 0.48;
-            for v in &mut rgba.0[..3] {
-                *v = (*v as f32 * fade) as u8;
-            }
-        }
-    }
+    doc.shade_selection(&mut p);
     ImageBuffer::new(p.width(), p.height(), p.into_raw())
 }
 
@@ -107,9 +96,54 @@ pub(crate) fn map_screen(rendered: &mut Rgba32FImage, mode: ScreenMapping) -> bo
 ///
 /// - `Arc<Snapshot>` - The linear histogram, preview buffers and original document.
 pub(crate) fn compose_for(doc: Document, mode: ScreenMapping) -> Arc<Snapshot> {
-    let mut rendered: Rgba32FImage = doc.render();
+    compose_result(doc, mode, None)
+}
+
+/// Bind optional frame diagnostics to exactly the snapshot produced by the worker.
+///
+/// # Arguments
+///
+/// - `Document` - Committed document.
+/// - `ScreenMapping` - Display mapping to apply.
+/// - `Option<StackReport>` - Measurements from the same edit, if it was a stack.
+///
+/// # Returns
+///
+/// - `Arc<Snapshot>` - Preview and session-only measurements.
+pub(crate) fn compose_result(
+    doc: Document,
+    mode: ScreenMapping,
+    stack: Option<StackReport>,
+) -> Arc<Snapshot> {
+    let rendered: Rgba32FImage = doc.render();
+    compose_pixels(doc, mode, stack, rendered)
+}
+
+/// Build the preview and measurements from one untouched composite. A selection
+/// changes the overlay, but never the source samples used for measurement.
+///
+/// # Arguments
+///
+/// - `Document` - Committed layers and selection.
+/// - `ScreenMapping` - Display-only transform.
+/// - `Option<StackReport>` - Optional integration report.
+/// - `Rgba32FImage` - Linear composite of these layers.
+///
+/// # Returns
+///
+/// - `Arc<Snapshot>` - Matched display and linear statistics.
+pub(crate) fn compose_pixels(
+    doc: Document,
+    mode: ScreenMapping,
+    stack: Option<StackReport>,
+    mut rendered: Rgba32FImage,
+) -> Arc<Snapshot> {
     let (w, h): (u32, u32) = rendered.dimensions();
-    let hist: [[u32; 256]; 3] = Develop::histogram(&rendered);
+    let (hist, range): ([[u32; 256]; 3], Option<LinearRange>) =
+        match Develop::visible_levels(&rendered, doc.selection()) {
+            Ok((bins, data)) => (bins, Some(data)),
+            Err(_) => (Develop::visible_histogram(&rendered), None),
+        };
     let buffer: ImageBuffer = canvas_picture(&doc, &rendered);
     let mapped: Option<ImageBuffer> =
         map_screen(&mut rendered, mode).then(|| canvas_picture(&doc, &rendered));
@@ -122,7 +156,9 @@ pub(crate) fn compose_for(doc: Document, mode: ScreenMapping) -> Arc<Snapshot> {
         buffer,
         mapped,
         hist,
+        range,
         description,
+        stack,
     })
 }
 
@@ -161,63 +197,67 @@ where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     C: FnOnce(T) + 'static,
 {
+    if submit_media(desk, work, move |result: Result<T, String>| {
+        desk.busy.set(false);
+        match result {
+            Ok(value) => {
+                desk.message(DONE);
+                success(value);
+            }
+            Err(error) => desk.message(&error),
+        }
+    }) {
+        desk.reserve_editor();
+    }
+}
+
+/// An explicit edit, seek, save or export supersedes both the active proof's
+/// receiver and its deferred successor. Never replace a reserved job.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `F` - Isolated media calculation.
+/// - `C` - Completion handler for the current request, including errors.
+///
+/// # Returns
+///
+/// - `bool` - Whether the request acquired the pending response slot.
+pub(crate) fn submit_media<T, F, C>(desk: Desk, work: F, complete: C) -> bool
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    C: FnOnce(Result<T, String>) + 'static,
+{
     if desk.busy.get_untracked() {
         desk.message(WAIT_MSG);
-        return;
+        return false;
     }
-    let _: bool = desk.replace_guard.set_if_changed(None);
-    desk.busy.set(true);
-    desk.message(WORK);
+    let ctx: Context = Context::current();
     let (sender, receiver): Channel<T> = mpsc::sync_channel(1);
     ResourceIsolationPool::global().submit(ResourcePriority::Media, move || {
         drop(sender.send(work()));
     });
-    collect_job(Context::current(), desk, receiver, success);
-}
-
-/// Drain a worker result without blocking the event loop.
-///
-/// # Arguments
-///
-/// - `Context` - Scheduling context.
-/// - `Desk` - Editor signals.
-/// - `Receiver<Result<T, String>>` - Pending response.
-/// - `C` - UI completion handler.
-fn collect_job<T, C>(ctx: Context, desk: Desk, receiver: Receiver<Result<T, String>>, success: C)
-where
-    T: 'static,
-    C: FnOnce(T) + 'static,
-{
-    let mut success: Option<C> = Some(success);
+    let mut complete: Option<C> = Some(complete);
     let poll = move || -> bool {
-        match receiver.try_recv() {
-            Ok(Ok(value)) => {
-                desk.busy.set(false);
-                desk.message(DONE);
-                if let Some(success) = success.take() {
-                    success(value);
-                }
-                false
-            }
-            Ok(Err(error)) => {
-                desk.busy.set(false);
-                desk.message(&error);
-                false
-            }
-            Err(TryRecvError::Disconnected) => {
-                desk.busy.set(false);
-                desk.message(ABORT);
-                false
-            }
-            Err(TryRecvError::Empty) => true,
+        let result: Result<T, String> = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(ABORT.into()),
+            Err(TryRecvError::Empty) => return true,
+        };
+        if let Some(complete) = complete.take() {
+            complete(result);
         }
+        false
     };
     desk.pending_job.update(|job: &mut PendingJob| {
         job.poll = Some(Box::new(poll));
+        job.next_proof = None;
         job.context = Some(ctx.clone());
         true
     });
     schedule_job(ctx, desk);
+    true
 }
 /// Schedule one poll while retaining its receiver across host timeout cancellation.
 ///

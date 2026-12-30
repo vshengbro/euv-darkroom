@@ -1,0 +1,16 @@
+pub(crate) const EXTENSION: &str = "dcut";
+pub(crate) const RENDER: &str = "render";
+pub(crate) const INVALID: &str = "剪辑工程损坏或版本不支持";
+pub(crate) const BAD_NAME: &str = "请使用同一文件夹中的本地文件名";
+pub(super) const EXISTING: &str = "工程已存在，请换个名字";
+pub(super) const PROJECT_SAVED: &str = "已保存剪辑工程";
+pub(super) const MISSING: &str = "原片缺失或已变化，请将原片与工程放在同一文件夹";
+pub(super) const STILL: &str = "预览.png";
+pub(super) const HEADER: &str = "DARKROOM-CUT 1";
+pub(super) const LIMIT: u64 = 16 * 1024;
+pub(super) const RECORD_FIELDS: usize = 11;
+pub(super) const SEPARATORS: [char; 3] = ['/', '\\', ':'];
+pub(super) const LINE: char = '\n';
+pub(super) const SAMPLE: usize = 4096;
+pub(super) const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(super) const PRIME: u64 = 0x0000_0100_0000_01b3;

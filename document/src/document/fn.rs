@@ -1,5 +1,101 @@
 use super::*;
 
+/// Add area and first moments with compensation so faint tails survive a solid core.
+///
+/// # Arguments
+///
+/// - `&mut [f64; 3]` - Running totals in area, horizontal and vertical order.
+/// - `&mut [f64; 3]` - Rounding residuals in the same order.
+/// - `[f64; 3]` - Next pixel or block's contributions.
+fn add_moments(total: &mut [f64; 3], error: &mut [f64; 3], terms: [f64; 3]) {
+    for i in 0..3 {
+        let value: f64 = terms[i] - error[i];
+        let sum: f64 = total[i] + value;
+        error[i] = (sum - total[i]) - value;
+        total[i] = sum;
+    }
+}
+
+/// Measure one scalar plane in fixed linear blocks. Merge in image order so
+/// scheduling cannot change the exported coordinates or area.
+///
+/// # Arguments
+///
+/// - `u32` - Source row stride.
+/// - `usize` - Total number of source pixels.
+/// - `F` - Read one validated coverage weight by index.
+///
+/// # Returns
+///
+/// - `CoverageStats` - Positive support and double-precision weighted geometry.
+pub(super) fn coverage_plane<F>(width: u32, count: usize, read: F) -> CoverageStats
+where
+    F: Fn(usize) -> f32 + Sync,
+{
+    let blocks: Vec<CoveragePart> = (0..count.div_ceil(METER_BLOCK))
+        .into_par_iter()
+        .map(|block: usize| {
+            let start: usize = block * METER_BLOCK;
+            let mut counts: [u64; 2] = [0; 2];
+            let mut sums: [f64; 3] = [0.0; 3];
+            let mut error: [f64; 3] = [0.0; 3];
+            let mut edges: [u32; 4] = [width, u32::MAX, 0, 0];
+            for i in start..count.min(start + METER_BLOCK) {
+                let value: f32 = read(i);
+                if value == 0.0 {
+                    continue;
+                }
+                let x: u32 = i as u32 % width;
+                let y: u32 = i as u32 / width;
+                let w: f64 = f64::from(value);
+                counts[0] += 1;
+                counts[1] += u64::from(value == 1.0);
+                add_moments(
+                    &mut sums,
+                    &mut error,
+                    [w, w * f64::from(x), w * f64::from(y)],
+                );
+                edges[0] = edges[0].min(x);
+                edges[1] = edges[1].min(y);
+                edges[2] = edges[2].max(x);
+                edges[3] = y;
+            }
+            (counts, sums, edges)
+        })
+        .collect();
+    let mut positive: u64 = 0;
+    let mut full: u64 = 0;
+    let mut total: [f64; 3] = [0.0; 3];
+    let mut error: [f64; 3] = [0.0; 3];
+    let mut left: u32 = width;
+    let mut top: u32 = u32::MAX;
+    let mut right: u32 = 0;
+    let mut bottom: u32 = 0;
+    for ([pixels, solid], terms, [x, y, last_x, last_y]) in blocks {
+        if pixels == 0 {
+            continue;
+        }
+        positive += pixels;
+        full += solid;
+        add_moments(&mut total, &mut error, terms);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(last_x);
+        bottom = last_y;
+    }
+    let [area, mx, my]: [f64; 3] = total;
+    let bounds: Option<[u32; 4]> =
+        (positive > 0).then(|| [left, top, right - left + 1, bottom - top + 1]);
+    let center: Option<[f64; 2]> = (positive > 0).then(|| [mx / area, my / area]);
+    CoverageStats {
+        positive,
+        full,
+        area,
+        bounds,
+        center,
+    }
+}
+
 /// Validates image dimensions, finite samples, and alpha range.
 ///
 /// # Arguments
@@ -77,16 +173,24 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 ///
 /// - `Option<f64>` - Visible finite luminance, or `None` for an ineligible pixel.
 pub(crate) fn linear_luminance(pixel: &[f32]) -> Option<f64> {
-    if !pixel[3].is_finite()
-        || pixel[3] <= 0.0
-        || !pixel[0].is_finite()
-        || !pixel[1].is_finite()
-        || !pixel[2].is_finite()
-    {
+    if !visible_color(pixel) {
         return None;
     }
     let green: f64 = f64::from(pixel[1]);
     Some(green + 0.2126 * (f64::from(pixel[0]) - green) + 0.0722 * (f64::from(pixel[2]) - green))
+}
+
+/// Test a straight RGBA pixel before sampling color or brightness.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Four channels from the original linear data.
+///
+/// # Returns
+///
+/// - `bool` - All channels are finite and alpha is positive.
+pub(super) fn visible_color(pixel: &[f32]) -> bool {
+    pixel[3] > 0.0 && pixel[..4].iter().all(|v: &f32| v.is_finite())
 }
 
 /// Computes inclusive luminosity coverage with a smoothstep transition.
@@ -270,9 +374,74 @@ pub(crate) fn luminosity_selection(
 /// # Returns
 ///
 /// - `f32` - Selection weight from one to zero.
-fn gradient_weight(distance: f64) -> f32 {
+pub(super) fn gradient_weight(distance: f64) -> f32 {
     let t: f64 = distance.clamp(0.0, 1.0);
     ((1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t)) as f32
+}
+
+/// Keep only the seed component, using the sign bit to mark visited spans.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Nonnegative color weights; the seed has full coverage.
+/// - `usize` - Source row stride in pixels.
+/// - `usize` - Row-major index of the sampled pixel.
+pub(super) fn retain_connected(values: &mut [f32], width: usize, seed: usize) {
+    let mut pending: Vec<usize> = vec![seed];
+    while let Some(index) = pending.pop() {
+        if values[index] <= 0.0 {
+            continue;
+        }
+        let row: usize = index - index % width;
+        let mut left: usize = index;
+        let mut end: usize = index + 1;
+        while left > row && values[left - 1] > 0.0 {
+            left -= 1;
+        }
+        while end < row + width && values[end] > 0.0 {
+            end += 1;
+        }
+        for value in &mut values[left..end] {
+            *value = -*value;
+        }
+        // Queue one seed per overlapping run, not one per pixel.
+        for start in [left.checked_sub(width), Some(left + width)]
+            .into_iter()
+            .flatten()
+        {
+            if start >= values.len() {
+                continue;
+            }
+            let mut positive: bool = false;
+            for (offset, &value) in values[start..start + (end - left)].iter().enumerate() {
+                if !positive && value > 0.0 {
+                    pending.push(start + offset);
+                }
+                positive = value > 0.0;
+            }
+        }
+    }
+    for value in values {
+        *value = if *value < 0.0 { -*value } else { 0.0 };
+    }
+}
+
+/// Merge one mutable span of fresh coverage with matching original values.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Fresh weights in row-major order.
+/// - `&[f32]` - Original weights at the same indices.
+/// - `SelectionOp` - Combination requested by the caller.
+pub(super) fn combine_weights(target: &mut [f32], source: &[f32], operation: SelectionOp) {
+    for (value, &original) in target.iter_mut().zip(source) {
+        *value = match operation {
+            SelectionOp::Replace => *value,
+            SelectionOp::Add => original.max(*value),
+            SelectionOp::Intersect => original * *value,
+            SelectionOp::Subtract => original * (1.0 - *value),
+        };
+    }
 }
 
 /// Builds soft gradient coverage in row-major integer pixel coordinates.
@@ -361,14 +530,7 @@ pub(crate) fn gradient_selection_coverage(
                 }
             }
             if let Some(source) = prior {
-                for (value, &original) in target.iter_mut().zip(source) {
-                    *value = match operation {
-                        SelectionOp::Replace => *value,
-                        SelectionOp::Add => original.max(*value),
-                        SelectionOp::Intersect => original * *value,
-                        SelectionOp::Subtract => original * (1.0 - *value),
-                    };
-                }
+                combine_weights(target, source, operation);
             }
         });
     if matches!(operation, SelectionOp::Intersect | SelectionOp::Subtract)
@@ -381,84 +543,162 @@ pub(crate) fn gradient_selection_coverage(
     Ok(coverage)
 }
 
-/// Computes the selected blend mode for straight-alpha source and destination colors.
+/// Evaluate Blend-If luminance knockout weight in `[0, 1]`.
 ///
 /// # Arguments
 ///
-/// - `[f32; 4]` - The source color.
-/// - `[f32; 4]` - The destination color.
-/// - `Blend` - The blend mode to apply.
+/// - `Option<[f32; 4]>` - Optional `[black_lo, black_hi, white_lo, white_hi]` stops.
+/// - `[f32; 3]` - Linear RGB triplet.
 ///
 /// # Returns
 ///
-/// - `[f32; 4]` - The blended color before alpha compositing.
-pub(crate) fn blend_color(src: [f32; 4], dst: [f32; 4], blend: Blend) -> [f32; 4] {
-    let mut out: [f32; 4] = src;
-    for channel in 0..3 {
-        let s: f32 = src[channel];
-        let d: f32 = dst[channel];
-        out[channel] = match blend {
-            Blend::Normal => s,
-            Blend::Multiply => s * d,
-            Blend::Screen => s + d - s * d,
-            Blend::Overlay if d <= 0.5 => 2.0 * s * d,
-            Blend::Overlay => 1.0 - 2.0 * (1.0 - s) * (1.0 - d),
-            Blend::Lighten => s.max(d),
-            Blend::Darken => s.min(d),
-            Blend::Difference => (s - d).abs(),
-            Blend::ColorDodge if d <= 0.0 => 0.0,
-            Blend::ColorDodge => (d / (1.0 - s)).min(f32::MAX),
-            Blend::ColorBurn if d >= 1.0 => 1.0,
-            Blend::ColorBurn => 1.0 - ((1.0 - d) / s.max(f32::EPSILON)).min(1.0),
-            Blend::SoftLight if s <= 0.5 => d - (1.0 - 2.0 * s) * d * (1.0 - d),
-            Blend::SoftLight => {
-                d + (2.0 * s - 1.0)
-                    * ((if d <= 0.25 {
-                        ((16.0 * d - 12.0) * d + 4.0) * d
-                    } else {
-                        d.sqrt()
-                    }) - d)
-            }
-            Blend::HardLight if s <= 0.5 => 2.0 * s * d,
-            Blend::HardLight => 1.0 - 2.0 * (1.0 - s) * (1.0 - d),
-            Blend::Exclusion => s + d - 2.0 * s * d,
-        };
-    }
-    out
+/// - `f32` - Smooth transparency multiplier in `[0, 1]`.
+pub(crate) fn blend_if_weight(ramp: Option<[f32; 4]>, rgb: [f32; 3]) -> f32 {
+    let Some([b0, b1, w0, w1]) = ramp else {
+        return 1.0;
+    };
+    let luma: f32 = ColorMath::linear_to_srgb(ColorMath::luminance(rgb));
+    let low_w: f32 = if luma <= b0 {
+        if b0 <= 0.0 { 1.0 } else { 0.0 }
+    } else if luma < b1 {
+        (luma - b0) / (b1 - b0).max(1.0e-6)
+    } else {
+        1.0
+    };
+    let high_w: f32 = if luma >= w1 {
+        if w1 >= 1.0 { 1.0 } else { 0.0 }
+    } else if luma > w0 {
+        (w1 - luma) / (w1 - w0).max(1.0e-6)
+    } else {
+        1.0
+    };
+    (low_w * high_w).clamp(0.0, 1.0)
 }
 
-/// Composites one straight-alpha pixel, blending only the overlapping coverage.
+/// Return a concise English history label describing an [`Edit`] operation.
+///
+/// # Arguments
+///
+/// - `&Edit` - Document edit variant.
+///
+/// # Returns
+///
+/// - `String` - Descriptive snapshot title.
+pub(crate) fn describe_edit(edit: &Edit) -> String {
+    match edit {
+        Edit::Add(name, _) => format!("Add Layer: {name}"),
+        Edit::AddMany(list) => format!("Import {} Layers", list.len()),
+        Edit::Stack(name, _) => format!("Stack: {name}"),
+        Edit::Align(_) => HISTORY_ALIGN.to_owned(),
+        Edit::Replace(_) => HISTORY_REPLACE.to_owned(),
+        Edit::Filter(_) => HISTORY_FILTER.to_owned(),
+        Edit::Select(index) => format!("Select Layer {}", index + 1),
+        Edit::Duplicate => HISTORY_DUPLICATE.to_owned(),
+        Edit::Delete => HISTORY_DELETE.to_owned(),
+        Edit::Up => HISTORY_UP.to_owned(),
+        Edit::Down => HISTORY_DOWN.to_owned(),
+        Edit::Toggle => HISTORY_TOGGLE.to_owned(),
+        Edit::ToggleClipping => HISTORY_CLIPPING.to_owned(),
+        Edit::Solo => HISTORY_SOLO.to_owned(),
+        Edit::Others => HISTORY_OTHERS.to_owned(),
+        Edit::Opacity(v) => format!("Opacity {:.0}%", v * 100.0),
+        Edit::Blend(b) => format!("Blend: {}", b.key()),
+        Edit::Rename(name) => format!("Rename: {name}"),
+        Edit::Flatten => HISTORY_FLATTEN.to_owned(),
+        Edit::MergeDown => HISTORY_MERGE_DOWN.to_owned(),
+        Edit::Rotate => HISTORY_ROTATE.to_owned(),
+        Edit::FlipX => HISTORY_FLIP_X.to_owned(),
+        Edit::FlipY => HISTORY_FLIP_Y.to_owned(),
+        Edit::Resize(w, h) | Edit::ResizeFiltered(w, h, _) => format!("Resize {w}x{h}"),
+        Edit::Crop(_, _, w, h) => format!("Crop {w}x{h}"),
+        Edit::TrimOpaque => HISTORY_TRIM.to_owned(),
+        Edit::Rect(_, _, _, _) => HISTORY_RECT.to_owned(),
+        Edit::Ellipse(_, _, _, _) => HISTORY_ELLIPSE.to_owned(),
+        Edit::GradientSelection(_, _, _, _) => HISTORY_GRADIENT_SEL.to_owned(),
+        Edit::ColorRange(_, _, _, _, _) => HISTORY_COLOR_RANGE.to_owned(),
+        Edit::Deselect => HISTORY_DESELECT.to_owned(),
+        Edit::InvertSelection => HISTORY_INVERT_SEL.to_owned(),
+        Edit::ExpandSelection(r) => format!("Expand Selection {r}px"),
+        Edit::ContractSelection(r) => format!("Contract Selection {r}px"),
+        Edit::SelectionRim(r) => format!("Selection Rim {r}px"),
+        Edit::Coverage(_, _) => HISTORY_COVERAGE.to_owned(),
+        Edit::Luminosity(_, _, _, _) => HISTORY_LUMINOSITY.to_owned(),
+        Edit::RevealSelection => HISTORY_REVEAL_SEL.to_owned(),
+        Edit::LoadMask => HISTORY_LOAD_MASK.to_owned(),
+        Edit::LayerSelection(_, _) => HISTORY_LAYER_SEL.to_owned(),
+        Edit::Mask | Edit::ClearMask | Edit::InvertMask => HISTORY_ALPHA_MASK.to_owned(),
+        Edit::LayerMask
+        | Edit::ToggleMask
+        | Edit::ReverseMask
+        | Edit::RemoveMask
+        | Edit::ApplyMask => HISTORY_LAYER_MASK.to_owned(),
+        Edit::Curves(_) => HISTORY_CURVES.to_owned(),
+        Edit::Move(dx, dy) => format!("Move Layer ({dx}, {dy})"),
+        Edit::Stroke(_, _, _, _) => HISTORY_STROKE.to_owned(),
+        Edit::CloneStamp(_, _, _, _, _) | Edit::CloneStampAll(_, _, _, _, _) => {
+            HISTORY_STAMP.to_owned()
+        }
+        Edit::Fill(_) => HISTORY_FILL.to_owned(),
+        Edit::Feather(r) => format!("Feather {r:.1}px"),
+        Edit::Wand(_, _) | Edit::MagicWand(_, _, _, _, _) => HISTORY_WAND.to_owned(),
+        Edit::LinearGradient(_, _)
+        | Edit::RadialGradient(_, _)
+        | Edit::GradientFill(_, _, _, _, _, _) => HISTORY_GRADIENT.to_owned(),
+        Edit::AddAdjustment(name, _) => format!("Adjustment Layer: {name}"),
+        Edit::SetAdjustment(_) => HISTORY_ADJUST.to_owned(),
+        Edit::SetLayerStyle(_) => HISTORY_STYLE.to_owned(),
+        Edit::SetLockAlpha(_) => HISTORY_LOCK_ALPHA.to_owned(),
+        Edit::SetLockPixels(_) => HISTORY_LOCK_PIXELS.to_owned(),
+        Edit::SetFillOpacity(v) => format!("Fill Opacity {:.0}%", v * 100.0),
+        Edit::SetBlendIf(_) => HISTORY_BLEND_IF.to_owned(),
+        Edit::SetGroup(_) => HISTORY_GROUP.to_owned(),
+        Edit::SpotHeal(_, _, _) => HISTORY_SPOT_HEAL.to_owned(),
+        Edit::HealBrush(_, _, _, _, _, _) => HISTORY_HEAL.to_owned(),
+        Edit::RetouchStroke(_, _, _, _, _, _) => HISTORY_RETOUCH.to_owned(),
+        Edit::FreeTransform(_, _, _, _, _) => HISTORY_TRANSFORM.to_owned(),
+        Edit::PerspectiveTransform(_, _) => HISTORY_PERSPECTIVE.to_owned(),
+        Edit::Liquify(_, _, _, _) => HISTORY_LIQUIFY.to_owned(),
+        Edit::CanvasSize(w, h, _, _) => format!("Canvas Size {w}x{h}"),
+        Edit::Lasso(_, _) => HISTORY_LASSO.to_owned(),
+        Edit::SmoothSelection(r) => format!("Smooth Selection {r}px"),
+        Edit::BorderSelection(r) => format!("Border Selection {r}px"),
+        Edit::SaveChannel(name) => format!("Save Channel: {name}"),
+        Edit::LoadChannel(name, _) => format!("Load Channel: {name}"),
+        Edit::DeleteChannel(name) => format!("Delete Channel: {name}"),
+        Edit::FrequencySeparation(r) => format!("Frequency Separation {r}px"),
+        Edit::EdgeRefineSelection(r, _) => format!("Edge Refine Selection {r}px"),
+    }
+}
+
+/// Composites one straight-alpha pixel at `(x, y)` using HDR-safe Photoshop blend math.
 ///
 /// # Arguments
 ///
 /// - `&mut [f32]` - Four destination samples.
 /// - `[f32; 4]` - Source color with effective alpha.
 /// - `Blend` - Mode for the intersection.
-pub(crate) fn composite(out: &mut [f32], src: [f32; 4], mode: Blend) {
-    let sa: f32 = src[3];
-    if sa <= 0.0 {
-        return;
-    }
-    let da: f32 = out[3];
-    if da == 0.0 || (sa == 1.0 && mode == Blend::Normal) {
-        out.copy_from_slice(&src);
-        return;
-    }
-    let retained: f32 = da * (1.0 - sa);
-    let alpha: f32 = sa + retained;
-    let mixed: [f32; 4] = if mode == Blend::Normal {
-        src
-    } else {
-        let mut overlap: [f32; 4] = blend_color(src, [out[0], out[1], out[2], da], mode);
-        for c in 0..3 {
-            overlap[c] = src[c] * (1.0 - da) + overlap[c] * da;
-        }
-        overlap
-    };
-    for c in 0..3 {
-        out[c] = mixed[c] * (sa / alpha) + out[c] * (retained / alpha);
-    }
-    out[3] = alpha;
+/// - `u32` - Pixel column (used for Dissolve).
+/// - `u32` - Pixel row (used for Dissolve).
+pub(crate) fn composite_xy(out: &mut [f32], src: [f32; 4], mode: Blend, x: u32, y: u32) {
+    let dst: [f32; 4] = [out[0], out[1], out[2], out[3]];
+    let res: [f32; 4] = mode.to_core_mode().composite_pixel(dst, src, x, y);
+    out.copy_from_slice(&res);
+}
+
+/// Evaluate straight alpha with layer opacity and an optional enabled mask.
+///
+/// # Arguments
+///
+/// - `f32` - Pixel alpha.
+/// - `Option<&[f32]>` - Enabled coverage plane.
+/// - `usize` - Row-major pixel index.
+/// - `f32` - Layer opacity.
+///
+/// # Returns
+///
+/// - `f32` - Coverage before clipping to a lower layer.
+pub(crate) fn layer_alpha(alpha: f32, mask: Option<&[f32]>, index: usize, opacity: f32) -> f32 {
+    alpha * mask.map_or(1.0, |values: &[f32]| values[index]) * opacity
 }
 
 /// Compares shared coverage, taking the constant-time path for snapshots.

@@ -40,12 +40,35 @@
         event.returnValue = true;
       });
       let force = true;
-      function resize() {
-        const scale = Math.min(window.devicePixelRatio || 1, 2);
-        c.width = Math.round(c.clientWidth * scale);
-        c.height = Math.round(c.clientHeight * scale);
-        app.resize(c.clientWidth, c.clientHeight, scale);
+      let rafId = 0;
+      let idleFrames = 0;
+      function wake() {
         force = true;
+        idleFrames = 0;
+        if (!rafId) rafId = requestAnimationFrame(paint);
+      }
+      window.darkroomAgent = {
+        schema: () => JSON.parse(app.agent_schema()),
+        call: (req) => {
+          const payload = typeof req === 'string' ? req : JSON.stringify(req);
+          const reply = app.agent_call(payload);
+          wake();
+          return JSON.parse(reply);
+        },
+        mcp: (line) => {
+          const payload =
+            typeof line === 'string' ? line : JSON.stringify(line);
+          const reply = app.mcp_handle(payload);
+          wake();
+          return reply ? JSON.parse(reply) : null;
+        },
+      };
+      function resize() {
+        const scale = Math.min(window.devicePixelRatio || 1, 3);
+        c.width = Math.max(1, Math.round(c.clientWidth * scale));
+        c.height = Math.max(1, Math.round(c.clientHeight * scale));
+        app.resize(c.clientWidth, c.clientHeight, scale);
+        wake();
       }
       window.addEventListener('resize', resize);
       resize();
@@ -63,7 +86,7 @@
               e.pointerId,
               e.pointerType === 'touch',
             );
-            force = true;
+            wake();
           }),
       );
       c.addEventListener(
@@ -71,17 +94,44 @@
         (e) => {
           e.preventDefault();
           app.pointer(3, e.deltaX, e.deltaY, 0, false);
-          force = true;
+          wake();
         },
         { passive: false },
       );
+      c.addEventListener('compositionend', (e) => {
+        if (e.data) {
+          for (const ch of e.data) {
+            app.key(ch, false, false, false);
+          }
+          wake();
+        }
+      });
       c.addEventListener('keydown', (e) => {
         if (e.isComposing) return;
+        const k = e.key.toLowerCase();
+        const mod = e.ctrlKey || e.metaKey;
+        const browserNative =
+          e.key === 'F5' ||
+          e.key === 'F12' ||
+          (mod &&
+            ['r', 'w', 't', 'l', 'n', 'i', 'j', 'c', 'v', 'x'].includes(k));
+        if (browserNative) return;
         e.preventDefault();
         app.key(e.key, e.shiftKey, e.ctrlKey, e.metaKey);
-        force = true;
+        wake();
+      });
+      c.addEventListener('dragover', (e) => {
+        e.preventDefault();
+      });
+      c.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        const file =
+          e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!file) return;
+        wake();
       });
       function paint() {
+        rafId = 0;
         const pixels = app.pixels(force);
         force = false;
         if (pixels.length) {
@@ -93,10 +143,15 @@
           ctx.putImageData(new ImageData(data, c.width, c.height), 0, 0);
           c.dataset.ready = 'yes';
           wait.hidden = true;
+          idleFrames = 0;
+        } else {
+          idleFrames += 1;
         }
-        requestAnimationFrame(paint);
+        if (idleFrames < 30) {
+          rafId = requestAnimationFrame(paint);
+        }
       }
-      paint();
+      wake();
     } catch (e) {
       wait.textContent = String(e);
       throw e;

@@ -1,0 +1,9 @@
+/// Error reported when multi-frame photography operations receive fewer than 2 matching frames.
+pub(crate) const ERROR_NEED_FRAMES: &str =
+    "operation requires at least two matching non-empty frames";
+/// Error reported when EV bracket count does not match frame count or contains non-finite values.
+pub(crate) const ERROR_EV_OFFSETS: &str = "exposure offsets must match frame count and be finite";
+/// Error reported when background polynomial degree is outside `1..=3`.
+pub(crate) const ERROR_POLY_DEGREE: &str = "background polynomial degree must be in 1..=3";
+/// Number of grid tiles per axis for 2D polynomial background extraction.
+pub(crate) const ABE_GRID_TILES: usize = 12;

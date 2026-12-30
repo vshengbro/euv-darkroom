@@ -94,10 +94,6 @@ impl SerWindow {
 
     /// Validate a recording and select a one-based inclusive frame range.
     ///
-    /// The header may contain only the 178-byte header or the entire recording.
-    /// `file_len` is the caller-observed recording length and may exceed 4 GiB.
-    /// Resource limits apply to the selected frames, not the whole recording.
-    ///
     /// # Arguments
     /// - `&[u8]` - At least the complete SER header.
     /// - `u64` - Absolute recording length in bytes.
@@ -160,6 +156,22 @@ impl SerWindow {
     /// # Returns
     /// `Result<Vec<Rgba32FImage>, String>` - Selected frames in recording order or an error.
     pub fn decode(&self, payload: &[u8]) -> Result<Vec<Rgba32FImage>, String> {
+        self.decode_with_alignment(payload, false)
+    }
+
+    /// Decode the selected payload with explicit MSB-aligned 10/12/14-bit u16 shifting.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Payload bytes matching [`Self::get_length`].
+    /// - `bool` - Shift 9..=15-bit samples right by `16 - depth` when MSB-aligned.
+    ///
+    /// # Returns
+    /// `Result<Vec<Rgba32FImage>, String>` - Decoded linear frames.
+    pub fn decode_with_alignment(
+        &self,
+        payload: &[u8],
+        msb_u16: bool,
+    ) -> Result<Vec<Rgba32FImage>, String> {
         if payload.len() != self.get_length() {
             return Err(SER_ERROR_TRUNCATED.to_string());
         }
@@ -182,7 +194,7 @@ impl SerWindow {
                 for channel in 0..spec.get_channels() {
                     let offset: usize =
                         (pixel_index * spec.get_channels() + channel) * spec.get_bytes_per_sample();
-                    let sample: u16 = self.read_sample(frame, offset)?;
+                    let sample: u16 = self.read_sample(frame, offset, msb_u16)?;
                     let target: usize = if spec.get_color() == SER_COLOR_BGR {
                         spec.get_channels() - 1 - channel
                     } else {
@@ -220,11 +232,12 @@ impl SerWindow {
     ///
     /// - `&[u8]` - Encoded frame bytes.
     /// - `usize` - Offset relative to the first frame byte.
+    /// - `bool` - Shift 9..=15-bit u16 samples right by `16 - depth` when MSB-aligned.
     ///
     /// # Returns
     ///
     /// - `Result<u16, String>` - Unsigned camera sample or a bounds error.
-    fn read_sample(&self, frame: &[u8], offset: usize) -> Result<u16, String> {
+    fn read_sample(&self, frame: &[u8], offset: usize, msb_u16: bool) -> Result<u16, String> {
         let spec: &SerSpec = self.get_spec();
         if spec.get_bytes_per_sample() == 1 {
             let byte: u8 = *frame
@@ -236,7 +249,12 @@ impl SerWindow {
                 u16::from(byte)
             })
         } else {
-            read_u16(frame, offset, spec.get_little())
+            let raw: u16 = read_u16(frame, offset, spec.get_little())?;
+            Ok(if msb_u16 && spec.get_depth() < 16 {
+                raw >> (16 - spec.get_depth())
+            } else {
+                raw
+            })
         }
     }
 }

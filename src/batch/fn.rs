@@ -145,7 +145,7 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir: &Path = path.parent().ok_or(INVALID)?;
     let mut tmp: NamedTempFile =
         NamedTempFile::new_in(dir).map_err(|e: io::Error| e.to_string())?;
-    Write::write_all(&mut tmp, bytes).map_err(|e: io::Error| e.to_string())?;
+    io::Write::write_all(&mut tmp, bytes).map_err(|e: io::Error| e.to_string())?;
     tmp.as_file()
         .sync_all()
         .map_err(|e: io::Error| e.to_string())?;
@@ -194,21 +194,18 @@ pub(crate) fn integration(args: &[String], align_only: bool) -> Result<(Document
 ///
 /// - `Result<Adjustments, String>`: Development settings or an invalid-argument error.
 pub(crate) fn adjustments(args: &[String]) -> Result<Adjustments, String> {
-    let mut values: [f32; 17] = [0.0; 17];
+    let mut settings: Adjustments = Adjustments::default();
     for arg in args {
         let (k, v): (&str, &str) = arg.split_once('=').ok_or(INVALID)?;
-        let index: usize = CHANNELS
-            .split(',')
-            .position(|s: &str| s == k)
-            .ok_or(INVALID)?;
-        let (low, high): (f32, f32) = match index {
-            0 => (-5.0, 5.0),
-            11 | 13..=16 => (0.0, 1.0),
-            _ => (-1.0, 1.0),
+        let Some((_, _, (low, high), set, _)) = TRACKS
+            .into_iter()
+            .find(|(_, key, _, _, _): &Track| *key == k)
+        else {
+            return Err(INVALID.into());
         };
-        values[index] = number(v, low, high)?;
+        set(&mut settings, number(v, low, high)?);
     }
-    Ok(Adjustments::from(values))
+    Ok(settings)
 }
 
 /// Read one calibration image unless the caller omitted the slot.
@@ -305,17 +302,10 @@ pub(crate) fn ser_arguments(args: &[String]) -> Result<(&Path, SerSelection), St
 ///
 /// - `Result<Registration, String>`: Mode or invalid argument.
 fn registration(name: &str) -> Result<Registration, String> {
-    let reg: usize = NAMES
-        .split_whitespace()
-        .position(|n: &str| n == name)
-        .ok_or(INVALID)?;
-    let mode: Registration = [
-        Registration::Planet,
-        Registration::Stars,
-        Registration::Surface,
-        Registration::None,
-    ][reg];
-    Ok(mode)
+    ALIGNMENTS
+        .into_iter()
+        .find_map(|(_, key, mode): (&str, &str, Registration)| (key == name).then_some(mode))
+        .ok_or_else(|| INVALID.into())
 }
 
 /// Parse identical quality controls for loose images and recording windows.
@@ -330,16 +320,10 @@ fn registration(name: &str) -> Result<Registration, String> {
 ///
 /// - `Result<StackOptions, String>`: Validated integration settings.
 fn stack_options(mode: Registration, name: &str, fraction: &str) -> Result<StackOptions, String> {
-    let method: usize = METHODS
-        .split_whitespace()
-        .position(|n: &str| n == name)
+    let combine: Combine = INTEGRATORS
+        .into_iter()
+        .find_map(|(_, key, method): (&str, &str, Combine)| (key == name).then_some(method))
         .ok_or(INVALID)?;
-    let combine: Combine = [
-        Combine::Mean,
-        Combine::Sigma,
-        Combine::Median,
-        Combine::Maximum,
-    ][method];
     let keep: f32 = number(fraction, f32::MIN_POSITIVE, 1.0)?;
     let mut options: StackOptions = StackOptions::default();
     options.set_registration(mode);
@@ -347,6 +331,60 @@ fn stack_options(mode: Registration, name: &str, fraction: &str) -> Result<Stack
     options.set_keep(keep);
     options.set_local(matches!(mode, Registration::Planet | Registration::Surface));
     Ok(options)
+}
+
+/// Validate the frame range and registration settings before decoding any frames.
+///
+/// # Arguments
+///
+/// - `&[String]` - Seven SER integration arguments.
+///
+/// # Returns
+///
+/// - `Result<(&Path, SerSelection, StackOptions), String>` - Source, window and settings.
+fn ser_settings(args: &[String]) -> Result<(&Path, SerSelection, StackOptions), String> {
+    let (path, selection): (&Path, SerSelection) = ser_arguments(&args[..4])?;
+    if selection.0 == selection.1 {
+        return Err(NEED_TWO.into());
+    }
+    let options: StackOptions = stack_options(registration(&args[4])?, &args[5], &args[6])?;
+    Ok((path, selection, options))
+}
+
+/// Measure the same automatic selection and global alignment as a full stack without rendering.
+///
+/// # Arguments
+///
+/// - `&str` - Stack or SER stack command.
+/// - `&[String]` - Source and selection options without the destination.
+///
+/// # Returns
+///
+/// - `Result<StackReport, String>` - Full-frame decisions and global offsets.
+pub(crate) fn stack_report(command: &str, args: &[String]) -> Result<StackReport, String> {
+    if command == DO_SER_STACK && args.len() == 7 {
+        let (path, selection, options): (&Path, SerSelection, StackOptions) = ser_settings(args)?;
+        let images: Vec<Rgba32FImage> = read_ser(path, selection)?;
+        let frames: Vec<&Rgba32FImage> = images.iter().collect();
+        let result: StackResult<()> = Astro::analyze_stack(&frames, &options)?;
+        return StackReport::from_sources(
+            ser_names(path, selection.0).take(frames.len()).enumerate(),
+            &result,
+            options,
+            StackScope::FullFrame,
+        );
+    }
+    if command != DO_STACK || args.len() < 4 {
+        return Err(INVALID.into());
+    }
+    let options: StackOptions = stack_options(registration(&args[0])?, &args[1], &args[2])?;
+    let doc: Document = open_sequence(&args[3..])?;
+    let frames: Vec<&Rgba32FImage> = doc.images();
+    if frames.len() < 2 {
+        return Err(NEED_TWO.into());
+    }
+    let result: StackResult<()> = Astro::analyze_stack(&frames, &options)?;
+    StackReport::capture(&doc, &result, options, StackScope::FullFrame)
 }
 
 /// Integrate a selected recording without materializing unused frames as layers.
@@ -360,11 +398,7 @@ fn stack_options(mode: Registration, name: &str, fraction: &str) -> Result<Stack
 ///
 /// - `Result<(Document, String), String>`: Stack and selection report.
 pub(crate) fn ser_stack(args: &[String], project: bool) -> Result<(Document, String), String> {
-    let (path, selection): (&Path, SerSelection) = ser_arguments(&args[..4])?;
-    if selection.0 == selection.1 {
-        return Err(NEED_TWO.into());
-    }
-    let options: StackOptions = stack_options(registration(&args[4])?, &args[5], &args[6])?;
+    let (path, selection, options): (&Path, SerSelection, StackOptions) = ser_settings(args)?;
     let images: Vec<Rgba32FImage> = read_ser(path, selection)?;
     let count: usize = images.len();
     let frames: Vec<&Rgba32FImage> = images.iter().collect();
@@ -435,41 +469,74 @@ pub(crate) fn bands(arg: &str, minimum: f32) -> Result<[f32; 6], String> {
     }
     Ok(values)
 }
-/// Build a soft selection or an enabled layer mask using image-space endpoints.
+/// Build a selection or enabled mask without flattening source layers.
 ///
 /// # Arguments
 ///
-/// - `&[String]` - Source, shape, two pixel indices per endpoint and operation.
+/// - `&str` - Selection command.
+/// - `&[String]` - Input path, source kind, optional geometry and operation.
 ///
 /// # Returns
 ///
 /// - `Result<(Document, String), String>` - Layered project and job report or validation error.
-pub(crate) fn gradient_project(args: &[String]) -> Result<(Document, String), String> {
-    let [_, kind, x, y, u, v, mode] = args else {
+pub(crate) fn selection_project(
+    command: &str,
+    args: &[String],
+) -> Result<(Document, String), String> {
+    let [_, kind, params @ .., mode] = args else {
         return Err(INVALID.into());
     };
-    let shape: GradientShape = match kind.as_str() {
-        GRADIENT_LINE => GradientShape::Linear,
-        GRADIENT_CIRCLE => GradientShape::Radial,
-        _ => return Err(INVALID.into()),
-    };
     let op: SelectionOp = match mode.as_str() {
-        SELECT | REVEAL => SelectionOp::Replace,
+        SELECT => SelectionOp::Replace,
+        REVEAL if command != DO_LAYER_SELECT => SelectionOp::Replace,
         GRADIENT_ADD => SelectionOp::Add,
         INTERSECT => SelectionOp::Intersect,
         GRADIENT_REMOVE => SelectionOp::Subtract,
         _ => return Err(INVALID.into()),
     };
-    let parse: fn(&str) -> Result<u32, &'static str> =
-        |value: &str| value.parse::<u32>().map_err(|_: ParseIntError| INVALID);
-    let start: (u32, u32) = (parse(x)?, parse(y)?);
-    let end: (u32, u32) = (parse(u)?, parse(v)?);
+    let edit: Edit = match (command, params) {
+        (DO_LAYER_SELECT, []) => {
+            let source: SelectionSource = match kind.as_str() {
+                RAW_ALPHA => SelectionSource::Alpha,
+                SAVED_MASK => SelectionSource::Mask,
+                _ => return Err(INVALID.into()),
+            };
+            Edit::LayerSelection(source, op)
+        }
+        (DO_COLOR_RANGE, [x, y, u, v]) => {
+            let scope: ColorScope = match kind.as_str() {
+                ALL_COLORS => ColorScope::All,
+                CONNECTED => ColorScope::Connected,
+                _ => return Err(INVALID.into()),
+            };
+            Edit::ColorRange(
+                (coordinate(x)?, coordinate(y)?),
+                number(u, 0.0, 1.0)?,
+                number(v, 0.0, 1.0)?,
+                scope,
+                op,
+            )
+        }
+        (DO_GRADIENT, [x, y, u, v]) => {
+            let shape: GradientShape = match kind.as_str() {
+                GRADIENT_LINE => GradientShape::Linear,
+                GRADIENT_CIRCLE => GradientShape::Radial,
+                _ => return Err(INVALID.into()),
+            };
+            let parse: fn(&str) -> Result<u32, &'static str> =
+                |value: &str| value.parse::<u32>().map_err(|_: ParseIntError| INVALID);
+            let start: (u32, u32) = (parse(x)?, parse(y)?);
+            let end: (u32, u32) = (parse(u)?, parse(v)?);
+            Edit::GradientSelection(start, end, shape, op)
+        }
+        _ => return Err(INVALID.into()),
+    };
     let mut doc: Document = open_sequence(&args[..1])?;
-    doc.edit(Edit::GradientSelection(start, end, shape, op))?;
+    doc.edit(edit)?;
     if mode == REVEAL {
         doc.edit(Edit::RevealSelection)?;
     }
-    Ok((doc, format!("{DO_GRADIENT} {kind} {mode}")))
+    Ok((doc, format!("{command} {kind} {mode}")))
 }
 
 /// Parse one unsigned decimal raw-image coordinate.

@@ -1,5 +1,16 @@
 use super::*;
 
+/// Convert an image-library error into the crate's string error type.
+///
+/// # Arguments
+/// - `ImageError` - Error returned by the image codec.
+///
+/// # Returns
+/// `String` - Descriptive error message.
+pub(crate) fn map_image_error(error: ImageError) -> String {
+    error.to_string()
+}
+
 /// Normalize a user-supplied extension for routing.
 ///
 /// # Arguments
@@ -199,21 +210,22 @@ pub(crate) fn validate_input(bytes: &[u8]) -> Result<(), String> {
 /// # Returns
 /// `Vec<u8>` - Native-endian RGBA16 bytes.
 pub(crate) fn to_srgb16(image: &Rgba32FImage) -> Vec<u8> {
-    image
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel: &[f32; 4]| {
+    let source: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let table: Vec<f64> = srgb_table(source.len());
+    let pixels: Vec<[[u8; 2]; 4]> = source
+        .par_iter()
+        .with_min_len(4096)
+        .map(|pixel: &[f32; 4]| {
             [
-                linear_to_srgb_u16(pixel[0]),
-                linear_to_srgb_u16(pixel[1]),
-                linear_to_srgb_u16(pixel[2]),
-                (pixel[3].clamp(0.0, 1.0) * 65_535.0).round() as u16,
+                linear_to_srgb_u16(pixel[0], &table),
+                linear_to_srgb_u16(pixel[1], &table),
+                linear_to_srgb_u16(pixel[2], &table),
+                quantize_u16(f64::from(pixel[3])),
             ]
+            .map(u16::to_ne_bytes)
         })
-        .flat_map(u16::to_ne_bytes)
-        .collect()
+        .collect();
+    pixels.into_flattened().into_flattened()
 }
 
 /// Convert linear RGBA32F to clamped 8-bit sRGB RGBA bytes.
@@ -261,4 +273,42 @@ pub(crate) fn to_srgb8_rgb(image: &Rgba32FImage) -> Vec<u8> {
             ]
         })
         .collect()
+}
+
+/// Convert linear RGBA32F to flattened 8-bit sRGB RGB bytes over a linear matte background.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear input image.
+/// - `[f32; 3]` - Linear matte background color.
+///
+/// # Returns
+/// `Vec<u8>` - Flattened RGB8 bytes.
+pub(crate) fn to_srgb8_rgb_matte(image: &Rgba32FImage, matte: [f32; 3]) -> Vec<u8> {
+    image
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel: &[f32; 4]| {
+            let a: f32 = pixel[3].clamp(0.0, 1.0);
+            let inv: f32 = 1.0 - a;
+            [
+                linear_to_srgb_u8(pixel[0] * a + matte[0] * inv),
+                linear_to_srgb_u8(pixel[1] * a + matte[1] * inv),
+                linear_to_srgb_u8(pixel[2] * a + matte[2] * inv),
+            ]
+        })
+        .collect()
+}
+
+/// Convert an image from Linear sRGB to the requested target working color space.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Input image in Linear sRGB.
+/// - `WorkingColorSpace` - Target linear working space.
+///
+/// # Returns
+/// `Rgba32FImage` - Converted image.
+pub(crate) fn convert_image_space(image: &Rgba32FImage, target: WorkingColorSpace) -> Rgba32FImage {
+    WorkingColorSpace::LinearSrgb.convert_image(image, target)
 }

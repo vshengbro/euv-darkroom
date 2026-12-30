@@ -20,11 +20,16 @@ def project(path):
     for _ in range(count):
         start = pos
         pos += 4 + struct.unpack_from('<I', data, pos)[0]
+        visible, opacity, blend = struct.unpack_from('<BfB', data, pos)
+        pos += 6
+        assert visible in (0, 1) and 0 <= opacity <= 1
         if version >= 3:
+            # The v3 clipping flag follows the blend mode, not the name.
             assert data[pos] in (0, 1)
             pos += 1
-        visible, opacity, blend, has_mask, enabled, size = struct.unpack_from('<BfBBBI', data, pos)
-        pos += 12
+        has_mask, enabled, size = struct.unpack_from('<BBI', data, pos)
+        pos += 6
+        assert has_mask in (0, 1) and enabled in (0, 1)
         assert size == (n if has_mask else 0)
         mask = np.frombuffer(data, '<f4', size, pos) if has_mask else None
         pos += size * 4 + 80
@@ -34,6 +39,31 @@ def project(path):
     selection = np.frombuffer(data, '<f4', n, pos) if selected else None
     assert len(data) == pos + selected * n * 4
     return layers, active, selection
+
+
+def current_fixture(binary, source, destination):
+    """Verify the entire v2 migration before testing byte-preserving edits on v3."""
+    with source.open('rb') as stream:
+        header = stream.read(29)
+    magic, version = struct.unpack_from('<8sI', header)
+    assert magic == b'DRKDOC01' and version in (2, 3)
+    if version == 3:
+        return source
+    layers, _, selection = project(source)
+    subprocess.run([str(binary), 'convert', str(destination), str(source)],
+                   timeout=90, check=True, stdout=subprocess.PIPE)
+    with destination.open('rb') as stream:
+        assert stream.read(29) == header[:8] + struct.pack('<I', 3) + header[12:]
+        for layer in layers:
+            raw = layer[6]
+            offset = struct.unpack_from('<I', raw)[0] + struct.calcsize('<IBfB')
+            assert stream.read(offset) == raw[:offset]
+            assert stream.read(1) == b'\0', 'v2 migration enabled clipping'
+            assert stream.read(len(raw) - offset) == raw[offset:]
+        if selection is not None:
+            assert stream.read(selection.nbytes) == selection.tobytes()
+        assert not stream.read(1), 'trailing data after v2 migration'
+    return destination
 
 
 def reference(image, lo, hi, edge):
@@ -108,6 +138,7 @@ def verify(binary, m13, photo, root):
     run('convert', 'nocturne-after.png', masked)
     run('convert', 'nocturne-before.png', raw)
     print('nocturne: full / soft / protected', *[np.count_nonzero(case) for case in (mask==1,(mask>0)&(mask<1),mask==0)])
+    m13 = current_fixture(binary, m13, root / 'm13-migrated.darkroom')
     original, idx, initial = project(m13)
     assert len(original) == 6 and idx == 5 and initial is None
     image = original[idx][0]

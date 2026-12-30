@@ -1059,6 +1059,7 @@ fn expected_blend(source: f32, destination: f32, blend: PsdBlend) -> f32 {
         PsdBlend::HardLight if source <= 0.5 => 2.0 * source * destination,
         PsdBlend::HardLight => 1.0 - 2.0 * (1.0 - source) * (1.0 - destination),
         PsdBlend::Exclusion => source + destination - 2.0 * source * destination,
+        _ => unreachable!(),
     }
 }
 

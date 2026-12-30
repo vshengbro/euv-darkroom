@@ -1,6 +1,7 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Blend {
     Normal,
     Multiply,
@@ -14,6 +15,21 @@ pub enum Blend {
     SoftLight,
     HardLight,
     Exclusion,
+    Dissolve,
+    LinearBurn,
+    DarkerColor,
+    LinearDodge,
+    LighterColor,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Subtract,
+    Divide,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,16 +51,45 @@ pub enum GradientShape {
     Radial,
 }
 
-/// Coverage combination used when installing a gradient selection.
+/// Extent of a sampled color selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorScope {
+    /// Match every eligible pixel in the visible composite.
+    All,
+    /// Follow strictly positive weights through shared sides, never corners.
+    Connected,
+}
+
+/// Scalar field inspected separately from the visible composite.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoverageChannel {
+    /// Document selection, if present.
+    Selection,
+    /// Active layer's raw pixel opacity before any layer settings.
+    Alpha,
+    /// Active layer's white-reveals mask, even when disabled.
+    Mask,
+}
+
+/// Stored channel of the active layer, independent of compositing settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionSource {
+    /// Original alpha, without layer opacity, clipping or the layer mask.
+    Alpha,
+    /// White-reveals mask, including a disabled one.
+    Mask,
+}
+
+/// Coverage combination for gradient, color and layer selections.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionOp {
-    /// Replace prior coverage with the gradient.
+    /// Replace prior coverage.
     Replace,
-    /// Keep the greater of prior and gradient coverage.
+    /// Keep the greater of prior and new coverage.
     Add,
-    /// Multiply prior and gradient coverage.
+    /// Multiply prior and new coverage.
     Intersect,
-    /// Multiply prior coverage by the inverse gradient.
+    /// Multiply prior coverage by the inverse of the new coverage.
     Subtract,
 }
 
@@ -86,6 +131,9 @@ pub enum Edit {
     Ellipse(u32, u32, u32, u32),
     /// Installs soft gradient coverage using integer pixel endpoints and a combination operation.
     GradientSelection((u32, u32), (u32, u32), GradientShape, SelectionOp),
+    /// Sample a full-resolution visible pixel. Tolerance and outer falloff are
+    /// maximum per-channel differences in straight linear RGB, each in `0..=1`.
+    ColorRange((u32, u32), f32, f32, ColorScope, SelectionOp),
     Deselect,
     InvertSelection,
     /// Expands flat selection coverage by an exact closed circular disk.
@@ -102,6 +150,8 @@ pub enum Edit {
     RevealSelection,
     /// Replaces the selection with the active layer's saved mask, even when bypassed.
     LoadMask,
+    /// Load a stored layer channel or combine it with the current soft selection.
+    LayerSelection(SelectionSource, SelectionOp),
     Mask,
     ClearMask,
     InvertMask,
@@ -120,4 +170,65 @@ pub enum Edit {
     Wand(f32, bool),
     LinearGradient([f32; 4], [f32; 4]),
     RadialGradient([f32; 4], [f32; 4]),
+    /// Adds a non-destructive adjustment layer evaluated dynamically during rendering.
+    AddAdjustment(String, LayerAdjustment),
+    /// Sets or clears the non-destructive adjustment on the active layer.
+    SetAdjustment(Option<LayerAdjustment>),
+    /// Sets or clears the non-destructive layer style stack on the active layer.
+    SetLayerStyle(Option<LayerStyle>),
+    /// Toggles transparency lock on the active layer.
+    SetLockAlpha(bool),
+    /// Toggles pixel edit lock on the active layer.
+    SetLockPixels(bool),
+    /// Sets fill opacity independently of layer styles in `0..=1`.
+    SetFillOpacity(f32),
+    /// Sets or clears Blend-If luminance knockout ramps `[black_lo, black_hi, white_lo, white_hi]`.
+    SetBlendIf(Option<[f32; 4]>),
+    /// Assigns or clears a layer group identifier on the active layer.
+    SetGroup(Option<u32>),
+    /// Automatically spot-heals a circular blemish at `(x, y)` using surrounding texture.
+    SpotHeal((u32, u32), f32, f32),
+    /// Gradient-domain seamless healing brush from source origin along a path.
+    HealBrush((u32, u32), Vec<(u32, u32)>, f32, f32, f32, bool),
+    /// Advanced brush stroke supporting hardness, flow, smudge, blur, sharpen, and sponge.
+    RetouchStroke(Vec<(f32, f32)>, f32, f32, f32, [f32; 4], RetouchBrush),
+    /// Clone stamp sampling the full visible composite rather than only the active layer.
+    CloneStampAll((u32, u32), Vec<(u32, u32)>, f32, f32, f32),
+    /// Centered Free Transform (translate, scale, rotate degrees, skew degrees, filter).
+    FreeTransform((f64, f64), (f64, f64), f64, (f64, f64), ResampleFilter),
+    /// Arbitrary 3x3 perspective homography transform on the active layer.
+    PerspectiveTransform([[f64; 3]; 3], ResampleFilter),
+    /// Photoshop Liquify displacement brush stroke on the active layer.
+    Liquify(Vec<(f32, f32)>, f32, f32, LiquifyMode),
+    /// Anchor-aligned Canvas Size change without scaling layer pixels.
+    CanvasSize(u32, u32, CanvasAnchor, [f32; 4]),
+    /// Premultiplied-alpha Image Size resize with explicit reconstruction filter.
+    ResizeFiltered(u32, u32, ResampleFilter),
+    /// Freehand or polygonal lasso selection with 4x4 supersampled anti-aliasing.
+    Lasso(Vec<(f32, f32)>, SelectionOp),
+    /// Coordinate-based Magic Wand selection at `(x, y)`.
+    MagicWand((u32, u32), f32, bool, bool, SelectionOp),
+    /// Smooths the current selection boundary by the given pixel radius.
+    SmoothSelection(u32),
+    /// Creates a ring border selection of the given pixel width around the current selection.
+    BorderSelection(u32),
+    /// Saves the current selection into a named alpha channel.
+    SaveChannel(String),
+    /// Loads a named saved alpha channel into the selection.
+    LoadChannel(String, SelectionOp),
+    /// Deletes a named saved alpha channel.
+    DeleteChannel(String),
+    /// Multi-stop arbitrary gradient fill (start, end, shape, stops, opacity, blend).
+    GradientFill(
+        (f32, f32),
+        (f32, f32),
+        GradientFillShape,
+        Vec<(f32, [f32; 4])>,
+        f32,
+        Blend,
+    ),
+    /// Splits the active layer into a low-frequency color layer and a Linear Light high-frequency texture layer.
+    FrequencySeparation(u32),
+    /// Refines the active selection along real image edges using a linear-time guided filter (`radius`, `eps`).
+    EdgeRefineSelection(u32, f32),
 }

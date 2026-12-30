@@ -133,14 +133,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/euv*
-          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+          key: euv-cli-0.78.7-${{ runner.os }}-${{ runner.arch }}
 
       - name: install euv cli
         if: steps.cache_euv.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo install euv-cli --version 0.77.16 --locked
+          cargo install euv-cli --version 0.78.7 --locked
           euv --version
 
       - name: cache cargo dependencies
@@ -281,13 +281,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/euv
-          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+          key: euv-cli-0.78.7-${{ runner.os }}-${{ runner.arch }}
 
       - name: install euv cli
         if: steps.cache_euv.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          cargo install euv-cli --version 0.77.16 --locked
+          cargo install euv-cli --version 0.78.7 --locked
           euv --version
 
       - name: restore wasm-bindgen cli
@@ -464,13 +464,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/euv
-          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+          key: euv-cli-0.78.7-${{ runner.os }}-${{ runner.arch }}
 
       - name: install euv cli
         if: steps.cache_euv.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          cargo install euv-cli --version 0.77.16 --locked
+          cargo install euv-cli --version 0.78.7 --locked
           euv --version
 
       - name: cache cargo dependencies
@@ -513,7 +513,7 @@ jobs:
           path = "src/lib.rs"
 
           [dependencies]
-          euv-runtime = { package = "euv", version = "=0.77.16" }
+          euv-runtime = { package = "euv", version = "=0.78.7" }
           EOF
           printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
           cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF
@@ -611,13 +611,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/euv
-          key: euv-cli-0.77.16-${{ runner.os }}-${{ runner.arch }}
+          key: euv-cli-0.78.7-${{ runner.os }}-${{ runner.arch }}
 
       - name: install euv cli
         if: steps.cache_euv.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          cargo install euv-cli --version 0.77.16 --locked
+          cargo install euv-cli --version 0.78.7 --locked
           euv --version
 
       - name: cache cargo dependencies
@@ -655,7 +655,7 @@ jobs:
           path = "src/lib.rs"
 
           [dependencies]
-          euv-runtime = { package = "euv", version = "=0.77.16" }
+          euv-runtime = { package = "euv", version = "=0.78.7" }
           EOF
           printf '%s\n' 'pub use euv_runtime::*;' > "$MOBILE_ROOT/src/lib.rs"
           cat > "$MOBILE_ROOT/example/Cargo.toml" <<EOF

@@ -1,0 +1,48 @@
+use super::*;
+
+/// Output sample precision for configurable raster export.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ExportBitDepth {
+    /// 8-bit sRGB per channel.
+    Bits8,
+    /// 16-bit sRGB per channel.
+    #[default]
+    Bits16,
+    /// 32-bit linear floating point per channel.
+    Float32,
+}
+
+/// White balance mode used during RAW image development.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub enum RawWhiteBalance {
+    /// Preserve the camera's As-Shot neutral white balance.
+    #[default]
+    AsShot,
+    /// Automatic grey-world white balance estimated from midtone pixels.
+    Auto,
+    /// Standard daylight illuminant around 5500K.
+    Daylight,
+    /// Overcast daylight illuminant around 6500K.
+    Cloudy,
+    /// Incandescent tungsten illuminant around 3200K.
+    Tungsten,
+    /// Explicit correlated color temperature in Kelvin and green-magenta tint in `-1..=1`.
+    Custom {
+        /// Correlated color temperature in Kelvin, in `2000..=15000`.
+        kelvin: f32,
+        /// Green-magenta tint shift in `-1..=1`.
+        tint: f32,
+    },
+}
+
+/// Highlight clipping strategy applied during RAW development.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RawHighlightMode {
+    /// Preserve raw linear range without highlight synthesis.
+    #[default]
+    Clip,
+    /// Softly desaturate partially clipped highlights into neutral luminance.
+    Blend,
+    /// Reconstruct clipped channel luminance from unclipped companion channels.
+    Reconstruct,
+}

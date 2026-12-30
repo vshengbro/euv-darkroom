@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn chroma_noise_defaults_to_zero_and_has_independent_accessors() {
+    let mut settings: Adjustments = Adjustments::default();
+    assert_eq!(settings.get_chroma_noise(), 0.0);
+    settings.set_chroma_noise(0.4);
+    assert_eq!(settings.get_chroma_noise(), 0.4);
+    assert_eq!(settings.get_denoise(), 0.0);
+    settings.set_denoise(0.7);
+    assert_eq!(settings.get_chroma_noise(), 0.4);
+    assert_eq!(settings.get_denoise(), 0.7);
+    let converted: Adjustments = Adjustments::from([0.0; 17]);
+    assert_eq!(converted.get_chroma_noise(), 0.0);
+}
+
+#[test]
 fn default_adjustments_are_neutral() {
     let settings: Adjustments = Adjustments::default();
     let fields: [f32; 17] = [

@@ -93,6 +93,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-tests-
 
+      - name: install FFmpeg for desktop clip tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
       - name: run workspace tests
         run: cargo test --locked --workspace --all-features
 

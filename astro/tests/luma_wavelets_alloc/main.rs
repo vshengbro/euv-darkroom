@@ -1,15 +1,19 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use darkroom_astro::Astro;
+use darkroom_astro::{Astro, StackOptions, StackResult};
 use image::{Rgba, Rgba32FImage};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ptr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 struct ControlledAllocator;
 
+static MONITOR: Mutex<()> = Mutex::new(());
 static FAIL_SIZE: AtomicUsize = AtomicUsize::new(0);
 static FAIL_OCCURRENCE: AtomicUsize = AtomicUsize::new(0);
 static MATCHES: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +85,56 @@ fn assert_buffer_failure(
 }
 
 #[test]
+fn mean_stack_does_not_allocate_a_sample_buffer_per_row() -> Result<(), String> {
+    let _guard = MONITOR.lock().unwrap();
+    let image: Rgba32FImage = Rgba32FImage::from_pixel(31, 257, Rgba([0.25, 0.5, 2.0, 1.0]));
+    let frames: [&Rgba32FImage; 13] = [&image; 13];
+    let mut options: StackOptions = StackOptions::default();
+    options.set_keep(1.0);
+    let bytes: usize = frames.len() * size_of::<[f32; 4]>();
+    assert_eq!(Astro::stack(&frames, &options)?.get_used(), frames.len());
+    FAIL_OCCURRENCE.store(usize::MAX, Ordering::SeqCst);
+    FAIL_SIZE.store(bytes, Ordering::SeqCst);
+    MATCHES.store(0, Ordering::SeqCst);
+    let result: Result<StackResult, String> = Astro::stack(&frames, &options);
+    FAIL_SIZE.store(0, Ordering::SeqCst);
+    let allocations: usize = MATCHES.load(Ordering::SeqCst);
+    assert_eq!(result?.get_image(), &image);
+    assert!(
+        allocations < image.height() as usize,
+        "{allocations} sample-sized allocations"
+    );
+    Ok(())
+}
+
+#[test]
+fn stack_analysis_does_not_allocate_a_full_rgba_result() -> Result<(), String> {
+    let _guard = MONITOR.lock().unwrap();
+    let image: Rgba32FImage = Rgba32FImage::from_pixel(523, 271, Rgba([0.25, 0.5, 2.0, 1.0]));
+    let frames: [&Rgba32FImage; 2] = [&image, &image];
+    let options: StackOptions = StackOptions::default();
+    let bytes: usize = 523 * 271 * size_of::<[f32; 4]>();
+    let measure = |render: bool| -> Result<usize, String> {
+        MATCHES.store(0, Ordering::SeqCst);
+        FAIL_OCCURRENCE.store(usize::MAX, Ordering::SeqCst);
+        FAIL_SIZE.store(bytes, Ordering::SeqCst);
+        let used: Result<usize, String> = if render {
+            Astro::stack(&frames, &options).map(|stack| stack.get_used())
+        } else {
+            Astro::analyze_stack(&frames, &options).map(|report| report.get_used())
+        };
+        FAIL_SIZE.store(0, Ordering::SeqCst);
+        assert_eq!(used?, 2);
+        Ok(MATCHES.load(Ordering::SeqCst))
+    };
+    assert!(measure(true)? >= 1, "full stack must exercise the monitor");
+    assert_eq!(measure(false)?, 0, "report allocated a full RGBA buffer");
+    Ok(())
+}
+
+#[test]
 fn controlled_allocator_failures_return_buffer_error() {
+    let _guard = MONITOR.lock().unwrap();
     let selected: String = std::env::var("LUMA_WAVELET_ALLOC_CASE").unwrap_or_default();
     let neutral: Rgba32FImage = Rgba32FImage::from_pixel(1, 1, Rgba([2.0, 1.0, 0.5, 1.0]));
     let pixel_bytes: usize = size_of::<f32>() * 4;

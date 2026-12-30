@@ -1,12 +1,32 @@
 use super::*;
 
+/// Resolve the shared theme tokens for dark or light mode.
+///
+/// # Arguments
+///
+/// - `bool` - True to resolve light mode tokens, false for dark mode.
+///
+/// # Returns
+///
+/// - `ThemeTokens`: Resolved theme tokens.
+pub(crate) fn theme_for(light: bool) -> ThemeTokens {
+    ThemeTokens::resolve(
+        DesignScheme::Shadcn,
+        if light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+    )
+}
+
 /// Resolve the shared dark theme for controls and inspector text.
 ///
 /// # Returns
 ///
 /// - `ThemeTokens`: Current theme tokens.
 pub(crate) fn theme() -> ThemeTokens {
-    ThemeTokens::resolve(DesignScheme::Shadcn, ThemeMode::Dark)
+    theme_for(false)
 }
 
 /// Configure ellipsis and shrink behavior for a single caption.
@@ -177,6 +197,31 @@ where
 /// - `NodeId`: Input node.
 pub(crate) fn field(sig: Signal<String>, hint: &str) -> NodeId {
     EuvInput::new(sig, hint.to_string(), theme()).mount()
+}
+
+/// Keep short commands in one equal-width row on compact screens.
+///
+/// # Arguments
+///
+/// - `Vec<NodeId>` - One to four small buttons.
+///
+/// # Returns
+///
+/// - `NodeId` - Row with equally-sized button slots.
+pub(crate) fn equal_row(nodes: Vec<NodeId>) -> NodeId {
+    let style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Flex::AlignItems(AlignItems::Stretch)
+        Width::Min(Length::Number(0.0))
+    };
+    row(nodes
+        .into_iter()
+        .map(|button_node: NodeId| {
+            view! { column{style:style {button_node}} }
+        })
+        .collect())
 }
 
 /// Group a short set of related actions.

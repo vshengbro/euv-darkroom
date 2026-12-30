@@ -180,6 +180,72 @@ fn star_registration_recovers_rotation_and_translation() {
         result.get_offsets()[1].get_dy()
     );
 }
+fn asymmetric_star_image(rotation: f32, dx: f32, dy: f32) -> Rgba32FImage {
+    let points: [(f32, f32, f32); 14] = [
+        (19.3, 17.7, 0.4),
+        (58.2, 11.9, 1.0),
+        (103.6, 16.4, 0.6),
+        (145.1, 28.3, 0.9),
+        (33.8, 53.1, 0.8),
+        (87.4, 41.6, 0.5),
+        (126.9, 57.8, 1.0),
+        (157.2, 79.4, 0.7),
+        (12.6, 97.3, 0.9),
+        (64.7, 88.2, 0.3),
+        (109.1, 101.7, 0.8),
+        (147.6, 119.2, 0.6),
+        (27.4, 142.8, 1.0),
+        (91.2, 151.6, 0.7),
+    ];
+    let mut output: Rgba32FImage = Rgba32FImage::new(192, 192);
+    let (sin, cos): (f32, f32) = rotation.sin_cos();
+    for (px, py, brightness) in points {
+        let rx: f32 = px - 96.0;
+        let ry: f32 = py - 96.0;
+        let cx: f32 = 96.0 + cos * rx - sin * ry + dx;
+        let cy: f32 = 96.0 + sin * rx + cos * ry + dy;
+        for y in (cy as i32 - 4)..=(cy as i32 + 4) {
+            for x in (cx as i32 - 4)..=(cx as i32 + 4) {
+                if x >= 0 && y >= 0 && x < 192 && y < 192 {
+                    let distance: f32 =
+                        (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2);
+                    let value: f32 = (-distance / 2.0).exp() * brightness;
+                    let pixel: Rgba<f32> = *output.get_pixel(x as u32, y as u32);
+                    output.put_pixel(
+                        x as u32,
+                        y as u32,
+                        image::Rgba([
+                            pixel.0[0] + value,
+                            pixel.0[1] + value,
+                            pixel.0[2] + value,
+                            1.0,
+                        ]),
+                    );
+                }
+            }
+        }
+    }
+    output
+}
+
+#[test]
+fn star_refinement_recovers_asymmetric_subpixel_rigid_transform() {
+    let reference: Rgba32FImage = asymmetric_star_image(0.0, 0.0, 0.0);
+    let moved: Rgba32FImage = asymmetric_star_image(-0.065, 3.25, -1.7);
+    let mut options: StackOptions = StackOptions::default();
+    options.set_registration(Registration::Stars);
+    options.set_local(false);
+    let result: StackResult = Astro::stack(&[&reference, &moved], &options).unwrap();
+    let offset: darkroom_astro::Offset = result.get_offsets()[1];
+    println!("estimated {offset:?}");
+    assert!(
+        (offset.get_rotation() + 0.065).abs() < 0.005,
+        "rotation {offset:?}"
+    );
+    assert!((offset.get_dx() - 3.25).abs() < 0.04, "dx {offset:?}");
+    assert!((offset.get_dy() + 1.7).abs() < 0.04, "dy {offset:?}");
+}
+
 #[test]
 fn registered_reference_and_integer_shift_do_not_spread_point_sources() {
     let mut reference: Rgba32FImage = Rgba32FImage::from_pixel(96, 96, Rgba([0.0, 0.0, 0.0, 1.0]));

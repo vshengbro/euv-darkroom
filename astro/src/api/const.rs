@@ -1,7 +1,16 @@
 pub(crate) const KEEP_ERROR: &str = "keep must be a finite fraction in 0..=1";
 pub(crate) const GRID_ERROR: &str = "grid_size must be in 1..=16";
+pub(crate) const KAPPA_ERROR: &str = "kappa thresholds must be finite values in 0.5..=10.0";
 pub(crate) const EMPTY_ERROR: &str = "at least one frame is required";
 pub(crate) const SIZE_ERROR: &str = "frames must be at least 2 by 2 pixels";
 pub(crate) const DIMENSION_ERROR: &str = "all frame dimensions must match";
 pub(crate) const FINITE_ERROR: &str = "frame pixels must be finite";
 pub(crate) const BLANK_ERROR: &str = "reference frame is blank";
+pub(crate) const DEFAULT_KAPPA: f32 = 2.5;
+pub(crate) const DEFAULT_DRIZZLE_SCALE: u32 = 2;
+pub(crate) const DEFAULT_DROP_FRACTION: f32 = 0.7;
+pub(crate) const DEFAULT_PSF_SIGMA: f32 = 1.4;
+pub(crate) const DEFAULT_DECONVOLVE_ITERS: u32 = 12;
+pub(crate) const DEFAULT_DERINGING: f32 = 0.25;
+pub(crate) const DEFAULT_LIMB_SOFTNESS: f32 = 0.12;
+pub(crate) const DEFAULT_ROTATION_PERIOD_SEC: f32 = 35_730.0;

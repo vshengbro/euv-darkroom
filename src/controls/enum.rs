@@ -4,6 +4,7 @@ pub(crate) enum ToolPanel {
     #[default]
     Shelf,
     Luminosity,
+    ColorRange,
     Gradient,
     Stamp,
     Refine,

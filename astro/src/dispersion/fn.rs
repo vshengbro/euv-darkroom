@@ -32,13 +32,18 @@ pub(crate) fn measure_rgb(image: &Rgba32FImage) -> Result<[f32; 4], String> {
     let patches: Vec<Patch> = select_patches(image, &info, range)?;
     let mut offsets: [f32; 4] = [0.0; 4];
     for (index, channel) in [0, 2].into_iter().enumerate() {
-        let mut scores: Vec<([i32; 2], f64)> =
-            Vec::with_capacity((2 * MAX_SHIFT + 1) as usize * (2 * MAX_SHIFT + 1) as usize);
-        for dy in -MAX_SHIFT..=MAX_SHIFT {
-            for dx in -MAX_SHIFT..=MAX_SHIFT {
-                scores.push(([dx, dy], score_offset(image, &patches, channel, dx, dy)));
-            }
-        }
+        let coords: Vec<[i32; 2]> = (-MAX_SHIFT..=MAX_SHIFT)
+            .flat_map(|dy: i32| (-MAX_SHIFT..=MAX_SHIFT).map(move |dx: i32| [dx, dy]))
+            .collect();
+        let scores: Vec<([i32; 2], f64)> = coords
+            .par_iter()
+            .map(|offset: &[i32; 2]| {
+                (
+                    *offset,
+                    score_offset(image, &patches, channel, offset[0], offset[1]),
+                )
+            })
+            .collect();
         let mut best_index: usize = 0;
         for index in 1..scores.len() {
             if scores[index].1 > scores[best_index].1 {

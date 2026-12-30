@@ -152,20 +152,22 @@ fn complete(d: Desk, trail: Vec<(f32, f32)>, tool: usize) {
             let Some(snap) = d.shot.try_get_untracked() else {
                 return;
             };
-            let p: [f32; 4] = snap.doc.active_image().get_pixel(left, top).0;
-            let convert: fn(f32) -> u8 = |v: f32| -> u8 {
-                let v: f32 = v.clamp(0.0, 1.0);
-                (255.0
-                    * if v < 0.0031308 {
-                        12.92 * v
-                    } else {
-                        1.055 * v.powf(1.0 / 2.4) - 0.055
-                    })
-                .round() as u8
-            };
-            d.color
-                .set(Color::rgb(convert(p[0]), convert(p[1]), convert(p[2])));
-            d.message(&format!("RGB   {:.4}   {:.4}   {:.4}", p[0], p[1], p[2]));
+            let p: [f32; 4] = snap
+                .doc
+                .sample_composite(left, top)
+                .unwrap_or_else(|| snap.doc.active_image().get_pixel(left, top).0);
+            let [r, g, b]: [u8; 3] = Develop::display_rgb([p[0], p[1], p[2]]);
+            d.color.set(Color::rgb(r, g, b));
+            let sample: ColorSample = ColorSample::from_linear(p);
+            let ev: f32 = sample.get_ev_vs_gray().unwrap_or(0.0);
+            d.message(&format!(
+                "RGB {:.4} {:.4} {:.4}  {}  {:+.2} EV",
+                p[0],
+                p[1],
+                p[2],
+                sample.get_hex(),
+                ev
+            ));
         }
         12..=13 => {
             d.change(move |doc: &mut Document| {
@@ -183,6 +185,56 @@ fn complete(d: Desk, trail: Vec<(f32, f32)>, tool: usize) {
                 doc.edit(Edit::Add(LAYER_NAME.to_owned(), plane))?;
                 Ok(DONE.into())
             });
+        }
+        15 => d.edit(Edit::Lasso(
+            trail,
+            d.selection_op
+                .try_get_untracked()
+                .unwrap_or(SelectionOp::Replace),
+        )),
+        16 => d.edit(Edit::MagicWand(
+            (left, top),
+            0.10,
+            true,
+            true,
+            d.selection_op
+                .try_get_untracked()
+                .unwrap_or(SelectionOp::Replace),
+        )),
+        17 => d.edit(Edit::SpotHeal(
+            (left, top),
+            radius,
+            d.stamp_hardness.get_untracked(),
+        )),
+        18..=20 => {
+            let brush: RetouchBrush = [
+                RetouchBrush::Smudge,
+                RetouchBrush::Blur,
+                RetouchBrush::Sharpen,
+            ][tool - 18];
+            d.edit(Edit::RetouchStroke(
+                trail,
+                radius,
+                d.stamp_hardness.get_untracked(),
+                d.amount.get_untracked(),
+                color,
+                brush,
+            ));
+        }
+        21 => {
+            let lmode: LiquifyMode = [
+                LiquifyMode::Push,
+                LiquifyMode::Bloat,
+                LiquifyMode::Pucker,
+                LiquifyMode::TwirlCw,
+                LiquifyMode::TwirlCcw,
+            ][d.extras.liquify_mode.get_untracked().min(4)];
+            d.edit(Edit::Liquify(
+                trail,
+                radius,
+                d.amount.get_untracked(),
+                lmode,
+            ));
         }
         _ => {}
     }
@@ -328,22 +380,50 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
     let Some(snap) = d.shot.try_get_untracked() else {
         return;
     };
-    let buffer: ImageBuffer = if d.compare.get_untracked() {
-        d.before.get_untracked()
+    let comparing: bool = d.compare.get_untracked();
+    let data: bool = d.library.get_untracked() == DATA_PAGE;
+    let (buffer, warning): (ImageBuffer, Option<ImageBuffer>) = if comparing {
+        (d.before.get_untracked(), None)
+    } else if let Some(draft) = d.draft.get_untracked() {
+        (draft, None)
+    } else if let Some((_, source)) = d.stack_view.get_untracked() {
+        (source, None)
+    } else if data
+        && d.metric_tab.get_untracked() == 0
+        && let Some(proof) = d.gray.get_untracked()
+    {
+        (proof, None)
     } else {
-        d.draft
+        let image: ImageBuffer = d
+            .stretch
             .get_untracked()
-            .or_else(|| d.stretch.get_untracked())
-            .unwrap_or_else(|| snap.buffer.clone())
+            .unwrap_or_else(|| snap.buffer.clone());
+        let overlay: Option<ImageBuffer> = if data
+            && d.metric_tab.get_untracked() == information::LEVELS_TAB
+            && let RangeWarning::Visible(texture) = d.warning.get_untracked()
+        {
+            Some(texture)
+        } else {
+            None
+        };
+        (image, overlay)
     };
     let rect: Rect = stage(d, bounds);
     list.push(DrawCommand::PushClip(bounds));
-    list.push(DrawCommand::Image {
+    list.push(DrawCommand::FillRoundedRect {
         rect,
-        buffer,
+        color: Color::hex(0x161920),
         radius: CornerRadius::all(0.0),
-        opacity: 1.0,
+        border: Border::new(1.0, Color::rgba(140, 165, 195, 56)),
     });
+    for buffer in [Some(buffer), warning].into_iter().flatten() {
+        list.push(DrawCommand::Image {
+            rect,
+            buffer,
+            radius: CornerRadius::all(0.0),
+            opacity: 1.0,
+        });
+    }
     let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
     let point: &dyn Fn((f32, f32)) -> Point = &|(x, y): (f32, f32)| {
         Point::new(
@@ -353,10 +433,21 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
     };
     let tool: usize = d.tool.get_untracked();
     let path: Vec<(f32, f32)> = d.trail.get_untracked();
-    if d.tool_panel.get_untracked() == ToolPanel::Stamp {
-        if !d.compare.get_untracked()
-            && let Some((sx, sy)) = d.stamp_origin.get_untracked()
+    if data || d.tool_panel.get_untracked() == ToolPanel::ColorRange {
+        if (!data || d.metric_tab.get_untracked() == 2)
+            && !comparing
+            && let Some((x, y)) = d.probe.get_untracked()
         {
+            stamp_guide(
+                list,
+                rect,
+                point((x as f32 + 0.5, y as f32 + 0.5)),
+                None,
+                1.0,
+            );
+        }
+    } else if d.tool_panel.get_untracked() == ToolPanel::Stamp {
+        if !comparing && let Some((sx, sy)) = d.stamp_origin.get_untracked() {
             let radius: f32 = (d.radius.get_untracked() * rect.get_width() / w as f32).max(1.0);
             let mut source: (f32, f32) = (sx as f32 + 0.5, sy as f32 + 0.5);
             let mut tip: Option<Point> = None;
@@ -383,7 +474,7 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
                     .try_get_untracked()
                     .unwrap_or(GradientShape::Linear),
             );
-        } else if matches!(tool, 1..=5 | 14) {
+        } else if (1..=5).contains(&tool) || tool == 14 || (18..=21).contains(&tool) {
             let radius: f32 = (d.radius.get_untracked() * rect.get_width() / w as f32).max(1.0);
             let mut brush: Color = d.color.get_untracked();
             brush.set_alpha((d.amount.get_untracked() * 195.0) as u8);
@@ -394,6 +485,40 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
             });
             for pair in path.windows(2) {
                 stroke(list, point(pair[0]), point(pair[1]), brush, 2.0 * radius);
+            }
+        } else if tool == 15 {
+            for pair in path.windows(2) {
+                stroke(list, point(pair[0]), point(pair[1]), color, 1.4);
+            }
+            if path.len() > 2 {
+                stroke(
+                    list,
+                    point(b),
+                    point(a),
+                    Color::rgba(113, 238, 214, 140),
+                    1.0,
+                );
+            }
+        } else if tool == 9 {
+            stroke(list, point(a), point(b), color, 1.6);
+            list.push(DrawCommand::Circle {
+                center: point(b),
+                radius: 4.0,
+                color,
+            });
+        } else if tool == 7 || tool == 13 {
+            let (ax, ay): (f32, f32) = a;
+            let (bx, by): (f32, f32) = b;
+            let cx: f32 = (ax + bx) * 0.5;
+            let cy: f32 = (ay + by) * 0.5;
+            let rx: f32 = (bx - ax).abs() * 0.5;
+            let ry: f32 = (by - ay).abs() * 0.5;
+            let mut prev: Point = point((cx + rx, cy));
+            for step in 1..=48 {
+                let (s, c): (f32, f32) = (TAU * step as f32 / 48.0).sin_cos();
+                let next: Point = point((cx + rx * c, cy + ry * s));
+                stroke(list, prev, next, color, 1.3);
+                prev = next;
             }
         } else if tool > 0 {
             let (ax, ay): (f32, f32) = a;
@@ -486,10 +611,13 @@ fn stamp_release(d: Desk, trail: Vec<(f32, f32)>) {
 /// - `bool` - Beginning of gesture.
 /// - `bool` - End of gesture.
 fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
-    if d.busy.get_untracked() || d.compare.get_untracked() || d.draft.get_untracked().is_some() {
+    if d.busy.get_untracked() || d.draft.get_untracked().is_some() {
         return;
     }
     let tool: usize = d.tool.get_untracked();
+    if d.compare.get_untracked() && tool != 0 {
+        return;
+    }
     let rect: Rect = stage(d, bounds);
     if rect.get_width() <= 0.0 || rect.get_height() <= 0.0 {
         return;
@@ -500,9 +628,22 @@ fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
     let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
     let x: f32 = (p.get_x() - rect.get_x()) / rect.get_width() * w as f32;
     let y: f32 = (p.get_y() - rect.get_y()) / rect.get_height() * h as f32;
+    let data: bool = d.library.get_untracked() == DATA_PAGE;
+    if data || d.tool_panel.get_untracked() == ToolPanel::ColorRange {
+        if down && (0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y) {
+            d.probe.set_if_changed(Some((x as u32, y as u32)));
+            if data {
+                d.metric_tab.set_if_changed(2);
+            }
+        }
+        return;
+    }
     let ramp: bool = d.tool_panel.get_untracked() == ToolPanel::Gradient;
     let stamp: bool = d.tool_panel.get_untracked() == ToolPanel::Stamp;
     let pan: bool = tool == 0 && !ramp && !stamp;
+    if !pan && d.stack_view.get_untracked().is_some() {
+        return;
+    }
     if down && !pan && (!(0.0..w as f32).contains(&x) || !(0.0..h as f32).contains(&y)) {
         d.trail.set(Vec::new());
         return;
@@ -577,48 +718,70 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     let painting: Rc<Cell<Rect>> = bounds.clone();
     let painter = move |rect: Rect, list: &mut DisplayList| {
         painting.set(rect);
+        if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
+            video_studio::draw_video_canvas(d, rect, list);
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if d.library.get_untracked() == cut::PAGE {
+            cut::draw_frame(d.cut, rect, list);
+            return;
+        }
         draw(d, rect, list);
     };
-    let handle = move |event: &Event| match event.get_kind() {
-        EventKind::PointerDown(p) => pointer(d, bounds.get(), *p, true, false),
-        EventKind::PointerMove(p) => pointer(d, bounds.get(), *p, false, false),
-        EventKind::PointerUp(p) => pointer(d, bounds.get(), *p, false, true),
-        EventKind::PointerCancel
-        | EventKind::PointerLeave
-        | EventKind::KeyDown(KeyCode::Escape, _) => {
-            d.trail.set(Vec::new());
+    let handle = move |event: &Event| {
+        if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
+            video_studio::handle_video_viewport_event(d, event);
+            return;
         }
-        EventKind::Scroll(delta) => zoom_by(d, (-delta.get_y() * 0.008).clamp(-0.4, 0.4).exp()),
-        EventKind::KeyDown(KeyCode::Character(ch), mods) => {
-            if mods.get_ctrl() || mods.get_meta() {
-                match ch.to_ascii_lowercase() {
-                    'z' => d.history(mods.get_shift()),
-                    's' => save_as(d, PROJECT),
-                    'o' => open_dialog(d, 0),
-                    _ => {}
-                }
-            } else {
-                if matches!(ch.to_ascii_lowercase(), 'b' | 'e' | 'h') {
-                    d.trail.set(Vec::new());
-                    d.stamp_origin.set_if_changed(None);
-                    d.tool_panel.set(ToolPanel::Shelf);
-                }
-                match ch.to_ascii_lowercase() {
-                    'b' => {
-                        d.tool.set(1);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if d.library.get_untracked() == cut::PAGE {
+            cut::gesture(d, bounds.get(), event);
+            return;
+        }
+        match event.get_kind() {
+            EventKind::PointerDown(p) => pointer(d, bounds.get(), *p, true, false),
+            EventKind::PointerMove(p) => pointer(d, bounds.get(), *p, false, false),
+            EventKind::PointerUp(p) => pointer(d, bounds.get(), *p, false, true),
+            EventKind::PointerCancel
+            | EventKind::PointerLeave
+            | EventKind::KeyDown(KeyCode::Escape, _) => {
+                d.trail.set(Vec::new());
+            }
+            EventKind::Scroll(delta) => zoom_by(d, (-delta.get_y() * 0.008).clamp(-0.4, 0.4).exp()),
+            EventKind::KeyDown(KeyCode::Character(ch), mods) => {
+                if mods.get_ctrl() || mods.get_meta() {
+                    match ch.to_ascii_lowercase() {
+                        'z' => d.history(mods.get_shift()),
+                        's' => save_as(d, PROJECT),
+                        'o' => open_dialog(d, 0),
+                        _ => {}
                     }
-                    'e' => {
-                        d.tool.set(2);
+                } else {
+                    if matches!(ch.to_ascii_lowercase(), 'b' | 'e' | 'h') {
+                        d.trail.set(Vec::new());
+                        d.stamp_origin.set_if_changed(None);
+                        d.tool_panel.set(ToolPanel::Shelf);
                     }
-                    'h' => {
-                        d.tool.set(0);
+                    match ch.to_ascii_lowercase() {
+                        'b' => {
+                            d.tool.set(1);
+                        }
+                        'e' => {
+                            d.tool.set(2);
+                        }
+                        'h' => {
+                            d.tool.set(0);
+                        }
+                        '0' => d.fit(),
+                        _ => {}
                     }
-                    '0' => d.fit(),
-                    _ => {}
                 }
             }
+            _ => {}
         }
-        _ => {}
     };
     let style: Style = style! {
         Flex::Grow(FlexFactor::One)
@@ -632,6 +795,17 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     };
     let node: NodeId = view! { canvas{style:style focusable:true role:A11yRole::Image a11y_label:CANVAS_LABEL.to_string() painter:painter } };
     let mut ctx: Context = Context::current();
+    ctx.bind_style(node, move || {
+        let bg: Color = if d.extras.light_theme.get() {
+            Color::hex(0xe4e8ef)
+        } else {
+            Color::hex(0x0b0d11)
+        };
+        style! {
+            style
+            Paint::Background(bg)
+        }
+    });
     ctx.on_pointer_down(node, handle.clone());
     ctx.on_pointer_up(node, handle.clone());
     ctx.on_pointer_move(node, handle.clone());
@@ -640,14 +814,45 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     ctx.on_scroll(node, handle.clone());
     ctx.on_key(node, handle);
     watch(node, move || {
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        if ws == WorkspaceMode::VideoStudio {
+            let _: Option<ImageBuffer> = d.extras.video_frame.get();
+            let _: f32 = d.extras.video_zoom.get();
+            let _: (f32, f32) = d.extras.video_pan.get();
+            return;
+        }
         let _: Option<Arc<Snapshot>> = d.shot.try_get();
         let _: bool = d.compare.get();
         let _: Option<ImageBuffer> = d.draft.get();
         let _: Option<ImageBuffer> = d.stretch.get();
+        let _: Option<(usize, ImageBuffer)> = d.stack_view.get();
         let _: f32 = d.zoom.get();
         let _: (f32, f32) = d.pan.get();
         let _: Vec<(f32, f32)> = d.trail.get();
         let _: Option<(u32, u32)> = d.stamp_origin.get();
+        if d.tool_panel.get() == ToolPanel::ColorRange {
+            let _: Option<(u32, u32)> = d.probe.get();
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if d.library.get() == cut::PAGE {
+            let _: Option<ImageBuffer> = d.cut.preview.get();
+            let _: Option<(Point, Point)> = d.cut.drag.get();
+        }
+        if d.library.get() == DATA_PAGE {
+            match d.metric_tab.get() {
+                0 => {
+                    let _: Option<ImageBuffer> = d.gray.get();
+                }
+                information::LEVELS_TAB => {
+                    let _: RangeWarning = d.warning.get();
+                }
+                2 => {
+                    let _: Option<(u32, u32)> = d.probe.get();
+                }
+                _ => {}
+            }
+        }
     });
     node
 }

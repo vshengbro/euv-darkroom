@@ -14,3 +14,22 @@ pub(crate) struct Reader<'a> {
     #[set(pub(crate))]
     pub(crate) offset: usize,
 }
+
+/// Extended per-layer metadata stored inside v4 compressed `.darkroom` projects.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct V4LayerMeta {
+    /// Independent fill opacity.
+    pub(crate) fill_opacity: f32,
+    /// Alpha lock flag.
+    pub(crate) lock_alpha: bool,
+    /// Pixel lock flag.
+    pub(crate) lock_pixels: bool,
+    /// Optional Blend-If luminance knockout stops.
+    pub(crate) blend_if: Option<[f32; 4]>,
+    /// Optional layer group id.
+    pub(crate) group_id: Option<u32>,
+    /// Optional non-destructive layer adjustment.
+    pub(crate) adjustment: Option<LayerAdjustment>,
+    /// Optional non-destructive layer style stack.
+    pub(crate) style: Option<LayerStyle>,
+}

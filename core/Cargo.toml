@@ -1,0 +1,12 @@
+[package]
+name = "darkroom-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
+
+[dependencies]
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
+lombok-macros.workspace = true

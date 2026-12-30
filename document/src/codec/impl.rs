@@ -5,13 +5,16 @@ impl Document {
     /// Maximum encoded project bytes accepted by the native decoder.
     pub const MAX_PROJECT_BYTES: usize = MAX_PROJECT_BYTES;
 
-    /// Serializes the current snapshot without history.
+    /// Serializes the current snapshot without history, automatically using v4 when extended features are present.
     ///
     /// # Returns
     ///
     /// - `Result<Vec<u8>, String>` - Encoded project bytes or a size error.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let state: &State = self.get_state();
+        if requires_v4(state) {
+            return self.encode_v4();
+        }
         let size: usize = encoded_project_size(state)?;
         let dims: (u32, u32) = state.dimensions();
         let mut bytes: Vec<u8> = Vec::with_capacity(size);
@@ -58,6 +61,234 @@ impl Document {
         Ok(bytes)
     }
 
+    /// Serializes the current snapshot into the Zlib-compressed v4 format supporting all 27 blend modes, adjustment layers, layer styles, and saved channels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<u8>, String>` - Compressed v4 project bytes or an error.
+    pub fn encode_v4(&self) -> Result<Vec<u8>, String> {
+        let state: &State = self.get_state();
+        let dims: (u32, u32) = state.dimensions();
+        let mut raw: Vec<u8> = Vec::new();
+        push_u32(&mut raw, dims.0);
+        push_u32(&mut raw, dims.1);
+        push_u32(&mut raw, state.get_active() as u32);
+        push_u32(&mut raw, state.get_layers().len() as u32);
+        raw.push(u8::from(state.get_selection_ref().is_some()));
+        for layer in state.get_layers() {
+            push_string(&mut raw, layer.get_name_ref())?;
+            raw.push(u8::from(layer.get_visible()));
+            push_f32(&mut raw, layer.get_opacity());
+            raw.push(blend_id(layer.get_blend()));
+            raw.push(u8::from(layer.get_clipped()));
+            raw.push(u8::from(layer.mask().is_some()));
+            raw.push(u8::from(layer.get_mask_enabled()));
+            push_u32(
+                &mut raw,
+                layer.mask().map_or(0, |mask: &[f32]| mask.len() as u32),
+            );
+            if let Some(mask) = layer.mask() {
+                for value in mask {
+                    push_f32(&mut raw, *value);
+                }
+            }
+            for channel in layer.curves() {
+                for value in channel {
+                    push_f32(&mut raw, value);
+                }
+            }
+            let meta: V4LayerMeta = V4LayerMeta {
+                fill_opacity: layer.get_fill_opacity(),
+                lock_alpha: layer.get_lock_alpha(),
+                lock_pixels: layer.get_lock_pixels(),
+                blend_if: layer.get_blend_if(),
+                group_id: layer.get_group_id(),
+                adjustment: layer.get_adjustment(),
+                style: layer.get_style(),
+            };
+            let meta_json: Vec<u8> =
+                serde_json::to_vec(&meta).map_err(|_| ERROR_V4_METADATA.to_owned())?;
+            push_u32(&mut raw, meta_json.len() as u32);
+            raw.extend_from_slice(&meta_json);
+            for pixel in layer.get_image().pixels() {
+                for value in pixel.0 {
+                    push_f32(&mut raw, value);
+                }
+            }
+        }
+        if let Some(selection) = state.get_selection_ref() {
+            for value in selection.iter() {
+                push_f32(&mut raw, *value);
+            }
+        }
+        push_u32(&mut raw, state.get_channels().len() as u32);
+        for (name, plane) in state.get_channels() {
+            push_string(&mut raw, name)?;
+            for value in plane.iter() {
+                push_f32(&mut raw, *value);
+            }
+        }
+        let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&raw)
+            .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
+        let compressed: Vec<u8> = encoder
+            .finish()
+            .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
+        let mut out: Vec<u8> = Vec::with_capacity(PROJECT_MAGIC.len() + 4 + compressed.len());
+        out.extend_from_slice(PROJECT_MAGIC);
+        push_u32(&mut out, PROJECT_VERSION_V4);
+        out.extend_from_slice(&compressed);
+        if out.len() > MAX_PROJECT_BYTES {
+            return Err(ERROR_PROJECT_SIZE.into());
+        }
+        Ok(out)
+    }
+
+    /// Decodes a Zlib-compressed v4 project payload after the version header.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Compressed payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, String>` - Decoded document or validation error.
+    fn decode_v4(compressed: &[u8]) -> Result<Self, String> {
+        let mut decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
+        let mut raw: Vec<u8> = Vec::new();
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
+        let mut reader: Reader<'_> = Reader {
+            bytes: &raw,
+            offset: 0,
+        };
+        let width: u32 = reader.u32()?;
+        let height: u32 = reader.u32()?;
+        let pixel_count: usize = project_pixel_count(width, height)?;
+        let active: u32 = reader.u32()?;
+        let count: u32 = reader.u32()?;
+        if count == 0 || count as usize > MAX_LAYERS {
+            return Err(ERROR_LAYER_COUNT.into());
+        }
+        if active as usize >= count as usize {
+            return Err(ERROR_ACTIVE_LAYER.into());
+        }
+        let selection_flag: bool = read_flag(&mut reader)?;
+        let mut layers: Vec<Layer> = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let name: String = reader.string()?;
+            validate_name(&name)?;
+            let visible: bool = read_flag(&mut reader)?;
+            let opacity: f32 = reader.f32()?;
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(ERROR_LAYER_OPACITY.into());
+            }
+            let blend: Blend = blend_from_id(reader.u8()?)?;
+            let clipped: bool = read_flag(&mut reader)?;
+            let mask_flag: bool = read_flag(&mut reader)?;
+            let mask_enabled: bool = read_flag(&mut reader)?;
+            let mask_len: usize =
+                usize::try_from(reader.u32()?).map_err(|_| ERROR_MASK_SIZE.to_string())?;
+            let mask: Option<Arc<[f32]>> = if mask_flag {
+                if mask_len != pixel_count {
+                    return Err(ERROR_MASK_SIZE.into());
+                }
+                Some(Arc::from(read_samples(
+                    &mut reader,
+                    mask_len,
+                    ERROR_MASK_SAMPLE,
+                )?))
+            } else {
+                if mask_len != 0 {
+                    return Err(ERROR_MASK_SIZE.into());
+                }
+                None
+            };
+            let curves: [[f32; 5]; 4] = read_curves(&mut reader)?;
+            let meta_len: usize = reader.u32()? as usize;
+            let meta_bytes: &[u8] = reader.take(meta_len)?;
+            let meta: V4LayerMeta =
+                serde_json::from_slice(meta_bytes).map_err(|_| ERROR_V4_METADATA.to_owned())?;
+            if !meta.fill_opacity.is_finite() || !(0.0..=1.0).contains(&meta.fill_opacity) {
+                return Err(ERROR_V4_METADATA.into());
+            }
+            if let Some(adj) = meta.adjustment {
+                adj.validate()?;
+            }
+            if let Some(style) = meta.style {
+                style.validate()?;
+            }
+            if pixel_count > reader.remaining() / 16 {
+                return Err(ERROR_TRUNCATED.into());
+            }
+            let mut samples: Vec<f32> = vec![0.0; pixel_count * 4];
+            for sample in &mut samples {
+                *sample = reader.f32()?;
+            }
+            let image: Rgba32FImage = Rgba32FImage::from_raw(width, height, samples)
+                .ok_or_else(|| ERROR_IMAGE_PAYLOAD.to_string())?;
+            validate_image(&image)?;
+            layers.push(Layer {
+                name,
+                visible,
+                opacity,
+                blend,
+                clipped,
+                image: Arc::new(image),
+                mask,
+                mask_enabled,
+                curves,
+                fill_opacity: meta.fill_opacity,
+                lock_alpha: meta.lock_alpha,
+                lock_pixels: meta.lock_pixels,
+                blend_if: meta.blend_if,
+                group_id: meta.group_id,
+                adjustment: meta.adjustment,
+                style: meta.style,
+            });
+        }
+        let selection: Option<Arc<[f32]>> = if selection_flag {
+            Some(Arc::from(read_samples(
+                &mut reader,
+                pixel_count,
+                ERROR_SELECTION_SAMPLE,
+            )?))
+        } else {
+            None
+        };
+        let channel_count: usize = reader.u32()? as usize;
+        if channel_count > MAX_SAVED_CHANNELS {
+            return Err(ERROR_V4_METADATA.into());
+        }
+        let mut channels: BTreeMap<String, Arc<[f32]>> = BTreeMap::new();
+        for _ in 0..channel_count {
+            let ch_name: String = reader.string()?;
+            validate_name(&ch_name)?;
+            let ch_vals: Vec<f32> = read_samples(&mut reader, pixel_count, ERROR_MASK_SAMPLE)?;
+            channels.insert(ch_name, Arc::from(ch_vals));
+        }
+        if reader.remaining() != 0 {
+            return Err(ERROR_TRAILING_DATA.into());
+        }
+        let state: Arc<State> = Arc::new(State {
+            layers,
+            active: active as usize,
+            selection,
+            channels,
+        });
+        let history: History = History {
+            states: vec![Arc::clone(&state)],
+            labels: vec![HISTORY_INITIAL.to_owned()],
+            cursor: 0,
+        };
+        Ok(Document {
+            state,
+            history: Arc::new(history),
+        })
+    }
+
     /// Decodes and validates a complete versioned project.
     ///
     /// # Arguments
@@ -76,6 +307,9 @@ impl Document {
             return Err("invalid project magic".into());
         }
         let version: u32 = reader.u32()?;
+        if version == PROJECT_VERSION_V4 {
+            return Self::decode_v4(&bytes[reader.get_offset()..]);
+        }
         if version != PROJECT_VERSION_V1
             && version != PROJECT_VERSION_V2
             && version != PROJECT_VERSION
@@ -88,10 +322,10 @@ impl Document {
         let active: u32 = reader.u32()?;
         let count: u32 = reader.u32()?;
         if count == 0 || count as usize > MAX_LAYERS {
-            return Err("invalid layer count".into());
+            return Err(ERROR_LAYER_COUNT.into());
         }
         if active as usize >= count as usize {
-            return Err("invalid active layer".into());
+            return Err(ERROR_ACTIVE_LAYER.into());
         }
         let selection_flag: u8 = reader.u8()?;
         if selection_flag > 1 {
@@ -133,7 +367,7 @@ impl Document {
             };
             let opacity: f32 = reader.f32()?;
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-                return Err("invalid layer opacity".into());
+                return Err(ERROR_LAYER_OPACITY.into());
             }
             let blend: Blend = blend_from_id(reader.u8()?)?;
             let mut mask: Option<Arc<[f32]>> = None;
@@ -170,7 +404,7 @@ impl Document {
                 *sample = reader.f32()?;
             }
             let image: Rgba32FImage = Rgba32FImage::from_raw(width, height, samples)
-                .ok_or_else(|| "invalid image payload".to_string())?;
+                .ok_or_else(|| ERROR_IMAGE_PAYLOAD.to_string())?;
             validate_image(&image)?;
             layers.push(Layer {
                 name,
@@ -182,27 +416,36 @@ impl Document {
                 mask,
                 mask_enabled,
                 curves,
+                fill_opacity: 1.0,
+                lock_alpha: false,
+                lock_pixels: false,
+                blend_if: None,
+                group_id: None,
+                adjustment: None,
+                style: None,
             });
         }
         let selection: Option<Arc<[f32]>> = if selection_flag == 1 {
             Some(Arc::from(read_samples(
                 &mut reader,
                 pixel_count,
-                "invalid selection sample",
+                ERROR_SELECTION_SAMPLE,
             )?))
         } else {
             None
         };
         if reader.remaining() != 0 {
-            return Err("trailing project data".into());
+            return Err(ERROR_TRAILING_DATA.into());
         }
         let state: Arc<State> = Arc::new(State {
             layers,
             active: active as usize,
             selection,
+            channels: BTreeMap::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
+            labels: vec![HISTORY_INITIAL.to_owned()],
             cursor: 0,
         };
         Ok(Document {

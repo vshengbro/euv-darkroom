@@ -9,6 +9,344 @@ fn document() -> Document {
 }
 
 #[test]
+fn color_selection_uses_unclipped_composite_soft_edges_and_visible_alpha() -> Result<(), String> {
+    let mut base: Rgba32FImage = solid(7, 1, [1.5, -0.25, 0.125, 1.0]);
+    base.put_pixel(1, 0, Rgba([1.625, -0.25, 0.25, 0.25]));
+    base.put_pixel(2, 0, Rgba([1.5, 0.0, 0.125, 1.0]));
+    base.put_pixel(3, 0, Rgba([1.5, -0.25, 0.5, 1.0]));
+    base.put_pixel(4, 0, Rgba([1.5, -0.25, 0.125, 0.0]));
+    let mut top: Rgba32FImage = solid(7, 1, [2.5, -0.25, 0.125, 0.0]);
+    top.put_pixel(5, 0, Rgba([2.5, -0.25, 0.125, 1.0]));
+    top.put_pixel(6, 0, Rgba([2.5, -0.25, 0.125, 1.0]));
+    let mut doc: Document = Document::from_layers(vec![
+        Layer::new("base".into(), true, 1.0, Blend::Normal, base)?,
+        Layer::new("light".into(), true, 0.5, Blend::Normal, top)?
+            .with_mask(vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.0], true)?,
+        Layer::new(
+            "hidden".into(),
+            false,
+            1.0,
+            Blend::Normal,
+            solid(7, 1, [1.0; 4]),
+        )?,
+    ])?;
+    let original: Vec<u8> = doc.encode()?;
+    let pixels: Rgba32FImage = doc.render();
+    doc.edit(Edit::ColorRange(
+        (0, 0),
+        0.125,
+        0.25,
+        ColorScope::All,
+        SelectionOp::Replace,
+    ))?;
+    assert_eq!(
+        doc.selection().ok_or("missing coverage")?,
+        &[1.0, 1.0, 0.5, 0.0, 0.0, 0.5, 0.0]
+    );
+    assert_eq!(doc.render(), pixels);
+    let saved: Vec<u8> = doc.encode()?;
+    assert_eq!(Document::decode(&saved)?.selection(), doc.selection());
+    assert!(doc.undo());
+    assert_eq!(doc.encode()?, original);
+    assert!(doc.redo());
+    assert_eq!(doc.encode()?, saved);
+    Ok(())
+}
+
+#[test]
+fn color_selection_follows_only_four_connected_positive_weights_before_combining()
+-> Result<(), String> {
+    let mut img: Rgba32FImage = solid(7, 3, [0.75, 0.25, 0.0, 1.0]);
+    for (x, y) in [(6, 0), (0, 1), (2, 1), (3, 2), (6, 1), (4, 1)] {
+        img.put_pixel(x, y, Rgba([0.0, 0.25, 0.0, 1.0]));
+    }
+    img.put_pixel(1, 1, Rgba([0.125, 0.25, 0.0, 1.0]));
+    img.put_pixel(3, 1, Rgba([0.0, 0.25, 0.0, 0.0]));
+    let mut doc: Document = Document::new(img)?;
+    let mut previous: Vec<f32> = vec![0.25; 21];
+    previous[7] = 0.0;
+    previous[8] = 0.75;
+    doc.edit(Edit::Coverage(previous.clone(), false))?;
+    for (mode, row, other) in [
+        (SelectionOp::Replace, [1.0, 0.5, 1.0], 0.0),
+        (SelectionOp::Add, [1.0, 0.75, 1.0], 0.25),
+        (SelectionOp::Intersect, [0.0, 0.375, 0.25], 0.0),
+        (SelectionOp::Subtract, [0.0, 0.375, 0.0], 0.25),
+    ] {
+        doc.edit(Edit::ColorRange(
+            (0, 1),
+            0.0,
+            0.25,
+            ColorScope::Connected,
+            mode,
+        ))?;
+        let mut expected: Vec<f32> = vec![other; 21];
+        expected[7..10].copy_from_slice(&row);
+        assert_eq!(doc.selection(), Some(expected.as_slice()));
+        assert!(doc.undo());
+        assert_eq!(doc.selection(), Some(previous.as_slice()));
+    }
+    doc.edit(Edit::ColorRange(
+        (0, 1),
+        0.0,
+        0.0,
+        ColorScope::Connected,
+        SelectionOp::Replace,
+    ))?;
+    assert_eq!(
+        doc.selection().ok_or("missing mask")?.iter().sum::<f32>(),
+        1.0
+    );
+    Ok(())
+}
+
+#[test]
+fn color_selection_errors_leave_project_and_redo_untouched() -> Result<(), String> {
+    let mut image: Rgba32FImage = solid(3, 1, [3.0, 0.0, -0.5, 1.0]);
+    image.put_pixel(1, 0, Rgba([3.0, 0.0, -0.5, 0.0]));
+    image.put_pixel(2, 0, Rgba([1.0, 0.0, 0.0, 1.0]));
+    let mut doc: Document = Document::new(image)?;
+    let scope: ColorScope = ColorScope::All;
+    assert!(
+        doc.edit(Edit::ColorRange((0, 0), 0.0, 0.0, scope, SelectionOp::Add))
+            .is_err()
+    );
+    doc.edit(Edit::Rect(0, 0, 1, 1))?;
+    let prior: Vec<u8> = doc.encode()?;
+    doc.edit(Edit::Deselect)?;
+    assert!(doc.undo());
+    for action in [
+        Edit::ColorRange((0, 0), 0.0, 0.0, scope, SelectionOp::Subtract),
+        Edit::ColorRange((2, 0), 0.0, 0.0, scope, SelectionOp::Intersect),
+        Edit::ColorRange((1, 0), 0.0, 0.0, scope, SelectionOp::Replace),
+        Edit::ColorRange((0, 1), 0.0, 0.0, scope, SelectionOp::Replace),
+        Edit::ColorRange((u32::MAX, 0), 0.0, 0.0, scope, SelectionOp::Replace),
+        Edit::ColorRange((0, 0), -0.01, 0.0, scope, SelectionOp::Replace),
+        Edit::ColorRange((0, 0), f32::NAN, 0.0, scope, SelectionOp::Replace),
+        Edit::ColorRange((0, 0), 0.0, f32::INFINITY, scope, SelectionOp::Replace),
+        Edit::ColorRange((0, 0), 0.5, 1.25, scope, SelectionOp::Replace),
+    ] {
+        assert!(doc.edit(action).is_err());
+        assert_eq!(doc.encode()?, prior);
+    }
+    assert!(doc.redo());
+    assert!(doc.selection().is_none());
+    Ok(())
+}
+
+#[test]
+fn color_selection_fills_thin_regions_and_paths_across_chunk_boundaries() -> Result<(), String> {
+    for (w, h) in [(1, 32769), (32769, 1), (257, 129), (129, 257), (1, 1)] {
+        let image: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+            let open: bool = w == 1
+                || y.is_multiple_of(2)
+                || (y % 4 == 1 && x == 0)
+                || (y % 4 == 3 && x == w - 1);
+            Rgba([if open { 0.0 } else { 1.0 }, 0.0, 0.0, 1.0])
+        });
+        let mut doc: Document = Document::new(image)?;
+        doc.edit(Edit::ColorRange(
+            (w - 1, 0),
+            0.0,
+            0.0,
+            ColorScope::Connected,
+            SelectionOp::Replace,
+        ))?;
+        let mask: &[f32] = doc.selection().ok_or("missing connected selection")?;
+        for (v, p) in mask.iter().zip(doc.active_image().pixels()) {
+            assert_eq!(*v, 1.0 - p[0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn meter_accounts_for_alpha_and_feather_without_clamping_hdr_or_counting_hidden_rgb()
+-> Result<(), String> {
+    let mut image: Rgba32FImage = solid(4, 1, [32.0, 64.0, 128.0, 0.0]);
+    image.put_pixel(0, 0, Rgba([2.0, 0.0, -1.0, 0.5]));
+    image.put_pixel(1, 0, Rgba([0.0, 1.0, 0.5, 1.0]));
+    image.put_pixel(2, 0, Rgba([8.0, 4.0, -2.0, 0.25]));
+    let mut doc: Document = Document::new(image)?;
+    assert!(doc.meter().get_selection().is_none());
+    let whole: LightStats = doc.meter().get_canvas().ok_or("no global measurement")?;
+    assert_eq!(whole.get_count(), 3);
+    assert_eq!(whole.get_weight(), 1.75);
+    assert!((whole.get_mean()[0] - 12.0 / 7.0).abs() < 1e-12);
+    doc.edit(Edit::Coverage(vec![1.0, 0.25, 0.0, 1.0], false))?;
+    let selected: LightStats = doc.meter().get_selection().ok_or("no selected samples")?;
+    assert_eq!(selected.get_count(), 2);
+    assert_eq!(selected.get_weight(), 0.75);
+    let a: [f64; 4] = [2.0, 0.0, -1.0, 0.353];
+    let b: [f64; 4] = [0.0, 1.0, 0.5, 0.7513];
+    for i in 0..4 {
+        let avg: f64 = (2.0 * a[i] + b[i]) / 3.0;
+        let sigma: f64 = ((2.0 * (a[i] - avg).powi(2) + (b[i] - avg).powi(2)) / 3.0).sqrt();
+        assert!((selected.get_mean()[i] - avg).abs() < 1e-12);
+        assert!((selected.get_stddev()[i] - sigma).abs() < 1e-12);
+        assert!((selected.get_minimum()[i] - a[i].min(b[i])).abs() < 1e-12);
+        assert!((selected.get_maximum()[i] - a[i].max(b[i])).abs() < 1e-12);
+    }
+    assert_eq!(doc.meter().get_canvas(), Some(whole));
+    assert_eq!(doc.selection(), Some(&[1.0, 0.25, 0.0, 1.0][..]));
+    Ok(())
+}
+
+#[test]
+fn meter_keeps_the_contribution_of_a_faint_hdr_sample_in_either_order() -> Result<(), String> {
+    for (width, height) in [(2, 1), (257, 129), (129, 257)] {
+        for reverse in [true, false] {
+            let mut image: Rgba32FImage = solid(width, height, [4.0, 0.0, 0.0, 0.0]);
+            let (a, b): (u32, u32) = if reverse {
+                (width * height - 1, 0)
+            } else {
+                (0, width * height - 1)
+            };
+            image.put_pixel(
+                a % width,
+                a / width,
+                Rgba([2.0_f32.powi(70), -2.0_f32.powi(70), 1.0, 2.0_f32.powi(-35)]),
+            );
+            image.put_pixel(b % width, b / width, Rgba([0.0, 0.0, 1.0, 1.0]));
+            let mut doc: Document = Document::new(image)?;
+            let mut mask: Vec<f32> = vec![0.0; (width * height) as usize];
+            mask[a as usize] = 2.0_f32.powi(-35);
+            mask[b as usize] = 1.0;
+            doc.edit(Edit::Coverage(mask, false))?;
+            let result: LightStats = doc.meter().get_selection().ok_or("lost active samples")?;
+            assert_eq!(result.get_count(), 2);
+            assert_eq!(result.get_mean()[..3], [1.0, -1.0, 1.0]);
+            assert_eq!(
+                result.get_stddev()[..3],
+                [2.0_f64.powi(35), 2.0_f64.powi(35), 0.0]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn meter_compares_both_regions_of_the_same_masked_composite_across_block_edges()
+-> Result<(), String> {
+    let mut base: Rgba32FImage = solid(257, 129, [0.25, 0.25, 0.25, 1.0]);
+    let mut mask: Vec<f32> = vec![0.0; 257 * 129];
+    for i in [16_383_usize, 16_384, 257 * 129 - 1] {
+        base.put_pixel(
+            (i % 257) as u32,
+            (i / 257) as u32,
+            Rgba([1.0, 1.0, 1.0, 1.0]),
+        );
+        mask[i] = 0.5;
+    }
+    let mut doc: Document = Document::from_layers(vec![
+        Layer::new("base".into(), true, 1.0, Blend::Normal, base)?,
+        Layer::new(
+            "paint".into(),
+            true,
+            0.5,
+            Blend::Normal,
+            solid(257, 129, [0.0, 0.0, 0.0, 1.0]),
+        )?,
+        Layer::new(
+            "hidden".into(),
+            false,
+            1.0,
+            Blend::Normal,
+            solid(257, 129, [8.0, 8.0, 8.0, 1.0]),
+        )?,
+    ])?;
+    doc.edit(Edit::Coverage(mask, false))?;
+    let saved: Vec<u8> = doc.encode()?;
+    let meter: LightMeter = doc.meter();
+    let canvas: LightStats = meter.get_canvas().ok_or("missing canvas")?;
+    let selected: LightStats = meter.get_selection().ok_or("missing selection")?;
+    assert_eq!(canvas.get_count(), 257 * 129);
+    let f: f64 = 3.0 / (257.0 * 129.0);
+    assert!((canvas.get_mean()[3] - (0.125 + 0.375 * f)).abs() < 1e-12);
+    assert!((canvas.get_stddev()[3] - 0.375 * (f * (1.0 - f)).sqrt()).abs() < 1e-12);
+    assert_eq!(selected.get_count(), 3);
+    assert_eq!(selected.get_weight(), 1.5);
+    assert_eq!(selected.get_mean(), [0.5; 4]);
+    assert_eq!(selected.get_stddev(), [0.0; 4]);
+    assert_eq!(doc.encode()?, saved);
+    assert_eq!(doc.meter(), meter);
+    Ok(())
+}
+
+#[test]
+fn sample_composite_preserves_hdr_and_distinguishes_transparent_from_outside() -> Result<(), String>
+{
+    let mut image: Rgba32FImage = solid(5, 3, [0.0, 0.0, 0.0, 0.0]);
+    image.put_pixel(3, 1, Rgba([2.25, 0.25, -0.5, 0.5]));
+    let mut mask: Vec<f32> = vec![0.0; 15];
+    mask[8] = 0.375;
+    let layer: Layer =
+        Layer::new("HDR".into(), true, 0.5, Blend::Normal, image)?.with_mask(mask, true)?;
+    let mut doc: Document = Document::from_layers(vec![layer])?;
+    doc.edit(Edit::Rect(0, 0, 1, 1))?;
+    let before: (usize, usize) = doc.history_position();
+    assert_eq!(
+        doc.sample_composite(3, 1),
+        Some([2.25, 0.25, -0.5, 0.09375])
+    );
+    assert_eq!(doc.sample_composite(1, 2), Some([0.0; 4]));
+    for (x, y) in [(1, 3), (5, 0), (u32::MAX, u32::MAX)] {
+        assert_eq!(doc.sample_composite(x, y), None);
+    }
+    assert_eq!(doc.history_position(), before);
+    doc.edit(Edit::Toggle)?;
+    assert_eq!(doc.sample_composite(3, 1), Some([0.0; 4]));
+    assert!(doc.undo());
+    assert_eq!(
+        doc.sample_composite(3, 1),
+        Some([2.25, 0.25, -0.5, 0.09375])
+    );
+    Ok(())
+}
+
+#[test]
+fn sample_composite_matches_render_through_curves_masks_and_nested_clipping() -> Result<(), String>
+{
+    let base: Rgba32FImage = Rgba32FImage::from_fn(5, 3, |x: u32, y: u32| {
+        Rgba([x as f32 * 0.25, y as f32 * 0.25, 0.1, (x + y) as f32 / 6.0])
+    });
+    let mid: Rgba32FImage = solid(5, 3, [0.3, 0.8, 0.2, 0.65]);
+    let top: Rgba32FImage = solid(5, 3, [0.25, 0.5, 0.7, 0.75]);
+    let mut curves: [[f32; 5]; 4] = [[0.0, 0.25, 0.5, 0.75, 1.0]; 4];
+    curves[0][1] = 0.4;
+    curves[2][2] = 0.7;
+    for (visible, opacity) in [(true, 0.8), (true, 0.0), (false, 0.8)] {
+        let mut doc: Document = Document::from_layers(vec![
+            Layer::new("base".into(), true, 0.7, Blend::Normal, base.clone())?
+                .with_mask(vec![0.6; 15], true)?,
+            Layer::new(
+                "middle".into(),
+                visible,
+                opacity,
+                Blend::Screen,
+                mid.clone(),
+            )?
+            .with_mask(vec![0.0; 15], false)?
+            .with_clipped(true),
+            Layer::new("top".into(), true, 0.85, Blend::Multiply, top.clone())?
+                .with_mask(vec![0.7; 15], true)?
+                .with_clipped(true),
+        ])?;
+        doc.edit(Edit::Curves(curves))?;
+        let rendered: Rgba32FImage = doc.render();
+        for (x, y, pixel) in rendered.enumerate_pixels() {
+            assert_eq!(
+                doc.sample_composite(x, y)
+                    .map(|rgba: [f32; 4]| rgba.map(f32::to_bits)),
+                Some(pixel.0.map(f32::to_bits)),
+                "{x},{y} middle visible={visible}, opacity={opacity}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn new_render_and_layer_edits() {
     let mut doc: Document = document();
     assert_eq!(doc.active(), 0);
@@ -79,6 +417,59 @@ fn multiframe_import_and_align_are_single_transactions() {
     assert_eq!(doc.images()[0].get_pixel(0, 0).0, [1.0; 4]);
     assert!(doc.undo());
     assert_eq!(doc.images()[0].get_pixel(0, 0).0, [1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn visible_replacement_moves_buffers_without_applying_the_scoring_selection() {
+    let mut doc: Document = document();
+    doc.edit(Edit::Add("skip".into(), solid(2, 2, [0.75; 4])))
+        .unwrap();
+    doc.edit(Edit::Toggle).unwrap();
+    doc.edit(Edit::Add("other".into(), solid(2, 2, [0.25; 4])))
+        .unwrap();
+    doc.edit(Edit::Rect(0, 0, 1, 1)).unwrap();
+    let before: Vec<u8> = doc.encode().unwrap();
+    let hidden = |d: &Document| -> *const f32 {
+        let mut copy: Document = d.clone();
+        copy.edit(Edit::Select(1)).unwrap();
+        copy.active_image().as_raw().as_ptr()
+    };
+    let skipped: *const f32 = hidden(&doc);
+    let bottom: Rgba32FImage = solid(2, 2, [0.375; 4]);
+    let top: Rgba32FImage = solid(2, 2, [1.25, -0.125, 0.1, 0.5]);
+    let pointers: [*const f32; 2] = [bottom.as_raw().as_ptr(), top.as_raw().as_ptr()];
+    doc.edit(Edit::Align(vec![bottom, top])).unwrap();
+    assert_eq!(doc.images()[1].get_pixel(1, 1).0, [1.25, -0.125, 0.1, 0.5]);
+    assert_eq!(doc.selection().unwrap(), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(hidden(&doc), skipped);
+    assert!(doc.undo());
+    assert_eq!(doc.encode().unwrap(), before);
+    assert!(doc.redo());
+    for (image, pointer) in doc.images().iter().zip(pointers) {
+        assert!(
+            image.as_raw().as_ptr() == pointer,
+            "full image copied while replacing visible layers"
+        );
+    }
+}
+
+#[test]
+fn hidden_source_borrows_ungraded_pixels_without_reactivating_a_layer() {
+    let mut doc: Document = document();
+    let p: *const f32 = doc.active_image().as_raw().as_ptr();
+    doc.edit(Edit::Curves([[0.0; 5]; 4])).unwrap();
+    doc.edit(Edit::Stack("Stack".into(), solid(2, 2, [0.25; 4])))
+        .unwrap();
+    let before: Vec<u8> = doc.encode().unwrap();
+    let original: &Rgba32FImage = doc.layers()[0].source_image();
+    assert_eq!(original.as_raw().as_ptr(), p);
+    assert_eq!(original.get_pixel(0, 0).0, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        doc.layers()[0].graded_image().get_pixel(0, 0).0,
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(doc.images().len(), 1);
+    assert_eq!(doc.encode().unwrap(), before);
 }
 
 #[test]
@@ -570,4 +961,43 @@ fn curve_white_point_matches_render_history_and_reopened_project() {
     let reopened: Document = Document::decode(&doc.encode().unwrap()).unwrap();
     assert_eq!(reopened.render(), expected);
     assert_eq!(reopened.active_image(), &image);
+}
+
+#[test]
+fn duplicate_keeps_a_distinct_suffix_for_maximum_length_unicode_names() {
+    let mut doc: Document = document();
+    let original: String = format!("{}X", "星".repeat(341));
+    doc.edit(Edit::Rename(original.clone())).unwrap();
+    doc.edit(Edit::Duplicate).unwrap();
+    let copy: &str = doc.layers()[1].get_name_ref();
+    assert_eq!(copy, format!("{} copy", "星".repeat(339)));
+    assert_eq!(doc.layers()[0].get_name_ref(), &original);
+    assert!(doc.undo());
+    assert_eq!(doc.layers()[0].get_name_ref(), &original);
+}
+
+#[test]
+fn history_jump_restores_selection_and_retains_redo_until_a_new_edit() {
+    let mut doc: Document = document();
+    assert_eq!(doc.history_position(), (0, 1));
+    doc.edit(Edit::Rect(1, 0, 1, 1)).unwrap();
+    doc.edit(Edit::Duplicate).unwrap();
+    doc.edit(Edit::Opacity(0.25)).unwrap();
+    let copy: Document = doc.clone();
+    assert!(doc.seek_history(1));
+    assert_eq!(doc.history_position(), (1, 4));
+    assert_eq!(doc.layers().len(), 1);
+    assert_eq!(doc.selection().unwrap(), &[0.0, 1.0, 0.0, 0.0]);
+    for invalid in [1, 4, usize::MAX] {
+        assert!(!doc.seek_history(invalid));
+    }
+    assert!(doc.seek_history(3));
+    assert_eq!(doc.layers()[1].get_opacity(), 0.25);
+    assert!(doc.seek_history(0));
+    assert!(doc.selection().is_none());
+    doc.edit(Edit::Rename("branch".into())).unwrap();
+    assert_eq!(doc.history_position(), (1, 2));
+    assert!(!doc.redo());
+    assert_eq!(copy.history_position(), (3, 4));
+    assert_eq!(copy.layers()[1].get_opacity(), 0.25);
 }
