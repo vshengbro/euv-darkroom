@@ -1938,7 +1938,6 @@ fn restore(
                 .map_or_else(String::new, |m: &movie::EffectMask| m.area.coordinates()),
         );
         c.effect.set(plan.effect.get_preset());
-
         install_audio(c, plan.audio);
         d.tab.set_if_changed(FILE_TAB);
         d.library.set_if_changed(PAGE);

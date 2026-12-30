@@ -78,7 +78,7 @@ fn run_agent_stdio() -> Result<(), String> {
         let reply: String = engine.dispatch_json(&line);
         io::Write::write_all(&mut output, reply.as_bytes())
             .map_err(|e: io::Error| e.to_string())?;
-        io::Write::write_all(&mut output, b"\n").map_err(|e: io::Error| e.to_string())?;
+        io::Write::write_all(&mut output, NEWLINE_BYTES).map_err(|e: io::Error| e.to_string())?;
         io::Write::flush(&mut output).map_err(|e: io::Error| e.to_string())?;
     }
     Ok(())

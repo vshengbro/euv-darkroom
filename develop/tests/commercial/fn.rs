@@ -110,7 +110,6 @@ fn lens_optics_abe_focus_stack_hdr_merge_and_scopes_verify() {
     let flat_sky: Rgba32FImage = Develop::extract_background_poly(&sky, 2).unwrap();
     let corner_diff: f32 = (flat_sky.get_pixel(2, 2).0[0] - flat_sky.get_pixel(21, 21).0[0]).abs();
     assert!(corner_diff < 0.02, "corner_diff={corner_diff}");
-
     let mut sharp_left: Rgba32FImage = solid(16, 16, [0.4, 0.4, 0.4], 1.0);
     let mut sharp_right: Rgba32FImage = solid(16, 16, [0.4, 0.4, 0.4], 1.0);
     for y in 0..16 {
@@ -128,13 +127,11 @@ fn lens_optics_abe_focus_stack_hdr_merge_and_scopes_verify() {
     let focused: Rgba32FImage = Develop::focus_stack(&[&sharp_left, &sharp_right], 1).unwrap();
     assert!(focused.get_pixel(2, 2).0[0] > 0.7);
     assert!(focused.get_pixel(12, 2).0[2] > 0.7);
-
     let dark: Rgba32FImage = solid(4, 4, [0.25, 0.25, 0.25], 1.0);
     let mid: Rgba32FImage = solid(4, 4, [0.5, 0.5, 0.5], 1.0);
     let bright: Rgba32FImage = solid(4, 4, [1.0, 1.0, 1.0], 1.0);
     let hdr: Rgba32FImage = Develop::hdr_merge(&[&dark, &mid, &bright], &[-1.0, 0.0, 1.0]).unwrap();
     assert!((hdr.get_pixel(2, 2).0[0] - 0.5).abs() < 0.02);
-
     let scopes: ImageScopes = Develop::compute_scopes(&focused, 64, 32, 32);
     assert_eq!(scopes.get_waveform().len(), 64 * 32);
     assert_eq!(scopes.get_vectorscope().len(), 32 * 32);

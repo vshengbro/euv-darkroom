@@ -3,7 +3,10 @@ use super::*;
 #[test]
 fn live_studio_agent_and_mcp_bridge_drive_gui_photo_and_video() -> Result<(), String> {
     let schema_str: String = Studio::agent_schema();
-    let schema: Value = from_str(&schema_str).expect("valid schema json");
+    let schema: Value = match from_str(&schema_str) {
+        Ok(val) => val,
+        Err(err) => return Err(err.to_string()),
+    };
     assert_eq!(schema.as_array().map(Vec::len), Some(92));
     let mut studio: Studio = Darkroom::session_with_document(
         1280,
@@ -25,7 +28,10 @@ fn live_studio_agent_and_mcp_bridge_drive_gui_photo_and_video() -> Result<(), St
     })
     .to_string();
     let reply_str: String = studio.dispatch_agent_json(&req);
-    let reply: Value = from_str(&reply_str).expect("valid reply json");
+    let reply: Value = match from_str(&reply_str) {
+        Ok(val) => val,
+        Err(err) => return Err(err.to_string()),
+    };
     assert_eq!(reply["ok"].as_bool(), Some(true));
     assert_eq!(reply["result"]["completed"].as_u64(), Some(3));
     assert!(studio.has_unsaved_changes());
@@ -48,7 +54,10 @@ fn live_studio_agent_and_mcp_bridge_drive_gui_photo_and_video() -> Result<(), St
     let mcp_reply: String = studio
         .dispatch_mcp_line(&mcp_req)
         .ok_or_else(|| "expected MCP reply".to_owned())?;
-    let mcp_val: Value = from_str(&mcp_reply).expect("valid mcp reply");
+    let mcp_val: Value = match from_str(&mcp_reply) {
+        Ok(val) => val,
+        Err(err) => return Err(err.to_string()),
+    };
     assert_eq!(mcp_val["result"]["isError"].as_bool(), Some(false));
     Ok(())
 }

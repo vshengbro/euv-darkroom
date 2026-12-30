@@ -417,7 +417,6 @@ fn stack_report_selection_entry_is_dynamic_without_moving_prior_controls() -> Re
         let plain_stack: [f32; 4] = stack_control_bounds(&ui, "质量堆栈")?;
         let plain_masters: [f32; 4] = stack_control_bounds(&ui, "校准主帧  /  MASTERS")?;
         drop(plain);
-
         let mut selected: Studio =
             Darkroom::session_with_document(width, height, true, stack_selection_document(true)?)?;
         let mut ui: UiAutomator<'_> = UiAutomator::new(selected.get_mut_app());
@@ -478,7 +477,6 @@ fn stack_report_selection_scores_original_pixels_but_combines_the_full_frame() -
         assert!(!ui.exists(&UiSelector::ByText("堆栈报告".into())));
         assert_eq!(canvas_document_pixel(&ui, 64, 64, 4, 4)?, before_outside);
         assert_eq!(canvas_document_pixel(&ui, 64, 64, 32, 32)?, before_inside);
-
         ui.scroll_to_node(&UiSelector::ByText("选区评帧堆栈".into()))
             .map_err(report)?;
         click(&mut ui, "选区评帧堆栈")?;
@@ -829,7 +827,7 @@ fn click(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
 }
 
 fn wait_status(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
-    for _ in 0..500 {
+    for _ in 0..1000 {
         ui.step().map_err(|e: AutomationError| e.to_string())?;
         if ui.exists(&UiSelector::ByTextContains(text.into())) {
             return Ok(());

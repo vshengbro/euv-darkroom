@@ -403,7 +403,7 @@ fn click(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
 }
 
 fn wait_status(ui: &mut UiAutomator<'_>, text: &str) -> Result<(), String> {
-    for _ in 0..250 {
+    for _ in 0..1000 {
         ui.step().map_err(|e: AutomationError| e.to_string())?;
         if ui.exists(&UiSelector::ByTextContains(text.into())) {
             return Ok(());

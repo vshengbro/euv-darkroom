@@ -129,7 +129,7 @@ fn ser_stack_uses_only_selected_frames_and_refuses_ambiguous_ranges() -> Result<
     let path = |s: &str| dir.path().join(s).to_string_lossy().into_owned();
     let source: String = path("light.ser");
     let mut bytes: Vec<u8> = vec![0; 178];
-    bytes[..14].copy_from_slice(b"LUCAM-RECORDER");
+    bytes[..14].copy_from_slice("LUCAM-RECORDER".as_bytes());
     for (i, value) in [32u32, 24, 8, 4].into_iter().enumerate() {
         bytes[26 + i * 4..30 + i * 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -340,7 +340,7 @@ fn ser_stack_csv_evaluates_a_full_window_without_creating_project_layers() -> Re
     let source: PathBuf = dir.path().join("星空.ser");
     let report: PathBuf = dir.path().join("星空.csv");
     let mut bytes: Vec<u8> = vec![0; 178];
-    bytes[..14].copy_from_slice(b"LUCAM-RECORDER");
+    bytes[..14].copy_from_slice("LUCAM-RECORDER".as_bytes());
     for (index, value) in [4u32, 4, 8, 4100].into_iter().enumerate() {
         bytes[26 + index * 4..30 + index * 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -398,7 +398,7 @@ fn ser_stack_csv_preserves_original_frame_numbers() -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
     let mut bytes: Vec<u8> = vec![0; 178];
-    bytes[..14].copy_from_slice(b"LUCAM-RECORDER");
+    bytes[..14].copy_from_slice("LUCAM-RECORDER".as_bytes());
     for (index, value) in [8u32, 8, 16, 4].into_iter().enumerate() {
         bytes[26 + index * 4..30 + index * 4].copy_from_slice(&value.to_le_bytes());
     }
