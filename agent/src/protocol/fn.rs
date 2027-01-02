@@ -18,7 +18,7 @@ pub(crate) fn handle_mcp_line(engine: &mut AgentEngine, line: &str) -> Option<St
     let id: Option<Value> = parsed.get("id").cloned();
     let method: &str = parsed.get(KEY_METHOD).and_then(Value::as_str).unwrap_or("");
     let params: Value = parsed.get(KEY_PARAMS).cloned().unwrap_or(Value::Null);
-    if method == METHOD_INITIALIZED {
+    if id.is_none() || method == METHOD_INITIALIZED {
         return None;
     }
     let req_id: Value = id.unwrap_or(Value::Null);

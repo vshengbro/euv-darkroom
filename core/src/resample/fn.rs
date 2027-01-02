@@ -115,23 +115,25 @@ pub(crate) fn axis_taps(
     table
 }
 
-/// Sample one straight-alpha linear image using premultiplied-alpha filtering at pixel-center coordinates `(sx, sy)`.
+/// Sample one straight-alpha linear image using premultiplied-alpha filtering with optional anisotropic minification scaling.
 ///
 /// # Arguments
 ///
 /// - `&Rgba32FImage` - Source straight-alpha image.
 /// - `f32` - Source X coordinate (`0.0` is center of leftmost pixel).
 /// - `f32` - Source Y coordinate (`0.0` is center of topmost pixel).
+/// - `(f32, f32)` - Kernel support minification scale `(scale_x, scale_y)` clamped to `1.0..=8.0`.
 /// - `ResampleFilter` - Reconstruction kernel.
 /// - `bool` - Whether out-of-bounds samples clamp to border (`true`) or return transparent black (`false`).
 ///
 /// # Returns
 ///
-/// - `[f32; 4]` - Interpolated straight-alpha linear RGBA pixel.
-pub(crate) fn sample_pixel(
+/// - `[f32; 4]` - Interpolated straight-alpha linear RGBA pixel free of alpha-ringing blowup.
+pub(crate) fn sample_pixel_scaled(
     image: &Rgba32FImage,
     sx: f32,
     sy: f32,
+    scales: (f32, f32),
     filter: ResampleFilter,
     clamp_edge: bool,
 ) -> [f32; 4] {
@@ -155,20 +157,27 @@ pub(crate) fn sample_pixel(
         let cy: u32 = iy.clamp(0, h - 1) as u32;
         return image.get_pixel(cx, cy).0;
     }
-    let radius: f32 = kernel_radius(filter);
-    let x0: i32 = (sx - radius).floor() as i32;
-    let x1: i32 = (sx + radius).ceil() as i32;
-    let y0: i32 = (sy - radius).floor() as i32;
-    let y1: i32 = (sy + radius).ceil() as i32;
+    let scale_x: f32 = scales.0.clamp(1.0, 8.0);
+    let scale_y: f32 = scales.1.clamp(1.0, 8.0);
+    let base_radius: f32 = kernel_radius(filter);
+    let rx: f32 = base_radius * scale_x;
+    let ry: f32 = base_radius * scale_y;
+    let x0: i32 = (sx - rx).floor() as i32;
+    let x1: i32 = (sx + rx).ceil() as i32;
+    let y0: i32 = (sy - ry).floor() as i32;
+    let y1: i32 = (sy + ry).ceil() as i32;
     let raw: &[f32] = image.as_raw();
     let stride: usize = image.width() as usize * 4;
     let mut pr: f32 = 0.0;
     let mut pg: f32 = 0.0;
     let mut pb: f32 = 0.0;
     let mut pa: f32 = 0.0;
+    let mut pos_pa: f32 = 0.0;
     let mut w_sum: f32 = 0.0;
+    let mut min_rgb: [f32; 3] = [f32::INFINITY; 3];
+    let mut max_rgb: [f32; 3] = [f32::NEG_INFINITY; 3];
     for iy in y0..=y1 {
-        let wy: f32 = kernel_weight(filter, iy as f32 - sy);
+        let wy: f32 = kernel_weight(filter, (iy as f32 - sy) / scale_y);
         if wy == 0.0 {
             continue;
         }
@@ -176,7 +185,7 @@ pub(crate) fn sample_pixel(
         let cy: usize = iy.clamp(0, h - 1) as usize;
         let row_off: usize = cy * stride;
         for ix in x0..=x1 {
-            let wx: f32 = kernel_weight(filter, ix as f32 - sx);
+            let wx: f32 = kernel_weight(filter, (ix as f32 - sx) / scale_x);
             if wx == 0.0 {
                 continue;
             }
@@ -188,25 +197,60 @@ pub(crate) fn sample_pixel(
             let cx: usize = ix.clamp(0, w - 1) as usize;
             let idx: usize = row_off + cx * 4;
             let a: f32 = raw[idx + 3].clamp(0.0, 1.0);
+            if a > ALPHA_EPSILON {
+                for c in 0..3 {
+                    min_rgb[c] = min_rgb[c].min(raw[idx + c]);
+                    max_rgb[c] = max_rgb[c].max(raw[idx + c]);
+                }
+            }
             pr += raw[idx] * a * wt;
             pg += raw[idx + 1] * a * wt;
             pb += raw[idx + 2] * a * wt;
             pa += a * wt;
+            if wt > 0.0 {
+                pos_pa += a * wt;
+            }
         }
     }
     if w_sum.abs() <= ALPHA_EPSILON {
         return [0.0; 4];
     }
     let out_a: f32 = (pa / w_sum).clamp(0.0, 1.0);
-    if out_a <= ALPHA_EPSILON {
+    if out_a <= ALPHA_EPSILON || pa <= ALPHA_EPSILON {
         return [0.0; 4];
     }
-    let inv_pa: f32 = if pa.abs() > ALPHA_EPSILON {
-        1.0 / pa
-    } else {
-        0.0
-    };
-    [pr * inv_pa, pg * inv_pa, pb * inv_pa, out_a]
+    let inv_pa: f32 = 1.0 / pa;
+    let mut rgb: [f32; 3] = [pr * inv_pa, pg * inv_pa, pb * inv_pa];
+    let has_bounds: bool = min_rgb[0].is_finite() && max_rgb[0].is_finite();
+    if has_bounds && (pa < pos_pa * 0.5 || filter == ResampleFilter::Lanczos3) {
+        for c in 0..3 {
+            rgb[c] = rgb[c].clamp(min_rgb[c], max_rgb[c]);
+        }
+    }
+    [rgb[0], rgb[1], rgb[2], out_a]
+}
+
+/// Sample one straight-alpha linear image using premultiplied-alpha filtering at pixel-center coordinates `(sx, sy)`.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source straight-alpha image.
+/// - `f32` - Source X coordinate (`0.0` is center of leftmost pixel).
+/// - `f32` - Source Y coordinate (`0.0` is center of topmost pixel).
+/// - `ResampleFilter` - Reconstruction kernel.
+/// - `bool` - Whether out-of-bounds samples clamp to border (`true`) or return transparent black (`false`).
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Interpolated straight-alpha linear RGBA pixel.
+pub(crate) fn sample_pixel(
+    image: &Rgba32FImage,
+    sx: f32,
+    sy: f32,
+    filter: ResampleFilter,
+    clamp_edge: bool,
+) -> [f32; 4] {
+    sample_pixel_scaled(image, sx, sy, (1.0, 1.0), filter, clamp_edge)
 }
 
 /// Invert a 3x3 row-major matrix, returning `None` when singular or non-finite.

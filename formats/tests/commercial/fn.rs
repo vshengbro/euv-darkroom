@@ -309,3 +309,75 @@ fn encode_with_options_supports_8bit_png_32f_tiff_and_jpeg_matte() {
     assert!(decoded_jpg[0].get_pixel(0, 4).0[0] > 0.8);
     assert!(decoded_jpg[0].get_pixel(0, 4).0[1] > 0.8);
 }
+
+#[test]
+fn wide_gamut_export_embeds_icc_and_decode_roundtrips_linear_srgb_accurately() {
+    let vivid: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([0.85, 0.12, 0.08, 1.0]));
+    for ext in ["png", "jpg", "tiff"] {
+        for space in [WorkingColorSpace::DisplayP3, WorkingColorSpace::AdobeRgb] {
+            let mut opts: ExportOptions = ExportOptions::default();
+            opts.set_color_space(space)
+                .set_bit_depth(ExportBitDepth::Bits8)
+                .set_jpeg_quality(98);
+            let encoded: Vec<u8> = Formats::encode_with_options(&vivid, ext, &opts).unwrap();
+            let icc: Option<Vec<u8>> = Formats::extract_icc_profile(&encoded, ext);
+            assert!(
+                icc.as_ref().is_some_and(|p: &Vec<u8>| p.len() >= 132),
+                "missing ICC in {ext} for {space:?}"
+            );
+            let decoded: Vec<Rgba32FImage> = Formats::decode(&encoded, ext).unwrap();
+            let px: [f32; 4] = decoded[0].get_pixel(4, 4).0;
+            assert!(
+                (px[0] - 0.85).abs() < 0.03
+                    && (px[1] - 0.12).abs() < 0.03
+                    && (px[2] - 0.08).abs() < 0.03,
+                "ICC roundtrip drift for {ext}/{space:?}: got {px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dng_custom_wb_avoids_double_as_shot_wb_and_reconstructs_clipped_highlights() {
+    let mut cfa: Vec<u16> = Vec::with_capacity(64);
+    for y in 0..8 {
+        for x in 0..8 {
+            let is_center: bool = (2..6).contains(&x) && (2..6).contains(&y);
+            let val: u16 = match (y % 2, x % 2) {
+                (0, 0) => {
+                    if is_center {
+                        4100
+                    } else {
+                        1700
+                    }
+                }
+                (1, 1) => {
+                    if is_center {
+                        2500
+                    } else {
+                        1700
+                    }
+                }
+                _ => {
+                    if is_center {
+                        2500
+                    } else {
+                        1700
+                    }
+                }
+            };
+            cfa.push(val);
+        }
+    }
+    let dng: Vec<u8> = build_synthetic_dng(8, 8, &cfa);
+    let mut custom_opts: RawDevelopOptions = RawDevelopOptions::default();
+    custom_opts.set_white_balance(RawWhiteBalance::Custom {
+        kelvin: 6504.0,
+        tint: 0.0,
+    });
+    custom_opts.set_highlight_mode(RawHighlightMode::Reconstruct);
+    let rec: Rgba32FImage = Formats::decode_raw_with_options(&dng, &custom_opts).unwrap();
+    let px: [f32; 4] = rec.get_pixel(4, 4).0;
+    assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+    assert!(px[0] >= px[1] * 0.9);
+}

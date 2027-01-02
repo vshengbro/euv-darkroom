@@ -52,6 +52,8 @@ fn develop_adjust(
     };
     let auto_levels: bool = opt_bool(args, K_AUTO_LEVELS, false);
     let remove_gradient: bool = opt_bool(args, K_REMOVE_GRADIENT, false);
+    let reduce_stars: f32 = opt_f32(args, K_REDUCE_STARS, 0.0);
+    let star_threshold: f32 = opt_f32(args, K_STAR_THRESHOLD, 0.15);
     let gray_card_xy: Option<(u32, u32)> = match args.get(K_GRAY_CARD) {
         Some(v) => {
             let arr: &Vec<Value> = v.as_array().ok_or_else(|| ERR_INVALID_ARG.to_string())?;
@@ -87,6 +89,9 @@ fn develop_adjust(
         }
         if remove_gradient {
             working = Develop::remove_gradient(&working);
+        }
+        if reduce_stars > 0.0 {
+            working = Develop::reduce_stars(&working, reduce_stars, star_threshold);
         }
         doc.edit(Edit::Filter(working))?;
         let mut out: Map<String, Value> = Map::new();
@@ -295,12 +300,14 @@ fn develop_extract_bg(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let degree: u8 = opt_u32(args, K_DEGREE, 2).clamp(1, 3) as u8;
-    let _subtract: bool = opt_bool(args, K_SUBTRACT, true);
+    let subtract: bool = opt_bool(args, K_SUBTRACT, true);
     mutate_photo(engine, sid, |doc: &mut Document| {
-        let flat: Rgba32FImage = Develop::extract_background_poly(doc.active_image(), degree)?;
+        let flat: Rgba32FImage =
+            Develop::extract_background_poly_mode(doc.active_image(), degree, subtract)?;
         doc.edit(Edit::Filter(flat))?;
         let mut out: Map<String, Value> = Map::new();
         out.insert(K_DEGREE.to_string(), Value::from(degree));
+        out.insert(K_SUBTRACT.to_string(), Value::Bool(subtract));
         Ok(Value::Object(out))
     })
 }

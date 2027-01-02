@@ -110,18 +110,30 @@ pub(crate) fn decode_raster(
     validate_dimensions(width, height)?;
     let color: ColorType = decoder.color_type();
     let orientation: Orientation = decoder.orientation().map_err(map_image_error)?;
+    let icc_profile: Option<Vec<u8>> = decoder.icc_profile().ok().flatten().or_else(|| {
+        if format == ImageFormat::Tiff {
+            extract_tiff_icc_profile(bytes)
+        } else {
+            None
+        }
+    });
     let mut dynamic: DynamicImage = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
     dynamic.apply_orientation(orientation);
     let mut frame: Rgba32FImage = dynamic.to_rgba32f();
     if !is_float_color(color) {
-        frame
-            .as_mut()
-            .par_chunks_mut(4)
-            .for_each(|pixel: &mut [f32]| {
-                for channel in pixel.iter_mut().take(3) {
-                    *channel = srgb_to_linear(*channel);
-                }
-            });
+        if let Some((matrix, lut)) = icc_profile.as_deref().and_then(parse_icc_to_srgb) {
+            apply_icc_to_linear_srgb(&mut frame, matrix, &lut);
+        } else {
+            frame
+                .as_mut()
+                .par_chunks_mut(4)
+                .with_min_len(4096)
+                .for_each(|pixel: &mut [f32]| {
+                    for channel in pixel.iter_mut().take(3) {
+                        *channel = srgb_to_linear(*channel);
+                    }
+                });
+        }
     }
     Ok(vec![frame])
 }
@@ -236,12 +248,13 @@ pub(crate) fn to_srgb16(image: &Rgba32FImage) -> Vec<u8> {
 /// # Returns
 /// `Vec<u8>` - RGBA8 bytes.
 pub(crate) fn to_srgb8(image: &Rgba32FImage) -> Vec<u8> {
-    image
+    let pixels: Vec<[u8; 4]> = image
         .as_raw()
         .as_chunks::<4>()
         .0
-        .iter()
-        .flat_map(|pixel: &[f32; 4]| {
+        .par_iter()
+        .with_min_len(4096)
+        .map(|pixel: &[f32; 4]| {
             [
                 linear_to_srgb_u8(pixel[0]),
                 linear_to_srgb_u8(pixel[1]),
@@ -249,7 +262,8 @@ pub(crate) fn to_srgb8(image: &Rgba32FImage) -> Vec<u8> {
                 (pixel[3].clamp(0.0, 1.0) * 255.0).round() as u8,
             ]
         })
-        .collect()
+        .collect();
+    pixels.into_flattened()
 }
 
 /// Convert linear RGBA32F to clamped 8-bit sRGB RGB bytes.
@@ -260,19 +274,21 @@ pub(crate) fn to_srgb8(image: &Rgba32FImage) -> Vec<u8> {
 /// # Returns
 /// `Vec<u8>` - RGB8 bytes without alpha.
 pub(crate) fn to_srgb8_rgb(image: &Rgba32FImage) -> Vec<u8> {
-    image
+    let pixels: Vec<[u8; 3]> = image
         .as_raw()
         .as_chunks::<4>()
         .0
-        .iter()
-        .flat_map(|pixel: &[f32; 4]| {
+        .par_iter()
+        .with_min_len(4096)
+        .map(|pixel: &[f32; 4]| {
             [
                 linear_to_srgb_u8(pixel[0]),
                 linear_to_srgb_u8(pixel[1]),
                 linear_to_srgb_u8(pixel[2]),
             ]
         })
-        .collect()
+        .collect();
+    pixels.into_flattened()
 }
 
 /// Convert linear RGBA32F to flattened 8-bit sRGB RGB bytes over a linear matte background.
@@ -284,12 +300,13 @@ pub(crate) fn to_srgb8_rgb(image: &Rgba32FImage) -> Vec<u8> {
 /// # Returns
 /// `Vec<u8>` - Flattened RGB8 bytes.
 pub(crate) fn to_srgb8_rgb_matte(image: &Rgba32FImage, matte: [f32; 3]) -> Vec<u8> {
-    image
+    let pixels: Vec<[u8; 3]> = image
         .as_raw()
         .as_chunks::<4>()
         .0
-        .iter()
-        .flat_map(|pixel: &[f32; 4]| {
+        .par_iter()
+        .with_min_len(4096)
+        .map(|pixel: &[f32; 4]| {
             let a: f32 = pixel[3].clamp(0.0, 1.0);
             let inv: f32 = 1.0 - a;
             [
@@ -298,7 +315,8 @@ pub(crate) fn to_srgb8_rgb_matte(image: &Rgba32FImage, matte: [f32; 3]) -> Vec<u
                 linear_to_srgb_u8(pixel[2] * a + matte[2] * inv),
             ]
         })
-        .collect()
+        .collect();
+    pixels.into_flattened()
 }
 
 /// Convert an image from Linear sRGB to the requested target working color space.

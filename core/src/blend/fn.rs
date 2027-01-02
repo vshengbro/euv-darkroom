@@ -32,7 +32,7 @@ pub(crate) fn color_dodge_channel(backdrop: f32, source: f32) -> f32 {
         return backdrop.max(1.0);
     }
     let denom: f32 = (1.0 - source).max(BLEND_EPSILON);
-    (backdrop / denom).min(f32::MAX)
+    (backdrop / denom).clamp(-BLEND_DIVIDE_CAP, BLEND_DIVIDE_CAP)
 }
 
 /// Compute a single HDR-safe color-burn channel blend.
@@ -106,7 +106,9 @@ pub(crate) fn blend_separable_channel(mode: BlendMode, backdrop: f32, source: f3
             if backdrop <= 0.5 {
                 2.0 * backdrop * source
             } else {
-                1.0 - 2.0 * (1.0 - backdrop.clamp(0.0, 1.0)) * (1.0 - source.clamp(0.0, 1.0))
+                let base: f32 =
+                    1.0 - 2.0 * (1.0 - backdrop.clamp(0.0, 1.0)) * (1.0 - source.clamp(0.0, 1.0));
+                base + (backdrop - 1.0).max(0.0) + (source - 1.0).max(0.0)
             }
         }
         BlendMode::SoftLight => soft_light_channel(backdrop, source),
@@ -114,7 +116,9 @@ pub(crate) fn blend_separable_channel(mode: BlendMode, backdrop: f32, source: f3
             if source <= 0.5 {
                 2.0 * backdrop * source
             } else {
-                1.0 - 2.0 * (1.0 - backdrop.clamp(0.0, 1.0)) * (1.0 - source.clamp(0.0, 1.0))
+                let base: f32 =
+                    1.0 - 2.0 * (1.0 - backdrop.clamp(0.0, 1.0)) * (1.0 - source.clamp(0.0, 1.0));
+                base + (backdrop - 1.0).max(0.0) + (source - 1.0).max(0.0)
             }
         }
         BlendMode::VividLight => {

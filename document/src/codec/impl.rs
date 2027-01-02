@@ -155,11 +155,15 @@ impl Document {
     ///
     /// - `Result<Self, String>` - Decoded document or validation error.
     fn decode_v4(compressed: &[u8]) -> Result<Self, String> {
-        let mut decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
+        let decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
         let mut raw: Vec<u8> = Vec::new();
         decoder
+            .take(MAX_PROJECT_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
+        if raw.len() > MAX_PROJECT_BYTES {
+            return Err(ERROR_PROJECT_SIZE.into());
+        }
         let mut reader: Reader<'_> = Reader {
             bytes: &raw,
             offset: 0,
@@ -213,6 +217,17 @@ impl Document {
                 serde_json::from_slice(meta_bytes).map_err(|_| ERROR_V4_METADATA.to_owned())?;
             if !meta.fill_opacity.is_finite() || !(0.0..=1.0).contains(&meta.fill_opacity) {
                 return Err(ERROR_V4_METADATA.into());
+            }
+            if let Some([b0, b1, w0, w1]) = meta.blend_if {
+                let ok: bool = [b0, b1, w0, w1]
+                    .iter()
+                    .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+                    && b0 <= b1
+                    && b1 <= w0
+                    && w0 <= w1;
+                if !ok {
+                    return Err(ERROR_V4_METADATA.into());
+                }
             }
             if let Some(adj) = meta.adjustment {
                 adj.validate()?;

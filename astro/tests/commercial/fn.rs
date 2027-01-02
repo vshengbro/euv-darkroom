@@ -358,3 +358,68 @@ fn measure_stars_reports_accurate_fwhm_hfr_and_eccentricity() {
     assert!(report.get_median_hfr() > 1.2 && report.get_median_hfr() < 2.6);
     assert!(report.get_median_eccentricity() < 0.25);
 }
+
+#[test]
+fn calibrated_master_flat_subtracts_bias_before_normalization() {
+    let bias: Rgba32FImage = Rgba32FImage::from_pixel(32, 32, Rgba([0.2, 0.2, 0.2, 1.0]));
+    let mut flats: Vec<Rgba32FImage> = Vec::new();
+    for scale in [0.8_f32, 1.0, 1.2] {
+        let img: Rgba32FImage = Rgba32FImage::from_fn(32, 32, |x: u32, y: u32| {
+            let vig: f32 = if (8..24).contains(&x) && (8..24).contains(&y) {
+                1.0
+            } else {
+                0.5
+            };
+            let v: f32 = 0.2 + scale * vig;
+            Rgba([v, v, v, 1.0])
+        });
+        flats.push(img);
+    }
+    let refs: Vec<&Rgba32FImage> = flats.iter().collect();
+    let calibrated: Rgba32FImage =
+        Astro::build_master_flat_calibrated(&refs, Some(&bias), None, Combine::Winsorized).unwrap();
+    let center: f32 = calibrated.get_pixel(16, 16).0[0];
+    let corner: f32 = calibrated.get_pixel(2, 2).0[0];
+    let ratio: f32 = corner / center;
+    assert!(
+        (ratio - 0.5).abs() < 0.02,
+        "expected 0.50 vignette ratio, got {ratio}"
+    );
+}
+
+#[test]
+fn drizzle_supports_1x_rotation_and_rejects_hot_pixel_outliers() {
+    let mut frames_owned: Vec<Rgba32FImage> = Vec::new();
+    for k in 0..5 {
+        let mut frame: Rgba32FImage = Rgba32FImage::from_pixel(32, 32, Rgba([0.1, 0.1, 0.1, 1.0]));
+        if k == 2 {
+            frame.put_pixel(16, 16, Rgba([25.0, 25.0, 25.0, 1.0]));
+        }
+        frames_owned.push(frame);
+    }
+    let refs: Vec<&Rgba32FImage> = frames_owned.iter().collect();
+    let mut opts1: DrizzleOptions = DrizzleOptions::default();
+    opts1
+        .set_scale(1)
+        .set_drop_fraction(0.8)
+        .set_registration(Registration::None);
+    let out1: Rgba32FImage = Astro::drizzle(&refs, &opts1).unwrap();
+    assert_eq!(out1.dimensions(), (32, 32));
+    assert!(
+        out1.get_pixel(16, 16).0[0] < 0.5,
+        "hot pixel leaked into drizzle 1x: {}",
+        out1.get_pixel(16, 16).0[0]
+    );
+    let mut opts2: DrizzleOptions = DrizzleOptions::default();
+    opts2
+        .set_scale(2)
+        .set_drop_fraction(0.8)
+        .set_registration(Registration::None);
+    let out2: Rgba32FImage = Astro::drizzle(&refs, &opts2).unwrap();
+    assert_eq!(out2.dimensions(), (64, 64));
+    assert!(
+        out2.get_pixel(32, 32).0[0] < 0.5,
+        "hot pixel leaked into drizzle 2x: {}",
+        out2.get_pixel(32, 32).0[0]
+    );
+}

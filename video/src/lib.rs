@@ -27,6 +27,7 @@ use serde_json::{from_str, to_string_pretty};
 use std::fs;
 use std::{
     collections::{BTreeMap, VecDeque},
+    mem::size_of,
     sync::Arc,
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -34,8 +35,9 @@ use std::{
 use {
     lombok_macros::Getter,
     std::{
+        env,
         io::Write,
-        path::Path,
+        path::{Path, PathBuf},
         process::{Child, ChildStdin, Command, Output, Stdio},
         str::Split,
     },

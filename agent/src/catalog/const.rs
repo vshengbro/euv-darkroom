@@ -373,7 +373,7 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         TOOL_DEVELOP_ADJUST,
         "develop",
         "Apply linear-light Develop adjustments, auto levels, background gradient removal, star reduction or gray-card WB.",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"adjustments":{"type":"object"},"auto_levels":{"type":"boolean"},"remove_gradient":{"type":"boolean"},"gray_card":{"type":"array"}}}"#,
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"adjustments":{"type":"object"},"auto_levels":{"type":"boolean"},"remove_gradient":{"type":"boolean"},"reduce_stars":{"type":"number"},"star_threshold":{"type":"number"},"gray_card":{"type":"array"}}}"#,
     ),
     (
         TOOL_DEVELOP_COLOR_GRADE,
@@ -577,7 +577,7 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         TOOL_VIDEO_SET_CLIP_PROPS,
         "video",
         "Update clip transform, crop, aspect preset, speed, reversed, freeze_frame, opacity, 27 blend modes, transitions or audio mix.",
-        r#"{"type":"object","required":["clip_id"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer"},"transform":{"type":"object"},"crop":{"type":"object"},"aspect":{"type":"string"},"opacity":{"type":"number"},"blend":{"type":"string"},"reversed":{"type":"boolean"},"freeze_frame_sec":{"type":["number","null"]},"transition_in":{"type":"object"},"transition_out":{"type":"object"},"muted":{"type":"boolean"},"volume":{"type":"number"},"fade_in_sec":{"type":"number"},"fade_out_sec":{"type":"number"}}}"#,
+        r#"{"type":"object","required":["clip_id"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer"},"transform":{"type":"object"},"crop":{"type":"object"},"aspect":{"type":"string"},"speed":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"reversed":{"type":"boolean"},"freeze_frame_sec":{"type":["number","null"]},"transition_in":{"type":"object"},"transition_out":{"type":"object"},"muted":{"type":"boolean"},"volume":{"type":"number"},"fade_in_sec":{"type":"number"},"fade_out_sec":{"type":"number"}}}"#,
     ),
     (
         TOOL_VIDEO_SET_CLIP_GRADE,

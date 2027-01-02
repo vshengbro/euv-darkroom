@@ -16,7 +16,7 @@ pub(crate) fn drizzle_frames(
 ) -> Result<Rgba32FImage, String> {
     let (width, height): (u32, u32) = registration::validate_frames(frames)?;
     let scale: u32 = options.get_scale();
-    if !(2..=3).contains(&scale) {
+    if !(1..=3).contains(&scale) {
         return Err(String::from(SCALE_ERROR));
     }
     let drop_frac: f32 = options.get_drop_fraction();
@@ -36,82 +36,130 @@ pub(crate) fn drizzle_frames(
     let sky_adj: Vec<([f32; 3], [f32; 3])> =
         registration::compute_sky_adjustments(frames, options.get_sky_norm());
     let scale_f: f64 = f64::from(scale);
-    let half_drop: f64 = 0.5 * f64::from(drop_frac) * scale_f;
+    let half_out: f64 = 0.5 / scale_f;
+    let half_drop: f64 = 0.5 * f64::from(drop_frac);
     let cx: f64 = f64::from(width) * 0.5;
     let cy: f64 = f64::from(height) * 0.5;
+    let w_i64: i64 = i64::from(width);
+    let h_i64: i64 = i64::from(height);
+    let w_usize: usize = width as usize;
     let out_w_usize: usize = out_w as usize;
-    let out_h_usize: usize = out_h as usize;
-    let out_len: usize = out_w_usize * out_h_usize;
-    let mut accum: Vec<[f64; 5]> = vec![[0.0; 5]; out_len];
-    for (idx, frame) in frames.iter().enumerate() {
-        let off: Offset = offsets[idx];
-        let (slope, bias): ([f32; 3], [f32; 3]) = sky_adj[idx];
-        let (sin, cos): (f64, f64) = f64::from(off.get_rotation()).sin_cos();
-        let dx: f64 = f64::from(off.get_dx());
-        let dy: f64 = f64::from(off.get_dy());
-        for sy in 0..height {
-            for sx in 0..width {
-                let pixel: [f32; 4] = frame.get_pixel(sx, sy).0;
-                let alpha: f64 = f64::from(pixel[3].clamp(0.0, 1.0));
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let tx: f64 = f64::from(sx) + 0.5 - dx - cx;
-                let ty: f64 = f64::from(sy) + 0.5 - dy - cy;
-                let rx: f64 = cx + cos * tx + sin * ty;
-                let ry: f64 = cy - sin * tx + cos * ty;
-                let ox_center: f64 = rx * scale_f;
-                let oy_center: f64 = ry * scale_f;
-                let x0: f64 = ox_center - half_drop;
-                let x1: f64 = ox_center + half_drop;
-                let y0: f64 = oy_center - half_drop;
-                let y1: f64 = oy_center + half_drop;
-                let ix0: i64 = x0.floor() as i64;
-                let ix1: i64 = x1.ceil() as i64;
-                let iy0: i64 = y0.floor() as i64;
-                let iy1: i64 = y1.ceil() as i64;
-                let r: f64 = f64::from(pixel[0] * slope[0] + bias[0]);
-                let g: f64 = f64::from(pixel[1] * slope[1] + bias[1]);
-                let b: f64 = f64::from(pixel[2] * slope[2] + bias[2]);
-                for oy in iy0.max(0)..iy1.min(out_h_usize as i64) {
-                    let wy: f64 = (y1.min((oy + 1) as f64) - y0.max(oy as f64)).max(0.0);
-                    if wy <= 0.0 {
-                        continue;
-                    }
-                    let row_base: usize = oy as usize * out_w_usize;
-                    for ox in ix0.max(0)..ix1.min(out_w_usize as i64) {
-                        let wx: f64 = (x1.min((ox + 1) as f64) - x0.max(ox as f64)).max(0.0);
-                        let area: f64 = wx * wy;
-                        if area <= 0.0 {
-                            continue;
-                        }
-                        let w: f64 = area * alpha;
-                        let slot: &mut [f64; 5] = &mut accum[row_base + ox as usize];
-                        slot[0] += r * w;
-                        slot[1] += g * w;
-                        slot[2] += b * w;
-                        slot[3] += w;
-                        slot[4] += area;
-                    }
-                }
-            }
-        }
-    }
+    let transforms: Vec<[f64; 4]> = offsets
+        .iter()
+        .map(|off: &Offset| {
+            let (sin, cos): (f64, f64) = f64::from(off.get_rotation()).sin_cos();
+            [f64::from(off.get_dx()), f64::from(off.get_dy()), sin, cos]
+        })
+        .collect();
     let mut output: Rgba32FImage = Rgba32FImage::new(out_w, out_h);
     let out_pixels: &mut [[f32; 4]] = output.as_mut().as_chunks_mut::<4>().0;
-    out_pixels.par_iter_mut().zip(accum.par_iter()).for_each(
-        |(dst, slot): (&mut [f32; 4], &[f64; 5])| {
-            if slot[3] > WEIGHT_EPSILON && slot[4] > WEIGHT_EPSILON {
-                *dst = [
-                    (slot[0] / slot[3]) as f32,
-                    (slot[1] / slot[3]) as f32,
-                    (slot[2] / slot[3]) as f32,
-                    (slot[3] / slot[4]).clamp(0.0, 1.0) as f32,
-                ];
-            } else {
-                *dst = [0.0; 4];
+    out_pixels
+        .par_chunks_exact_mut(out_w_usize)
+        .enumerate()
+        .for_each(|(oy, row): (usize, &mut [[f32; 4]])| {
+            let ry_c: f64 = (oy as f64 + 0.5) / scale_f;
+            let uy: f64 = ry_c - cy;
+            let mut drops: Vec<[f64; 5]> = Vec::with_capacity(frames.len() * 2);
+            let mut scratch: Vec<f64> = Vec::with_capacity(frames.len() * 2);
+            for (ox, dst) in row.iter_mut().enumerate() {
+                drops.clear();
+                let rx_c: f64 = (ox as f64 + 0.5) / scale_f;
+                let ux: f64 = rx_c - cx;
+                for (idx, frame) in frames.iter().enumerate() {
+                    let [dx, dy, sin, cos]: [f64; 4] = transforms[idx];
+                    let (slope, bias): ([f32; 3], [f32; 3]) = sky_adj[idx];
+                    let raw: &[f32] = frame.as_raw().as_slice();
+                    let sx_c: f64 = cx + dx + cos * ux - sin * uy;
+                    let sy_c: f64 = cy + dy + sin * ux + cos * uy;
+                    let rot_half: f64 = half_out * (cos.abs() + sin.abs());
+                    let search: f64 = half_drop + rot_half;
+                    let ix0: i64 = (sx_c - search - 0.5).floor().max(0.0) as i64;
+                    let ix1: i64 = (sx_c + search - 0.5).ceil().min((w_i64 - 1) as f64) as i64;
+                    let iy0: i64 = (sy_c - search - 0.5).floor().max(0.0) as i64;
+                    let iy1: i64 = (sy_c + search - 0.5).ceil().min((h_i64 - 1) as f64) as i64;
+                    for sy in iy0..=iy1 {
+                        let dy_src: f64 = (sy as f64 + 0.5) - sy_c;
+                        let oy_span: f64 = ((dy_src + half_drop).min(rot_half)
+                            - (dy_src - half_drop).max(-rot_half))
+                        .max(0.0);
+                        if oy_span <= 0.0 {
+                            continue;
+                        }
+                        let row_off: usize = sy as usize * w_usize;
+                        for sx in ix0..=ix1 {
+                            let dx_src: f64 = (sx as f64 + 0.5) - sx_c;
+                            let ox_span: f64 = ((dx_src + half_drop).min(rot_half)
+                                - (dx_src - half_drop).max(-rot_half))
+                            .max(0.0);
+                            if ox_span <= 0.0 {
+                                continue;
+                            }
+                            let idx: usize = (row_off + sx as usize) * 4;
+                            let alpha: f64 = f64::from(raw[idx + 3].clamp(0.0, 1.0));
+                            if alpha <= 0.0 {
+                                continue;
+                            }
+                            let area: f64 = ox_span * oy_span * scale_f * scale_f;
+                            let r: f64 = f64::from(raw[idx] * slope[0] + bias[0]);
+                            let g: f64 = f64::from(raw[idx + 1] * slope[1] + bias[1]);
+                            let b: f64 = f64::from(raw[idx + 2] * slope[2] + bias[2]);
+                            drops.push([r, g, b, area * alpha, area]);
+                        }
+                    }
+                }
+                if drops.is_empty() {
+                    *dst = [0.0; 4];
+                    continue;
+                }
+                let mut sum_r: f64 = 0.0;
+                let mut sum_g: f64 = 0.0;
+                let mut sum_b: f64 = 0.0;
+                let mut sum_w: f64 = 0.0;
+                let mut sum_area: f64 = 0.0;
+                if drops.len() >= 4 {
+                    scratch.clear();
+                    scratch.extend(
+                        drops
+                            .iter()
+                            .map(|d: &[f64; 5]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]),
+                    );
+                    let med: f64 = combine::median(&mut scratch);
+                    for v in &mut scratch {
+                        *v = (*v - med).abs();
+                    }
+                    let sigma: f64 = combine::median(&mut scratch) * DRIZZLE_MAD_SIGMA;
+                    let bound: f64 = (DRIZZLE_REJECT_KAPPA * sigma).max(1.0e-5);
+                    for d in &drops {
+                        let luma: f64 = 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+                        if (luma - med).abs() <= bound {
+                            sum_r += d[0] * d[3];
+                            sum_g += d[1] * d[3];
+                            sum_b += d[2] * d[3];
+                            sum_w += d[3];
+                            sum_area += d[4];
+                        }
+                    }
+                }
+                if sum_w <= WEIGHT_EPSILON {
+                    for d in &drops {
+                        sum_r += d[0] * d[3];
+                        sum_g += d[1] * d[3];
+                        sum_b += d[2] * d[3];
+                        sum_w += d[3];
+                        sum_area += d[4];
+                    }
+                }
+                if sum_w > WEIGHT_EPSILON && sum_area > WEIGHT_EPSILON {
+                    *dst = [
+                        (sum_r / sum_w) as f32,
+                        (sum_g / sum_w) as f32,
+                        (sum_b / sum_w) as f32,
+                        (sum_w / sum_area).clamp(0.0, 1.0) as f32,
+                    ];
+                } else {
+                    *dst = [0.0; 4];
+                }
             }
-        },
-    );
+        });
     Ok(output)
 }

@@ -11,6 +11,15 @@ impl BlendMode {
         &ALL_BLEND_MODES
     }
 
+    /// Return all 28 group blend modes including PassThrough.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static [BlendMode]` - Ordered slice of all group blend modes.
+    pub fn all_group_modes() -> &'static [BlendMode] {
+        &ALL_GROUP_BLEND_MODES
+    }
+
     /// Return the stable snake_case machine key for serialization and agent RPC.
     ///
     /// # Returns
@@ -45,6 +54,7 @@ impl BlendMode {
             Self::Saturation => KEY_SATURATION,
             Self::Color => KEY_COLOR,
             Self::Luminosity => KEY_LUMINOSITY,
+            Self::PassThrough => KEY_PASS_THROUGH,
         }
     }
 
@@ -59,7 +69,7 @@ impl BlendMode {
     /// - `Option<BlendMode>` - Matching blend mode if valid.
     pub fn from_key(name: &str) -> Option<BlendMode> {
         let lower: String = name.trim().to_ascii_lowercase().replace('-', "_");
-        ALL_BLEND_MODES
+        ALL_GROUP_BLEND_MODES
             .into_iter()
             .find(|mode: &BlendMode| mode.key() == lower)
     }

@@ -68,6 +68,41 @@ fn resolve_export_params(
     Ok((start, end, fps, out_w, out_h))
 }
 
+/// Resolves the FFmpeg executable path honoring `DARKROOM_FFMPEG_DIR` when set to an absolute path.
+///
+/// # Returns
+/// `PathBuf` - Resolved FFmpeg command path.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn resolve_ffmpeg_bin() -> PathBuf {
+    if let Some(dir) = env::var_os(ENV_FFMPEG_DIR) {
+        let dir_path: PathBuf = PathBuf::from(dir);
+        if dir_path.is_absolute() {
+            return dir_path.join(FFMPEG_EXE);
+        }
+    }
+    PathBuf::from(FFMPEG_BIN)
+}
+
+/// Builds the FFmpeg audio filter graph string for a timeline window without executing FFmpeg.
+///
+/// # Arguments
+/// - `&TimelineProject` - Timeline project containing video and audio tracks.
+/// - `f64` - Export start timestamp in seconds.
+/// - `f64` - Export end timestamp in seconds.
+///
+/// # Returns
+/// `String` - Complete `-filter_complex` string, or empty string if no audible clips overlap.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn audio_filter_graph_impl(project: &TimelineProject, start: f64, end: f64) -> String {
+    let items: Vec<AudioMixItem> = collect_audio_mix_items(project, start, end);
+    if items.is_empty() {
+        return String::new();
+    }
+    build_audio_filter_complex(&items, (end - start).max(0.01))
+}
+
 /// Probes a video container via desktop `ffmpeg -i` diagnostics.
 ///
 /// # Arguments
@@ -78,7 +113,7 @@ fn resolve_export_params(
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) fn probe_file_impl(path: &str) -> Result<MediaProbe, String> {
-    let out: Output = Command::new(FFMPEG_BIN)
+    let out: Output = Command::new(resolve_ffmpeg_bin())
         .args([FFMPEG_ARG_NOSTDIN, FFMPEG_ARG_INPUT, path])
         .output()
         .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
@@ -149,7 +184,7 @@ pub(crate) fn decode_frame_impl(
     };
     let seek: String = format!("{:.6}", time_sec.max(0.0));
     let scale_filter: String = format!("scale={w}:{h}");
-    let out: Output = Command::new(FFMPEG_BIN)
+    let out: Output = Command::new(resolve_ffmpeg_bin())
         .args([
             FFMPEG_ARG_NOSTDIN,
             FFMPEG_ARG_LOGLEVEL,
@@ -247,10 +282,21 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
                 continue;
             }
             let spd: f64 = clip.get_speed().clamp(0.1, 16.0);
-            let src_in: f64 =
-                clip.get_source_in_sec() + (ov_start - clip.get_timeline_start_sec()) * spd;
-            let src_out: f64 =
-                clip.get_source_in_sec() + (ov_end - clip.get_timeline_start_sec()) * spd;
+            let (src_in, src_out): (f64, f64) = if clip.get_reversed() {
+                let hi: f64 = (clip.get_source_out_sec()
+                    - (ov_start - clip.get_timeline_start_sec()) * spd)
+                    .clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
+                let lo: f64 = (clip.get_source_out_sec()
+                    - (ov_end - clip.get_timeline_start_sec()) * spd)
+                    .clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
+                (lo, hi)
+            } else {
+                let lo: f64 =
+                    clip.get_source_in_sec() + (ov_start - clip.get_timeline_start_sec()) * spd;
+                let hi: f64 =
+                    clip.get_source_in_sec() + (ov_end - clip.get_timeline_start_sec()) * spd;
+                (lo, hi)
+            };
             if src_out - src_in < 0.01 {
                 continue;
             }
@@ -261,6 +307,8 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
                 delay_ms: ((ov_start - start).max(0.0) * 1000.0).round() as u64,
                 speed: spd,
                 gain: clip.get_volume(),
+                pan: 0.0,
+                reversed: clip.get_reversed(),
                 fade_in_sec: clip.get_fade_in_sec().max(0.0),
                 fade_out_sec: clip.get_fade_out_sec().max(0.0),
             });
@@ -295,6 +343,7 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
             }
             let src_in: f64 = aclip.get_source_in_sec() + (ov_start - a_start);
             let src_out: f64 = aclip.get_source_in_sec() + (ov_end - a_start);
+            let eff_pan: f32 = (atrack.get_pan() + aclip.get_pan()).clamp(-1.0, 1.0);
             items.push(AudioMixItem {
                 path: path.clone(),
                 source_in_sec: src_in.max(0.0),
@@ -302,6 +351,8 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
                 delay_ms: ((ov_start - start).max(0.0) * 1000.0).round() as u64,
                 speed: 1.0,
                 gain: eff_gain,
+                pan: eff_pan,
+                reversed: false,
                 fade_in_sec: aclip.get_fade_in_sec().max(0.0),
                 fade_out_sec: aclip.get_fade_out_sec().max(0.0),
             });
@@ -334,6 +385,9 @@ fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String 
             ),
             FFMPEG_FILTER_ASETPTS.to_string(),
         ];
+        if item.get_reversed() {
+            filters.push(FFMPEG_FILTER_AREVERSE.to_string());
+        }
         let mut rem_speed: f64 = item.get_speed().clamp(0.1, 16.0);
         while rem_speed > 2.0 {
             filters.push(FFMPEG_FILTER_ATEMPO_UP.to_string());
@@ -348,6 +402,13 @@ fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String 
         }
         if (item.get_gain() - 1.0).abs() > 1.0e-3 {
             filters.push(format!("volume={:.4}", item.get_gain()));
+        }
+        let pan: f32 = item.get_pan().clamp(-1.0, 1.0);
+        if pan.abs() > 1.0e-3 {
+            let left: f32 = (1.0 - pan.max(0.0)).clamp(0.0, 1.0);
+            let right: f32 = (1.0 + pan.min(0.0)).clamp(0.0, 1.0);
+            filters.push(FFMPEG_FILTER_STEREO.to_string());
+            filters.push(format!("pan=stereo|c0={left:.4}*c0|c1={right:.4}*c1"));
         }
         let seg_dur: f64 = ((item.get_source_out_sec() - item.get_source_in_sec())
             / item.get_speed().max(0.1))
@@ -428,15 +489,19 @@ fn prefill_export_cache(session: &mut VideoSession, start: f64, end: f64, fps: f
             Some((path.clone(), src_start, src_end))
         })
         .collect();
+    let frame_f32_bytes: usize = proj_w as usize * proj_h as usize * 4 * size_of::<f32>();
+    let budget_frames: usize =
+        (session.get_frame_cache().get_max_bytes() / frame_f32_bytes.max(1)).clamp(1, 240);
     for (path, src_start, src_end) in clips {
-        let count: usize = (((src_end - src_start) * proj_fps).ceil() as usize + 2).min(240);
+        let count: usize =
+            (((src_end - src_start) * proj_fps).ceil() as usize + 2).min(budget_frames);
         if count < 3 {
             continue;
         }
         let seek_arg: String = format!("{src_start:.6}");
         let vf_arg: String = format!("fps={proj_fps:.6},scale={proj_w}:{proj_h}");
         let count_arg: String = count.to_string();
-        let Ok(out) = Command::new(FFMPEG_BIN)
+        let Ok(out) = Command::new(resolve_ffmpeg_bin())
             .args([
                 FFMPEG_ARG_NOSTDIN,
                 FFMPEG_ARG_LOGLEVEL,
@@ -462,11 +527,12 @@ fn prefill_export_cache(session: &mut VideoSession, start: f64, end: f64, fps: f
         if !out.status.success() || out.stdout.len() < frame_bytes {
             continue;
         }
-        let decoded_count: usize = out.stdout.len() / frame_bytes;
+        let decoded_count: usize = (out.stdout.len() / frame_bytes).min(budget_frames);
         let needed_cap: usize = session
             .get_frame_cache()
             .get_capacity()
-            .max(decoded_count + 8);
+            .max(decoded_count)
+            .min(budget_frames);
         session.get_mut_frame_cache().set_capacity(needed_cap);
         let base_idx: i64 = (src_start * proj_fps).round() as i64;
         for f_i in 0..decoded_count {
@@ -625,7 +691,7 @@ pub(crate) fn export_to_file_impl(
         ]);
     }
     args.push(output_path.to_string());
-    let mut child: Child = Command::new(FFMPEG_BIN)
+    let mut child: Child = Command::new(resolve_ffmpeg_bin())
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

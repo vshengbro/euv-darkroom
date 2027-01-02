@@ -7,6 +7,7 @@ pub(crate) const DEFAULT_HEIGHT: u32 = 1080;
 pub(crate) const DEFAULT_FPS: f64 = 30.0;
 pub(crate) const MAX_UNDO_DEPTH: usize = 64;
 pub(crate) const ERR_TRACK_NOT_FOUND: &str = "video or audio track not found";
+pub(crate) const ERR_TRACK_LOCKED: &str = "video track is locked";
 pub(crate) const ERR_CLIP_NOT_FOUND: &str = "clip not found in timeline";
 pub(crate) const ERR_INVALID_RANGE: &str = "invalid clip time range or speed";
 pub(crate) const ERR_INVALID_SPLIT: &str = "split time must lie strictly inside clip bounds";

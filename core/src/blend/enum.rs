@@ -59,4 +59,6 @@ pub enum BlendMode {
     Color,
     /// Source luminance combined with backdrop hue and saturation.
     Luminosity,
+    /// Non-isolated group compositing mode that lets child blends interact with the backdrop.
+    PassThrough,
 }

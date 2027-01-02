@@ -45,10 +45,10 @@ rfd = { version = "0.18.0", default-features = false, features = [
 tempfile.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = "0.3.108"
-wasm-bindgen = "0.2.131"
-wasm-bindgen-futures = "0.4.81"
-web-sys = { version = "0.3.108", features = [
+js-sys = "0.3.109"
+wasm-bindgen = "0.2.132"
+wasm-bindgen-futures = "0.4.82"
+web-sys = { version = "0.3.109", features = [
     "Url",
     "Blob",
     "File",
@@ -69,15 +69,15 @@ darkroom-develop.workspace = true
 darkroom-formats.workspace = true
 darkroom-document.workspace = true
 
-euv = "=0.78.7"
-euv-ui = "=0.78.7"
+euv = "=0.78.8"
+euv-ui = "=0.78.8"
 image.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
 lombok-macros.workspace = true
 
 [dev-dependencies]
-euv-automation = "=0.78.7"
+euv-automation = "=0.78.8"
 
 [profile.dev]
 debug = 0

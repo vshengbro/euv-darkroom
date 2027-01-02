@@ -516,6 +516,7 @@ impl VideoSession {
             saved_revision: 0,
             memory_sources: BTreeMap::new(),
             frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
+            lut_cache: BTreeMap::new(),
         }
     }
 
@@ -729,18 +730,18 @@ impl VideoSession {
         Err(ERR_TRACK_NOT_FOUND.to_string())
     }
 
-    /// Appends a video clip to the specified video track.
+    /// Mutates properties on a video track (visibility, lock, opacity, blend) with undo tracking.
     ///
     /// # Arguments
     /// - `u64` - Target video track ID.
-    /// - `VideoClip` - Clip to insert (its ID is reassigned if zero).
+    /// - `F` - Mutation closure receiving `&mut VideoTrack`.
     ///
     /// # Returns
-    /// `Result<u64, String>` - Assigned clip ID or track-not-found error.
-    pub fn add_video_clip(&mut self, track_id: u64, mut clip: VideoClip) -> Result<u64, String> {
-        if clip.get_source_out_sec() <= clip.get_source_in_sec() || clip.get_speed() <= 0.0 {
-            return Err(ERR_INVALID_RANGE.to_string());
-        }
+    /// `Result<(), String>` - Success or track-not-found error.
+    pub fn mutate_video_track<F>(&mut self, track_id: u64, op: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut VideoTrack),
+    {
         let exists: bool = self
             .get_project()
             .get_video_tracks()
@@ -748,6 +749,37 @@ impl VideoSession {
             .any(|t: &VideoTrack| t.get_id() == track_id);
         if !exists {
             return Err(ERR_TRACK_NOT_FOUND.to_string());
+        }
+        self.push_undo(DEFAULT_TRACK_VIDEO);
+        for track in self.get_mut_project().get_mut_video_tracks().iter_mut() {
+            if track.get_id() == track_id {
+                op(track);
+                return Ok(());
+            }
+        }
+        Err(ERR_TRACK_NOT_FOUND.to_string())
+    }
+
+    /// Appends a video clip to the specified video track.
+    ///
+    /// # Arguments
+    /// - `u64` - Target video track ID.
+    /// - `VideoClip` - Clip to insert (its ID is reassigned if zero).
+    ///
+    /// # Returns
+    /// `Result<u64, String>` - Assigned clip ID or track-not-found/locked error.
+    pub fn add_video_clip(&mut self, track_id: u64, mut clip: VideoClip) -> Result<u64, String> {
+        if clip.get_source_out_sec() <= clip.get_source_in_sec() || clip.get_speed() <= 0.0 {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let target_track: &VideoTrack = self
+            .get_project()
+            .get_video_tracks()
+            .iter()
+            .find(|t: &&VideoTrack| t.get_id() == track_id)
+            .ok_or_else(|| ERR_TRACK_NOT_FOUND.to_string())?;
+        if target_track.get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
         }
         self.push_undo(DEFAULT_CLIP_NAME);
         if clip.get_id() == 0 {
@@ -791,6 +823,9 @@ impl VideoSession {
             }
         }
         let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
         let orig: VideoClip = self.get_project().get_video_tracks()[ti].get_clips()[ci].clone();
         let start: f64 = orig.get_timeline_start_sec();
         let end: f64 = orig.timeline_end_sec();
@@ -802,8 +837,14 @@ impl VideoSession {
         let delta_src: f64 = (split_sec - start) * orig.get_speed().clamp(0.1, 16.0);
         let mut left_clip: VideoClip = orig.clone();
         let mut right_clip: VideoClip = orig.clone();
-        right_clip.set_id(right_id);
-        right_clip.set_timeline_start_sec(split_sec);
+        left_clip
+            .set_transition_out(ClipTransition::default())
+            .set_fade_out_sec(0.0);
+        right_clip
+            .set_id(right_id)
+            .set_timeline_start_sec(split_sec)
+            .set_transition_in(ClipTransition::default())
+            .set_fade_in_sec(0.0);
         if orig.get_reversed() {
             let cut_src: f64 =
                 (orig.get_source_out_sec() - delta_src).max(orig.get_source_in_sec());
@@ -815,11 +856,39 @@ impl VideoSession {
             left_clip.set_source_out_sec(cut_src);
             right_clip.set_source_in_sec(cut_src);
         }
+        Self::split_mask_keyframes(&mut left_clip, &mut right_clip, split_sec);
         let clips: &mut Vec<VideoClip> =
             self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
         clips[ci] = left_clip;
         clips.insert(ci + 1, right_clip);
         Ok((clip_id, right_id))
+    }
+
+    /// Partitions keyframed mask trajectories cleanly at `split_sec` with an exact boundary knot.
+    ///
+    /// # Arguments
+    /// - `&mut VideoClip` - Left clip half retaining keyframes `<= split_sec`.
+    /// - `&mut VideoClip` - Right clip half retaining keyframes `>= split_sec`.
+    /// - `f64` - Split timeline timestamp in seconds.
+    fn split_mask_keyframes(left_clip: &mut VideoClip, right_clip: &mut VideoClip, split_sec: f64) {
+        for mask in left_clip.get_mut_masks().iter_mut() {
+            if mask.get_keyframes().is_empty() {
+                continue;
+            }
+            let boundary: MaskKeyframe = sample_mask_keyframe(mask.get_keyframes(), split_sec);
+            mask.get_mut_keyframes()
+                .retain(|k: &MaskKeyframe| k.get_time_sec() < split_sec - 1.0e-6);
+            mask.set_keyframe(boundary);
+        }
+        for mask in right_clip.get_mut_masks().iter_mut() {
+            if mask.get_keyframes().is_empty() {
+                continue;
+            }
+            let boundary: MaskKeyframe = sample_mask_keyframe(mask.get_keyframes(), split_sec);
+            mask.get_mut_keyframes()
+                .retain(|k: &MaskKeyframe| k.get_time_sec() > split_sec + 1.0e-6);
+            mask.set_keyframe(boundary);
+        }
     }
 
     /// Trims a video clip's source in/out points and optional playback speed.
@@ -874,6 +943,9 @@ impl VideoSession {
             }
         }
         let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
         self.push_undo(DEFAULT_CLIP_NAME);
         let clips: &mut Vec<VideoClip> =
             self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
@@ -903,14 +975,21 @@ impl VideoSession {
     where
         F: FnOnce(&mut VideoClip),
     {
-        let exists: bool = self
-            .get_project()
-            .get_video_tracks()
-            .iter()
-            .flat_map(|t: &VideoTrack| t.get_clips().iter())
-            .any(|c: &VideoClip| c.get_id() == clip_id);
-        if !exists {
-            return Err(ERR_CLIP_NOT_FOUND.to_string());
+        let mut owner_locked: Option<bool> = None;
+        for track in self.get_project().get_video_tracks() {
+            if track
+                .get_clips()
+                .iter()
+                .any(|c: &VideoClip| c.get_id() == clip_id)
+            {
+                owner_locked = Some(track.get_locked());
+                break;
+            }
+        }
+        match owner_locked {
+            None => return Err(ERR_CLIP_NOT_FOUND.to_string()),
+            Some(true) => return Err(ERR_TRACK_LOCKED.to_string()),
+            Some(false) => {}
         }
         self.push_undo(DEFAULT_CLIP_NAME);
         for track in self.get_mut_project().get_mut_video_tracks().iter_mut() {
@@ -950,6 +1029,22 @@ impl VideoSession {
     /// `Result<Rgba32FImage, String>` - Rendered linear RGBA32F frame.
     pub fn render_frame_at(&mut self, time_sec: f64) -> Result<Rgba32FImage, String> {
         render_timeline_frame(self, time_sec)
+    }
+
+    /// Renders a single isolated clip (crop, transform and grade) without overlying tracks or alpha masks.
+    ///
+    /// # Arguments
+    /// - `u64` - Target clip identifier.
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame of canvas dimensions.
+    pub fn render_clip_frame_at(
+        &mut self,
+        clip_id: u64,
+        time_sec: f64,
+    ) -> Result<Rgba32FImage, String> {
+        render_single_clip_frame(self, clip_id, time_sec)
     }
 
     /// Computes complete broadcast/photo scopes (histogram, waveform, parade, vectorscope, zones) on a timeline frame.

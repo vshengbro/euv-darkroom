@@ -294,3 +294,5 @@ pub(crate) const K_PHOTO_SESSION_ID: &str = "photo_session_id";
 pub(crate) const V_EDGE_REFINE: &str = "edge_refine";
 pub(crate) const K_GAIN: &str = "gain";
 pub(crate) const K_PAN: &str = "pan";
+pub(crate) const K_REDUCE_STARS: &str = "reduce_stars";
+pub(crate) const K_STAR_THRESHOLD: &str = "star_threshold";

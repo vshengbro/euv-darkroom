@@ -55,3 +55,26 @@ fn hsl_component_modes_preserve_expected_luma_and_chroma() {
     let col_pdf_l: f32 = 0.3 * color[0] + 0.59 * color[1] + 0.11 * color[2];
     assert!((dst_pdf_l - col_pdf_l).abs() < 1.0e-3);
 }
+
+#[test]
+fn pass_through_and_hdr_overlay_hard_light_color_dodge_stay_unclipped_and_bounded() {
+    assert_eq!(BlendMode::all().len(), 27);
+    assert_eq!(BlendMode::all_group_modes().len(), 28);
+    assert_eq!(BlendMode::PassThrough.key(), "pass_through");
+    assert_eq!(
+        BlendMode::from_key("pass_through"),
+        Some(BlendMode::PassThrough)
+    );
+    let dodge: [f32; 3] =
+        BlendMode::ColorDodge.blend_rgb([1.0e6, 0.5, 0.0], [1.0 - 2.0e-6, 0.999_998, 0.5]);
+    assert!(dodge[0] <= 65_536.0 && dodge[0].is_finite());
+    assert!(dodge[1] <= 65_536.0 && dodge[1].is_finite());
+    let ov: [f32; 3] = BlendMode::Overlay.blend_rgb([2.0, 2.5, 0.25], [0.5, 1.5, 0.5]);
+    assert!((ov[0] - 2.0).abs() < 1.0e-4);
+    assert!((ov[1] - 3.0).abs() < 1.0e-4);
+    assert!((ov[2] - 0.25).abs() < 1.0e-4);
+    let hl: [f32; 3] = BlendMode::HardLight.blend_rgb([0.5, 1.5, 0.5], [2.0, 2.5, 0.25]);
+    assert!((hl[0] - 2.0).abs() < 1.0e-4);
+    assert!((hl[1] - 3.0).abs() < 1.0e-4);
+    assert!((hl[2] - 0.25).abs() < 1.0e-4);
+}

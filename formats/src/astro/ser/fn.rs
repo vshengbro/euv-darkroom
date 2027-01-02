@@ -58,30 +58,43 @@ pub(crate) fn expand_mono(
     color: u32,
 ) -> Option<Rgba32FImage> {
     let stride: usize = width as usize;
-    let tile: [usize; 4] = BAYER_TILES[(color - 8) as usize];
-    let mut rgba: Vec<f32> = Vec::with_capacity(samples.len() * 4);
-    for (pixel_index, sample) in samples.iter().enumerate() {
-        let x: usize = pixel_index % stride;
-        let y: usize = pixel_index / stride;
-        let known: usize = tile[(y % 2) * 2 + x % 2];
-        let mut pixel: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-        let mut count: [u8; 3] = [0; 3];
-        for py in y.saturating_sub(1)..=(y + 1).min(height as usize - 1) {
-            for px in x.saturating_sub(1)..=(x + 1).min(stride - 1) {
-                let channel: usize = tile[(py % 2) * 2 + px % 2];
-                if channel != known {
-                    pixel[channel] += samples[py * stride + px];
-                    count[channel] += 1;
-                }
-            }
-        }
-        pixel[known] = *sample;
-        count[known] = 1;
-        for channel in 0..3 {
-            pixel[channel] /= f32::from(count[channel]);
-        }
-        rgba.extend_from_slice(&pixel);
+    let h: usize = height as usize;
+    if samples.len() != stride.checked_mul(h)? {
+        return None;
     }
+    let tile: [usize; 4] = BAYER_TILES[(color - 8) as usize];
+    let mut rgba: Vec<f32> = vec![0.0; samples.len() * 4];
+    rgba.par_chunks_exact_mut(stride * 4)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let py0: usize = y.saturating_sub(1);
+            let py1: usize = (y + 1).min(h - 1);
+            for x in 0..stride {
+                let known: usize = tile[(y % 2) * 2 + x % 2];
+                let mut pixel: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+                let mut count: [u8; 3] = [0; 3];
+                let px0: usize = x.saturating_sub(1);
+                let px1: usize = (x + 1).min(stride - 1);
+                for py in py0..=py1 {
+                    let row_off: usize = py * stride;
+                    let tile_row: usize = (py % 2) * 2;
+                    for px in px0..=px1 {
+                        let channel: usize = tile[tile_row + px % 2];
+                        if channel != known {
+                            pixel[channel] += samples[row_off + px];
+                            count[channel] += 1;
+                        }
+                    }
+                }
+                pixel[known] = samples[y * stride + x];
+                count[known] = 1;
+                for channel in 0..3 {
+                    pixel[channel] /= f32::from(count[channel]);
+                }
+                let base: usize = x * 4;
+                row[base..base + 4].copy_from_slice(&pixel);
+            }
+        });
     Rgba32FImage::from_raw(width, height, rgba)
 }
 

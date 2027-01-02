@@ -177,10 +177,18 @@ pub(crate) fn decode_dng_pure(
         let bayer_id: u32 = parse_cfa_bayer_id(bytes, &img_tags).unwrap_or(8);
         let mut img: Rgba32FImage = expand_mono(&mono, width, height, bayer_id)
             .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-        for px in img.as_mut().as_chunks_mut::<4>().0 {
-            px[0] *= wb_cam[0];
-            px[1] *= wb_cam[1];
-            px[2] *= wb_cam[2];
+        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
+            reconstruct_sensor_highlights(&mut img);
+        }
+        if options.get_white_balance() == RawWhiteBalance::AsShot {
+            img.as_mut()
+                .par_chunks_exact_mut(4)
+                .with_min_len(4096)
+                .for_each(|px: &mut [f32]| {
+                    px[0] *= wb_cam[0];
+                    px[1] *= wb_cam[1];
+                    px[2] *= wb_cam[2];
+                });
         }
         img
     } else if photometric == DNG_PHOTO_RGB && (spp == 3 || spp == 4) {
@@ -189,6 +197,7 @@ pub(crate) fn decode_dng_pure(
         if raw_bytes.len() < pixels * stride {
             return Err(DNG_ERROR_LAYOUT.to_string());
         }
+        let apply_cam_wb: bool = options.get_white_balance() == RawWhiteBalance::AsShot;
         let mut rgba: Vec<f32> = Vec::with_capacity(pixels * 4);
         for i in 0..pixels {
             let base: usize = i * stride;
@@ -199,11 +208,17 @@ pub(crate) fn decode_dng_pure(
                 } else {
                     f32::from(read_u16_e(&raw_bytes, base + ch * 2, little)?)
                 };
-                rgb[ch] = ((v - black) / scale).max(0.0) * wb_cam[ch];
+                let gain: f32 = if apply_cam_wb { wb_cam[ch] } else { 1.0 };
+                rgb[ch] = ((v - black) / scale).max(0.0) * gain;
             }
             rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
         }
-        Rgba32FImage::from_raw(width, height, rgba).ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?
+        let mut img: Rgba32FImage = Rgba32FImage::from_raw(width, height, rgba)
+            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
+            reconstruct_sensor_highlights(&mut img);
+        }
+        img
     } else {
         return Err(DNG_ERROR_LAYOUT.to_string());
     };
@@ -275,11 +290,85 @@ fn compute_wb_gain(image: &Rgba32FImage, wb: RawWhiteBalance) -> Result<[f32; 3]
 /// # Returns
 /// `[f32; 3]` - Normalized RGB gains with green fixed at 1.0.
 fn kelvin_tint_gains(kelvin: f32, tint: f32) -> [f32; 3] {
-    let shift: f32 = ((kelvin - 6500.0) / 4000.0).clamp(-1.5, 1.5);
-    let r: f32 = (1.0 + shift * 0.35 + tint * 0.15).clamp(0.25, 4.0);
-    let g: f32 = (1.0 - tint * 0.18).clamp(0.25, 4.0);
-    let b: f32 = (1.0 - shift * 0.35 + tint * 0.15).clamp(0.25, 4.0);
-    [r / g, 1.0, b / g]
+    ColorMath::kelvin_tint_gains_bradford(kelvin, tint)
+}
+
+/// Reconstruct partially clipped sensor channels in pre-white-balance linear camera space.
+///
+/// # Arguments
+/// - `&mut Rgba32FImage` - Sensor-linear RGBA image updated in place before white balance.
+fn reconstruct_sensor_highlights(image: &mut Rgba32FImage) {
+    let (width, height): (u32, u32) = image.dimensions();
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    if w < 3 || h < 3 {
+        return;
+    }
+    let src: Vec<f32> = image.as_raw().to_vec();
+    let stride: usize = w * 4;
+    image
+        .as_mut()
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            for x in 0..w {
+                let base: usize = x * 4;
+                let r: f32 = row[base];
+                let g: f32 = row[base + 1];
+                let b: f32 = row[base + 2];
+                let clip_r: bool = r >= 0.98;
+                let clip_g: bool = g >= 0.98;
+                let clip_b: bool = b >= 0.98;
+                let clipped_count: u8 = u8::from(clip_r) + u8::from(clip_g) + u8::from(clip_b);
+                if clipped_count == 0 || clipped_count == 3 {
+                    continue;
+                }
+                let mut sum: [f32; 3] = [0.0; 3];
+                let mut count: f32 = 0.0;
+                for dy in y.saturating_sub(2)..=(y + 2).min(h - 1) {
+                    for dx in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                        let idx: usize = dy * stride + dx * 4;
+                        if src[idx] < 0.96 && src[idx + 1] < 0.96 && src[idx + 2] < 0.96 {
+                            sum[0] += src[idx];
+                            sum[1] += src[idx + 1];
+                            sum[2] += src[idx + 2];
+                            count += 1.0;
+                        }
+                    }
+                }
+                let ref_rgb: [f32; 3] = if count >= 1.0 {
+                    [sum[0] / count, sum[1] / count, sum[2] / count]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                let mut scale_sum: f32 = 0.0;
+                let mut scale_cnt: f32 = 0.0;
+                if !clip_r && ref_rgb[0] > 1.0e-4 {
+                    scale_sum += r / ref_rgb[0];
+                    scale_cnt += 1.0;
+                }
+                if !clip_g && ref_rgb[1] > 1.0e-4 {
+                    scale_sum += g / ref_rgb[1];
+                    scale_cnt += 1.0;
+                }
+                if !clip_b && ref_rgb[2] > 1.0e-4 {
+                    scale_sum += b / ref_rgb[2];
+                    scale_cnt += 1.0;
+                }
+                if scale_cnt > 0.0 {
+                    let est: f32 = scale_sum / scale_cnt;
+                    if clip_r {
+                        row[base] = (ref_rgb[0] * est).max(r);
+                    }
+                    if clip_g {
+                        row[base + 1] = (ref_rgb[1] * est).max(g);
+                    }
+                    if clip_b {
+                        row[base + 2] = (ref_rgb[2] * est).max(b);
+                    }
+                }
+            }
+        });
 }
 
 /// Softly blends partially clipped highlights toward neutral luminance.

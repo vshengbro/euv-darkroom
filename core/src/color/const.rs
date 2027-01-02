@@ -82,3 +82,99 @@ pub(crate) const SPACE_ADOBE_RGB: &str = "adobe_rgb";
 pub(crate) const SPACE_ACESCG: &str = "acescg";
 /// Key for Rec. 2020 color space.
 pub(crate) const SPACE_REC2020: &str = "rec2020";
+/// Luminance weights for linear sRGB / Rec. 709 primaries.
+pub(crate) const LUMA_WEIGHTS_SRGB: [f32; 3] = [0.212_672_9, 0.715_152_2, 0.072_175];
+/// Luminance weights for Display P3 primaries (D65).
+pub(crate) const LUMA_WEIGHTS_P3: [f32; 3] = [0.228_974_6, 0.691_738_5, 0.079_286_9];
+/// Luminance weights for Adobe RGB (1998) primaries (D65).
+pub(crate) const LUMA_WEIGHTS_ADOBE: [f32; 3] = [0.297_376_9, 0.627_349_1, 0.075_274_1];
+/// Luminance weights for ACEScg (AP1) primaries.
+pub(crate) const LUMA_WEIGHTS_ACESCG: [f32; 3] = [0.272_228_7, 0.674_081_8, 0.053_689_5];
+/// Luminance weights for ITU-R BT.2020 primaries (D65).
+pub(crate) const LUMA_WEIGHTS_REC2020: [f32; 3] = [0.262_700_2, 0.677_998_1, 0.059_301_7];
+/// Bradford cone response matrix (CIE XYZ to Bradford LMS).
+pub(crate) const BRADFORD_FWD: [[f32; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+/// Inverse Bradford cone response matrix (Bradford LMS to CIE XYZ).
+pub(crate) const BRADFORD_INV: [[f32; 3]; 3] = [
+    [0.986_992_9, -0.147_054_3, 0.159_962_7],
+    [0.432_305_3, 0.518_360_3, 0.049_291_2],
+    [-0.008_528_7, 0.040_042_8, 0.968_486_7],
+];
+/// Key for clamped sRGB transfer function.
+pub(crate) const TF_SRGB: &str = "srgb";
+/// Key for extended scRGB transfer function.
+pub(crate) const TF_SRGB_EXT: &str = "srgb_extended";
+/// Key for SMPTE ST 2084 PQ transfer function.
+pub(crate) const TF_PQ: &str = "pq_st2084";
+/// Key for ITU-R BT.2100 HLG transfer function.
+pub(crate) const TF_HLG: &str = "hlg";
+/// Key for Adobe RGB 2.2 gamma transfer function.
+pub(crate) const TF_ADOBE_RGB_22: &str = "adobe_rgb_22";
+/// Key for ITU-R BT.709 transfer function.
+pub(crate) const TF_REC709: &str = "rec709";
+/// Key for ACEScct log transfer function.
+pub(crate) const TF_ACESCCT: &str = "aces_cct";
+/// Key for Sony S-Log3 transfer function.
+pub(crate) const TF_SLOG3: &str = "sony_slog3";
+/// Key for ARRI LogC3 transfer function.
+pub(crate) const TF_LOGC3: &str = "arri_logc3";
+/// Key for ARRI LogC4 transfer function.
+pub(crate) const TF_LOGC4: &str = "arri_logc4";
+/// ST 2084 PQ exponent m1.
+pub(crate) const PQ_M1: f64 = 2610.0 / 16384.0;
+/// ST 2084 PQ exponent m2.
+pub(crate) const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+/// ST 2084 PQ constant c1.
+pub(crate) const PQ_C1: f64 = 3424.0 / 4096.0;
+/// ST 2084 PQ constant c2.
+pub(crate) const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+/// ST 2084 PQ constant c3.
+pub(crate) const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+/// HLG constant a.
+pub(crate) const HLG_A: f64 = 0.178_832_77;
+/// HLG constant b.
+pub(crate) const HLG_B: f64 = 0.284_668_92;
+/// HLG constant c.
+pub(crate) const HLG_C: f64 = 0.559_910_73;
+/// Adobe RGB 1998 exact gamma exponent (`563 / 256`).
+pub(crate) const ADOBE_GAMMA: f64 = 563.0 / 256.0;
+/// ITU-R BT.709 linear segment threshold beta.
+pub(crate) const REC709_BETA: f64 = 0.018_053_968_510_807;
+/// ITU-R BT.709 power segment scale alpha.
+pub(crate) const REC709_ALPHA: f64 = 1.099_296_826_809_44;
+/// ACEScct linear cut threshold.
+pub(crate) const ACESCCT_CUT_LIN: f64 = 0.007_812_5;
+/// ACEScct log cut threshold.
+pub(crate) const ACESCCT_CUT_LOG: f64 = 0.155_251_141_552_511;
+/// ACEScct linear slope.
+pub(crate) const ACESCCT_SLOPE: f64 = 10.540_237_741_654_5;
+/// ACEScct linear intercept.
+pub(crate) const ACESCCT_OFFSET: f64 = 0.072_905_534_195_835_5;
+/// ARRI LogC3 EI 800 linear cut.
+pub(crate) const LOGC3_CUT: f64 = 0.010_591;
+/// ARRI LogC3 EI 800 parameter a.
+pub(crate) const LOGC3_A: f64 = 5.555_556;
+/// ARRI LogC3 EI 800 parameter b.
+pub(crate) const LOGC3_B: f64 = 0.052_272;
+/// ARRI LogC3 EI 800 parameter c.
+pub(crate) const LOGC3_C: f64 = 0.247_190;
+/// ARRI LogC3 EI 800 parameter d.
+pub(crate) const LOGC3_D: f64 = 0.385_537;
+/// ARRI LogC3 EI 800 parameter e.
+pub(crate) const LOGC3_E: f64 = 5.367_655;
+/// ARRI LogC3 EI 800 parameter f.
+pub(crate) const LOGC3_F: f64 = 0.092_809;
+/// ARRI LogC4 parameter a.
+pub(crate) const LOGC4_A: f64 = 2_231.826_309_067_688_3;
+/// ARRI LogC4 parameter b.
+pub(crate) const LOGC4_B: f64 = 0.907_135_874_877_810_4;
+/// ARRI LogC4 parameter c.
+pub(crate) const LOGC4_C: f64 = 0.092_864_125_122_189_64;
+/// ARRI LogC4 parameter s.
+pub(crate) const LOGC4_S: f64 = 0.113_597_208_610_589_1;
+/// ARRI LogC4 parameter t.
+pub(crate) const LOGC4_T: f64 = -0.018_056_996_119_911_31;

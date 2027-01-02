@@ -178,52 +178,52 @@ impl SerWindow {
         let spec: &SerSpec = self.get_spec();
         let count: usize = self.get_length() / spec.get_frame_size();
         let max_sample: f32 = ((1_u32 << spec.get_depth()) - 1) as f32;
-        let mut frames: Vec<Rgba32FImage> = Vec::with_capacity(count);
-        for frame_index in 0..count {
-            let start: usize = frame_index * spec.get_frame_size();
-            let end: usize = start + spec.get_frame_size();
-            let frame: &[u8] = payload
-                .get(start..end)
-                .ok_or_else(|| SER_ERROR_TRUNCATED.to_string())?;
-            let pixels: usize = spec.get_width() as usize * spec.get_height() as usize;
-            let bayer: bool = (8..=11).contains(&spec.get_color());
-            let mut samples: Vec<f32> = Vec::with_capacity(if bayer { pixels } else { 0 });
-            let mut rgba: Vec<f32> = Vec::with_capacity(if bayer { 0 } else { pixels * 4 });
-            for pixel_index in 0..pixels {
-                let mut pixel: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-                for channel in 0..spec.get_channels() {
-                    let offset: usize =
-                        (pixel_index * spec.get_channels() + channel) * spec.get_bytes_per_sample();
-                    let sample: u16 = self.read_sample(frame, offset, msb_u16)?;
-                    let target: usize = if spec.get_color() == SER_COLOR_BGR {
-                        spec.get_channels() - 1 - channel
+        (0..count)
+            .into_par_iter()
+            .map(|frame_index: usize| -> Result<Rgba32FImage, String> {
+                let start: usize = frame_index * spec.get_frame_size();
+                let end: usize = start + spec.get_frame_size();
+                let frame: &[u8] = payload
+                    .get(start..end)
+                    .ok_or_else(|| SER_ERROR_TRUNCATED.to_string())?;
+                let pixels: usize = spec.get_width() as usize * spec.get_height() as usize;
+                let bayer: bool = (8..=11).contains(&spec.get_color());
+                let mut samples: Vec<f32> = Vec::with_capacity(if bayer { pixels } else { 0 });
+                let mut rgba: Vec<f32> = Vec::with_capacity(if bayer { 0 } else { pixels * 4 });
+                for pixel_index in 0..pixels {
+                    let mut pixel: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+                    for channel in 0..spec.get_channels() {
+                        let offset: usize = (pixel_index * spec.get_channels() + channel)
+                            * spec.get_bytes_per_sample();
+                        let sample: u16 = self.read_sample(frame, offset, msb_u16)?;
+                        let target: usize = if spec.get_color() == SER_COLOR_BGR {
+                            spec.get_channels() - 1 - channel
+                        } else {
+                            channel
+                        };
+                        pixel[target] = f32::from(sample) / max_sample;
+                    }
+                    if bayer {
+                        samples.push(pixel[0]);
+                    } else if spec.get_color() == SER_COLOR_MONO {
+                        rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 1.0]);
                     } else {
-                        channel
-                    };
-                    pixel[target] = f32::from(sample) / max_sample;
+                        rgba.extend_from_slice(&pixel);
+                    }
                 }
                 if bayer {
-                    samples.push(pixel[0]);
-                } else if spec.get_color() == SER_COLOR_MONO {
-                    rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 1.0]);
+                    expand_mono(
+                        &samples,
+                        spec.get_width(),
+                        spec.get_height(),
+                        spec.get_color(),
+                    )
                 } else {
-                    rgba.extend_from_slice(&pixel);
+                    Rgba32FImage::from_raw(spec.get_width(), spec.get_height(), rgba)
                 }
-            }
-            let image: Rgba32FImage = if bayer {
-                expand_mono(
-                    &samples,
-                    spec.get_width(),
-                    spec.get_height(),
-                    spec.get_color(),
-                )
-            } else {
-                Rgba32FImage::from_raw(spec.get_width(), spec.get_height(), rgba)
-            }
-            .ok_or_else(|| SER_ERROR_SIZE.to_string())?;
-            frames.push(image);
-        }
-        Ok(frames)
+                .ok_or_else(|| SER_ERROR_SIZE.to_string())
+            })
+            .collect()
     }
 
     /// Read an aligned sample from a previously validated frame.

@@ -34,6 +34,37 @@ pub(crate) const ALL_BLEND_MODES: [BlendMode; 27] = [
     BlendMode::Color,
     BlendMode::Luminosity,
 ];
+/// Ordered list of all 28 group blend modes including PassThrough.
+pub(crate) const ALL_GROUP_BLEND_MODES: [BlendMode; 28] = [
+    BlendMode::PassThrough,
+    BlendMode::Normal,
+    BlendMode::Dissolve,
+    BlendMode::Darken,
+    BlendMode::Multiply,
+    BlendMode::ColorBurn,
+    BlendMode::LinearBurn,
+    BlendMode::DarkerColor,
+    BlendMode::Lighten,
+    BlendMode::Screen,
+    BlendMode::ColorDodge,
+    BlendMode::LinearDodge,
+    BlendMode::LighterColor,
+    BlendMode::Overlay,
+    BlendMode::SoftLight,
+    BlendMode::HardLight,
+    BlendMode::VividLight,
+    BlendMode::LinearLight,
+    BlendMode::PinLight,
+    BlendMode::HardMix,
+    BlendMode::Difference,
+    BlendMode::Exclusion,
+    BlendMode::Subtract,
+    BlendMode::Divide,
+    BlendMode::Hue,
+    BlendMode::Saturation,
+    BlendMode::Color,
+    BlendMode::Luminosity,
+];
 /// Key name for normal blend mode.
 pub(crate) const KEY_NORMAL: &str = "normal";
 /// Key name for dissolve blend mode.
@@ -88,3 +119,5 @@ pub(crate) const KEY_SATURATION: &str = "saturation";
 pub(crate) const KEY_COLOR: &str = "color";
 /// Key name for luminosity blend mode.
 pub(crate) const KEY_LUMINOSITY: &str = "luminosity";
+/// Key name for pass-through group blend mode.
+pub(crate) const KEY_PASS_THROUGH: &str = "pass_through";

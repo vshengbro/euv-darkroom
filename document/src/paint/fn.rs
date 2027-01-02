@@ -184,6 +184,7 @@ fn apply_coverage(state: &mut State, coverage: &[f32], color: [f32; 4], tool: Pa
         layer.mask_enabled = true;
         return;
     }
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
     let image: &mut Rgba32FImage = Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
     for (index, pixel) in image.pixels_mut().enumerate() {
         let amount: f32 = coverage[index]
@@ -195,9 +196,25 @@ fn apply_coverage(state: &mut State, coverage: &[f32], color: [f32; 4], tool: Pa
         }
         match tool {
             PaintTool::Brush => {
-                pixel.0 = over([color[0], color[1], color[2], color[3] * amount], pixel.0)
+                if lock_alpha {
+                    let old_a: f32 = pixel.0[3];
+                    if old_a <= 0.0 {
+                        continue;
+                    }
+                    let eff: f32 = (color[3] * amount).clamp(0.0, 1.0);
+                    for channel in 0..3 {
+                        pixel.0[channel] = color[channel] * eff + pixel.0[channel] * (1.0 - eff);
+                    }
+                    pixel.0[3] = old_a;
+                } else {
+                    pixel.0 = over([color[0], color[1], color[2], color[3] * amount], pixel.0)
+                }
             }
-            PaintTool::Eraser => pixel.0[3] *= 1.0 - amount,
+            PaintTool::Eraser => {
+                if !lock_alpha {
+                    pixel.0[3] *= 1.0 - amount;
+                }
+            }
             PaintTool::Mask | PaintTool::Reveal => unreachable!(),
             PaintTool::Dodge => {
                 for channel in pixel.0.iter_mut().take(3) {

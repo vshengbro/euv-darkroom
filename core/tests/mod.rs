@@ -4,7 +4,8 @@ mod resample;
 
 use {
     darkroom_core::{
-        BlendMode, ColorMath, ColorSample, ImageMath, ResampleFilter, Resampler, WorkingColorSpace,
+        BlendMode, ColorMath, ColorSample, ImageMath, ResampleFilter, Resampler, TransferFunction,
+        WorkingColorSpace,
     },
     image::{Rgba, Rgba32FImage},
 };

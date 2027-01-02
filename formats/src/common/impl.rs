@@ -231,19 +231,24 @@ impl Formats {
         }
         let converted: Rgba32FImage = convert_image_space(image, options.get_color_space());
         let src: &Rgba32FImage = &converted;
+        let icc: Vec<u8> = build_icc_profile(options.get_color_space());
         let extension: String = normalized_extension(extension);
         let mut output: Vec<u8> = Vec::new();
         match extension.as_str() {
             EXT_PNG => match options.get_bit_depth() {
                 ExportBitDepth::Bits8 => {
                     let data: Vec<u8> = to_srgb8(src);
-                    PngEncoder::new(&mut output)
+                    let mut encoder: PngEncoder<&mut Vec<u8>> = PngEncoder::new(&mut output);
+                    let _: bool = encoder.set_icc_profile(icc).is_ok();
+                    encoder
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba8)
                         .map_err(map_image_error)?;
                 }
                 ExportBitDepth::Bits16 | ExportBitDepth::Float32 => {
                     let data: Vec<u8> = to_srgb16(src);
-                    PngEncoder::new(&mut output)
+                    let mut encoder: PngEncoder<&mut Vec<u8>> = PngEncoder::new(&mut output);
+                    let _: bool = encoder.set_icc_profile(icc).is_ok();
+                    encoder
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba16)
                         .map_err(map_image_error)?;
                 }
@@ -251,13 +256,19 @@ impl Formats {
             EXT_TIF | EXT_TIFF => match options.get_bit_depth() {
                 ExportBitDepth::Bits8 => {
                     let data: Vec<u8> = to_srgb8(src);
-                    TiffEncoder::new(Cursor::new(&mut output))
+                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
+                        TiffEncoder::new(Cursor::new(&mut output));
+                    let _: bool = encoder.set_icc_profile(icc).is_ok();
+                    encoder
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba8)
                         .map_err(map_image_error)?;
                 }
                 ExportBitDepth::Bits16 => {
                     let data: Vec<u8> = to_srgb16(src);
-                    TiffEncoder::new(Cursor::new(&mut output))
+                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
+                        TiffEncoder::new(Cursor::new(&mut output));
+                    let _: bool = encoder.set_icc_profile(icc).is_ok();
+                    encoder
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba16)
                         .map_err(map_image_error)?;
                 }
@@ -267,7 +278,10 @@ impl Formats {
                         .iter()
                         .flat_map(|v: &f32| v.to_ne_bytes())
                         .collect();
-                    TiffEncoder::new(Cursor::new(&mut output))
+                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
+                        TiffEncoder::new(Cursor::new(&mut output));
+                    let _: bool = encoder.set_icc_profile(icc).is_ok();
+                    encoder
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba32F)
                         .map_err(map_image_error)?;
                 }
@@ -278,13 +292,18 @@ impl Formats {
                 } else {
                     to_srgb8_rgb(src)
                 };
-                JpegEncoder::new_with_quality(&mut output, options.get_jpeg_quality())
+                let mut encoder: JpegEncoder<&mut Vec<u8>> =
+                    JpegEncoder::new_with_quality(&mut output, options.get_jpeg_quality());
+                let _: bool = encoder.set_icc_profile(icc).is_ok();
+                encoder
                     .encode(&data, src.width(), src.height(), ExtendedColorType::Rgb8)
                     .map_err(map_image_error)?;
             }
             EXT_WEBP => {
                 let data: Vec<u8> = to_srgb8(src);
-                WebPEncoder::new_lossless(&mut output)
+                let mut encoder: WebPEncoder<&mut Vec<u8>> = WebPEncoder::new_lossless(&mut output);
+                let _: bool = encoder.set_icc_profile(icc).is_ok();
+                encoder
                     .encode(&data, src.width(), src.height(), ExtendedColorType::Rgba8)
                     .map_err(map_image_error)?;
             }
@@ -302,5 +321,27 @@ impl Formats {
             _ => return Err(format!("{FORMAT_ERROR_ENCODE}: {extension}")),
         }
         Ok(output)
+    }
+
+    /// Extract an embedded ICC color profile from PNG, JPEG, TIFF, or WebP bytes.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Encoded image file bytes.
+    /// - `&str` - File extension hint without dot.
+    ///
+    /// # Returns
+    /// `Option<Vec<u8>>` - Raw ICC profile bytes when embedded.
+    pub fn extract_icc_profile(bytes: &[u8], extension: &str) -> Option<Vec<u8>> {
+        let ext: String = normalized_extension(extension);
+        if ext == EXT_TIF || ext == EXT_TIFF {
+            return extract_tiff_icc_profile(bytes);
+        }
+        let fmt: ImageFormat = ImageFormat::from_extension(&ext)?;
+        let mut decoder: Box<dyn ImageDecoder> = Box::new(
+            ImageReader::with_format(Cursor::new(bytes), fmt)
+                .into_decoder()
+                .ok()?,
+        );
+        decoder.icc_profile().ok().flatten()
     }
 }
