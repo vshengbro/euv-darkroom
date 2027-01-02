@@ -432,37 +432,29 @@ fn xmp_metadata_embeds_and_roundtrips_in_png_jpeg_and_tiff() {
 #[test]
 fn inspect_icc_profile_reports_primaries_white_point_and_gamma_for_all_spaces() {
     let img: Rgba32FImage = Rgba32FImage::from_pixel(2, 2, Rgba([0.5, 0.5, 0.5, 1.0]));
-    let cases: [(WorkingColorSpace, &str, [f32; 2], [f32; 2], [f32; 2]); 4] = [
+    let cases: [(WorkingColorSpace, &str, [[f32; 2]; 3]); 4] = [
         (
             WorkingColorSpace::LinearSrgb,
             "Darkroom sRGB",
-            [0.64, 0.33],
-            [0.30, 0.60],
-            [0.15, 0.06],
+            [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
         ),
         (
             WorkingColorSpace::DisplayP3,
             "Darkroom Display P3",
-            [0.68, 0.32],
-            [0.265, 0.69],
-            [0.15, 0.06],
+            [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]],
         ),
         (
             WorkingColorSpace::AdobeRgb,
             "Darkroom Adobe RGB",
-            [0.64, 0.33],
-            [0.21, 0.71],
-            [0.15, 0.06],
+            [[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]],
         ),
         (
             WorkingColorSpace::Rec2020,
             "Darkroom Rec.2020",
-            [0.708, 0.292],
-            [0.170, 0.797],
-            [0.131, 0.046],
+            [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
         ),
     ];
-    for (space, expected_desc, exp_r, exp_g, exp_b) in cases {
+    for (space, expected_desc, [exp_r, exp_g, exp_b]) in cases {
         let mut opts: ExportOptions = ExportOptions::default();
         opts.set_color_space(space);
         let png: Vec<u8> = Formats::encode_with_options(&img, "png", &opts).unwrap();
