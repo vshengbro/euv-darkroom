@@ -806,6 +806,14 @@ fn xmp_sidecar_roundtrips_all_adobe_crs_and_dc_fields() {
 }
 
 #[test]
+fn xmp_extract_element_ignores_tag_prefix_collision() {
+    let xml: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"><dc:titleAlt><rdf:Alt><rdf:li>FAKE</rdf:li></rdf:Alt></dc:titleAlt><dc:title><rdf:Alt><rdf:li>REAL</rdf:li></rdf:Alt></dc:title><dc:description/><dc:description><rdf:Alt><rdf:li>BODY</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>";
+    let parsed: XmpSidecar = XmpSidecar::parse(xml).unwrap();
+    assert_eq!(parsed.get_title(), "REAL");
+    assert_eq!(parsed.get_description(), "BODY");
+}
+
+#[test]
 fn metadata_extracts_expanded_exif_gps_and_iptc_while_camera_info_stays_private() {
     let gps_lat: Vec<u8> = [(37_u32, 1_u32), (46, 1), (2964, 100)]
         .into_iter()
@@ -971,6 +979,31 @@ fn fits_16bit_lossless_and_custom_header_preservation() {
         let got_code: u16 = (decoded[0].get_pixel(x, 0).0[0] * 65535.0).round() as u16;
         assert_eq!(got_code, codes[x as usize], "16-bit code {x}");
     }
+}
+
+#[test]
+fn fits_custom_header_preserves_escaped_single_quotes_and_clip_boundary() {
+    let img: Rgba32FImage = Rgba32FImage::from_pixel(2, 2, Rgba([0.5, 0.5, 0.5, 1.0]));
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let _: Option<String> = headers.insert("OBJECT".to_string(), "M31 'Andromeda'".to_string());
+    let _: Option<String> = headers.insert("OBSERVER".to_string(), "O'Brien's Lab".to_string());
+    let boundary_val: String = format!("{}'end", "a".repeat(65));
+    let _: Option<String> = headers.insert("NOTES".to_string(), boundary_val);
+    let encoded: Vec<u8> =
+        Formats::encode_fits_with_headers(&img, ExportBitDepth::Bits16, &headers).unwrap();
+    let meta: MediaMetadata = Formats::inspect_metadata(&encoded, "fits");
+    assert_eq!(
+        meta.get_fits_headers().get("OBJECT").map(String::as_str),
+        Some("M31 'Andromeda'")
+    );
+    assert_eq!(
+        meta.get_fits_headers().get("OBSERVER").map(String::as_str),
+        Some("O'Brien's Lab")
+    );
+    assert_eq!(
+        meta.get_fits_headers().get("NOTES").map(String::as_str),
+        Some("a".repeat(65).as_str())
+    );
 }
 
 #[test]

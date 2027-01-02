@@ -642,15 +642,25 @@ fn extract_rdf_li_values(fragment: &str) -> Vec<String> {
 fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open_pat: String = format!("<{tag}");
     let close_pat: String = format!("</{tag}>");
-    let start: usize = xml.find(&open_pat)?;
-    let after: &str = &xml[start + open_pat.len()..];
-    let gt: usize = after.find('>')?;
-    if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
-        return None;
+    let mut cursor: &'a str = xml;
+    while let Some(start) = cursor.find(&open_pat) {
+        let after: &'a str = &cursor[start + open_pat.len()..];
+        let next: u8 = *after.as_bytes().first()?;
+        let boundary_ok: bool = next.is_ascii_whitespace() || next == XMP_BYTE_GT;
+        if !boundary_ok && next != XMP_BYTE_SLASH {
+            cursor = after;
+            continue;
+        }
+        let gt: usize = after.find('>')?;
+        if gt > 0 && after.as_bytes()[gt - 1] == XMP_BYTE_SLASH {
+            cursor = &after[gt + 1..];
+            continue;
+        }
+        let body: &'a str = &after[gt + 1..];
+        let end: usize = body.find(&close_pat)?;
+        return Some(&body[..end]);
     }
-    let body: &str = &after[gt + 1..];
-    let end: usize = body.find(&close_pat)?;
-    Some(&body[..end])
+    None
 }
 
 /// Parse XML `key="value"` attributes from an `<rdf:Description ...>` opening tag.
@@ -668,14 +678,17 @@ fn parse_xml_attributes(header: &str) -> Vec<(String, String)> {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        if pos >= bytes.len() || bytes[pos] == b'/' || bytes[pos] == b'>' {
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == XMP_BYTE_SLASH || bytes[pos] == XMP_BYTE_GT {
             break;
         }
         let key_start: usize = pos;
         while pos < bytes.len()
             && !bytes[pos].is_ascii_whitespace()
-            && bytes[pos] != b'='
-            && bytes[pos] != b'>'
+            && bytes[pos] != XMP_BYTE_EQ
+            && bytes[pos] != XMP_BYTE_GT
         {
             pos += 1;
         }
@@ -683,14 +696,17 @@ fn parse_xml_attributes(header: &str) -> Vec<(String, String)> {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        if pos >= bytes.len() || bytes[pos] != b'=' {
+        if pos >= bytes.len() || bytes[pos] != XMP_BYTE_EQ {
             continue;
         }
         pos += 1;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        if pos >= bytes.len() || (bytes[pos] != b'"' && bytes[pos] != b'\'') {
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] != XMP_BYTE_DQUOTE && bytes[pos] != XMP_BYTE_SQUOTE {
             break;
         }
         let quote: u8 = bytes[pos];
@@ -873,7 +889,7 @@ fn is_valid_xmp_attr_byte(byte: u8) -> bool {
     if byte.is_ascii_alphanumeric() {
         return true;
     }
-    b":_-.".contains(&byte)
+    XMP_ATTR_EXTRA_BYTES.contains(&byte)
 }
 
 /// Serialize an [`XmpSidecar`] into an Adobe-compatible XMP RDF/XML sidecar string.

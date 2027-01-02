@@ -112,5 +112,11 @@ pub(crate) const XMP_XML_QUOT: &str = "&quot;";
 pub(crate) const XMP_XML_APOS: &str = "&apos;";
 pub(crate) const XMP_PACKET_START: &str = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n   xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n   xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n   xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"\n   xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"";
 pub(crate) const XMP_PREFIX_XMLNS_COLON: &str = "xmlns:";
+pub(crate) const XMP_BYTE_SLASH: u8 = b'/';
+pub(crate) const XMP_BYTE_GT: u8 = b'>';
+pub(crate) const XMP_BYTE_EQ: u8 = b'=';
+pub(crate) const XMP_BYTE_DQUOTE: u8 = b'"';
+pub(crate) const XMP_BYTE_SQUOTE: u8 = b'\'';
+pub(crate) const XMP_ATTR_EXTRA_BYTES: &[u8] = b":_-.";
 pub(crate) const XMP_PACKET_END: &str =
     "  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n";

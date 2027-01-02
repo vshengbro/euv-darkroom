@@ -37,3 +37,5 @@ pub(crate) const FITS_BSCALE_U16: &str = "1.52590218966964E-5";
 pub(crate) const FITS_BZERO_U16: &str = "0.5000076295109484";
 pub(crate) const FITS_ONE: &str = "1";
 pub(crate) const FITS_ZERO: &str = "0";
+pub(crate) const FITS_BYTE_QUOTE: u8 = b'\'';
+pub(crate) const FITS_BYTE_SPACE: u8 = b' ';

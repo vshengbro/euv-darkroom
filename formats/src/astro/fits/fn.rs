@@ -1,5 +1,28 @@
 use super::*;
 
+/// Extract the inner body of a FITS single-quoted string preserving escaped `''` pairs.
+///
+/// # Arguments
+/// - `&str` - Trimmed card value starting with a single quote.
+///
+/// # Returns
+/// `&str` - Raw inner string before `''` unescaping with trailing spaces trimmed.
+fn parse_fits_quoted(raw: &str) -> &str {
+    let bytes: &[u8] = raw.as_bytes();
+    let mut pos: usize = 1;
+    while pos < bytes.len() {
+        if bytes[pos] == FITS_BYTE_QUOTE {
+            if pos + 1 < bytes.len() && bytes[pos + 1] == FITS_BYTE_QUOTE {
+                pos += 2;
+                continue;
+            }
+            return raw[1..pos].trim_end();
+        }
+        pos += 1;
+    }
+    raw
+}
+
 /// Parse one 80-byte FITS card.
 ///
 /// # Arguments
@@ -14,9 +37,7 @@ fn parse_card(card: &[u8]) -> Result<(&str, Option<&str>), String> {
     let value: Option<&str> = text.get(10..).map(|raw: &str| {
         let raw: &str = raw.trim();
         if raw.starts_with('\'') {
-            raw.get(1..)
-                .and_then(|s: &str| s.split_once('\''))
-                .map_or(raw, |(v, _): (&str, &str)| v.trim_end())
+            parse_fits_quoted(raw)
         } else {
             raw.split('/').next().unwrap_or(raw).trim()
         }
@@ -482,7 +503,7 @@ fn push_card(output: &mut Vec<u8>, keyword: &str, value: &str) {
     let card: &str = card.get(..FITS_CARD_SIZE).unwrap_or(&card);
     output.extend_from_slice(card.as_bytes());
     if card.len() < FITS_CARD_SIZE {
-        output.resize(output.len() + FITS_CARD_SIZE - card.len(), b' ');
+        output.resize(output.len() + FITS_CARD_SIZE - card.len(), FITS_BYTE_SPACE);
     }
 }
 
@@ -526,17 +547,27 @@ fn push_custom_card(output: &mut Vec<u8>, raw_key: &str, raw_value: &str) {
     if is_numeric || is_bool {
         push_card(output, &key, val);
     } else {
-        let escaped: String = val
-            .chars()
-            .filter(|c: &char| (32..=126).contains(&(*c as u32)))
-            .collect::<String>()
-            .replace('\'', "''");
-        let clipped: &str = escaped.get(..66).unwrap_or(&escaped);
+        let mut clipped: String = String::with_capacity(66);
+        for ch in val.chars() {
+            if !(32..=126).contains(&(ch as u32)) {
+                continue;
+            }
+            let need: usize = if ch == '\'' { 2 } else { 1 };
+            if clipped.len() + need > 66 {
+                break;
+            }
+            if ch == '\'' {
+                clipped.push('\'');
+                clipped.push('\'');
+            } else {
+                clipped.push(ch);
+            }
+        }
         let formatted: String = format!("{key:<8}= '{clipped:<8}'");
         let slice: &str = formatted.get(..FITS_CARD_SIZE).unwrap_or(&formatted);
         output.extend_from_slice(slice.as_bytes());
         if slice.len() < FITS_CARD_SIZE {
-            output.resize(output.len() + FITS_CARD_SIZE - slice.len(), b' ');
+            output.resize(output.len() + FITS_CARD_SIZE - slice.len(), FITS_BYTE_SPACE);
         }
     }
 }
@@ -592,7 +623,10 @@ pub(crate) fn encode_fits_with_options(
     };
     let mut output: Vec<u8> = Vec::new();
     output.extend_from_slice(FITS_SIMPLE_CARD);
-    output.resize(output.len() + FITS_CARD_SIZE - FITS_SIMPLE_CARD.len(), b' ');
+    output.resize(
+        output.len() + FITS_CARD_SIZE - FITS_SIMPLE_CARD.len(),
+        FITS_BYTE_SPACE,
+    );
     push_card(&mut output, FITS_KEY_BITPIX, bitpix_str);
     push_card(&mut output, FITS_KEY_NAXIS, &naxis.to_string());
     push_card(&mut output, FITS_KEY_NAXIS1, &image.width().to_string());
@@ -606,9 +640,12 @@ pub(crate) fn encode_fits_with_options(
         push_custom_card(&mut output, key, value);
     }
     output.extend_from_slice(FITS_END);
-    output.resize(output.len() + FITS_CARD_SIZE - FITS_END.len(), b' ');
+    output.resize(
+        output.len() + FITS_CARD_SIZE - FITS_END.len(),
+        FITS_BYTE_SPACE,
+    );
     let header_len: usize = padded(output.len())?;
-    output.resize(header_len, b' ');
+    output.resize(header_len, FITS_BYTE_SPACE);
     let plane_bytes: usize = pixels
         .len()
         .checked_mul(elem_bytes)
