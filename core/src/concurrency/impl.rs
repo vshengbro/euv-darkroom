@@ -464,7 +464,7 @@ where
         self.set_live_count(next_count);
     }
 
-    /// Removes `slot` from all shard structures, updates `owner_entry.bytes`, and returns `(bytes, value)`.
+    /// Removes `slot` from all shard structures, updates `owner_entry.bytes`, and returns `(bytes, emptied_owner, value)`.
     ///
     /// # Arguments
     ///
@@ -472,8 +472,8 @@ where
     ///
     /// # Returns
     ///
-    /// - `Option<(u64, V)>` - Removed entry's byte count and value payload.
-    pub(crate) fn remove_slot(&mut self, slot: usize) -> Option<(u64, V)> {
+    /// - `Option<(u64, Option<u64>, V)>` - Removed byte count, emptied owner ID if last entry, and payload.
+    pub(crate) fn remove_slot(&mut self, slot: usize) -> Option<(u64, Option<u64>, V)> {
         let (owner_id, key_arc, bytes): (u64, Arc<K>, u64) = match self.get_slots().get(slot) {
             Some(Some(node)) => (
                 node.get_owner_id(),
@@ -503,7 +503,8 @@ where
         self.get_mut_free_slots().push(slot);
         let next_count: usize = self.get_live_count().saturating_sub(1);
         self.set_live_count(next_count);
-        Some((bytes, removed_node.into_value()))
+        let emptied_owner: Option<u64> = if owner_empty { Some(owner_id) } else { None };
+        Some((bytes, emptied_owner, removed_node.into_value()))
     }
 
     /// Evicts `owner_id`'s LRU entries inside this shard until adding `needed_bytes` fits `max_owner`.
@@ -536,7 +537,7 @@ where
             if fits || tail_slot == LRU_NONE || tail_slot == protected_slot {
                 break;
             }
-            if let Some((freed, _val)) = self.remove_slot(tail_slot) {
+            if let Some((freed, _emptied, _val)) = self.remove_slot(tail_slot) {
                 evicted_bytes = evicted_bytes.saturating_add(freed);
                 eviction_count = eviction_count.saturating_add(1);
             } else {
@@ -1101,7 +1102,7 @@ where
                     return true;
                 }
                 let mut total_freed: u64 = evicted_bytes;
-                if let Some((removed_bytes, _old_val)) = shard.remove_slot(slot) {
+                if let Some((removed_bytes, _emptied, _old_val)) = shard.remove_slot(slot) {
                     total_freed = total_freed.saturating_add(removed_bytes);
                 }
                 if total_freed > 0 {
@@ -1168,7 +1169,7 @@ where
                     |owner_state: &OwnerShardState<K>| owner_state.get_entries().get(&key).copied(),
                 );
                 if let Some(slot) = concurrent_slot
-                    && let Some((removed_bytes, _old_val)) = shard.remove_slot(slot)
+                    && let Some((removed_bytes, _emptied, _old_val)) = shard.remove_slot(slot)
                 {
                     freed_in_shard = freed_in_shard.saturating_add(removed_bytes);
                 }
@@ -1202,6 +1203,7 @@ where
                 thread::yield_now();
             }
         }
+        self.try_reclaim_owner_entry(owner_id);
         false
     }
 
@@ -1242,20 +1244,22 @@ where
     pub fn remove(&self, owner_id: u64, key: &K) -> Option<V> {
         let shard_idx: usize = owner_shard_index(owner_id);
         let shard_slot: &CacheShardSlot<K, V> = &self.get_shards()[shard_idx];
-        let removed: Option<(u64, V)> = {
+        let removed: Option<(u64, Option<u64>, V)> = {
             let mut shard: MutexGuard<'_, CacheShard<K, V>> = lock_mutex(shard_slot.get_state());
             let slot: usize = shard.get_owners().get(&owner_id).and_then(
                 |owner_state: &OwnerShardState<K>| owner_state.get_entries().get(key).copied(),
             )?;
-            let result: Option<(u64, V)> = shard.remove_slot(slot);
+            let result: Option<(u64, Option<u64>, V)> = shard.remove_slot(slot);
             shard_slot.sync_published_meta(&shard);
             result
         };
-        let (bytes, value): (u64, V) = removed?;
+        let (bytes, emptied_owner, value): (u64, Option<u64>, V) = removed?;
         if bytes > 0 {
             let _global: u64 = atomic_sub_clamped(self.get_used_bytes().get_value(), bytes);
         }
-        self.try_reclaim_owner_entry(owner_id);
+        if let Some(oid) = emptied_owner {
+            self.try_reclaim_owner_entry(oid);
+        }
         Some(value)
     }
 
@@ -1304,14 +1308,18 @@ where
         for table in self.get_owner_tables().iter() {
             let mut guard: RwLockWriteGuard<'_, HashMap<u64, Arc<OwnerEntry>, OwnerHashBuilder>> =
                 write_rwlock(table);
-            guard.retain(|_: &u64, entry: &mut Arc<OwnerEntry>| {
-                entry
-                    .get_bytes()
-                    .get_value()
-                    .load(atomic::Ordering::Acquire)
-                    > 0
-                    || Arc::strong_count(entry) > 1
-            });
+            guard.retain(
+                |_: &u64, entry: &mut Arc<OwnerEntry>| match Arc::get_mut(entry) {
+                    Some(unique) => {
+                        unique
+                            .get_bytes()
+                            .get_value()
+                            .load(atomic::Ordering::Acquire)
+                            > 0
+                    }
+                    None => true,
+                },
+            );
         }
     }
 
@@ -1384,16 +1392,19 @@ where
             &self.get_owner_tables()[stripe];
         let mut write_guard: RwLockWriteGuard<'_, HashMap<u64, Arc<OwnerEntry>, OwnerHashBuilder>> =
             write_rwlock(table);
-        let removable: bool = write_guard
-            .get(&owner_id)
-            .is_some_and(|entry: &Arc<OwnerEntry>| {
-                entry
-                    .get_bytes()
-                    .get_value()
-                    .load(atomic::Ordering::Acquire)
-                    == 0
-                    && Arc::strong_count(entry) == 1
-            });
+        let removable: bool = match write_guard.get_mut(&owner_id) {
+            Some(entry_arc) => match Arc::get_mut(entry_arc) {
+                Some(unique) => {
+                    unique
+                        .get_bytes()
+                        .get_value()
+                        .load(atomic::Ordering::Acquire)
+                        == 0
+                }
+                None => false,
+            },
+            None => false,
+        };
         if removable {
             write_guard.remove(&owner_id);
         }
@@ -1417,10 +1428,11 @@ where
         let shard_idx: usize = owner_shard_index(victim_owner);
         let shard_slot: &CacheShardSlot<K, V> = &self.get_shards()[shard_idx];
         let goal: u64 = target_bytes.max(1);
-        let (evicted_count, freed_bytes): (usize, u64) = {
+        let (evicted_count, freed_bytes, victim_emptied): (usize, u64, bool) = {
             let mut shard: MutexGuard<'_, CacheShard<K, V>> = lock_mutex(shard_slot.get_state());
             let mut count: usize = 0;
             let mut freed: u64 = 0;
+            let mut emptied: bool = false;
             while freed < goal {
                 let tail_slot: usize = match shard.get_owners().get(&victim_owner) {
                     Some(owner_state) if owner_state.get_tail() != LRU_NONE => {
@@ -1429,9 +1441,12 @@ where
                     _ => break,
                 };
                 match shard.remove_slot(tail_slot) {
-                    Some((bytes, _val)) => {
+                    Some((bytes, emptied_owner, _val)) => {
                         count = count.saturating_add(1);
                         freed = freed.saturating_add(bytes);
+                        if emptied_owner.is_some() {
+                            emptied = true;
+                        }
                     }
                     None => break,
                 }
@@ -1440,10 +1455,13 @@ where
                 single_writer_add(shard_slot.get_evictions(), count as u64);
                 shard_slot.sync_published_meta(&shard);
             }
-            (count, freed)
+            (count, freed, emptied)
         };
         if freed_bytes > 0 {
             let _global: u64 = atomic_sub_clamped(self.get_used_bytes().get_value(), freed_bytes);
+        }
+        if victim_emptied {
+            self.try_reclaim_owner_entry(victim_owner);
         }
         (evicted_count, freed_bytes)
     }
@@ -1570,19 +1588,23 @@ where
     /// - `(usize, u64)` - Tuple `(evicted_entries, freed_bytes)`.
     pub(crate) fn evict_global_tail_in_shard(&self, shard_idx: usize) -> (usize, u64) {
         let shard_slot: &CacheShardSlot<K, V> = &self.get_shards()[shard_idx];
-        let (count, freed_bytes): (usize, u64) = {
+        let (count, freed_bytes, emptied_owners): (usize, u64, Vec<u64>) = {
             let mut shard: MutexGuard<'_, CacheShard<K, V>> = lock_mutex(shard_slot.get_state());
             let mut evicted: usize = 0;
             let mut freed: u64 = 0;
+            let mut emptied: Vec<u64> = Vec::new();
             while freed == 0 {
                 let tail_slot: usize = shard.get_global_tail();
                 if tail_slot == LRU_NONE {
                     break;
                 }
                 match shard.remove_slot(tail_slot) {
-                    Some((bytes, _val)) => {
+                    Some((bytes, emptied_owner, _val)) => {
                         evicted = evicted.saturating_add(1);
                         freed = freed.saturating_add(bytes);
+                        if let Some(oid) = emptied_owner {
+                            emptied.push(oid);
+                        }
                     }
                     None => break,
                 }
@@ -1591,10 +1613,13 @@ where
                 single_writer_add(shard_slot.get_evictions(), evicted as u64);
                 shard_slot.sync_published_meta(&shard);
             }
-            (evicted, freed)
+            (evicted, freed, emptied)
         };
         if freed_bytes > 0 {
             let _global: u64 = atomic_sub_clamped(self.get_used_bytes().get_value(), freed_bytes);
+        }
+        for oid in emptied_owners {
+            self.try_reclaim_owner_entry(oid);
         }
         (count, freed_bytes)
     }
@@ -1915,13 +1940,13 @@ impl MemoryBudget {
             '_,
             HashMap<u64, Arc<PaddedAtomicU64>, OwnerHashBuilder>,
         > = write_rwlock(table);
-        let removable: bool =
-            write_guard
-                .get(&owner_id)
-                .is_some_and(|counter: &Arc<PaddedAtomicU64>| {
-                    counter.get_value().load(atomic::Ordering::Acquire) == 0
-                        && Arc::strong_count(counter) == 1
-                });
+        let removable: bool = match write_guard.get_mut(&owner_id) {
+            Some(counter_arc) => match Arc::get_mut(counter_arc) {
+                Some(unique) => unique.get_value().load(atomic::Ordering::Acquire) == 0,
+                None => false,
+            },
+            None => false,
+        };
         if removable {
             write_guard.remove(&owner_id);
         }

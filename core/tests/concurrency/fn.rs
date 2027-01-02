@@ -614,3 +614,115 @@ fn sharded_owner_cache_contention_benchmark_scales_over_4x_vs_single_mutex() {
         churn_cache.used_bytes()
     );
 }
+
+#[test]
+fn memory_budget_reclaim_has_zero_leak_under_same_owner_contention() {
+    let iters: usize = if cfg!(debug_assertions) {
+        15_000
+    } else {
+        80_000
+    };
+    let budget: Arc<MemoryBudget> = Arc::new(MemoryBudget::new(1_000_000));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for _ in 0..8_usize {
+        let shared: Arc<MemoryBudget> = Arc::clone(&budget);
+        let handle: JoinHandle<()> = thread::spawn(move || {
+            for _ in 0..iters {
+                assert!(shared.try_reserve(0, 64));
+                assert_eq!(shared.release(0, 64), 64);
+            }
+        });
+        handles.push(handle);
+    }
+    for handle in handles {
+        assert!(handle.join().is_ok());
+    }
+    assert_eq!(budget.owner_usage(0), 0);
+    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(budget.stats().get_active_owners(), 0);
+    let tight: Arc<MemoryBudget> = Arc::new(MemoryBudget::new(4_096));
+    let tight_iters: usize = if cfg!(debug_assertions) {
+        5_000
+    } else {
+        30_000
+    };
+    let mut tight_handles: Vec<JoinHandle<()>> = Vec::with_capacity(16);
+    for tid in 0..16_u64 {
+        let shared: Arc<MemoryBudget> = Arc::clone(&tight);
+        let handle: JoinHandle<()> = thread::spawn(move || {
+            let owner: u64 = tid % 4;
+            for step in 0..tight_iters {
+                if let Some(_guard) = shared.try_reserve_guard(owner, 128) {
+                    assert!(shared.used_bytes() <= 4_096);
+                }
+                if shared.try_reserve(owner, 64) {
+                    let _freed: u64 = shared.release(owner, 64);
+                }
+                if step % 1_000 == 999 {
+                    let _purged: u64 = shared.release_owner(owner);
+                }
+            }
+        });
+        tight_handles.push(handle);
+    }
+    for handle in tight_handles {
+        assert!(handle.join().is_ok());
+    }
+    for owner in 0..4_u64 {
+        let _purged: u64 = tight.release_owner(owner);
+        assert_eq!(tight.owner_usage(owner), 0);
+    }
+    assert_eq!(tight.used_bytes(), 0);
+    assert_eq!(tight.stats().get_active_owners(), 0);
+}
+
+#[test]
+fn sharded_owner_cache_reclaims_evicted_transient_owners_without_quadratic_slowdown() {
+    let cache: ShardedOwnerCache<u64, u64> = ShardedOwnerCache::new(1_024, 512);
+    let batch_size: u64 = if cfg!(debug_assertions) { 1_000 } else { 5_000 };
+    let batches: u64 = 6;
+    let mut batch_ms: Vec<f64> = Vec::with_capacity(batches as usize);
+    for b in 0..batches {
+        let start_id: u64 = b * batch_size;
+        let end_id: u64 = start_id + batch_size;
+        let t0: Instant = Instant::now();
+        for oid in start_id..end_id {
+            assert!(cache.insert(oid, 1, oid, 64));
+        }
+        batch_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+    assert!(cache.used_bytes() <= 1_024);
+    assert!(cache.active_owner_count() <= 16);
+    assert!(cache.len() <= 16);
+    let total_owners: u64 = batch_size * batches;
+    let mut live_sum: u64 = 0;
+    for oid in 0..total_owners {
+        live_sum = live_sum.saturating_add(cache.owner_bytes(oid));
+    }
+    assert_eq!(live_sum, cache.used_bytes());
+    let t_scan: Instant = Instant::now();
+    for _ in 0..1_000_usize {
+        assert!(black_box(cache.active_owner_count()) <= 16);
+    }
+    let scan_ms: f64 = t_scan.elapsed().as_secs_f64() * 1_000.0;
+    let first_ms: f64 = batch_ms[0];
+    let last_ms: f64 = batch_ms[(batches - 1) as usize];
+    println!(
+        "[bench:concurrency-w7-transient] {} transient owners | batch0={:.2}ms batch5={:.2}ms 1000x_active_scan={:.2}ms",
+        total_owners, first_ms, last_ms, scan_ms
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            last_ms <= first_ms * 4.0 + 15.0,
+            "transient owner eviction degraded super-linearly: batch0={first_ms:.2}ms batch5={last_ms:.2}ms"
+        );
+        assert!(
+            scan_ms < 20.0,
+            "zombie owner_tables entries slowed 1000x active_owner_count to {scan_ms:.2}ms"
+        );
+    }
+    cache.clear();
+    assert_eq!(cache.used_bytes(), 0);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.active_owner_count(), 0);
+}
