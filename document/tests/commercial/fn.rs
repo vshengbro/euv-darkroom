@@ -165,3 +165,145 @@ fn edge_refine_selection_snaps_rough_mask_to_sharp_luminance_boundary() {
     assert!(inside > 0.85, "inside={inside}");
     assert!(spilled < 0.25, "spilled={spilled}");
 }
+
+#[test]
+fn clipped_adjustment_propagates_base_clip_and_sample_composite_matches_styled_render() {
+    let base: Rgba32FImage = Rgba32FImage::from_fn(8, 8, |x: u32, _y: u32| {
+        if x < 4 {
+            Rgba([0.5, 0.2, 0.1, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let top: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([0.0, 0.0, 1.0, 1.0]));
+    let mut doc: Document = Document::new(base).unwrap();
+    doc.edit(Edit::AddAdjustment(
+        "Exp".into(),
+        LayerAdjustment::Exposure {
+            exposure: 1.0,
+            offset: 0.0,
+            gamma: 1.0,
+        },
+    ))
+    .unwrap();
+    doc.edit(Edit::ToggleClipping).unwrap();
+    doc.edit(Edit::Add("Top".into(), top)).unwrap();
+    doc.edit(Edit::ToggleClipping).unwrap();
+    let rendered: Rgba32FImage = doc.render();
+    assert!((rendered.get_pixel(2, 4).0[2] - 1.0).abs() < 1.0e-5);
+    assert!((rendered.get_pixel(2, 4).0[3] - 1.0).abs() < 1.0e-5);
+    assert_eq!(rendered.get_pixel(6, 4).0[3], 0.0);
+    doc.edit(Edit::Select(0)).unwrap();
+    doc.edit(Edit::SetLayerStyle(Some(LayerStyle::with_stroke(
+        2,
+        [1.0, 1.0, 0.0, 1.0],
+    ))))
+    .unwrap();
+    let styled_render: Rgba32FImage = doc.render();
+    let stroke_px: [f32; 4] = styled_render.get_pixel(4, 4).0;
+    assert!(stroke_px[0] > 0.5 && stroke_px[3] > 0.5);
+    let sampled: [f32; 4] = doc.sample_composite(4, 4).unwrap();
+    for c in 0..4 {
+        assert!((sampled[c] - stroke_px[c]).abs() < 1.0e-5);
+    }
+}
+
+#[test]
+fn merge_down_clears_baked_effects_and_channels_survive_geometry_edits() {
+    let base: Rgba32FImage = Rgba32FImage::from_fn(8, 8, |x: u32, _y: u32| {
+        if x < 4 {
+            Rgba([0.8, 0.4, 0.2, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let top: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([0.2, 0.6, 0.4, 0.5]));
+    let mut doc: Document = Document::new(base).unwrap();
+    doc.edit(Edit::SetFillOpacity(0.5)).unwrap();
+    doc.edit(Edit::SetLayerStyle(Some(LayerStyle::with_stroke(
+        1,
+        [1.0, 0.0, 0.0, 1.0],
+    ))))
+    .unwrap();
+    doc.edit(Edit::Add("Top".into(), top)).unwrap();
+    let before_merge: Rgba32FImage = doc.render();
+    doc.edit(Edit::MergeDown).unwrap();
+    let after_merge: Rgba32FImage = doc.render();
+    assert_eq!(doc.layers()[0].get_fill_opacity(), 1.0);
+    assert!(doc.layers()[0].get_style().is_none());
+    assert!(doc.layers()[0].get_blend_if().is_none());
+    let max_diff: f32 = before_merge
+        .as_raw()
+        .iter()
+        .zip(after_merge.as_raw().iter())
+        .map(|(a, b): (&f32, &f32)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1.0e-4, "merge_down double applied: {max_diff}");
+    doc.edit(Edit::Rect(0, 0, 4, 4)).unwrap();
+    doc.edit(Edit::SaveChannel("ROI".into())).unwrap();
+    doc.edit(Edit::Resize(16, 12)).unwrap();
+    doc.edit(Edit::LoadChannel("ROI".into(), SelectionOp::Replace))
+        .unwrap();
+    assert_eq!(doc.selection().unwrap().len(), 16 * 12);
+    doc.edit(Edit::Rotate).unwrap();
+    doc.edit(Edit::LoadChannel("ROI".into(), SelectionOp::Replace))
+        .unwrap();
+    assert_eq!(doc.selection().unwrap().len(), 12 * 16);
+    doc.edit(Edit::Crop(1, 1, 6, 8)).unwrap();
+    doc.edit(Edit::LoadChannel("ROI".into(), SelectionOp::Replace))
+        .unwrap();
+    assert_eq!(doc.selection().unwrap().len(), 6 * 8);
+    let edge: Rgba32FImage = Rgba32FImage::from_fn(8, 8, |x: u32, _y: u32| {
+        if x < 4 {
+            Rgba([1.0, 0.5, 0.25, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let mut edge_doc: Document = Document::new(edge).unwrap();
+    edge_doc.edit(Edit::Resize(4, 4)).unwrap();
+    for px in edge_doc.active_image().pixels() {
+        if px[3] > 1.0e-4 {
+            assert!((px[0] - 1.0).abs() < 1.0e-4);
+            assert!((px[1] - 0.5).abs() < 1.0e-4);
+        }
+    }
+}
+
+#[test]
+fn lock_pixels_lock_alpha_and_wide_stroke_style_behave_accurately() {
+    let base: Rgba32FImage = Rgba32FImage::from_fn(80, 80, |x: u32, y: u32| {
+        if (36..44).contains(&x) && (36..44).contains(&y) {
+            Rgba([0.4, 0.4, 0.4, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let mut doc: Document = Document::new(base).unwrap();
+    doc.edit(Edit::SetLockPixels(true)).unwrap();
+    assert!(doc.edit(Edit::Fill([1.0, 0.0, 0.0, 1.0])).is_err());
+    assert!(doc.edit(Edit::Move(1, 0)).is_err());
+    assert!(doc.edit(Edit::FlipX).is_err());
+    assert!(
+        doc.edit(Edit::Stroke(
+            vec![(40.0, 40.0)],
+            2.0,
+            [1.0, 0.0, 0.0, 1.0],
+            PaintTool::Brush,
+        ))
+        .is_err()
+    );
+    doc.edit(Edit::SetLockPixels(false)).unwrap();
+    doc.edit(Edit::SetLockAlpha(true)).unwrap();
+    doc.edit(Edit::Fill([0.0, 1.0, 0.0, 1.0])).unwrap();
+    assert_eq!(doc.active_image().get_pixel(0, 0).0[3], 0.0);
+    assert!((doc.active_image().get_pixel(40, 40).0[1] - 1.0).abs() < 1.0e-5);
+    assert!((doc.active_image().get_pixel(40, 40).0[3] - 1.0).abs() < 1.0e-5);
+    doc.edit(Edit::SetLayerStyle(Some(LayerStyle::with_stroke(
+        36,
+        [1.0, 0.0, 0.0, 1.0],
+    ))))
+    .unwrap();
+    let wide: Rgba32FImage = doc.render();
+    assert!(wide.get_pixel(78, 40).0[3] > 0.5);
+}

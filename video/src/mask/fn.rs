@@ -309,7 +309,7 @@ fn box_blur_mask(mask: &mut [f32], width: usize, height: usize, radius: usize) {
     let mut temp: Vec<f32> = vec![0.0; mask.len()];
     let r: isize = radius as isize;
     let win: f64 = (radius * 2 + 1) as f64;
-    for _ in 0..2 {
+    for _ in 0..3 {
         temp.par_chunks_mut(width)
             .enumerate()
             .for_each(|(y, out_row): (usize, &mut [f32])| {

@@ -41,7 +41,15 @@ pub(crate) use lombok_macros::{Data, Getter, Setter};
 pub(crate) use metadata::*;
 pub(crate) use psd::*;
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
-pub(crate) use rawler::{RawImage, RawImageData, RawlerError, decoders, imgop, rawsource};
+pub(crate) use rawler::{
+    RawImage, RawImageData, RawlerError, decoders,
+    imgop::{
+        self,
+        highlights::HighlightMode,
+        render::{RenderOptions, RenderedImage},
+    },
+    rawsource,
+};
 pub(crate) use rayon::prelude::*;
 pub(crate) use serde::{Deserialize, Serialize};
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]

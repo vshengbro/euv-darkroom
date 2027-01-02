@@ -78,6 +78,12 @@ pub(crate) struct AudioMixItem {
     /// Linear amplitude gain multiplier.
     #[get(pub(crate), type(copy))]
     pub(crate) gain: f32,
+    /// Stereo pan position in `-1.0..=1.0` (`0.0` = center).
+    #[get(pub(crate), type(copy))]
+    pub(crate) pan: f32,
+    /// Whether this audio segment plays in reverse.
+    #[get(pub(crate), type(copy))]
+    pub(crate) reversed: bool,
     /// Fade-in duration in seconds.
     #[get(pub(crate), type(copy))]
     pub(crate) fade_in_sec: f64,

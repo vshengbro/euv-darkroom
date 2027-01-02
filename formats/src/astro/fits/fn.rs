@@ -312,22 +312,30 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
     } else {
         let mut pixels: Vec<f32> = vec![1.0; pixel_count * 4];
         for channel in 0..channels {
-            for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let raw_val: f64 = read_sample(data, channel * pixel_count + index, bitpix)?;
-                if raw_val.is_nan() && bitpix < 0 {
-                    *pixel = [0.0; 4];
-                    continue;
-                }
-                let value: f32 = (raw_val * scale + zero) as f32;
-                if !value.is_finite() {
-                    return Err(FITS_ERROR_SAMPLE.into());
-                }
-                if channels == 1 {
-                    pixel[..3].fill(value);
-                } else {
-                    pixel[channel] = value;
-                }
-            }
+            pixels
+                .par_chunks_exact_mut(4)
+                .enumerate()
+                .with_min_len(4096)
+                .try_for_each(
+                    |(index, pixel): (usize, &mut [f32])| -> Result<(), String> {
+                        let raw_val: f64 =
+                            read_sample(data, channel * pixel_count + index, bitpix)?;
+                        if raw_val.is_nan() && bitpix < 0 {
+                            pixel.copy_from_slice(&[0.0; 4]);
+                            return Ok(());
+                        }
+                        let value: f32 = (raw_val * scale + zero) as f32;
+                        if !value.is_finite() {
+                            return Err(FITS_ERROR_SAMPLE.into());
+                        }
+                        if channels == 1 {
+                            pixel[..3].fill(value);
+                        } else {
+                            pixel[channel] = value;
+                        }
+                        Ok(())
+                    },
+                )?;
         }
         Rgba32FImage::from_raw(width, height, pixels).ok_or_else(|| FITS_ERROR_SIZE.to_string())?
     };

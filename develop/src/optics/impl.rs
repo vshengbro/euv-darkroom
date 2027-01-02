@@ -139,6 +139,25 @@ impl Develop {
         image: &Rgba32FImage,
         degree: u8,
     ) -> Result<Rgba32FImage, String> {
+        Self::extract_background_poly_mode(image, degree, true)
+    }
+
+    /// Fits a 2D polynomial sky/lighting surface (degree `1..=3`) and removes it via subtraction or division.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `u8` - Polynomial surface degree (`1`, `2`, or `3`).
+    /// - `bool` - When `true`, subtracts additive gradient; when `false`, divides multiplicative vignetting.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Background-flattened linear image or degree error.
+    pub fn extract_background_poly_mode(
+        image: &Rgba32FImage,
+        degree: u8,
+        subtract: bool,
+    ) -> Result<Rgba32FImage, String> {
         if !(1..=3).contains(&degree) {
             return Err(ERROR_POLY_DEGREE.to_owned());
         }
@@ -251,7 +270,12 @@ impl Develop {
                             .zip(phi.iter())
                             .map(|(&a, &p): (&f64, &f64)| a * p)
                             .sum();
-                        let adjusted: f64 = f64::from(row[base + c]) - (bg - target_floor[c]);
+                        let adjusted: f64 = if subtract {
+                            f64::from(row[base + c]) - (bg - target_floor[c])
+                        } else {
+                            let denom: f64 = bg.max(1.0e-5);
+                            f64::from(row[base + c]) * (target_floor[c].max(1.0e-5) / denom)
+                        };
                         row[base + c] = adjusted as f32;
                     }
                 }

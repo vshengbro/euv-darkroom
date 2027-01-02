@@ -129,20 +129,43 @@ impl Resampler {
                     let mut pg: f32 = 0.0;
                     let mut pb: f32 = 0.0;
                     let mut pa: f32 = 0.0;
+                    let mut min_rgb: [f32; 3] = [f32::INFINITY; 3];
+                    let mut max_rgb: [f32; 3] = [f32::NEG_INFINITY; 3];
                     for (k, &wt) in weights.iter().enumerate() {
                         let idx: usize = (*start + k) * mid_stride + dx * 4;
+                        let tap_a: f32 = mid[idx + 3];
+                        if tap_a > ALPHA_EPSILON {
+                            let inv_tap: f32 = 1.0 / tap_a;
+                            min_rgb[0] = min_rgb[0].min(mid[idx] * inv_tap);
+                            min_rgb[1] = min_rgb[1].min(mid[idx + 1] * inv_tap);
+                            min_rgb[2] = min_rgb[2].min(mid[idx + 2] * inv_tap);
+                            max_rgb[0] = max_rgb[0].max(mid[idx] * inv_tap);
+                            max_rgb[1] = max_rgb[1].max(mid[idx + 1] * inv_tap);
+                            max_rgb[2] = max_rgb[2].max(mid[idx + 2] * inv_tap);
+                        }
                         pr += mid[idx] * wt;
                         pg += mid[idx + 1] * wt;
                         pb += mid[idx + 2] * wt;
-                        pa += mid[idx + 3] * wt;
+                        pa += tap_a * wt;
                     }
                     let out_a: f32 = pa.clamp(0.0, 1.0);
                     let out_idx: usize = dx * 4;
-                    if out_a > ALPHA_EPSILON && pa.abs() > ALPHA_EPSILON {
+                    if out_a > ALPHA_EPSILON && pa > ALPHA_EPSILON {
                         let inv: f32 = 1.0 / pa;
-                        dst_row[out_idx] = pr * inv;
-                        dst_row[out_idx + 1] = pg * inv;
-                        dst_row[out_idx + 2] = pb * inv;
+                        let mut r: f32 = pr * inv;
+                        let mut g: f32 = pg * inv;
+                        let mut b: f32 = pb * inv;
+                        if filter == ResampleFilter::Lanczos3
+                            && min_rgb[0].is_finite()
+                            && max_rgb[0].is_finite()
+                        {
+                            r = r.clamp(min_rgb[0], max_rgb[0]);
+                            g = g.clamp(min_rgb[1], max_rgb[1]);
+                            b = b.clamp(min_rgb[2], max_rgb[2]);
+                        }
+                        dst_row[out_idx] = r;
+                        dst_row[out_idx + 1] = g;
+                        dst_row[out_idx + 2] = b;
                         dst_row[out_idx + 3] = out_a;
                     }
                 }
@@ -188,9 +211,24 @@ impl Resampler {
                     if w.abs() <= 1.0e-9 {
                         continue;
                     }
-                    let sx: f32 = ((inv[0][0] * fx + inv[0][1] * fy + inv[0][2]) / w) as f32;
-                    let sy: f32 = ((inv[1][0] * fx + inv[1][1] * fy + inv[1][2]) / w) as f32;
-                    let px: [f32; 4] = sample_pixel(image, sx, sy, filter, false);
+                    let num_x: f64 = inv[0][0] * fx + inv[0][1] * fy + inv[0][2];
+                    let num_y: f64 = inv[1][0] * fx + inv[1][1] * fy + inv[1][2];
+                    let sx_f64: f64 = num_x / w;
+                    let sy_f64: f64 = num_y / w;
+                    let dsx_dx: f64 = (inv[0][0] - sx_f64 * inv[2][0]) / w;
+                    let dsx_dy: f64 = (inv[0][1] - sx_f64 * inv[2][1]) / w;
+                    let dsy_dx: f64 = (inv[1][0] - sy_f64 * inv[2][0]) / w;
+                    let dsy_dy: f64 = (inv[1][1] - sy_f64 * inv[2][1]) / w;
+                    let scale_x: f32 = dsx_dx.hypot(dsx_dy).clamp(1.0, 8.0) as f32;
+                    let scale_y: f32 = dsy_dx.hypot(dsy_dy).clamp(1.0, 8.0) as f32;
+                    let px: [f32; 4] = sample_pixel_scaled(
+                        image,
+                        sx_f64 as f32,
+                        sy_f64 as f32,
+                        (scale_x, scale_y),
+                        filter,
+                        false,
+                    );
                     let base: usize = dx * 4;
                     row[base..base + 4].copy_from_slice(&px);
                 }

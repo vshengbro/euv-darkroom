@@ -16,20 +16,66 @@ pub(crate) fn build_master(
     kind: MasterKind,
     combine_mode: Combine,
 ) -> Result<Rgba32FImage, String> {
-    let (width, height): (u32, u32) = registration::validate_frames(frames)?;
+    if kind == MasterKind::Flat {
+        return build_master_flat_calibrated(frames, None, None, combine_mode);
+    }
+    let _dims: (u32, u32) = registration::validate_frames(frames)?;
     let mut opts: StackOptions = StackOptions::default();
     opts.set_registration(Registration::None)
         .set_combine(combine_mode)
         .set_keep(1.0)
         .set_local(false);
-    if kind != MasterKind::Flat {
-        return Ok(registration::stack_frames(frames, &opts, None, None)?.into_image());
+    Ok(registration::stack_frames(frames, &opts, None, None)?.into_image())
+}
+
+/// Builds a bias/flat-dark calibrated unit-normalized Master Flat frame.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Raw flat calibration frames of matching dimensions.
+/// - `Option<&Rgba32FImage>` - Optional Master Bias subtracted when no Master Flat-Dark is provided.
+/// - `Option<&Rgba32FImage>` - Optional Master Flat-Dark subtracted from each flat before normalization.
+/// - `Combine` - Robust pixel combiner.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Calibrated unit-normalized Master Flat image.
+pub(crate) fn build_master_flat_calibrated(
+    frames: &[&Rgba32FImage],
+    master_bias: Option<&Rgba32FImage>,
+    master_flat_dark: Option<&Rgba32FImage>,
+    combine_mode: Combine,
+) -> Result<Rgba32FImage, String> {
+    let (width, height): (u32, u32) = registration::validate_frames(frames)?;
+    let subtrahend: Option<&Rgba32FImage> = master_flat_dark.or(master_bias);
+    if let Some(cal) = subtrahend
+        && cal.dimensions() != (width, height)
+    {
+        return Err(String::from(FLAT_CAL_DIM_ERROR));
     }
+    let mut opts: StackOptions = StackOptions::default();
+    opts.set_registration(Registration::None)
+        .set_combine(combine_mode)
+        .set_keep(1.0)
+        .set_local(false);
     let count: usize = width as usize * height as usize;
+    let cal_pixels: Option<&[[f32; 4]]> =
+        subtrahend.map(|img: &Rgba32FImage| &img.as_raw().as_chunks::<4>().0[..count]);
     let normalized: Vec<Rgba32FImage> = frames
         .par_iter()
         .map(|frame: &&Rgba32FImage| {
-            let medians: [f64; 3] = channel_medians(frame);
+            let mut copy: Rgba32FImage = (*frame).clone();
+            if let Some(cal) = cal_pixels {
+                let dst: &mut [[f32; 4]] = &mut copy.as_mut().as_chunks_mut::<4>().0[..count];
+                for (px, sub) in dst.iter_mut().zip(cal.iter()) {
+                    if px[3] > 0.0 {
+                        px[0] = (px[0] - sub[0]).max(0.0);
+                        px[1] = (px[1] - sub[1]).max(0.0);
+                        px[2] = (px[2] - sub[2]).max(0.0);
+                    }
+                }
+            }
+            let medians: [f64; 3] = channel_medians(&copy);
             if medians.iter().any(|m: &f64| *m <= MIN_FLAT_MEDIAN) {
                 return Err(String::from(FLAT_ZERO_ERROR));
             }
@@ -38,7 +84,6 @@ pub(crate) fn build_master(
                 (1.0 / medians[1]) as f32,
                 (1.0 / medians[2]) as f32,
             ];
-            let mut copy: Rgba32FImage = (*frame).clone();
             let pixels: &mut [[f32; 4]] = &mut copy.as_mut().as_chunks_mut::<4>().0[..count];
             for px in pixels {
                 if px[3] > 0.0 {

@@ -478,6 +478,16 @@ fn video_set_clip_props(
         None => None,
     };
     let aspect: Option<AspectPreset> = opt_str(args, K_ASPECT).map(|s: &str| parse_aspect(Some(s)));
+    let speed: Option<f64> = match args.get(K_SPEED) {
+        Some(v) => {
+            let s: f64 = v.as_f64().ok_or_else(|| ERR_INVALID_ARG.to_string())?;
+            if !s.is_finite() || !(0.1..=16.0).contains(&s) {
+                return Err(ERR_INVALID_ARG.to_string());
+            }
+            Some(s)
+        }
+        None => None,
+    };
     let opacity: Option<f32> = args
         .get(K_OPACITY)
         .and_then(Value::as_f64)
@@ -508,6 +518,11 @@ fn video_set_clip_props(
     mutate_video(engine, sid, |vs: &mut VideoSession| {
         let proj_w: u32 = vs.get_project().get_width();
         let proj_h: u32 = vs.get_project().get_height();
+        let (src_w, src_h): (u32, u32) = if aspect.is_some() {
+            resolve_clip_source_dims(vs, clip_id).unwrap_or((proj_w, proj_h))
+        } else {
+            (proj_w, proj_h)
+        };
         vs.mutate_clip(clip_id, |clip: &mut VideoClip| {
             if let Some(tr) = transform {
                 clip.set_transform(tr);
@@ -515,7 +530,10 @@ fn video_set_clip_props(
             if let Some(cr) = crop {
                 clip.set_crop(cr);
             } else if let Some(asp) = aspect {
-                clip.set_crop(asp.fit_crop(proj_w, proj_h));
+                clip.set_crop(asp.fit_crop(src_w, src_h));
+            }
+            if let Some(spd) = speed {
+                clip.set_speed(spd);
             }
             if let Some(op) = opacity {
                 clip.set_opacity(op.clamp(0.0, 1.0));
@@ -552,6 +570,40 @@ fn video_set_clip_props(
         out.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
         Ok(Value::Object(out))
     })
+}
+
+/// Resolves the native pixel dimensions of a clip's underlying source media when known.
+///
+/// # Arguments
+/// - `&VideoSession` - Active timeline session.
+/// - `u64` - Target clip identifier.
+///
+/// # Returns
+/// `Option<(u32, u32)>` - Source `(width, height)` if resolvable from memory frames or media metadata.
+fn resolve_clip_source_dims(vs: &VideoSession, clip_id: u64) -> Option<(u32, u32)> {
+    let clip: &VideoClip = vs.find_clip(clip_id)?;
+    match clip.get_kind() {
+        ClipKind::MemoryFrames { source_id, .. } => vs
+            .get_memory_sources()
+            .get(source_id)
+            .and_then(|frames: &Arc<Vec<Rgba32FImage>>| frames.first())
+            .map(Rgba32FImage::dimensions),
+        ClipKind::VideoFile { path } => VideoIo::probe_file(path)
+            .ok()
+            .filter(|p: &MediaProbe| p.get_width() > 0 && p.get_height() > 0)
+            .map(|p: MediaProbe| (p.get_width(), p.get_height())),
+        ClipKind::ImageFile { path } => {
+            let bytes: Vec<u8> = read_local_file(path).ok()?;
+            let ext: &str = path.rsplit('.').next().unwrap_or("");
+            let meta: MediaMetadata = Formats::inspect_metadata(&bytes, ext);
+            if meta.get_width() > 0 && meta.get_height() > 0 {
+                Some((meta.get_width(), meta.get_height()))
+            } else {
+                None
+            }
+        }
+        ClipKind::SolidColor { .. } | ClipKind::TextOverlay(_) => None,
+    }
 }
 
 /// Attaches a full `VideoPsGrade` pipeline to a video or adjustment clip.
@@ -646,12 +698,19 @@ fn video_track_motion(
             .ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
         let start_sec: f64 = clip_ref.get_timeline_start_sec();
         let dur_sec: f64 = clip_ref.timeline_duration_sec().max(1.0e-3);
-        let step: f64 = dur_sec / (frame_count as f64);
+        let proj_fps: f64 = vs.get_project().get_fps().max(1.0);
+        let last_t: f64 = (start_sec + dur_sec - 1.0 / proj_fps).max(start_sec);
+        let span: f64 = (last_t - start_sec).max(0.0);
+        let step: f64 = if frame_count > 1 && span > 0.0 {
+            span / (frame_count - 1) as f64
+        } else {
+            1.0 / proj_fps
+        };
         let eff_fps: f64 = (1.0 / step).max(1.0);
         let mut frames: Vec<Rgba32FImage> = Vec::with_capacity(frame_count);
         for i in 0..frame_count {
-            let t: f64 = start_sec + (i as f64) * step;
-            frames.push(vs.render_frame_at(t)?);
+            let t: f64 = (start_sec + (i as f64) * step).min(last_t);
+            frames.push(vs.render_clip_frame_at(clip_id, t)?);
         }
         let points: Vec<TrackPoint> =
             VideoTracker::track_sequence(&frames, eff_fps, start_sec, &patch)?;

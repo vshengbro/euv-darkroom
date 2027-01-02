@@ -1,4 +1,6 @@
 pub(crate) const DEFAULT_CACHE_CAPACITY: usize = 32;
+pub(crate) const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_LUT_CACHE_ENTRIES: usize = 16;
 pub(crate) const ERR_MEMORY_SOURCE_MISSING: &str = "registered memory video source not found";
 pub(crate) const ERR_RENDER_TIME: &str = "render timestamp must be finite and non-negative";
 pub(crate) const ERR_IMAGE_LOAD: &str = "failed to load image clip file";

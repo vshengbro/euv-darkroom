@@ -21,6 +21,20 @@ pub(crate) const EXT_PNG: &str = "png";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const FFMPEG_BIN: &str = "ffmpeg";
+#[cfg(target_os = "windows")]
+pub(crate) const FFMPEG_EXE: &str = "ffmpeg.exe";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_EXE: &str = "ffmpeg";
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const ENV_FFMPEG_DIR: &str = "DARKROOM_FFMPEG_DIR";
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_FILTER_AREVERSE: &str = "areverse";
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_FILTER_STEREO: &str = "aformat=channel_layouts=stereo";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const FFMPEG_ARG_OVERWRITE: &str = "-y";

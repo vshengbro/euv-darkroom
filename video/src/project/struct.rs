@@ -311,4 +311,6 @@ pub struct VideoSession {
     pub(crate) memory_sources: BTreeMap<String, Arc<Vec<Rgba32FImage>>>,
     /// Bounded LRU cache of decoded source frames.
     pub(crate) frame_cache: FrameCache,
+    /// Bounded cache of parsed 3D `.cube` LUT tables keyed by inline LUT text.
+    pub(crate) lut_cache: BTreeMap<String, Arc<CubeLut>>,
 }

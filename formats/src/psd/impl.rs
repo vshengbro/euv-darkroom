@@ -297,6 +297,7 @@ impl PsdBlend {
             BlendMode::Saturation => Self::Saturation,
             BlendMode::Color => Self::Color,
             BlendMode::Luminosity => Self::Luminosity,
+            BlendMode::PassThrough => Self::Normal,
         }
     }
 }

@@ -119,9 +119,14 @@ pub(crate) fn pixel(
                 *output = winsorized_channel(samples, channel, values, kappa_low, kappa_high);
             }
         }
-        Combine::KappaSigma | Combine::LinearFit => {
+        Combine::KappaSigma => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
                 *output = kappa_sigma_channel(samples, channel, values, kappa_low, kappa_high);
+            }
+        }
+        Combine::LinearFit => {
+            for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
+                *output = linear_fit_channel(samples, channel, values, kappa_low, kappa_high);
             }
         }
         Combine::WeightedMean => {
@@ -166,7 +171,7 @@ fn winsorized_channel(
     }
     fill_channel(samples, channel, values);
     let mut center: f64 = median(values);
-    let mut sigma: f64 = mad_sigma(values, center);
+    let mut sigma: f64 = mad_sigma_scratch(values, center);
     for _ in 0..MAX_CLIP_ITERS {
         if sigma <= EPSILON {
             break;
@@ -231,7 +236,7 @@ fn kappa_sigma_channel(
             break;
         }
         let center: f64 = median(values);
-        let sigma: f64 = mad_sigma(values, center);
+        let sigma: f64 = mad_sigma_scratch(values, center);
         let radius_lo: f64 = if sigma > EPSILON {
             kappa_low * sigma
         } else {
@@ -280,7 +285,7 @@ fn weighted_channel(
     }
     fill_channel(samples, channel, values);
     let center: f64 = median(values);
-    let sigma: f64 = mad_sigma(values, center);
+    let sigma: f64 = mad_sigma_scratch(values, center);
     let lo: f64 = center - kappa_low * sigma.max(EPSILON);
     let hi: f64 = center + kappa_high * sigma.max(EPSILON);
     weighted_mean_channel(samples, frame_weights, channel, Some((lo, hi)))
@@ -327,19 +332,123 @@ fn weighted_mean_channel(
     0.0
 }
 
-/// Computes MAD-derived standard deviation around a precomputed median.
+/// Computes per-pixel iterative linear-fit residual clipped mean for one RGB channel.
 ///
 /// # Arguments
 ///
-/// - `&[f64]` - Sample values.
-/// - `f64` - Median value.
+/// - `&[[f32; 4]]` - Visible straight RGBA samples.
+/// - `usize` - Channel index.
+/// - `&mut Vec<f64>` - Reusable scratch buffer.
+/// - `f64` - Lower residual rejection multiplier.
+/// - `f64` - Upper residual rejection multiplier.
+///
+/// # Returns
+///
+/// - `f32` - Robust residual-clipped channel mean.
+fn linear_fit_channel(
+    samples: &[[f32; 4]],
+    channel: usize,
+    values: &mut Vec<f64>,
+    kappa_low: f64,
+    kappa_high: f64,
+) -> f32 {
+    if samples.len() < 4 {
+        return kappa_sigma_channel(samples, channel, values, kappa_low, kappa_high);
+    }
+    fill_channel(samples, channel, values);
+    let mut lo: f64 = f64::NEG_INFINITY;
+    let mut hi: f64 = f64::INFINITY;
+    for _ in 0..MAX_CLIP_ITERS {
+        let n: usize = values.len();
+        if n < 4 {
+            break;
+        }
+        values.sort_by(f64::total_cmp);
+        let med: f64 = if n.is_multiple_of(2) {
+            values[n / 2 - 1].midpoint(values[n / 2])
+        } else {
+            values[n / 2]
+        };
+        let init_sigma: f64 = mad_sigma_scratch(values, med);
+        let trim_rad: f64 = (2.5 * init_sigma).max(EPSILON);
+        let mut sx: f64 = 0.0;
+        let mut sy: f64 = 0.0;
+        let mut sxx: f64 = 0.0;
+        let mut sxy: f64 = 0.0;
+        let mut cnt: f64 = 0.0;
+        for (i, &y) in values.iter().enumerate() {
+            if (y - med).abs() > trim_rad {
+                continue;
+            }
+            let x: f64 = (i as f64 + 0.5) / n as f64 - 0.5;
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+            cnt += 1.0;
+        }
+        let denom: f64 = cnt * sxx - sx * sx;
+        let (slope, intercept): (f64, f64) = if cnt >= 2.0 && denom.abs() > 1.0e-12 {
+            let m: f64 = (cnt * sxy - sx * sy) / denom;
+            (m, (sy - m * sx) / cnt)
+        } else {
+            (0.0, med)
+        };
+        values.resize(n * 2, 0.0);
+        for i in 0..n {
+            let x: f64 = (i as f64 + 0.5) / n as f64 - 0.5;
+            values[n + i] = (values[i] - (intercept + slope * x)).abs();
+        }
+        let res_sigma: f64 = median(&mut values[n..n * 2]) * MAD_TO_SIGMA;
+        values.truncate(n);
+        let rad_lo: f64 = (kappa_low * res_sigma).max(EPSILON);
+        let rad_hi: f64 = (kappa_high * res_sigma).max(EPSILON);
+        let before: usize = values.len();
+        let mut keep_lo: f64 = f64::INFINITY;
+        let mut keep_hi: f64 = f64::NEG_INFINITY;
+        let mut write: usize = 0;
+        for i in 0..n {
+            let x: f64 = (i as f64 + 0.5) / n as f64 - 0.5;
+            let pred: f64 = intercept + slope * x;
+            let v: f64 = values[i];
+            if v >= pred - rad_lo && v <= pred + rad_hi {
+                keep_lo = keep_lo.min(v);
+                keep_hi = keep_hi.max(v);
+                values[write] = v;
+                write += 1;
+            }
+        }
+        values.truncate(write);
+        if write > 0 {
+            lo = keep_lo;
+            hi = keep_hi;
+        }
+        if write == before || write == 0 {
+            break;
+        }
+    }
+    weighted_mean_channel(samples, &[], channel, Some((lo, hi)))
+}
+
+/// Computes MAD-derived standard deviation around `center` reusing the tail of `values` without allocating.
+///
+/// # Arguments
+///
+/// - `&mut Vec<f64>` - Sample values buffer whose tail is reused as scratch.
+/// - `f64` - Precomputed median value.
 ///
 /// # Returns
 ///
 /// - `f64` - Robust scale estimate.
-fn mad_sigma(values: &[f64], center: f64) -> f64 {
-    let mut devs: Vec<f64> = values.iter().map(|v: &f64| (*v - center).abs()).collect();
-    median(&mut devs) * MAD_TO_SIGMA
+fn mad_sigma_scratch(values: &mut Vec<f64>, center: f64) -> f64 {
+    let n: usize = values.len();
+    values.resize(n * 2, 0.0);
+    for i in 0..n {
+        values[n + i] = (values[i] - center).abs();
+    }
+    let sigma: f64 = median(&mut values[n..n * 2]) * MAD_TO_SIGMA;
+    values.truncate(n);
+    sigma
 }
 
 /// Copies one RGB channel into reusable double-precision storage.

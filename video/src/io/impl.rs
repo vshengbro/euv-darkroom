@@ -122,6 +122,21 @@ impl VideoIo {
         render_png_sequence_impl(session, options)
     }
 
+    /// Builds the FFmpeg `-filter_complex` audio mixing graph string for a timeline window.
+    ///
+    /// # Arguments
+    /// - `&TimelineProject` - Timeline project containing video and audio tracks.
+    /// - `f64` - Export window start in seconds.
+    /// - `f64` - Export window end in seconds.
+    ///
+    /// # Returns
+    /// `String` - Complete audio filter graph string, or empty if no audible clips overlap.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    pub fn audio_filter_graph(project: &TimelineProject, start_sec: f64, end_sec: f64) -> String {
+        audio_filter_graph_impl(project, start_sec, end_sec)
+    }
+
     /// Exports the full rendered timeline (including all Video PS, multi-track, masks & transitions) to disk.
     ///
     /// # Arguments

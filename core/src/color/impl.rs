@@ -101,6 +101,109 @@ impl WorkingColorSpace {
             });
         out
     }
+
+    /// Return the CIE luminance weights `[Wr, Wg, Wb]` for this working color space.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Primary luminance coefficients summing to `1.0`.
+    pub fn luminance_weights(self) -> [f32; 3] {
+        match self {
+            Self::LinearSrgb => LUMA_WEIGHTS_SRGB,
+            Self::DisplayP3 => LUMA_WEIGHTS_P3,
+            Self::AdobeRgb => LUMA_WEIGHTS_ADOBE,
+            Self::AcesCg => LUMA_WEIGHTS_ACESCG,
+            Self::Rec2020 => LUMA_WEIGHTS_REC2020,
+        }
+    }
+
+    /// Compute CIE linear luminance `Y` for an RGB triplet encoded in this working color space.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Linear RGB triplet in this space.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Linear luminance `Y`.
+    pub fn luminance(self, rgb: [f32; 3]) -> f32 {
+        let w: [f32; 3] = self.luminance_weights();
+        w[0] * rgb[0] + w[1] * rgb[1] + w[2] * rgb[2]
+    }
+}
+
+/// Inherent implementation of [`TransferFunction`].
+impl TransferFunction {
+    /// Return the stable snake_case identifier for this transfer function.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Transfer function key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Srgb => TF_SRGB,
+            Self::SrgbExtended => TF_SRGB_EXT,
+            Self::PqSt2084 => TF_PQ,
+            Self::Hlg => TF_HLG,
+            Self::AdobeRgb22 => TF_ADOBE_RGB_22,
+            Self::Rec709 => TF_REC709,
+            Self::AcesCct => TF_ACESCCT,
+            Self::SonySLog3 => TF_SLOG3,
+            Self::ArriLogC3 => TF_LOGC3,
+            Self::ArriLogC4 => TF_LOGC4,
+        }
+    }
+
+    /// Parse a transfer function key case-insensitively.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Transfer function key.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<TransferFunction>` - Matched transfer function if recognized.
+    pub fn from_key(name: &str) -> Option<TransferFunction> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            TF_SRGB => Some(Self::Srgb),
+            TF_SRGB_EXT => Some(Self::SrgbExtended),
+            TF_PQ => Some(Self::PqSt2084),
+            TF_HLG => Some(Self::Hlg),
+            TF_ADOBE_RGB_22 => Some(Self::AdobeRgb22),
+            TF_REC709 => Some(Self::Rec709),
+            TF_ACESCCT => Some(Self::AcesCct),
+            TF_SLOG3 => Some(Self::SonySLog3),
+            TF_LOGC3 => Some(Self::ArriLogC3),
+            TF_LOGC4 => Some(Self::ArriLogC4),
+            _ => None,
+        }
+    }
+
+    /// Encode a linear value using this transfer curve.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Linear light sample.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Encoded transfer sample.
+    pub fn from_linear(self, value: f32) -> f32 {
+        transfer_from_linear(self, value)
+    }
+
+    /// Decode an encoded sample back into linear light.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Encoded transfer sample.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Linear light sample.
+    pub fn to_linear(self, value: f32) -> f32 {
+        transfer_to_linear(self, value)
+    }
 }
 
 /// Inherent implementation of [`ColorMath`].
@@ -116,6 +219,60 @@ impl ColorMath {
     /// - `f32` - Linear luminance `Y`.
     pub fn luminance(rgb: [f32; 3]) -> f32 {
         LUMA_R * rgb[0] + LUMA_G * rgb[1] + LUMA_B * rgb[2]
+    }
+
+    /// Compute CIE linear luminance using the exact primary weights of `space`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Linear RGB triplet in `space`.
+    /// - `WorkingColorSpace` - Working color space of `rgb`.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Space-accurate linear luminance `Y`.
+    pub fn luminance_in(rgb: [f32; 3], space: WorkingColorSpace) -> f32 {
+        space.luminance(rgb)
+    }
+
+    /// Decode a sign-preserving extended scRGB sample to unclamped linear light.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Extended sRGB channel (may be negative or greater than `1.0`).
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Unclamped scene-referred linear channel.
+    pub fn srgb_to_linear_extended(value: f32) -> f32 {
+        let sign: f32 = if value < 0.0 { -1.0 } else { 1.0 };
+        let mag: f32 = value.abs();
+        let lin: f32 = if mag <= 0.04045 {
+            mag / 12.92
+        } else {
+            ((mag + 0.055) / 1.055).powf(2.4)
+        };
+        sign * lin
+    }
+
+    /// Encode an unclamped linear light sample using sign-preserving extended scRGB.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Scene-referred linear channel (may be negative or greater than `1.0`).
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Extended sRGB channel preserving wide-gamut and HDR values.
+    pub fn linear_to_srgb_extended(value: f32) -> f32 {
+        let sign: f32 = if value < 0.0 { -1.0 } else { 1.0 };
+        let mag: f32 = value.abs();
+        let enc: f32 = if mag <= 0.003_130_8 {
+            mag * 12.92
+        } else {
+            1.055 * mag.powf(1.0 / 2.4) - 0.055
+        };
+        sign * enc
     }
 
     /// Decode a display sRGB sample in `[0, 1]` to linear light.
@@ -380,6 +537,225 @@ impl ColorMath {
         }
         let inv: f32 = 1.0 - k;
         [(inv - r) / inv, (inv - g) / inv, (inv - b) / inv, k]
+    }
+
+    /// Convert linear sRGB to polar OKLCh `[L, C, H_deg(0..360)]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Linear sRGB triplet.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Polar OKLCh triplet.
+    pub fn linear_to_oklch(rgb: [f32; 3]) -> [f32; 3] {
+        let lab: [f32; 3] = Self::linear_to_oklab(rgb);
+        let c: f32 = lab[1].hypot(lab[2]);
+        let h: f32 = if c <= 1.0e-7 {
+            0.0
+        } else {
+            lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0)
+        };
+        [lab[0], c, h]
+    }
+
+    /// Convert polar OKLCh `[L, C, H_deg]` back to linear sRGB.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Polar OKLCh triplet.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Linear sRGB triplet.
+    pub fn oklch_to_linear(lch: [f32; 3]) -> [f32; 3] {
+        let (sin_h, cos_h): (f32, f32) = lch[2].to_radians().sin_cos();
+        Self::oklab_to_linear([lch[0], lch[1] * cos_h, lch[1] * sin_h])
+    }
+
+    /// Convert CIE Lab `(L*, a*, b*)` to polar CIE LCh `[L*, C*, H_deg(0..360)]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - CIE Lab triplet.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Polar CIE LCh triplet.
+    pub fn lab_to_lch(lab: [f32; 3]) -> [f32; 3] {
+        let c: f32 = lab[1].hypot(lab[2]);
+        let h: f32 = if c <= 1.0e-7 {
+            0.0
+        } else {
+            lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0)
+        };
+        [lab[0], c, h]
+    }
+
+    /// Convert polar CIE LCh `[L*, C*, H_deg]` back to CIE Lab.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Polar CIE LCh triplet.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - CIE Lab triplet.
+    pub fn lch_to_lab(lch: [f32; 3]) -> [f32; 3] {
+        let (sin_h, cos_h): (f32, f32) = lch[2].to_radians().sin_cos();
+        [lch[0], lch[1] * cos_h, lch[1] * sin_h]
+    }
+
+    /// Compute CIE76 Euclidean color difference between two CIE Lab colors.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - First CIE Lab color.
+    /// - `[f32; 3]` - Second CIE Lab color.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Euclidean CIE76 delta-E distance.
+    pub fn delta_e_76(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
+        let dl: f32 = lab2[0] - lab1[0];
+        let da: f32 = lab2[1] - lab1[1];
+        let db: f32 = lab2[2] - lab1[2];
+        (dl * dl + da * da + db * db).sqrt()
+    }
+
+    /// Compute Sharma et al. (2005) CIEDE2000 perceptual color difference.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - First CIE Lab color.
+    /// - `[f32; 3]` - Second CIE Lab color.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - CIEDE2000 perceptual distance.
+    pub fn delta_e_2000(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
+        ciede2000_distance(lab1, lab2)
+    }
+
+    /// Build the 3x3 Bradford chromatic adaptation matrix from `src_white_xyz` to `dst_white_xyz`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Source illuminant CIE XYZ white point.
+    /// - `[f32; 3]` - Destination illuminant CIE XYZ white point.
+    ///
+    /// # Returns
+    ///
+    /// - `[[f32; 3]; 3]` - Row-major 3x3 XYZ adaptation matrix.
+    pub fn bradford_adaptation_matrix(
+        src_white_xyz: [f32; 3],
+        dst_white_xyz: [f32; 3],
+    ) -> [[f32; 3]; 3] {
+        let src_lms: [f32; 3] = mat3_mul(BRADFORD_FWD, src_white_xyz);
+        let dst_lms: [f32; 3] = mat3_mul(BRADFORD_FWD, dst_white_xyz);
+        let scale: [[f32; 3]; 3] = [
+            [dst_lms[0] / src_lms[0].max(1.0e-6), 0.0, 0.0],
+            [0.0, dst_lms[1] / src_lms[1].max(1.0e-6), 0.0],
+            [0.0, 0.0, dst_lms[2] / src_lms[2].max(1.0e-6)],
+        ];
+        mat3_mul_mat3(BRADFORD_INV, mat3_mul_mat3(scale, BRADFORD_FWD))
+    }
+
+    /// Evaluate the CIE XYZ white point for a Planckian color temperature and green-magenta tint.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Correlated color temperature in Kelvin (`1667..=25000`).
+    /// - `f32` - Green-magenta tint shift in `-1..=1`.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Normalized CIE XYZ white point with `Y = 1.0`.
+    pub fn planckian_white_xyz(kelvin: f32, tint: f32) -> [f32; 3] {
+        let t: f64 = f64::from(kelvin.clamp(1667.0, 25_000.0));
+        let inv_t: f64 = 1.0 / t;
+        let inv_t2: f64 = inv_t * inv_t;
+        let inv_t3: f64 = inv_t2 * inv_t;
+        let (x, base_y): (f64, f64) = if t < 4000.0 {
+            let xp: f64 = -0.266_123_9e9 * inv_t3 - 0.234_358_9e6 * inv_t2
+                + 0.877_695_6e3 * inv_t
+                + 0.179_910;
+            let x2: f64 = xp * xp;
+            let x3: f64 = x2 * xp;
+            let yp: f64 = if t <= 2222.0 {
+                -1.106_381_4 * x3 - 1.348_110_20 * x2 + 2.185_558_32 * xp - 0.202_196_83
+            } else {
+                -0.954_947_6 * x3 - 1.374_185_93 * x2 + 2.091_370_15 * xp - 0.167_488_67
+            };
+            (xp, yp)
+        } else {
+            let xd: f64 = if t <= 7000.0 {
+                -4.607_0e9 * inv_t3 + 2.967_8e6 * inv_t2 + 0.099_11e3 * inv_t + 0.244_063
+            } else {
+                -2.006_4e9 * inv_t3 + 1.901_8e6 * inv_t2 + 0.247_48e3 * inv_t + 0.237_040
+            };
+            let yd: f64 = -3.000 * xd * xd + 2.870 * xd - 0.275;
+            (xd, yd)
+        };
+        let y: f64 = (base_y - f64::from(tint.clamp(-1.0, 1.0)) * 0.035).clamp(0.05, 0.90);
+        [(x / y) as f32, 1.0, ((1.0 - x - y) / y) as f32]
+    }
+
+    /// Compute physically grounded linear sRGB white-balance gains via Planckian locus and Bradford adaptation.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Scene illuminant Kelvin temperature (`1667..=25000`).
+    /// - `f32` - Green-magenta tint shift (`-1..=1`).
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Linear RGB multipliers normalized so green equals `1.0`.
+    pub fn kelvin_tint_gains_bradford(kelvin: f32, tint: f32) -> [f32; 3] {
+        let src_xyz: [f32; 3] = Self::planckian_white_xyz(kelvin, tint);
+        let d65: [f32; 3] = [D65_X, D65_Y, D65_Z];
+        let adapt: [[f32; 3]; 3] = Self::bradford_adaptation_matrix(src_xyz, d65);
+        let adapted_d65: [f32; 3] = mat3_mul(adapt, d65);
+        let rgb: [f32; 3] = mat3_mul(XYZ_TO_SRGB, adapted_d65);
+        let g: f32 = rgb[1].max(1.0e-4);
+        [
+            (rgb[0] / g).clamp(0.25, 4.0),
+            1.0,
+            (rgb[2] / g).clamp(0.25, 4.0),
+        ]
+    }
+
+    /// Apply smooth ACES-style hyperbolic gamut compression to pull negative out-of-gamut channels inside gamut.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 3]` - Scene-referred linear RGB triplet.
+    /// - `f32` - Normalized distance threshold in `(0, 1)` where compression begins.
+    /// - `f32` - Maximum distance above `1.0` mapped asymptotically to the gamut boundary.
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Smoothly compressed linear RGB preserving peak luminance and hue.
+    pub fn compress_gamut_soft(rgb: [f32; 3], threshold: f32, limit: f32) -> [f32; 3] {
+        let achromatic: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
+        if achromatic <= 1.0e-7 {
+            return [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        }
+        let thr: f32 = threshold.clamp(0.05, 0.99);
+        let lim: f32 = limit.max(1.01);
+        let scale: f32 = (lim - thr) / ((lim - thr) / (1.0 - thr) - 1.0).max(1.0e-4);
+        let mut out: [f32; 3] = [0.0; 3];
+        for c in 0..3 {
+            let dist: f32 = (achromatic - rgb[c]) / achromatic;
+            let compressed: f32 = if dist <= thr {
+                dist
+            } else {
+                let excess: f32 = dist - thr;
+                thr + (scale * excess) / (scale + excess)
+            };
+            out[c] = (achromatic - compressed.min(1.0) * achromatic).max(0.0);
+        }
+        out
     }
 }
 

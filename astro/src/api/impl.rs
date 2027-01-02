@@ -299,6 +299,27 @@ impl Astro {
         masters::build_master(frames, kind, combine)
     }
 
+    /// Builds a unit-normalized Master Flat after subtracting Master Bias or Master Flat-Dark.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Raw flat calibration frames of identical dimensions.
+    /// - `Option<&Rgba32FImage>` - Optional Master Bias subtracted when no flat-dark is given.
+    /// - `Option<&Rgba32FImage>` - Optional Master Flat-Dark subtracted prior to normalization.
+    /// - `Combine` - Robust pixel combiner.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Calibrated unit-normalized Master Flat or validation error.
+    pub fn build_master_flat_calibrated(
+        frames: &[&Rgba32FImage],
+        master_bias: Option<&Rgba32FImage>,
+        master_flat_dark: Option<&Rgba32FImage>,
+        combine: Combine,
+    ) -> Result<Rgba32FImage, String> {
+        masters::build_master_flat_calibrated(frames, master_bias, master_flat_dark, combine)
+    }
+
     /// Measures star centroids, FWHM, HFR, eccentricity, flux and sky noise.
     ///
     /// # Arguments

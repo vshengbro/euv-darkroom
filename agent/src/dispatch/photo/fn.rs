@@ -321,7 +321,7 @@ fn export_photo_image(
                         l.get_visible(),
                         l.get_opacity(),
                         PsdBlend::from_core(l.get_blend().to_core_mode()),
-                        l.baked_image(),
+                        l.graded_image(),
                     )?
                     .with_clipped(l.get_clipped());
                     if let Some(m) = l.mask() {
@@ -634,57 +634,69 @@ fn layer_set_props(
     sid: Option<&str>,
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
+    let parsed_blend: Option<Blend> = match opt_str(args, K_BLEND) {
+        Some(b) => Some(parse_doc_blend(b)?),
+        None => None,
+    };
+    let parsed_blend_if: Option<Option<[f32; 4]>> = match args.get(K_BLEND_IF) {
+        Some(bif) if bif.is_null() => Some(None),
+        Some(bif) => Some(Some(parse_rgba(bif)?)),
+        None => None,
+    };
+    let parsed_group_id: Option<Option<u32>> = match args.get(K_GROUP_ID) {
+        Some(gid) if gid.is_null() => Some(None),
+        Some(gid) => Some(Some(
+            gid.as_u64()
+                .and_then(|v: u64| u32::try_from(v).ok())
+                .ok_or_else(|| ERR_INVALID_ARG.to_string())?,
+        )),
+        None => None,
+    };
     mutate_photo(engine, sid, |doc: &mut Document| {
-        if let Some(name) = opt_str(args, K_NAME) {
-            doc.edit(Edit::Rename(name.to_string()))?;
-        }
-        if let Some(vis) = args.get(K_VISIBLE).and_then(Value::as_bool)
-            && doc.layers()[doc.active()].get_visible() != vis
-        {
-            doc.edit(Edit::Toggle)?;
-        }
-        if opt_bool(args, K_SOLO, false) {
-            doc.edit(Edit::Solo)?;
-        }
-        if let Some(op) = args.get(K_OPACITY).and_then(Value::as_f64) {
-            doc.edit(Edit::Opacity(op as f32))?;
-        }
-        if let Some(fop) = args.get(K_FILL_OPACITY).and_then(Value::as_f64) {
-            doc.edit(Edit::SetFillOpacity(fop as f32))?;
-        }
-        if let Some(b) = opt_str(args, K_BLEND) {
-            doc.edit(Edit::Blend(parse_doc_blend(b)?))?;
-        }
-        if let Some(clipped) = args.get(K_CLIPPED).and_then(Value::as_bool)
-            && doc.layers()[doc.active()].get_clipped() != clipped
-        {
-            doc.edit(Edit::ToggleClipping)?;
-        }
-        if let Some(la) = args.get(K_LOCK_ALPHA).and_then(Value::as_bool) {
-            doc.edit(Edit::SetLockAlpha(la))?;
-        }
-        if let Some(lp) = args.get(K_LOCK_PIXELS).and_then(Value::as_bool) {
-            doc.edit(Edit::SetLockPixels(lp))?;
-        }
-        if let Some(bif) = args.get(K_BLEND_IF) {
-            let parsed: Option<[f32; 4]> = if bif.is_null() {
-                None
-            } else {
-                Some(parse_rgba(bif)?)
-            };
-            doc.edit(Edit::SetBlendIf(parsed))?;
-        }
-        if let Some(gid) = args.get(K_GROUP_ID) {
-            let parsed: Option<u32> = if gid.is_null() {
-                None
-            } else {
-                Some(
-                    gid.as_u64()
-                        .and_then(|v: u64| u32::try_from(v).ok())
-                        .ok_or_else(|| ERR_INVALID_ARG.to_string())?,
-                )
-            };
-            doc.edit(Edit::SetGroup(parsed))?;
+        let backup: Document = doc.clone();
+        let outcome: Result<(), String> = (|| -> Result<(), String> {
+            if let Some(name) = opt_str(args, K_NAME) {
+                doc.edit(Edit::Rename(name.to_string()))?;
+            }
+            if let Some(vis) = args.get(K_VISIBLE).and_then(Value::as_bool)
+                && doc.layers()[doc.active()].get_visible() != vis
+            {
+                doc.edit(Edit::Toggle)?;
+            }
+            if opt_bool(args, K_SOLO, false) {
+                doc.edit(Edit::Solo)?;
+            }
+            if let Some(op) = args.get(K_OPACITY).and_then(Value::as_f64) {
+                doc.edit(Edit::Opacity(op as f32))?;
+            }
+            if let Some(fop) = args.get(K_FILL_OPACITY).and_then(Value::as_f64) {
+                doc.edit(Edit::SetFillOpacity(fop as f32))?;
+            }
+            if let Some(blend) = parsed_blend {
+                doc.edit(Edit::Blend(blend))?;
+            }
+            if let Some(clipped) = args.get(K_CLIPPED).and_then(Value::as_bool)
+                && doc.layers()[doc.active()].get_clipped() != clipped
+            {
+                doc.edit(Edit::ToggleClipping)?;
+            }
+            if let Some(la) = args.get(K_LOCK_ALPHA).and_then(Value::as_bool) {
+                doc.edit(Edit::SetLockAlpha(la))?;
+            }
+            if let Some(lp) = args.get(K_LOCK_PIXELS).and_then(Value::as_bool) {
+                doc.edit(Edit::SetLockPixels(lp))?;
+            }
+            if let Some(bif) = parsed_blend_if {
+                doc.edit(Edit::SetBlendIf(bif))?;
+            }
+            if let Some(gid) = parsed_group_id {
+                doc.edit(Edit::SetGroup(gid))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = outcome {
+            *doc = backup;
+            return Err(err);
         }
         Ok(layers_json(doc))
     })

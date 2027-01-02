@@ -118,45 +118,38 @@ where
         .ok_or_else(|| RAW_ERROR_SIZE.to_string())
 }
 
-/// Convert a rawler development result into oriented straight-alpha RGBA32F.
+/// Convert a rawler rendered image into oriented straight-alpha RGBA32F.
 ///
 /// # Arguments
 ///
-/// - `imgop::develop::Intermediate` - Developed rawler pixels.
+/// - `RenderedImage` - Rendered linear rawler pixels.
 /// - `decoders::Orientation` - Orientation declared by the RAW file.
 ///
 /// # Returns
 ///
 /// - `Result<Rgba32FImage, String>` - Linear RGBA image or an error.
-fn intermediate_to_rgba(
-    intermediate: imgop::develop::Intermediate,
+fn rendered_to_rgba(
+    rendered: RenderedImage,
     orientation: decoders::Orientation,
 ) -> Result<Rgba32FImage, String> {
     let flips: (bool, bool, bool) = orientation.to_flips();
-    match intermediate {
-        imgop::develop::Intermediate::Monochrome(pixels) => {
-            let width: u32 =
-                u32::try_from(pixels.dim().w).map_err(|_| RAW_ERROR_SIZE.to_string())?;
-            let height: u32 =
-                u32::try_from(pixels.dim().h).map_err(|_| RAW_ERROR_SIZE.to_string())?;
-            validate_dimensions(width, height)?;
-            developed_rgba(width, height, flips, &pixels.data, |value: &f32| {
-                value.is_finite().then_some([*value, *value, *value, 1.0])
-            })
-        }
-        imgop::develop::Intermediate::ThreeColor(pixels) => {
-            let width: u32 = u32::try_from(pixels.width).map_err(|_| RAW_ERROR_SIZE.to_string())?;
-            let height: u32 =
-                u32::try_from(pixels.height).map_err(|_| RAW_ERROR_SIZE.to_string())?;
-            validate_dimensions(width, height)?;
-            developed_rgba(width, height, flips, &pixels.data, |pixel: &[f32; 3]| {
+    let width: u32 = u32::try_from(rendered.width).map_err(|_| RAW_ERROR_SIZE.to_string())?;
+    let height: u32 = u32::try_from(rendered.height).map_err(|_| RAW_ERROR_SIZE.to_string())?;
+    validate_dimensions(width, height)?;
+    match rendered.channels {
+        1 => developed_rgba(width, height, flips, &rendered.data, |value: &f32| {
+            value.is_finite().then_some([*value, *value, *value, 1.0])
+        }),
+        3 => {
+            let triplets: &[[f32; 3]] = rendered.data.as_chunks::<3>().0;
+            developed_rgba(width, height, flips, triplets, |pixel: &[f32; 3]| {
                 pixel
                     .iter()
                     .all(|value: &f32| value.is_finite())
                     .then_some([pixel[0], pixel[1], pixel[2], 1.0])
             })
         }
-        imgop::develop::Intermediate::FourColor(_) => Err(RAW_ERROR_COLOR.to_string()),
+        _ => Err(RAW_ERROR_COLOR.to_string()),
     }
 }
 
@@ -185,6 +178,8 @@ pub(crate) fn decode_raw_configured(
 ) -> Result<Vec<Rgba32FImage>, String> {
     validate_input(bytes)?;
     let use_orient: bool = options.get_use_camera_orientation();
+    let white_balance: RawWhiteBalance = options.get_white_balance();
+    let highlight_mode: RawHighlightMode = options.get_highlight_mode();
     let mut image: Rgba32FImage = raw_catch(
         || -> Result<Rgba32FImage, String> {
             let source: rawsource::RawSource = rawsource::RawSource::new_from_slice(bytes);
@@ -206,24 +201,35 @@ pub(crate) fn decode_raw_configured(
             if samples != expected {
                 return Err(RAW_ERROR_SIZE.to_string());
             }
-            let develop: imgop::develop::RawDevelop = imgop::develop::RawDevelop::new_with(&[
+            let orient: decoders::Orientation = if use_orient {
+                raw.orientation.unwrap_or(decoders::Orientation::Normal)
+            } else {
+                decoders::Orientation::Normal
+            };
+            let mut steps: Vec<imgop::develop::ProcessingStep> = vec![
                 imgop::develop::ProcessingStep::Rescale,
                 imgop::develop::ProcessingStep::Demosaic,
                 imgop::develop::ProcessingStep::FujiRotate,
                 imgop::develop::ProcessingStep::CropActiveArea,
-                imgop::develop::ProcessingStep::WhiteBalance,
-                imgop::develop::ProcessingStep::Calibrate,
-                imgop::develop::ProcessingStep::CropDefault,
-            ]);
-            let intermediate: imgop::develop::Intermediate = develop
-                .develop_intermediate(&raw)
-                .map_err(|error: RawlerError| format!("{RAW_ERROR_DEVELOP}: {error}"))?;
-            let orient: decoders::Orientation = if use_orient {
-                raw.orientation
-            } else {
-                decoders::Orientation::Normal
+            ];
+            if white_balance == RawWhiteBalance::AsShot {
+                steps.push(imgop::develop::ProcessingStep::WhiteBalance);
+            }
+            steps.push(imgop::develop::ProcessingStep::Calibrate);
+            steps.push(imgop::develop::ProcessingStep::CropDefault);
+            let mut develop: imgop::develop::RawDevelop =
+                imgop::develop::RawDevelop::new_with(&steps);
+            develop.highlights = match highlight_mode {
+                RawHighlightMode::Clip => HighlightMode::Clip,
+                RawHighlightMode::Blend | RawHighlightMode::Reconstruct => HighlightMode::Compress,
             };
-            intermediate_to_rgba(intermediate, orient)
+            let render_opts: RenderOptions = RenderOptions {
+                extended_range: highlight_mode != RawHighlightMode::Clip,
+                ..develop.render_options()
+            };
+            let rendered: RenderedImage = imgop::render::render(raw, &render_opts)
+                .map_err(|error: RawlerError| format!("{RAW_ERROR_DEVELOP}: {error}"))?;
+            rendered_to_rgba(rendered, orient)
         },
         RAW_ERROR_PANIC,
     )

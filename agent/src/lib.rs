@@ -35,7 +35,7 @@ use image::{Rgba, Rgba32FImage};
 use lombok_macros::Data;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, from_str, from_value, to_string, to_value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs,

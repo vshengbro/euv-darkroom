@@ -86,6 +86,7 @@ impl Blend {
             BlendMode::Saturation => Self::Saturation,
             BlendMode::Color => Self::Color,
             BlendMode::Luminosity => Self::Luminosity,
+            BlendMode::PassThrough => Self::Normal,
         }
     }
 
@@ -768,17 +769,24 @@ impl State {
         } else {
             Vec::new()
         };
-        let mut previous_clipped: bool = false;
+        let mut prev_valid: bool = false;
         let width_usize: usize = width as usize;
-        for (index, layer) in layers.iter().enumerate() {
-            let clipped: bool = layer.get_clipped() && index > 0 && layers[index - 1].get_visible();
+        for layer in layers {
             if !layer.get_visible() {
-                previous_clipped = false;
+                prev_valid = false;
                 continue;
             }
+            let clipped: bool = layer.get_clipped() && prev_valid;
             let opacity: f32 = layer.get_opacity();
             if opacity == 0.0 {
-                previous_clipped = clipped;
+                if layer.get_adjustment().is_none() {
+                    if !previous_clip.is_empty() {
+                        previous_clip.fill(0.0);
+                    }
+                    prev_valid = true;
+                } else if !clipped {
+                    prev_valid = false;
+                }
                 continue;
             }
             let blend: Blend = layer.get_blend();
@@ -786,30 +794,13 @@ impl State {
             let fill_opacity: f32 = layer.get_fill_opacity();
             let blend_if: Option<[f32; 4]> = layer.get_blend_if();
             if let Some(adjustment) = layer.get_adjustment() {
-                let base_opt: Option<&Layer> = clipped.then(|| &layers[index - 1]);
-                let base_mask: Option<&[f32]> = base_opt
-                    .and_then(|b: &Layer| b.mask().filter(|_: &&[f32]| b.get_mask_enabled()));
-                let inherit_previous: bool = previous_clipped;
+                let clip_ref: Option<&[f32]> = clipped.then_some(previous_clip.as_slice());
                 pixels
                     .par_chunks_exact_mut(4)
                     .enumerate()
                     .with_min_len(4096)
                     .for_each(|(i, out): (usize, &mut [f32])| {
-                        let clip: f32 = if let Some(base) = base_opt {
-                            let ba: f32 = layer_alpha(
-                                base.get_image().as_raw()[i * 4 + 3],
-                                base_mask,
-                                i,
-                                base.get_opacity(),
-                            );
-                            ba * if inherit_previous {
-                                previous_clip[i]
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
+                        let clip: f32 = clip_ref.map_or(1.0, |v: &[f32]| v[i]);
                         let m: f32 = mask.map_or(1.0, |v: &[f32]| v[i]);
                         let eff: f32 = opacity * fill_opacity * m * clip;
                         if eff <= 0.0 || out[3] <= 0.0 {
@@ -824,26 +815,25 @@ impl State {
                             out[c] = orig[c] + (blended[c] - orig[c]) * w;
                         }
                     });
-                previous_clipped = clipped;
+                prev_valid = clipped;
                 continue;
             }
             if let Some(style) = layer.get_style()
                 && style.is_active()
             {
                 let raw: &[f32] = layer.get_image().as_raw();
+                let clip_ref: Option<&[f32]> = clipped.then_some(previous_clip.as_slice());
                 let eff_alpha: Vec<f32> = (0..pixel_count)
                     .into_par_iter()
-                    .map(|i: usize| layer_alpha(raw[i * 4 + 3], mask, i, opacity))
+                    .map(|i: usize| {
+                        layer_alpha(raw[i * 4 + 3], mask, i, opacity)
+                            * clip_ref.map_or(1.0, |v: &[f32]| v[i])
+                    })
                     .collect();
                 render_layer_style(pixels, &eff_alpha, (width, height), style);
             }
             let curves: Option<[Tone; 4]> = layer.tone_table();
-            let eff_opacity: f32 = opacity * fill_opacity;
-            if clipped {
-                let base: &Layer = &layers[index - 1];
-                let base_mask: Option<&[f32]> =
-                    base.mask().filter(|_: &&[f32]| base.get_mask_enabled());
-                let inherit_previous: bool = previous_clipped;
+            if !previous_clip.is_empty() {
                 pixels
                     .par_chunks_exact_mut(4)
                     .zip(layer.get_image().as_raw().par_chunks_exact(4))
@@ -851,18 +841,12 @@ impl State {
                     .zip(previous_clip.par_iter_mut())
                     .with_min_len(4096)
                     .for_each(|((i, (out, pixel)), inherited): ClippedPixel<'_, '_>| {
-                        let base_alpha: f32 = layer_alpha(
-                            base.get_image().as_raw()[i * 4 + 3],
-                            base_mask,
-                            i,
-                            base.get_opacity(),
-                        );
-                        let clip: f32 =
-                            base_alpha * if inherit_previous { *inherited } else { 1.0 };
-                        *inherited = clip;
+                        let clip: f32 = if clipped { *inherited } else { 1.0 };
+                        let own_alpha: f32 = layer_alpha(pixel[3], mask, i, opacity) * clip;
+                        *inherited = own_alpha;
                         let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
                         let bif: f32 = blend_if_weight(blend_if, [r, g, b]);
-                        let alpha: f32 = layer_alpha(pixel[3], mask, i, eff_opacity) * clip * bif;
+                        let alpha: f32 = own_alpha * fill_opacity * bif;
                         if alpha <= 0.0 {
                             return;
                         }
@@ -870,9 +854,8 @@ impl State {
                         let y: u32 = (i / width_usize) as u32;
                         composite_xy(out, [r, g, b, alpha], blend, x, y);
                     });
-                previous_clipped = true;
             } else {
-                previous_clipped = false;
+                let eff_opacity: f32 = opacity * fill_opacity;
                 pixels
                     .par_chunks_exact_mut(4)
                     .zip(layer.get_image().as_raw().par_chunks_exact(4))
@@ -890,6 +873,7 @@ impl State {
                         composite_xy(out, [r, g, b, alpha], blend, x, y);
                     });
             }
+            prev_valid = true;
         }
         output
     }
@@ -904,6 +888,18 @@ impl State {
     ///
     /// - `[f32; 4]` - Linear, straight-alpha pixel.
     fn composite_at(&self, index: usize) -> [f32; 4] {
+        let has_styles: bool = self.get_layers().iter().any(|layer: &Layer| {
+            layer.get_visible()
+                && layer
+                    .get_style()
+                    .is_some_and(|style: LayerStyle| style.is_active())
+        });
+        if has_styles {
+            let rendered: Rgba32FImage = self.render_all();
+            let raw: &[f32] = rendered.as_raw();
+            let base: usize = index * 4;
+            return [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+        }
         let width: u32 = self.dimensions().0;
         let tables: Vec<Option<[Tone; 4]>> =
             self.get_layers().iter().map(Layer::tone_table).collect();
@@ -929,15 +925,18 @@ impl State {
     ) -> [f32; 4] {
         let mut result: [f32; 4] = [0.0; 4];
         let mut previous: f32 = 1.0;
+        let mut prev_valid: bool = false;
         let x: u32 = (index % width as usize) as u32;
         let y: u32 = (index / width as usize) as u32;
         for (layer, table) in self.get_layers().iter().zip(tables.iter()) {
             if !layer.get_visible() {
                 previous = 1.0;
+                prev_valid = false;
                 continue;
             }
+            let clipped: bool = layer.get_clipped() && prev_valid;
             let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
-            let clip: f32 = if layer.get_clipped() { previous } else { 1.0 };
+            let clip: f32 = if clipped { previous } else { 1.0 };
             if let Some(adjustment) = layer.get_adjustment() {
                 let m: f32 = mask.map_or(1.0, |v: &[f32]| v[index]);
                 let eff: f32 = layer.get_opacity() * layer.get_fill_opacity() * m * clip;
@@ -952,12 +951,14 @@ impl State {
                     }
                 }
                 previous = clip;
+                prev_valid = clipped;
                 continue;
             }
             let pixel: &[f32] = &layer.get_image().as_raw()[index * 4..index * 4 + 4];
             let [r, g, b]: [f32; 3] = Tone::rgb(table.as_ref(), pixel);
             let bif: f32 = blend_if_weight(layer.get_blend_if(), [r, g, b]);
             previous = layer_alpha(pixel[3], mask, index, layer.get_opacity()) * clip;
+            prev_valid = true;
             let eff: f32 = previous * layer.get_fill_opacity() * bif;
             if eff > 0.0 {
                 composite_xy(&mut result, [r, g, b, eff], layer.get_blend(), x, y);
@@ -1174,16 +1175,29 @@ impl State {
             }
             Edit::Move(dx, dy) => self.translate(dx, dy)?,
             Edit::Stroke(points, radius, color, tool) => {
+                if !matches!(tool, PaintTool::Mask | PaintTool::Reveal) {
+                    self.ensure_pixels_unlocked()?;
+                }
                 stroke(self, &points, radius, color, tool)?
             }
             Edit::CloneStamp(source, path, radius, hardness, opacity) => {
+                self.ensure_pixels_unlocked()?;
                 apply_clone_stamp(self, source, &path, radius, hardness, opacity)?
             }
-            Edit::Fill(color) => fill(self, color)?,
+            Edit::Fill(color) => {
+                self.ensure_pixels_unlocked()?;
+                fill(self, color)?
+            }
             Edit::Feather(radius) => self.feather(radius)?,
             Edit::Wand(tolerance, contiguous) => self.wand(tolerance, contiguous)?,
-            Edit::LinearGradient(start, end) => gradient(self, start, end, false)?,
-            Edit::RadialGradient(inner, outer) => gradient(self, inner, outer, true)?,
+            Edit::LinearGradient(start, end) => {
+                self.ensure_pixels_unlocked()?;
+                gradient(self, start, end, false)?
+            }
+            Edit::RadialGradient(inner, outer) => {
+                self.ensure_pixels_unlocked()?;
+                gradient(self, inner, outer, true)?
+            }
             Edit::AddAdjustment(name, adjustment) => {
                 validate_name(&name)?;
                 adjustment.validate()?;
@@ -1451,12 +1465,14 @@ impl State {
     ///
     /// - `Result<(), String>` - Success or a validation error.
     fn replace(&mut self, image: &Rgba32FImage) -> Result<(), String> {
+        self.ensure_pixels_unlocked()?;
         validate_image(image)?;
         if image.dimensions() != self.dimensions() {
             return Err("replacement dimensions do not match the document".into());
         }
+        let active: usize = self.get_active();
+        let lock_alpha: bool = self.get_layers()[active].get_lock_alpha();
         if let Some(selection) = self.get_selection_ref() {
-            let active: usize = self.get_active();
             let mut blended: Rgba32FImage = self.get_layers()[active].get_image().as_ref().clone();
             for ((dst, src), mask) in blended
                 .pixels_mut()
@@ -1465,6 +1481,16 @@ impl State {
             {
                 let alpha: f32 = src.0[3] * mask;
                 let previous: [f32; 4] = dst.0;
+                if lock_alpha {
+                    if previous[3] <= 0.0 || alpha <= 0.0 {
+                        continue;
+                    }
+                    for channel in 0..3 {
+                        dst.0[channel] = src.0[channel] * alpha + previous[channel] * (1.0 - alpha);
+                    }
+                    dst.0[3] = previous[3];
+                    continue;
+                }
                 let output_alpha: f32 = alpha + previous[3] * (1.0 - alpha);
                 for channel in 0..3 {
                     dst.0[channel] = if output_alpha > f32::EPSILON {
@@ -1477,8 +1503,17 @@ impl State {
                 dst.0[3] = output_alpha;
             }
             self.get_mut_layers()[active].set_image(Arc::new(blended));
+        } else if lock_alpha {
+            let mut blended: Rgba32FImage = self.get_layers()[active].get_image().as_ref().clone();
+            for (dst, src) in blended.pixels_mut().zip(image.pixels()) {
+                if dst.0[3] > 0.0 {
+                    dst.0[0] = src.0[0];
+                    dst.0[1] = src.0[1];
+                    dst.0[2] = src.0[2];
+                }
+            }
+            self.get_mut_layers()[active].set_image(Arc::new(blended));
         } else {
-            let active: usize = self.get_active();
             self.get_mut_layers()[active].set_image(Arc::new(image.clone()));
         }
         Ok(())
@@ -1494,6 +1529,7 @@ impl State {
     ///
     /// - `Result<(), String>` - Success or an image validation error.
     pub(crate) fn filter(&mut self, mut image: Rgba32FImage) -> Result<(), String> {
+        self.ensure_pixels_unlocked()?;
         validate_image(&image)?;
         if image.dimensions() != self.dimensions() {
             return Err(ERROR_FILTER_DIMENSIONS.into());
@@ -1665,11 +1701,49 @@ impl State {
         below.set_visible(true);
         below.set_opacity(1.0);
         below.set_blend(Blend::Normal);
+        below.set_fill_opacity(1.0);
+        below.set_blend_if(None);
+        below.set_adjustment(None);
+        below.set_style(None);
         below.mask = None;
         below.mask_enabled = true;
         below.curves = IDENTITY_CURVES;
         self.get_mut_layers().remove(active);
         self.set_active(below_index);
+        Ok(())
+    }
+
+    /// Ensure the active layer's pixels are not locked before destructive raster edits.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when unlocked or locked-pixels error.
+    fn ensure_pixels_unlocked(&self) -> Result<(), String> {
+        if self.get_layers()[self.get_active()].get_lock_pixels() {
+            return Err(ERROR_PIXELS_LOCKED.into());
+        }
+        Ok(())
+    }
+
+    /// Transform every saved alpha channel plane using a geometry mapping function.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u32, u32)` - Prior document dimensions `(width, height)`.
+    /// - `F` - Mapping function transforming one borrowed grayscale channel plane.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or invalid channel dimensions error.
+    fn map_channels<F>(&mut self, dims: (u32, u32), mut op: F) -> Result<(), String>
+    where
+        F: FnMut(&ImageBuffer<Luma<f32>, &[f32]>) -> ImageBuffer<Luma<f32>, Vec<f32>>,
+    {
+        for plane_arc in self.get_mut_channels().values_mut() {
+            let plane: ImageBuffer<Luma<f32>, &[f32]> =
+                ImageBuffer::from_raw(dims.0, dims.1, plane_arc.as_ref()).ok_or(MASK_INVALID)?;
+            *plane_arc = Arc::from(op(&plane).into_raw());
+        }
         Ok(())
     }
 
@@ -1679,11 +1753,15 @@ impl State {
     ///
     /// - `Result<(), String>` - Success.
     fn rotate(&mut self) -> Result<(), String> {
+        let dims: (u32, u32) = self.dimensions();
         for layer in self.get_mut_layers() {
             let rotated: Rgba32FImage = rotate90(layer.get_image().as_ref());
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| rotate90(plane))?;
             layer.set_image(Arc::new(rotated));
         }
+        self.map_channels(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+            rotate90(plane)
+        })?;
         self.set_selection(None);
         Ok(())
     }
@@ -1698,6 +1776,7 @@ impl State {
     ///
     /// - `Result<(), String>` - Success.
     fn flip(&mut self, horizontal: bool) -> Result<(), String> {
+        self.ensure_pixels_unlocked()?;
         let active: usize = self.get_active();
         let image: Rgba32FImage = if horizontal {
             flip_horizontal(self.get_layers()[active].get_image().as_ref())
@@ -1716,7 +1795,7 @@ impl State {
         Ok(())
     }
 
-    /// Resizes every layer and clears the selection.
+    /// Resizes every layer with premultiplied alpha and clears the selection.
     ///
     /// # Arguments
     ///
@@ -1728,18 +1807,22 @@ impl State {
     /// - `Result<(), String>` - Success or a dimension error.
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         validate_dimensions(width, height)?;
+        let dims: (u32, u32) = self.dimensions();
         for layer in self.get_mut_layers() {
-            let resized: Rgba32FImage = resize(
+            let resized: Rgba32FImage = Resampler::resize(
                 layer.get_image().as_ref(),
                 width,
                 height,
-                FilterType::Triangle,
-            );
+                ResampleFilter::Bilinear,
+            )?;
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 resize(plane, width, height, FilterType::Triangle)
             })?;
             layer.set_image(Arc::new(resized));
         }
+        self.map_channels(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+            resize(plane, width, height, FilterType::Triangle)
+        })?;
         self.set_selection(None);
         Ok(())
     }
@@ -1758,8 +1841,9 @@ impl State {
     /// - `Result<(), String>` - Success or a dimension error.
     fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
         validate_dimensions(width, height)?;
-        if u64::from(x) + u64::from(width) > u64::from(self.dimensions().0)
-            || u64::from(y) + u64::from(height) > u64::from(self.dimensions().1)
+        let dims: (u32, u32) = self.dimensions();
+        if u64::from(x) + u64::from(width) > u64::from(dims.0)
+            || u64::from(y) + u64::from(height) > u64::from(dims.1)
         {
             return Err("crop rectangle exceeds document bounds".into());
         }
@@ -1773,6 +1857,11 @@ impl State {
             })?;
             layer.set_image(Arc::new(cropped));
         }
+        self.map_channels(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+            ImageBuffer::from_fn(width, height, |i: u32, j: u32| {
+                *plane.get_pixel(x + i, y + j)
+            })
+        })?;
         self.set_selection(None);
         Ok(())
     }
@@ -2230,8 +2319,12 @@ impl State {
     ///
     /// - `Result<(), String>` - Success or a missing-selection error.
     fn mask(&mut self, edit: Edit) -> Result<(), String> {
-        let selection: Option<Arc<[f32]>> = self.get_selection_arc();
+        self.ensure_pixels_unlocked()?;
         let active: usize = self.get_active();
+        if self.get_layers()[active].get_lock_alpha() {
+            return Err(ERROR_PIXELS_LOCKED.into());
+        }
+        let selection: Option<Arc<[f32]>> = self.get_selection_arc();
         let image: &mut Rgba32FImage = Arc::make_mut(self.get_mut_layers()[active].get_mut_image());
         match edit {
             Edit::Mask => {
@@ -2268,6 +2361,7 @@ impl State {
     ///
     /// - `Result<(), String>` - Success.
     fn translate(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+        self.ensure_pixels_unlocked()?;
         let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
         let source: &Rgba32FImage = self.get_layers()[active].get_image();

@@ -276,14 +276,8 @@ pub(crate) fn render_layer_style(
             });
     }
     if let Some(stroke) = style.get_stroke() {
-        let radius: u32 = stroke.get_width().clamp(1, 32);
-        if let Ok(dilated) = morphology_selection(
-            Some(alpha),
-            dims.0,
-            dims.1,
-            radius,
-            SelectionMorphology::Expand,
-        ) {
+        let radius: u32 = stroke.get_width().clamp(1, MAX_STYLE_STROKE);
+        if let Some(dilated) = dilate_alpha_radius(alpha, dims, radius) {
             let color: [f32; 4] = stroke.get_color();
             canvas
                 .par_chunks_exact_mut(4)
@@ -304,4 +298,33 @@ pub(crate) fn render_layer_style(
                 });
         }
     }
+}
+
+/// Dilate an alpha plane by any stroke radius in `1..=64` via chained circular expansions.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input alpha plane.
+/// - `(u32, u32)` - Image `(width, height)`.
+/// - `u32` - Total dilation radius in pixels.
+///
+/// # Returns
+///
+/// - `Option<Vec<f32>>` - Dilated alpha plane when expansion succeeds.
+fn dilate_alpha_radius(alpha: &[f32], dims: (u32, u32), radius: u32) -> Option<Vec<f32>> {
+    let mut remaining: u32 = radius.clamp(1, MAX_STYLE_STROKE);
+    let mut current: Vec<f32> = alpha.to_vec();
+    while remaining > 0 {
+        let step: u32 = remaining.min(32);
+        current = morphology_selection(
+            Some(&current),
+            dims.0,
+            dims.1,
+            step,
+            SelectionMorphology::Expand,
+        )
+        .ok()?;
+        remaining -= step;
+    }
+    Some(current)
 }

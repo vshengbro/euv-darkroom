@@ -29,12 +29,30 @@ pub(crate) fn render_timeline_frame(
         if track.get_adjustment_track() {
             for clip in track.get_clips() {
                 if clip.source_time_at(time_sec).is_some() && !clip.get_grade().is_neutral() {
-                    let mut graded: Rgba32FImage =
-                        apply_video_ps_grade(&canvas, clip.get_grade(), None, None);
+                    let cached_lut: Option<Arc<CubeLut>> =
+                        resolve_cached_lut(session, clip.get_grade().lut_cube());
+                    let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
+                        &canvas,
+                        clip.get_grade(),
+                        None,
+                        None,
+                        cached_lut.as_deref(),
+                    );
                     let mask_weights: Option<Vec<f32>> =
                         combine_masks(clip.get_masks(), &mut graded, time_sec, false);
                     let eff_op: f32 = (clip.get_opacity() * track_opacity).clamp(0.0, 1.0);
-                    blend_masked_grade(&mut canvas, &graded, mask_weights.as_deref(), eff_op);
+                    let adj_blend: BlendMode = if clip.get_blend() != BlendMode::Normal {
+                        clip.get_blend()
+                    } else {
+                        track.get_blend()
+                    };
+                    blend_masked_grade(
+                        &mut canvas,
+                        &graded,
+                        mask_weights.as_deref(),
+                        eff_op,
+                        adj_blend,
+                    );
                 }
             }
             continue;
@@ -87,15 +105,24 @@ pub(crate) fn render_timeline_frame(
                     (None, None)
                 };
             if !clip.get_grade().is_neutral() {
-                let mut graded: Rgba32FImage = apply_video_ps_grade(
+                let cached_lut: Option<Arc<CubeLut>> =
+                    resolve_cached_lut(session, clip.get_grade().lut_cube());
+                let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
                     &placed,
                     clip.get_grade(),
                     prev_frame.as_ref(),
                     next_frame.as_ref(),
+                    cached_lut.as_deref(),
                 );
                 let fx_mask: Option<Vec<f32>> =
                     combine_masks(clip.get_masks(), &mut graded, time_sec, false);
-                blend_masked_grade(&mut placed, &graded, fx_mask.as_deref(), 1.0);
+                blend_masked_grade(
+                    &mut placed,
+                    &graded,
+                    fx_mask.as_deref(),
+                    1.0,
+                    BlendMode::Normal,
+                );
             }
             if let Some(alpha_mask) = combine_masks(clip.get_masks(), &mut placed, time_sec, true) {
                 let px: &mut [[f32; 4]] = placed.as_mut().as_chunks_mut::<4>().0;
@@ -118,6 +145,82 @@ pub(crate) fn render_timeline_frame(
         }
     }
     Ok(canvas)
+}
+
+/// Renders a single isolated clip at `time_sec` (cropped, transformed and graded) for motion tracking.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `u64` - Target clip identifier.
+/// - `f64` - Timeline timestamp in seconds.
+///
+/// # Returns
+/// `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame.
+pub(crate) fn render_single_clip_frame(
+    session: &mut VideoSession,
+    clip_id: u64,
+    time_sec: f64,
+) -> Result<Rgba32FImage, String> {
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return Err(ERR_RENDER_TIME.to_string());
+    }
+    let width: u32 = session.get_project().get_width();
+    let height: u32 = session.get_project().get_height();
+    let clip: VideoClip = session
+        .find_clip(clip_id)
+        .cloned()
+        .ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+    let clamped_t: f64 = time_sec.clamp(
+        clip.get_timeline_start_sec(),
+        (clip.timeline_end_sec() - 1.0e-6).max(clip.get_timeline_start_sec()),
+    );
+    let src_time: f64 = clip
+        .source_time_at(clamped_t)
+        .unwrap_or_else(|| clip.get_source_in_sec());
+    let raw_frame: Arc<Rgba32FImage> = fetch_clip_frame(session, &clip, src_time, width, height)?;
+    let mut placed: Rgba32FImage = crop_and_transform(
+        &raw_frame,
+        width,
+        height,
+        clip.get_crop(),
+        clip.get_transform(),
+    );
+    if !clip.get_grade().is_neutral() {
+        let cached_lut: Option<Arc<CubeLut>> =
+            resolve_cached_lut(session, clip.get_grade().lut_cube());
+        placed = apply_video_ps_grade_with_lut(
+            &placed,
+            clip.get_grade(),
+            None,
+            None,
+            cached_lut.as_deref(),
+        );
+    }
+    Ok(placed)
+}
+
+/// Resolves and caches a parsed 3D `.cube` LUT on the active session so LUT text is parsed once.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Session owning the bounded LUT cache.
+/// - `Option<&str>` - Optional inline `.cube` text.
+///
+/// # Returns
+/// `Option<Arc<CubeLut>>` - Parsed shared LUT table if present and valid.
+fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Option<Arc<CubeLut>> {
+    let text: &str = cube_text?;
+    if let Some(cached) = session.get_lut_cache().get(text) {
+        return Some(Arc::clone(cached));
+    }
+    let parsed: Arc<CubeLut> = Arc::new(CubeLut::parse_cube(text).ok()?);
+    let cache: &mut BTreeMap<String, Arc<CubeLut>> = session.get_mut_lut_cache();
+    if cache.len() >= MAX_LUT_CACHE_ENTRIES
+        && let Some(first_key) = cache.keys().next().cloned()
+    {
+        cache.remove(&first_key);
+    }
+    cache.insert(text.to_string(), Arc::clone(&parsed));
+    Some(parsed)
 }
 
 /// Fetches a raw linear source frame for one clip using the LRU cache when applicable.
@@ -164,19 +267,22 @@ fn fetch_clip_frame(
             Ok(Arc::new(frames[idx].clone()))
         }
         ClipKind::ImageFile { path } => {
-            if let Some(cached) = session.get_mut_frame_cache().get(path, 0) {
+            if let Some(cached) = session.get_mut_frame_cache().get(path, 0, 0, 0) {
                 return Ok(cached);
             }
             let img: Arc<Rgba32FImage> = Arc::new(load_image_clip(path)?);
             session
                 .get_mut_frame_cache()
-                .insert(path.clone(), 0, Arc::clone(&img));
+                .insert_with_dims(path.clone(), 0, 0, 0, Arc::clone(&img));
             Ok(img)
         }
         ClipKind::VideoFile { path } => {
             let fps: f64 = session.get_project().get_fps().max(1.0);
             let frame_idx: i64 = (src_time * fps).round() as i64;
-            if let Some(cached) = session.get_mut_frame_cache().get(path, frame_idx) {
+            if let Some(cached) = session
+                .get_mut_frame_cache()
+                .get(path, frame_idx, canvas_w, canvas_h)
+            {
                 return Ok(cached);
             }
             let frame: Arc<Rgba32FImage> = Arc::new(VideoIo::decode_frame_from_file(
@@ -290,14 +396,16 @@ fn crop_and_transform(
 /// - `&VideoPsGrade` - Grading and FX specification.
 /// - `Option<&Rgba32FImage>` - Previous neighbor frame for temporal denoising.
 /// - `Option<&Rgba32FImage>` - Next neighbor frame for temporal denoising.
+/// - `Option<&CubeLut>` - Optional pre-parsed cached LUT table.
 ///
 /// # Returns
 /// `Rgba32FImage` - Graded linear frame.
-pub(crate) fn apply_video_ps_grade(
+fn apply_video_ps_grade_with_lut(
     source: &Rgba32FImage,
     grade: &VideoPsGrade,
     prev: Option<&Rgba32FImage>,
     next: Option<&Rgba32FImage>,
+    cached_lut: Option<&CubeLut>,
 ) -> Rgba32FImage {
     let mut img: Rgba32FImage = source.clone();
     if let Some(lens) = grade.lens() {
@@ -315,7 +423,9 @@ pub(crate) fn apply_video_ps_grade(
     if *grade.get_color_grade() != ColorGrade::default() {
         img = Develop::color_grade(&img, grade.get_color_grade());
     }
-    if let Some(cube_text) = grade.lut_cube()
+    if let Some(lut) = cached_lut {
+        img = Develop::apply_lut(&img, lut, 1.0);
+    } else if let Some(cube_text) = grade.lut_cube()
         && let Ok(lut) = CubeLut::parse_cube(cube_text)
     {
         img = Develop::apply_lut(&img, &lut, 1.0);
@@ -553,31 +663,43 @@ fn combine_masks(
     combined
 }
 
-/// Blends a graded frame over the ungraded frame according to an optional mask and opacity.
+/// Blends a graded frame over the ungraded frame according to an optional mask, opacity and blend mode.
 ///
 /// # Arguments
 /// - `&mut Rgba32FImage` - Base image modified in place.
 /// - `&Rgba32FImage` - Graded image of identical dimensions.
 /// - `Option<&[f32]>` - Optional row-major mask coverage.
 /// - `f32` - Overall opacity factor in `0..=1`.
+/// - `BlendMode` - Blend mode used to composite the graded result over the base image.
 fn blend_masked_grade(
     base: &mut Rgba32FImage,
     graded: &Rgba32FImage,
     mask: Option<&[f32]>,
     opacity: f32,
+    blend: BlendMode,
 ) {
+    let width: usize = base.width() as usize;
     let dst: &mut [[f32; 4]] = base.as_mut().as_chunks_mut::<4>().0;
     let src: &[[f32; 4]] = graded.as_raw().as_chunks::<4>().0;
     dst.par_iter_mut()
         .enumerate()
         .for_each(|(i, d): (usize, &mut [f32; 4])| {
-            let m: f32 = mask.map_or(1.0, |v: &[f32]| v[i]) * opacity;
+            let m: f32 = (mask.map_or(1.0, |v: &[f32]| v[i]) * opacity).clamp(0.0, 1.0);
             if m <= 0.0 {
                 return;
             }
             let s: [f32; 4] = src[i];
-            for c in 0..3 {
-                d[c] = d[c] * (1.0 - m) + s[c] * m;
+            if blend == BlendMode::Normal {
+                for c in 0..3 {
+                    d[c] = d[c] * (1.0 - m) + s[c] * m;
+                }
+            } else {
+                let x: u32 = (i % width) as u32;
+                let y: u32 = (i / width) as u32;
+                let orig_alpha: f32 = d[3];
+                let mut blended: [f32; 4] = blend.composite_pixel(*d, [s[0], s[1], s[2], m], x, y);
+                blended[3] = orig_alpha;
+                *d = blended;
             }
         });
 }
@@ -651,9 +773,11 @@ fn apply_single_transition(
         TransitionKind::FadeWhite => {
             let inv: f32 = 1.0 - p;
             for px in frame.as_mut().as_chunks_mut::<4>().0 {
-                px[0] = px[0] * p + inv;
-                px[1] = px[1] * p + inv;
-                px[2] = px[2] * p + inv;
+                if px[3] > 0.0 {
+                    px[0] = px[0] * p + inv;
+                    px[1] = px[1] * p + inv;
+                    px[2] = px[2] * p + inv;
+                }
             }
             (frame, 1.0)
         }
@@ -785,6 +909,9 @@ fn render_text_overlay(style: &TextStyle, width: u32, height: u32) -> Rgba32FIma
         }
     }
     let fg: [f32; 4] = style.get_color();
+    let w_usize: usize = width as usize;
+    let h_usize: usize = height as usize;
+    let mut glyph_mask: Vec<bool> = vec![false; w_usize * h_usize];
     for (ci, ch) in chars.iter().enumerate() {
         let glyph: [u8; 7] = bitmap_glyph(*ch);
         let gx: i32 = start_x + (ci * char_adv) as i32;
@@ -801,10 +928,47 @@ fn render_text_overlay(style: &TextStyle, width: u32, height: u32) -> Rgba32FIma
                     for sx in 0..scale {
                         let px: i32 = gx + (col * scale + sx) as i32;
                         if px >= 0 && px < width as i32 {
-                            canvas.put_pixel(px as u32, py as u32, Rgba(fg));
+                            glyph_mask[py as usize * w_usize + px as usize] = true;
                         }
                     }
                 }
+            }
+        }
+    }
+    let stroke_r: i32 = style.get_stroke_px().min(16) as i32;
+    if stroke_r > 0 {
+        let stroke_rgba: [f32; 4] = [0.0, 0.0, 0.0, fg[3]];
+        let r2: i32 = stroke_r * stroke_r;
+        for y in 0..h_usize {
+            for x in 0..w_usize {
+                if !glyph_mask[y * w_usize + x] {
+                    continue;
+                }
+                for dy in -stroke_r..=stroke_r {
+                    let ny: i32 = y as i32 + dy;
+                    if ny < 0 || ny >= height as i32 {
+                        continue;
+                    }
+                    for dx in -stroke_r..=stroke_r {
+                        if dx * dx + dy * dy > r2 {
+                            continue;
+                        }
+                        let nx: i32 = x as i32 + dx;
+                        if nx >= 0
+                            && nx < width as i32
+                            && !glyph_mask[ny as usize * w_usize + nx as usize]
+                        {
+                            canvas.put_pixel(nx as u32, ny as u32, Rgba(stroke_rgba));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..h_usize {
+        for x in 0..w_usize {
+            if glyph_mask[y * w_usize + x] {
+                canvas.put_pixel(x as u32, y as u32, Rgba(fg));
             }
         }
     }
