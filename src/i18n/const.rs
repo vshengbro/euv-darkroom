@@ -208,7 +208,7 @@ pub(crate) const L_TRACK_EN: [&str; 19] = [
     "Chroma Noise",
     "Hot Pixels",
 ];
-pub(crate) const L_STATUS_EN_MAP: [(&str, &str); 23] = [
+pub(crate) const L_STATUS_EN_MAP: [(&str, &str); 29] = [
     (DONE, "Done"),
     (READY, "Ready"),
     (WORK, "Working..."),
@@ -232,9 +232,27 @@ pub(crate) const L_STATUS_EN_MAP: [(&str, &str); 23] = [
     (SPACE_PAN_ON_MSG, "Hand pan mode (Space)"),
     (SPACE_PAN_OFF_MSG, "Tool mode restored"),
     (ACTUAL_PIXELS_MSG, "1:1 Actual Pixels"),
+    (pro_panels::PRO_CUBE_DONE.0, pro_panels::PRO_CUBE_DONE.1),
+    (video_studio::VS_EDL_DONE.0, video_studio::VS_EDL_DONE.1),
+    (
+        video_studio::VS_FCPXML_DONE.0,
+        video_studio::VS_FCPXML_DONE.1,
+    ),
+    (
+        video_studio::VS_CHAPTERS_DONE.0,
+        video_studio::VS_CHAPTERS_DONE.1,
+    ),
+    (
+        video_studio::VS_SHOT_MATCH_DONE.0,
+        video_studio::VS_SHOT_MATCH_DONE.1,
+    ),
+    (
+        video_studio::VS_NORM_LUFS_DONE.0,
+        video_studio::VS_NORM_LUFS_DONE.1,
+    ),
 ];
 pub(crate) const L_VS_TITLE_PAIR: (&str, &str) = (video_studio::VS_TITLE, "VIDEO STUDIO");
-pub(crate) const L_VS_BACK_PAIR: (&str, &str) = (video_studio::VS_BACK, "Photo");
+pub(crate) const L_VS_BACK_PAIR: (&str, &str) = (video_studio::VS_BACK, "← Photo");
 pub(crate) const L_VS_TO_PHOTO_PAIR: (&str, &str) = (video_studio::VS_TO_PHOTO, "To Photo");
 pub(crate) const L_VS_TO_SCOPES_PAIR: (&str, &str) = (video_studio::VS_TO_SCOPES, "Scopes");
 pub(crate) const L_VS_PLAY_PAIR: (&str, &str) = (video_studio::VS_PLAY, "Play");

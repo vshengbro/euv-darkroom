@@ -1,6 +1,7 @@
 mod closing;
 mod commercial;
 mod curves;
+mod milestone10_certification;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 mod movie;
@@ -30,10 +31,12 @@ use {
 use {
     euv::{App, DrawCommand, KeyCode, KeyEvent, Modifiers, SystemEvent, WindowEvent, WindowId},
     euv_automation::{
-        AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator, UiSelector,
+        AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator,
+        UiE2eFlowV1, UiE2eLocator, UiE2eRecorder, UiE2eReplayer, UiE2eResultV1, UiE2eTargetV1,
+        UiE2eVerdict, UiSelector, VerifyProtocolReportV1, VerifySuiteFilter, VerifyVerdict,
     },
     euv_darkroom::{Darkroom, Studio},
-    serde_json::{Value, from_str, json},
+    serde_json::{Value, from_str, json, to_string_pretty},
     std::{
         thread::sleep,
         time::{Duration, Instant},

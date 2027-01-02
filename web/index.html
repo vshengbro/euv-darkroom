@@ -107,9 +107,15 @@
       };
       window.darkroomAgent = {
         schema: () => JSON.parse(app.agent_schema()),
+        dispatch: (req) => {
+          const payload = typeof req === 'string' ? req : JSON.stringify(req);
+          const reply = app.dispatch_agent_json(payload);
+          wake();
+          return JSON.parse(reply);
+        },
         call: (req) => {
           const payload = typeof req === 'string' ? req : JSON.stringify(req);
-          const reply = app.agent_call(payload);
+          const reply = app.dispatch_agent_json(payload);
           wake();
           return JSON.parse(reply);
         },

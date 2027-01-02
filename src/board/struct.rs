@@ -310,6 +310,30 @@ pub(crate) struct StudioExtras {
     /// Active subtitle format selector (`0=SRT, 1=VTT, 2=ASS`).
     #[get(type(copy))]
     pub(crate) sub_format: Signal<usize>,
+    /// Shared thread-safe UI state bridge backing bidirectional `AgentUiBridge` calls.
+    #[get(type(copy))]
+    pub(crate) ui_bridge: Signal<Arc<Mutex<InMemoryUiBridge>>>,
+    /// Persistent session [`AgentEngine`] preserving macros and UI bridge state across calls.
+    #[get(type(copy))]
+    pub(crate) agent_engine: Signal<Arc<Mutex<AgentEngine>>>,
+    /// Live bidirectional UI bridge status badge displayed inside the Agent Console.
+    #[get(type(copy))]
+    pub(crate) ui_bridge_badge: Signal<Option<String>>,
+    /// Active macro recording state mirrored from the persistent [`AgentEngine`].
+    #[get(type(copy))]
+    pub(crate) macro_recording: Signal<bool>,
+    /// Active macro name used by the Agent Console Record / Stop / Replay toolbar.
+    #[get(type(copy))]
+    pub(crate) macro_name: Signal<String>,
+    /// Selected analog [`FilmStock`] preset for live look preview and `.cube` 3D LUT baking.
+    #[get(type(copy))]
+    pub(crate) film_stock: Signal<Option<FilmStock>>,
+    /// Preview snippet of the most recently baked `.cube` 3D LUT text.
+    #[get(type(copy))]
+    pub(crate) cube_lut_preview: Signal<String>,
+    /// Preview snippet of the most recently exported Video EDL / FCPXML / Chapters text.
+    #[get(type(copy))]
+    pub(crate) video_interchange_preview: Signal<String>,
 }
 
 #[derive(Clone, Copy, Data)]

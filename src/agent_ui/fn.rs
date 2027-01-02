@@ -1,16 +1,334 @@
 use super::*;
 
-/// Creates a live [`AgentEngine`] hydrated with the active GUI Photo `Document` and `VideoSession`.
+/// Locks a shared [`InMemoryUiBridge`] without panicking on lock poisoning.
 ///
 /// # Arguments
 ///
-/// - `Desk` - Active GUI editor state.
+/// - `&Arc<Mutex<InMemoryUiBridge>>` - Shared UI bridge mutex handle.
 ///
 /// # Returns
 ///
-/// - `AgentEngine`: Hydrated agent engine synchronized to the mounted GUI.
-fn build_live_engine(d: Desk) -> AgentEngine {
+/// - `MutexGuard<'_, InMemoryUiBridge>`: Guard granting exclusive access to the bridge.
+pub(crate) fn lock_bridge(
+    bridge: &Arc<Mutex<InMemoryUiBridge>>,
+) -> MutexGuard<'_, InMemoryUiBridge> {
+    match bridge.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Locks Studio's persistent [`AgentEngine`] without panicking on lock poisoning.
+///
+/// # Arguments
+///
+/// - `&Arc<Mutex<AgentEngine>>` - Shared engine mutex handle.
+///
+/// # Returns
+///
+/// - `MutexGuard<'_, AgentEngine>`: Guard granting exclusive access to the engine.
+fn lock_engine(engine: &Arc<Mutex<AgentEngine>>) -> MutexGuard<'_, AgentEngine> {
+    match engine.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Creates a paired persistent [`InMemoryUiBridge`] and [`AgentEngine`] connected via [`StudioUiBridge`].
+///
+/// # Returns
+///
+/// - `(Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>)`: Connected bridge and persistent engine.
+pub(crate) fn create_live_engine_pair() -> (Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>) {
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = Arc::new(Mutex::new(InMemoryUiBridge::new()));
     let mut engine: AgentEngine = AgentEngine::new();
+    engine.set_ui_bridge(Box::new(StudioUiBridge::new(bridge.clone())));
+    (bridge, Arc::new(Mutex::new(engine)))
+}
+
+/// Maps Studio's active tool index onto the canonical `AgentUiBridge` tool identifier.
+///
+/// # Arguments
+///
+/// - `usize` - Active `Desk::tool` index.
+///
+/// # Returns
+///
+/// - `&'static str`: Canonical `AgentUiBridge` tool name.
+fn tool_index_to_bridge_name(idx: usize) -> &'static str {
+    match idx {
+        0 => UI_TOOL_HAND,
+        1 => UI_TOOL_BRUSH,
+        2 => UI_TOOL_ERASER,
+        8 => UI_TOOL_CROP,
+        9 => UI_TOOL_MOVE,
+        10 => UI_TOOL_TEXT,
+        11 => UI_TOOL_EYEDROPPER,
+        12 | 13 => UI_TOOL_SHAPE,
+        14 => UI_TOOL_CLONE,
+        15 => UI_TOOL_LASSO,
+        16 => UI_TOOL_MAGIC_WAND,
+        17 => UI_TOOL_HEALING,
+        _ => UI_TOOL_SELECT,
+    }
+}
+
+/// Maps a canonical `AgentUiBridge` tool identifier onto Studio's `Desk::tool` index.
+///
+/// # Arguments
+///
+/// - `&str` - Canonical `AgentUiBridge` tool identifier.
+///
+/// # Returns
+///
+/// - `usize`: Matching Studio tool index.
+fn bridge_name_to_tool_index(name: &str) -> usize {
+    match name {
+        UI_TOOL_HAND | UI_TOOL_ZOOM => 0,
+        UI_TOOL_BRUSH => 1,
+        UI_TOOL_ERASER => 2,
+        UI_TOOL_CROP => 8,
+        UI_TOOL_MOVE => 9,
+        UI_TOOL_TEXT => 10,
+        UI_TOOL_EYEDROPPER => 11,
+        UI_TOOL_SHAPE => 12,
+        UI_TOOL_CLONE => 14,
+        UI_TOOL_LASSO => 15,
+        UI_TOOL_MAGIC_WAND => 16,
+        UI_TOOL_HEALING => 17,
+        _ => 6,
+    }
+}
+
+/// Maps Studio's active workspace and inspector tab onto the canonical `AgentUiBridge` panel name.
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+///
+/// # Returns
+///
+/// - `&'static str`: Canonical panel identifier.
+fn desk_active_panel_name(d: Desk) -> &'static str {
+    match d.extras.workspace.get_untracked() {
+        WorkspaceMode::VideoStudio => UI_PANEL_VIDEO,
+        WorkspaceMode::Scopes => UI_PANEL_SCOPES,
+        WorkspaceMode::Agent => UI_PANEL_AGENT,
+        WorkspaceMode::Photo => match d.tab.get_untracked() {
+            2 => UI_PANEL_LAYERS,
+            3 => UI_PANEL_ASTRO,
+            5 if d.library.get_untracked() == DATA_PAGE => UI_PANEL_INFO,
+            5 => UI_PANEL_EXPORT,
+            _ => UI_PANEL_DEVELOP,
+        },
+    }
+}
+
+/// Snapshots live Studio GUI signals into a [`UiViewState`] while preserving unchanged metadata fields.
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+/// - `&UiViewState` - Previous bridge state snapshot.
+///
+/// # Returns
+///
+/// - `UiViewState`: Synchronized view state reflecting live GUI signals.
+fn desk_to_ui_view_state(d: Desk, prev: &UiViewState) -> UiViewState {
+    let mut state: UiViewState = prev.clone();
+    let ws: WorkspaceMode = d.extras.workspace.get_untracked();
+    let (zoom, pan): (f32, (f32, f32)) = if ws == WorkspaceMode::VideoStudio {
+        (
+            d.extras.video_zoom.get_untracked(),
+            d.extras.video_pan.get_untracked(),
+        )
+    } else {
+        (d.zoom.get_untracked(), d.pan.get_untracked())
+    };
+    let cmp_mode: &str = match d.extras.compare_mode.get_untracked() {
+        CompareMode::SplitWipe => UI_CMP_SPLIT,
+        CompareMode::SideBySide => UI_CMP_SIDE,
+        CompareMode::Original => UI_CMP_BEFORE,
+        CompareMode::Off if d.compare.get_untracked() => UI_CMP_BEFORE,
+        CompareMode::Off => UI_CMP_OFF,
+    };
+    let theme_name: &str = if d.extras.light_theme.get_untracked() {
+        UI_THEME_LIGHT
+    } else {
+        UI_THEME_DARK
+    };
+    let sid: &str = if ws == WorkspaceMode::VideoStudio {
+        LIVE_VIDEO_SID
+    } else {
+        LIVE_PHOTO_SID
+    };
+    let _: &mut UiViewState = state
+        .set_zoom(f64::from(zoom))
+        .set_pan_x(f64::from(pan.0))
+        .set_pan_y(f64::from(pan.1))
+        .set_active_panel(desk_active_panel_name(d).to_owned())
+        .set_active_tool(tool_index_to_bridge_name(d.tool.get_untracked()).to_owned())
+        .set_brush_size(f64::from(d.radius.get_untracked()))
+        .set_brush_hardness(f64::from(d.stamp_hardness.get_untracked()))
+        .set_comparison_mode(cmp_mode.to_owned())
+        .set_comparison_split(f64::from(d.extras.split_wipe_x.get_untracked()))
+        .set_theme(theme_name.to_owned())
+        .set_active_session_id(Some(sid.to_owned()));
+    state
+}
+
+/// Checks whether external GUI changes diverged from the current bridge snapshot.
+///
+/// # Arguments
+///
+/// - `&UiViewState` - Snapshot captured from live Studio signals.
+/// - `&UiViewState` - Snapshot currently stored inside `AgentUiBridge`.
+///
+/// # Returns
+///
+/// - `bool`: `true` when any observable GUI field differs.
+fn ui_state_differs(gui: &UiViewState, cur: &UiViewState) -> bool {
+    (gui.get_zoom() - cur.get_zoom()).abs() > 1.0e-3
+        || (gui.get_pan_x() - cur.get_pan_x()).abs() > 1.0e-2
+        || (gui.get_pan_y() - cur.get_pan_y()).abs() > 1.0e-2
+        || gui.get_active_panel() != cur.get_active_panel()
+        || gui.get_active_tool() != cur.get_active_tool()
+        || (gui.get_brush_size() - cur.get_brush_size()).abs() > 1.0e-2
+        || (gui.get_brush_hardness() - cur.get_brush_hardness()).abs() > 1.0e-3
+        || gui.get_comparison_mode() != cur.get_comparison_mode()
+        || (gui.get_comparison_split() - cur.get_comparison_split()).abs() > 1.0e-3
+        || gui.get_theme() != cur.get_theme()
+}
+
+/// Formats a concise ASCII status readout summarizing the live `UiViewState`.
+///
+/// # Arguments
+///
+/// - `&UiViewState` - Active bridge state snapshot.
+///
+/// # Returns
+///
+/// - `String`: Short badge string suitable for the inspector UI.
+fn format_bridge_badge(state: &UiViewState) -> String {
+    format!(
+        "Bridge · {} · {} · {:.0}% · {}",
+        state.get_active_panel(),
+        state.get_active_tool(),
+        state.get_zoom() * 100.0,
+        state.get_comparison_mode()
+    )
+}
+
+/// Applies an updated [`UiViewState`] emitted by `AgentUiBridge` live onto Studio GUI signals.
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+/// - `&UiViewState` - Target state snapshot to apply.
+fn apply_ui_state_to_desk(d: Desk, state: &UiViewState) {
+    let target_zoom: f32 = (state.get_zoom() as f32).clamp(0.05, 64.0);
+    let target_pan: (f32, f32) = (state.get_pan_x() as f32, state.get_pan_y() as f32);
+    let _: bool = d.zoom.set_if_changed(target_zoom);
+    let _: bool = d.pan.set_if_changed(target_pan);
+    let _: bool = d.extras.video_zoom.set_if_changed(target_zoom);
+    let _: bool = d.extras.video_pan.set_if_changed(target_pan);
+    let panel: &str = state.get_active_panel().as_str();
+    match panel {
+        UI_PANEL_DEVELOP => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Photo);
+            let _: bool = d.tab.set_if_changed(0);
+            let _: bool = d.extras.pro_grade.set_if_changed(false);
+        }
+        UI_PANEL_LAYERS => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Photo);
+            let _: bool = d.tab.set_if_changed(2);
+        }
+        UI_PANEL_ASTRO => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Photo);
+            let _: bool = d.tab.set_if_changed(COLOR_TAB);
+        }
+        UI_PANEL_EXPORT => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Photo);
+            let _: bool = d.tab.set_if_changed(FILE_TAB);
+            let _: bool = d.library.set_if_changed(0);
+        }
+        UI_PANEL_INFO => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Photo);
+            let _: bool = d.tab.set_if_changed(FILE_TAB);
+            let _: bool = d.library.set_if_changed(DATA_PAGE);
+        }
+        UI_PANEL_SCOPES => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Scopes);
+            scopes_ui::refresh_scopes(d);
+        }
+        UI_PANEL_VIDEO | UI_PANEL_TIMELINE => {
+            let _: bool = d
+                .extras
+                .workspace
+                .set_if_changed(WorkspaceMode::VideoStudio);
+            if d.extras.video_frame.get_untracked().is_none() {
+                video_studio::refresh_video_frame_sync(d);
+            }
+        }
+        UI_PANEL_AGENT => {
+            let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Agent);
+        }
+        UI_PANEL_NAVIGATOR => {
+            let _: bool = d
+                .extras
+                .show_navigator
+                .set_if_changed(state.get_panel_expanded());
+        }
+        _ => {}
+    }
+    let tool_idx: usize = bridge_name_to_tool_index(state.get_active_tool().as_str());
+    let _: bool = d.tool.set_if_changed(tool_idx);
+    let _: bool = d
+        .radius
+        .set_if_changed((state.get_brush_size() as f32).clamp(1.0, 512.0));
+    let _: bool = d
+        .stamp_hardness
+        .set_if_changed((state.get_brush_hardness() as f32).clamp(0.0, 1.0));
+    let split: f32 = (state.get_comparison_split() as f32).clamp(0.05, 0.95);
+    let _: bool = d.extras.split_wipe_x.set_if_changed(split);
+    match state.get_comparison_mode().as_str() {
+        UI_CMP_SPLIT => {
+            let _: bool = d.compare.set_if_changed(false);
+            let _: bool = d.extras.compare_mode.set_if_changed(CompareMode::SplitWipe);
+        }
+        UI_CMP_SIDE => {
+            let _: bool = d.compare.set_if_changed(false);
+            let _: bool = d
+                .extras
+                .compare_mode
+                .set_if_changed(CompareMode::SideBySide);
+        }
+        UI_CMP_BEFORE => {
+            let _: bool = d.compare.set_if_changed(true);
+            let _: bool = d.extras.compare_mode.set_if_changed(CompareMode::Original);
+        }
+        _ => {
+            let _: bool = d.compare.set_if_changed(false);
+            let _: bool = d.extras.compare_mode.set_if_changed(CompareMode::Off);
+        }
+    }
+    let _: bool = d
+        .extras
+        .ui_bridge_badge
+        .set(Some(format_bridge_badge(state)));
+}
+
+/// Hydrates Studio's persistent [`AgentEngine`] with the live photo document, video session, and external GUI state.
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+/// - `&mut AgentEngine` - Persistent engine guard.
+///
+/// # Returns
+///
+/// - `u64`: Bridge UI state revision captured immediately before tool dispatch.
+fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> u64 {
     if let Some(snap) = d.shot.try_get_untracked() {
         engine.attach_photo(LIVE_PHOTO_SID.to_owned(), snap.doc.clone());
     }
@@ -22,16 +340,22 @@ fn build_live_engine(d: Desk) -> AgentEngine {
         LIVE_PHOTO_SID
     };
     engine.set_active_session(Some(preferred.to_owned()));
-    engine
+    let cur_ui: UiViewState = engine.ui_bridge_state();
+    let gui_ui: UiViewState = desk_to_ui_view_state(d, &cur_ui);
+    if ui_state_differs(&gui_ui, &cur_ui) {
+        engine.sync_external_ui_state(gui_ui);
+    }
+    engine.ui_bridge_state().get_revision()
 }
 
-/// Commits any mutations made by an [`AgentEngine`] back into the live GUI `Desk`.
+/// Commits any document, video, UI bridge, and macro recording mutations back into the live GUI `Desk`.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Mounted GUI editor signals.
 /// - `&mut AgentEngine` - Engine after tool execution.
-fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine) {
+/// - `u64` - UI bridge revision recorded before execution.
+fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, prev_ui_rev: u64) {
     let photo_changed: bool = engine
         .get_sessions()
         .get(LIVE_PHOTO_SID)
@@ -53,6 +377,14 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine) {
         }
         d.extras.video.set(vs);
     }
+    let after_ui: UiViewState = engine.ui_bridge_state();
+    if after_ui.get_revision() > prev_ui_rev {
+        apply_ui_state_to_desk(d, &after_ui);
+    }
+    let _: bool = d
+        .extras
+        .macro_recording
+        .set_if_changed(engine.active_recording().is_some());
 }
 
 /// Executes an `AgentRequest` JSON payload live against the mounted GUI `Desk`.
@@ -66,9 +398,11 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine) {
 ///
 /// - `String`: Serialized `AgentResponse` JSON.
 pub(crate) fn dispatch_live_json(d: Desk, request_json: &str) -> String {
-    let mut engine: AgentEngine = build_live_engine(d);
+    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
+    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+    let prev_ui_rev: u64 = hydrate_engine_from_desk(d, &mut engine);
     let reply: String = engine.dispatch_json(request_json);
-    sync_back_from_engine(d, &mut engine);
+    sync_back_from_engine(d, &mut engine, prev_ui_rev);
     reply
 }
 
@@ -83,26 +417,30 @@ pub(crate) fn dispatch_live_json(d: Desk, request_json: &str) -> String {
 ///
 /// - `Option<String>`: JSON-RPC response line or `None` for notifications.
 pub(crate) fn dispatch_live_mcp(d: Desk, line: &str) -> Option<String> {
-    let mut engine: AgentEngine = build_live_engine(d);
+    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
+    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+    let prev_ui_rev: u64 = hydrate_engine_from_desk(d, &mut engine);
     let reply: Option<String> = McpServer::handle_line(&mut engine, line);
-    sync_back_from_engine(d, &mut engine);
+    sync_back_from_engine(d, &mut engine, prev_ui_rev);
     reply
 }
 
-/// Collect photo and video mutations from an executed [`AgentEngine`] for GUI sync.
+/// Collect photo, video, UI bridge, and macro state mutations from an executed [`AgentEngine`] for GUI sync.
 ///
 /// # Arguments
 ///
 /// - `&mut AgentEngine` - Engine after execution.
 /// - `ScreenMapping` - Active photo screen mapping mode.
+/// - `u64` - UI bridge revision captured before execution.
 ///
 /// # Returns
 ///
-/// - `(Option<Arc<Snapshot>>, Option<AgentVideoUpdate>)`: Updated photo and video states.
+/// - `AgentEngineUpdates`: Updated photo, video, UI bridge, and recording states.
 fn extract_engine_updates(
     engine: &mut AgentEngine,
     mode: ScreenMapping,
-) -> (Option<Arc<Snapshot>>, Option<AgentVideoUpdate>) {
+    prev_ui_rev: u64,
+) -> AgentEngineUpdates {
     let photo_changed: bool = engine
         .get_sessions()
         .get(LIVE_PHOTO_SID)
@@ -132,7 +470,41 @@ fn extract_engine_updates(
     } else {
         None
     };
-    (next_snap, next_video)
+    let after_ui: UiViewState = engine.ui_bridge_state();
+    let ui_update: Option<UiViewState> = if after_ui.get_revision() > prev_ui_rev {
+        Some(after_ui)
+    } else {
+        None
+    };
+    let recording: bool = engine.active_recording().is_some();
+    (next_snap, next_video, ui_update, recording)
+}
+
+/// Applies the completed background agent outcome back onto Studio's live GUI signals.
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+/// - `AgentRunOutcome` - Worker output tuple.
+/// - `(&'static str, &'static str)` - Bilingual completion status message.
+fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'static str)) {
+    let (reply, next_snap, next_video, next_ui, recording): AgentRunOutcome = outcome;
+    if let Some(snap) = next_snap {
+        d.accept(snap, false);
+    }
+    if let Some((vs, buf)) = next_video {
+        if let Some(frame_buf) = buf {
+            d.extras.video_frame.set(Some(frame_buf));
+        }
+        d.extras.video.set(vs);
+    }
+    if let Some(ui_state) = next_ui {
+        apply_ui_state_to_desk(d, &ui_state);
+    }
+    let _: bool = d.extras.macro_recording.set_if_changed(recording);
+    let preview: String = reply.chars().take(1200).collect();
+    d.extras.agent_output.set(preview);
+    d.message(i18n::t_untracked(d, msg));
 }
 
 /// Executes a JSON payload from the interactive Agent Console off the UI thread with cancel support.
@@ -143,30 +515,24 @@ fn extract_engine_updates(
 /// - `String` - JSON request string.
 fn run_console_request(d: Desk, payload: String) {
     d.extras.agent_input.set(payload.clone());
-    let mut engine: AgentEngine = build_live_engine(d);
+    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
+    let prev_ui_rev: u64 = {
+        let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+        hydrate_engine_from_desk(d, &mut engine)
+    };
     let mode: ScreenMapping = d.screen_mapping();
     run_cancellable_job(
         d,
         i18n::t_untracked(d, AGENT_RUN),
         move |_cancel: Arc<AtomicBool>| {
+            let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
             let reply: String = engine.dispatch_json(&payload);
-            let (next_snap, next_video): (Option<Arc<Snapshot>>, Option<AgentVideoUpdate>) =
-                extract_engine_updates(&mut engine, mode);
-            Ok((reply, next_snap, next_video))
+            let (next_snap, next_video, next_ui, recording): AgentEngineUpdates =
+                extract_engine_updates(&mut engine, mode, prev_ui_rev);
+            Ok((reply, next_snap, next_video, next_ui, recording))
         },
-        move |(reply, next_snap, next_video): AgentRunOutcome| {
-            if let Some(snap) = next_snap {
-                d.accept(snap, false);
-            }
-            if let Some((vs, buf)) = next_video {
-                if let Some(frame_buf) = buf {
-                    d.extras.video_frame.set(Some(frame_buf));
-                }
-                d.extras.video.set(vs);
-            }
-            let preview: String = reply.chars().take(1200).collect();
-            d.extras.agent_output.set(preview);
-            d.message(i18n::t_untracked(d, AGENT_EXECUTED));
+        move |outcome: AgentRunOutcome| {
+            apply_agent_outcome(d, outcome, AGENT_EXECUTED);
         },
     );
 }
@@ -200,7 +566,11 @@ fn encode_agent_request(tool: &str, sid: Option<&str>, args: Map<String, Value>)
 /// - `&'static str` - Recipe goal identifier.
 /// - `bool` - When `true`, returns the validated plan without mutating the live canvas.
 fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
-    let mut engine: AgentEngine = build_live_engine(d);
+    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
+    let prev_ui_rev: u64 = {
+        let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+        hydrate_engine_from_desk(d, &mut engine)
+    };
     let mode: ScreenMapping = d.screen_mapping();
     let sid: &str = if goal.starts_with(AGENT_VIDEO_PREFIX) {
         LIVE_VIDEO_SID
@@ -217,9 +587,11 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
         d,
         i18n::t_untracked(d, i18n::L_AGENT_RUN_RECIPE),
         move |_cancel: Arc<AtomicBool>| {
+            let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
             let plan_reply: String = engine.dispatch_json(&plan_req);
             if dry_run {
-                return Ok((plan_reply, None, None));
+                let rec: bool = engine.active_recording().is_some();
+                return Ok((plan_reply, None, None, None, rec));
             }
             let parsed: Value = from_str::<Value>(&plan_reply)
                 .ok()
@@ -233,30 +605,17 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
             let _: Option<Value> = pipe_args.insert(AGENT_KEY_STEPS.to_owned(), steps);
             let pipe_req: String = encode_agent_request(AGENT_TOOL_PIPE, Some(sid), pipe_args);
             let exec_reply: String = engine.dispatch_json(&pipe_req);
-            let (next_snap, next_video): (Option<Arc<Snapshot>>, Option<AgentVideoUpdate>) =
-                extract_engine_updates(&mut engine, mode);
-            Ok((exec_reply, next_snap, next_video))
+            let (next_snap, next_video, next_ui, recording): AgentEngineUpdates =
+                extract_engine_updates(&mut engine, mode, prev_ui_rev);
+            Ok((exec_reply, next_snap, next_video, next_ui, recording))
         },
-        move |(reply, next_snap, next_video): AgentRunOutcome| {
-            if let Some(snap) = next_snap {
-                d.accept(snap, false);
-            }
-            if let Some((vs, buf)) = next_video {
-                if let Some(frame_buf) = buf {
-                    d.extras.video_frame.set(Some(frame_buf));
-                }
-                d.extras.video.set(vs);
-            }
-            let preview: String = reply.chars().take(1200).collect();
-            d.extras.agent_output.set(preview);
-            d.message(i18n::t_untracked(
-                d,
-                if dry_run {
-                    AGENT_DRY_DONE
-                } else {
-                    AGENT_EXECUTED
-                },
-            ));
+        move |outcome: AgentRunOutcome| {
+            let msg: (&str, &str) = if dry_run {
+                AGENT_DRY_DONE
+            } else {
+                AGENT_EXECUTED
+            };
+            apply_agent_outcome(d, outcome, msg);
         },
     );
 }
@@ -341,10 +700,86 @@ fn run_agent_qa_compare(d: Desk) {
 ///
 /// # Returns
 ///
-/// - `Vec<NodeId>`: Searchable catalog, 19 Pro Recipes runner, checkpoint QA badge and JSON executor.
+/// - `Vec<NodeId>`: Live UI bridge card, Action Macros toolbar, searchable 204+ tool catalog, 19 Pro Recipes, checkpoint QA, and JSON executor.
 pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
     let loc: StudioLocale = d.extras.locale.get();
     let total_tools: usize = ToolCatalog::all().len();
+    let subtitle: String = match loc {
+        StudioLocale::Zh => format!("{total_tools} 工具 · MCP 2025-03-26 · 宏与双向 UI 桥接"),
+        StudioLocale::En => format!("{total_tools} Tools · MCP 2025-03-26 · Macros & UI Bridge"),
+    };
+    let bridge_card: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
+        let badge: Option<String> = d.extras.ui_bridge_badge.get();
+        let mut nodes: Vec<NodeId> = vec![equal_row(vec![
+            button(i18n::tr(cur_loc, AGENT_BRIDGE_TEST), true, move || {
+                let reply: String = dispatch_live_json(d, AGENT_JSON_BRIDGE_TEST);
+                let preview: String = reply.chars().take(1200).collect();
+                d.extras.agent_output.set(preview);
+                d.message(i18n::t_untracked(d, AGENT_BRIDGE_SYNCED));
+            }),
+            button(i18n::tr(cur_loc, AGENT_BRIDGE_SYNC), false, move || {
+                let req: String = encode_agent_request(AGENT_TOOL_UI_GET, None, Map::new());
+                let reply: String = dispatch_live_json(d, &req);
+                let shared: Arc<Mutex<InMemoryUiBridge>> = d.extras.ui_bridge.get_untracked();
+                let st: UiViewState = lock_bridge(&shared).get_state().clone();
+                let _: bool = d.extras.ui_bridge_badge.set(Some(format_bridge_badge(&st)));
+                let preview: String = reply.chars().take(1200).collect();
+                d.extras.agent_output.set(preview);
+                d.message(i18n::t_untracked(d, AGENT_BRIDGE_SYNCED));
+            }),
+        ])];
+        if let Some(text) = badge {
+            nodes.push(title(&text));
+        }
+        nodes
+    });
+    let macro_card: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
+        let is_rec: bool = d.extras.macro_recording.get();
+        let mut nodes: Vec<NodeId> = vec![equal_row(vec![
+            button(i18n::tr(cur_loc, AGENT_MACRO_REC), is_rec, move || {
+                let name: String = d.extras.macro_name.get_untracked();
+                let mut args: Map<String, Value> = Map::new();
+                let _: Option<Value> = args.insert(AGENT_KEY_NAME.to_owned(), Value::String(name));
+                let _: Option<Value> =
+                    args.insert(AGENT_KEY_OVERWRITE.to_owned(), Value::Bool(true));
+                let req: String =
+                    encode_agent_request(AGENT_TOOL_MACRO_START, Some(LIVE_PHOTO_SID), args);
+                let reply: String = dispatch_live_json(d, &req);
+                d.extras
+                    .agent_output
+                    .set(reply.chars().take(1200).collect());
+                d.message(i18n::t_untracked(d, AGENT_MACRO_REC_ON));
+            }),
+            button(i18n::tr(cur_loc, AGENT_MACRO_STOP), false, move || {
+                let mut args: Map<String, Value> = Map::new();
+                let _: Option<Value> = args.insert(AGENT_KEY_SAVE.to_owned(), Value::Bool(true));
+                let req: String = encode_agent_request(AGENT_TOOL_MACRO_STOP, None, args);
+                let reply: String = dispatch_live_json(d, &req);
+                d.extras
+                    .agent_output
+                    .set(reply.chars().take(1200).collect());
+                d.message(i18n::t_untracked(d, AGENT_MACRO_SAVED));
+            }),
+            button(i18n::tr(cur_loc, AGENT_MACRO_PLAY), false, move || {
+                let name: String = d.extras.macro_name.get_untracked();
+                let mut args: Map<String, Value> = Map::new();
+                let _: Option<Value> = args.insert(AGENT_KEY_NAME.to_owned(), Value::String(name));
+                let req: String =
+                    encode_agent_request(AGENT_TOOL_MACRO_PLAY, Some(LIVE_PHOTO_SID), args);
+                let reply: String = dispatch_live_json(d, &req);
+                d.extras
+                    .agent_output
+                    .set(reply.chars().take(1200).collect());
+                d.message(i18n::t_untracked(d, AGENT_MACRO_REPLAYED));
+            }),
+        ])];
+        if is_rec {
+            nodes.push(label(i18n::tr(cur_loc, AGENT_MACRO_REC_ON)));
+        }
+        nodes
+    });
     let recipe_card: NodeId = dynamic(move || {
         let cur_loc: StudioLocale = d.extras.locale.get();
         let idx: usize = d.extras.agent_recipe.get().min(AGENT_RECIPES.len() - 1);
@@ -471,7 +906,7 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
     });
     vec![
         title(i18n::tr(loc, AGENT_TITLE)),
-        label(i18n::tr(loc, AGENT_HINT)),
+        label(&subtitle),
         equal_row(vec![
             button(i18n::tr(loc, AGENT_BACK), false, move || {
                 d.extras.workspace.set(WorkspaceMode::Photo);
@@ -482,6 +917,10 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
                 d.extras.agent_output.set(summary);
             }),
         ]),
+        title(i18n::tr(loc, AGENT_BRIDGE_HDR)),
+        bridge_card,
+        title(i18n::tr(loc, AGENT_MACROS_HDR)),
+        macro_card,
         title(i18n::tr(loc, AGENT_RECIPES_HDR)),
         recipe_card,
         title(i18n::tr(loc, AGENT_QA_HDR)),

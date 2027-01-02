@@ -32,10 +32,113 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
     let cal_r: Signal<f32> = Signal::new(0.08);
     let cal_g: Signal<f32> = Signal::new(0.0);
     let cal_b: Signal<f32> = Signal::new(-0.08);
+    let active_stock: Option<FilmStock> = d.extras.film_stock.get();
+    let cube_preview: NodeId = dynamic(move || {
+        let preview: String = d.extras.cube_lut_preview.get();
+        if preview.is_empty() {
+            Vec::new()
+        } else {
+            vec![label(&preview)]
+        }
+    });
+    let local_modes: &[&str] = match loc {
+        StudioLocale::Zh => &PRO_LOCAL_MODES,
+        StudioLocale::En => &PRO_LOCAL_MODES_EN,
+    };
+    let denoise_modes: &[&str] = match loc {
+        StudioLocale::Zh => &PRO_DENOISE_MODES,
+        StudioLocale::En => &PRO_DENOISE_MODES_EN,
+    };
     vec![
-        button(PRO_BACK, false, move || {
+        button(i18n::tr(loc, i18n::L_PRO_BACK), false, move || {
             d.extras.pro_grade.set(false);
         }),
+        title(i18n::tr(loc, PRO_FILM_TITLE)),
+        equal_row(vec![
+            button(
+                PRO_FILM_PORTRA,
+                active_stock == Some(FilmStock::Portra400),
+                move || apply_film_stock(d, FilmStock::Portra400),
+            ),
+            button(
+                PRO_FILM_VELVIA,
+                active_stock == Some(FilmStock::Velvia50),
+                move || apply_film_stock(d, FilmStock::Velvia50),
+            ),
+        ]),
+        equal_row(vec![
+            button(
+                PRO_FILM_KODA,
+                active_stock == Some(FilmStock::Kodachrome64),
+                move || apply_film_stock(d, FilmStock::Kodachrome64),
+            ),
+            button(
+                PRO_FILM_CINESTILL,
+                active_stock == Some(FilmStock::Cinestill800T),
+                move || apply_film_stock(d, FilmStock::Cinestill800T),
+            ),
+        ]),
+        equal_row(vec![
+            button(
+                PRO_FILM_TRIX,
+                active_stock == Some(FilmStock::TriX400),
+                move || apply_film_stock(d, FilmStock::TriX400),
+            ),
+            button(
+                PRO_FILM_HP5,
+                active_stock == Some(FilmStock::IlfordHp5),
+                move || apply_film_stock(d, FilmStock::IlfordHp5),
+            ),
+        ]),
+        equal_row(vec![
+            button(i18n::tr(loc, PRO_ORTON_BTN), false, move || {
+                d.filter(|img: &Rgba32FImage| Develop::orton_glow(img, 8, 0.35, 0.15));
+            }),
+            button(i18n::tr(loc, PRO_TILTSHIFT_BTN), false, move || {
+                d.filter(|img: &Rgba32FImage| {
+                    Develop::tilt_shift_blur(img, 0.5, 0.25, 0.18, 8, 0.25)
+                });
+            }),
+        ]),
+        button(i18n::tr(loc, PRO_CUBE_BTN), true, move || {
+            let mut adj: Adjustments = Adjustments::default();
+            adj.set_texture(texture.get_untracked())
+                .set_clarity(clarity.get_untracked())
+                .set_dehaze(dehaze.get_untracked());
+            let mut cal: CameraCalibration = CameraCalibration::default();
+            cal.set_shadow_tint(cal_tint.get_untracked())
+                .set_red_hue(cal_r.get_untracked())
+                .set_green_hue(cal_g.get_untracked())
+                .set_blue_hue(cal_b.get_untracked());
+            let mut curve: ParametricCurve = ParametricCurve::default();
+            curve
+                .set_highlights(c_hi.get_untracked())
+                .set_lights(c_lt.get_untracked())
+                .set_darks(c_dk.get_untracked())
+                .set_shadows(c_sh.get_untracked());
+            let grade: ColorGrade = ColorGrade::default();
+            let stock_opt: Option<(FilmStock, f32)> = d
+                .extras
+                .film_stock
+                .get_untracked()
+                .map(|st: FilmStock| (st, 0.85));
+            match Develop::bake_lut_3d(&adj, &cal, &curve, &grade, stock_opt, 17) {
+                Ok(lut) => {
+                    let cube: String = Develop::export_cube_lut(&lut, PRO_CUBE_TITLE);
+                    let size_line: &str = cube
+                        .lines()
+                        .find(|ln: &&str| ln.starts_with(PRO_CUBE_SIZE_PREFIX))
+                        .unwrap_or(PRO_CUBE_SIZE_FALLBACK);
+                    let snippet: String = format!("{size_line} · {PRO_CUBE_TITLE}");
+                    let _: bool = d.extras.cube_lut_preview.set(snippet);
+                    let msg: &str = i18n::t_untracked(d, PRO_CUBE_DONE);
+                    d.message(msg);
+                    show_toast(d, msg, EuvTone::Success);
+                }
+                Err(err) => d.message(&err),
+            }
+        }),
+        cube_preview,
         title(i18n::tr(loc, PRO_PRESENCE_TITLE)),
         control(i18n::tr(loc, PRO_TEXTURE_LBL), texture, -1.0, 1.0),
         control(i18n::tr(loc, PRO_CLARITY_LBL), clarity, -1.0, 1.0),
@@ -48,7 +151,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
             d.filter(move |img: &Rgba32FImage| Develop::develop(img, &adj));
         }),
         title(i18n::tr(loc, PRO_LOCAL_TITLE)),
-        tabs(&PRO_LOCAL_MODES, local_kind),
+        tabs(local_modes, local_kind),
         control(i18n::tr(loc, PRO_LOCAL_EXP), local_exp, -2.0, 2.0),
         control(i18n::tr(loc, PRO_LOCAL_SAT), local_sat, -1.0, 1.0),
         control(i18n::tr(loc, PRO_LOCAL_FEATHER), local_feather, 0.0, 1.0),
@@ -136,12 +239,12 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
                 .set_blue_hue(cal_b.get_untracked());
             d.filter(move |img: &Rgba32FImage| Develop::apply_camera_calibration(img, &cal));
         }),
-        title(PRO_DENOISE_TITLE),
-        tabs(&PRO_DENOISE_MODES, method_idx),
-        control(PRO_DENOISE_LUMA, luma, 0.0, 1.0),
-        control(PRO_DENOISE_CHROMA, chroma, 0.0, 1.0),
-        control(PRO_DENOISE_DETAIL, detail, 0.0, 1.0),
-        button(PRO_DENOISE_APPLY, true, move || {
+        title(i18n::tr(loc, PRO_DENOISE_TITLE_PAIR)),
+        tabs(denoise_modes, method_idx),
+        control(i18n::tr(loc, PRO_DENOISE_LUMA_PAIR), luma, 0.0, 1.0),
+        control(i18n::tr(loc, PRO_DENOISE_CHROMA_PAIR), chroma, 0.0, 1.0),
+        control(i18n::tr(loc, PRO_DENOISE_DETAIL_PAIR), detail, 0.0, 1.0),
+        button(i18n::tr(loc, PRO_DENOISE_APPLY_PAIR), true, move || {
             let method: DenoiseMethod = [
                 DenoiseMethod::NonLocalMeans,
                 DenoiseMethod::WaveletBayes,
@@ -155,25 +258,25 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
                 .set_detail_preserve(detail.get_untracked());
             d.filter(move |img: &Rgba32FImage| Develop::denoise_advanced(img, &prof));
         }),
-        title(PRO_SHARP_TITLE),
+        title(i18n::tr(loc, PRO_SHARP_TITLE_PAIR)),
         equal_row(vec![
-            button(PRO_USM_BTN, false, move || {
+            button(i18n::tr(loc, PRO_USM_PAIR), false, move || {
                 let mut usm: UnsharpMask = UnsharpMask::default();
                 usm.set_amount(1.1).set_radius(2).set_threshold(0.01);
                 d.filter(move |img: &Rgba32FImage| Develop::unsharp_mask(img, &usm));
             }),
-            button(PRO_HP_BTN, false, move || {
+            button(i18n::tr(loc, PRO_HP_PAIR), false, move || {
                 d.filter(|img: &Rgba32FImage| Develop::high_pass_sharpen(img, 3, 0.65));
             }),
         ]),
         equal_row(vec![
-            button(PRO_TONE_ACES, false, move || {
+            button(i18n::tr(loc, PRO_ACES_PAIR), false, move || {
                 apply_tonemap(d, ToneMapOperator::Aces)
             }),
-            button(PRO_TONE_AGX, false, move || {
+            button(i18n::tr(loc, PRO_AGX_PAIR), false, move || {
                 apply_tonemap(d, ToneMapOperator::AgX)
             }),
-            button(PRO_TONE_FILMIC, false, move || {
+            button(i18n::tr(loc, PRO_FILMIC_PAIR), false, move || {
                 apply_tonemap(d, ToneMapOperator::Filmic)
             }),
             button(PRO_TONE_REINHARD, false, move || {
@@ -181,7 +284,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(PRO_SPLIT_TONE_BTN, false, move || {
+            button(i18n::tr(loc, PRO_SPLIT_PAIR), false, move || {
                 let mut cg: ColorGrade = ColorGrade::default();
                 let mut wheels: ColorWheels = ColorWheels::default();
                 let mut sh: ColorWheel = ColorWheel::default();
@@ -192,7 +295,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
                 cg.set_wheels(wheels).set_tone_map(ToneMapOperator::AgX);
                 d.filter(move |img: &Rgba32FImage| Develop::color_grade(img, &cg));
             }),
-            button(PRO_GRAIN_BTN, false, move || {
+            button(i18n::tr(loc, PRO_GRAIN_PAIR), false, move || {
                 let mut cg: ColorGrade = ColorGrade::default();
                 let mut grain: FilmGrain = FilmGrain::default();
                 grain.set_amount(0.22).set_roughness(0.5);
@@ -200,18 +303,18 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
                 d.filter(move |img: &Rgba32FImage| Develop::color_grade(img, &cg));
             }),
         ]),
-        title(PRO_OPTICS_TITLE),
-        control(PRO_DISTORTION, k1, -0.5, 0.5),
-        control(PRO_VIGNETTE_FIX, vig, -1.0, 1.0),
-        control(PRO_STRAIGHTEN, angle, -15.0, 15.0),
-        button(PRO_LENS_APPLY, false, move || {
+        title(i18n::tr(loc, PRO_OPTICS_TITLE_PAIR)),
+        control(i18n::tr(loc, PRO_DISTORTION_PAIR), k1, -0.5, 0.5),
+        control(i18n::tr(loc, PRO_VIGNETTE_PAIR), vig, -1.0, 1.0),
+        control(i18n::tr(loc, PRO_STRAIGHTEN_PAIR), angle, -15.0, 15.0),
+        button(i18n::tr(loc, PRO_LENS_APPLY_PAIR), false, move || {
             let mut lens: LensCorrection = LensCorrection::default();
             lens.set_k1(k1.get_untracked())
                 .set_vignette_ev(vig.get_untracked())
                 .set_angle_deg(angle.get_untracked());
             d.filter(move |img: &Rgba32FImage| Develop::lens_correct(img, &lens));
         }),
-        button(PRO_ABE_BTN, false, move || {
+        button(i18n::tr(loc, PRO_ABE_PAIR), false, move || {
             d.change(|doc: &mut Document| {
                 let flat: Rgba32FImage = Develop::extract_background_poly(doc.active_image(), 2)?;
                 doc.edit(Edit::Filter(flat))?;
@@ -219,7 +322,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
             });
         }),
         equal_row(vec![
-            button(PRO_FOCUS_STACK, false, move || {
+            button(i18n::tr(loc, PRO_FOCUS_PAIR), false, move || {
                 d.change(|doc: &mut Document| {
                     let refs: Vec<&Rgba32FImage> = doc.images();
                     if refs.len() < 2 {
@@ -230,7 +333,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
                     Ok(DONE.into())
                 });
             }),
-            button(PRO_HDR_MERGE, false, move || {
+            button(i18n::tr(loc, PRO_HDR_PAIR), false, move || {
                 d.change(|doc: &mut Document| {
                     let refs: Vec<&Rgba32FImage> = doc.images();
                     if refs.len() < 2 {
@@ -246,6 +349,17 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
     ]
+}
+
+/// Applies an analog [`FilmStock`] emulation onto the active layer and remembers it for `.cube` LUT baking.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `FilmStock` - Selected analog film stock profile.
+fn apply_film_stock(d: Desk, stock: FilmStock) {
+    let _: bool = d.extras.film_stock.set(Some(stock));
+    d.filter(move |img: &Rgba32FImage| Develop::apply_film_emulation(img, stock, 0.85));
 }
 
 /// Applies one filmic tone-mapping operator via `Develop::color_grade`.
@@ -272,8 +386,12 @@ pub(crate) fn pro_tools_panel(d: Desk) -> Vec<NodeId> {
     let scale_val: Signal<f32> = Signal::new(1.0);
     let rot_deg: Signal<f32> = Signal::new(0.0);
     let warp_px: Signal<f32> = Signal::new(8.0);
+    let liq_modes: &[&str] = match loc {
+        StudioLocale::Zh => &PRO_LIQUIFY_MODES,
+        StudioLocale::En => &PRO_LIQUIFY_MODES_EN,
+    };
     vec![
-        button(PRO_BACK, false, move || {
+        button(i18n::tr(loc, i18n::L_PRO_BACK), false, move || {
             d.extras.pro_tools.set(false);
         }),
         title(i18n::tr(loc, PRO_AI_TOOLS_TITLE)),
@@ -327,56 +445,56 @@ pub(crate) fn pro_tools_panel(d: Desk) -> Vec<NodeId> {
                 Ok(DONE.into())
             });
         }),
-        title(PRO_CHAN_TITLE),
-        field(chan_name, PRO_CHAN_HINT),
+        title(i18n::tr(loc, PRO_CHAN_TITLE_PAIR)),
+        field(chan_name, i18n::tr(loc, PRO_CHAN_HINT_PAIR)),
         equal_row(vec![
-            button(PRO_CHAN_SAVE, false, move || {
+            button(i18n::tr(loc, PRO_CHAN_SAVE_PAIR), false, move || {
                 d.edit(Edit::SaveChannel(chan_name.get_untracked()));
             }),
-            button(PRO_CHAN_LOAD, false, move || {
+            button(i18n::tr(loc, PRO_CHAN_LOAD_PAIR), false, move || {
                 d.edit(Edit::LoadChannel(
                     chan_name.get_untracked(),
                     SelectionOp::Replace,
                 ));
             }),
-            button(PRO_CHAN_DEL, false, move || {
+            button(i18n::tr(loc, PRO_CHAN_DEL_PAIR), false, move || {
                 d.edit(Edit::DeleteChannel(chan_name.get_untracked()));
             }),
         ]),
         equal_row(vec![
-            button(PRO_SEL_SMOOTH, false, move || {
+            button(i18n::tr(loc, PRO_SEL_SMOOTH_PAIR), false, move || {
                 d.edit(Edit::SmoothSelection(4))
             }),
-            button(PRO_SEL_BORDER, false, move || {
+            button(i18n::tr(loc, PRO_SEL_BORDER_PAIR), false, move || {
                 d.edit(Edit::BorderSelection(3))
             }),
-            button(PRO_SEL_EDGE, true, move || {
+            button(i18n::tr(loc, PRO_SEL_EDGE_PAIR), true, move || {
                 d.edit(Edit::EdgeRefineSelection(4, 0.01))
             }),
         ]),
-        title(PRO_LIQUIFY_TITLE),
-        tabs(&PRO_LIQUIFY_MODES, d.extras.liquify_mode),
-        title(PRO_GRAD_TITLE),
+        title(i18n::tr(loc, PRO_LIQUIFY_TITLE_PAIR)),
+        tabs(liq_modes, d.extras.liquify_mode),
+        title(i18n::tr(loc, PRO_GRAD_TITLE_PAIR)),
         equal_row(vec![
-            button(PRO_GRAD_LINEAR, false, move || {
+            button(i18n::tr(loc, PRO_GRAD_LINEAR_PAIR), false, move || {
                 apply_multistop_grad(d, GradientFillShape::Linear);
             }),
-            button(PRO_GRAD_RADIAL, false, move || {
+            button(i18n::tr(loc, PRO_GRAD_RADIAL_PAIR), false, move || {
                 apply_multistop_grad(d, GradientFillShape::Radial);
             }),
         ]),
         equal_row(vec![
-            button(PRO_GRAD_ANGLE, false, move || {
+            button(i18n::tr(loc, PRO_GRAD_ANGLE_PAIR), false, move || {
                 apply_multistop_grad(d, GradientFillShape::Angle);
             }),
-            button(PRO_GRAD_DIAMOND, false, move || {
+            button(i18n::tr(loc, PRO_GRAD_DIAMOND_PAIR), false, move || {
                 apply_multistop_grad(d, GradientFillShape::Diamond);
             }),
         ]),
-        title(PRO_XFORM_TITLE),
-        control(PRO_SCALE, scale_val, 0.25, 3.0),
-        control(PRO_ROT_DEG, rot_deg, -180.0, 180.0),
-        button(PRO_FREE_XFORM, true, move || {
+        title(i18n::tr(loc, PRO_XFORM_TITLE_PAIR)),
+        control(i18n::tr(loc, PRO_SCALE_PAIR), scale_val, 0.25, 3.0),
+        control(i18n::tr(loc, PRO_ROT_PAIR), rot_deg, -180.0, 180.0),
+        button(i18n::tr(loc, PRO_FREE_XFORM_PAIR), true, move || {
             let sc: f64 = f64::from(scale_val.get_untracked());
             let deg: f64 = f64::from(rot_deg.get_untracked());
             d.edit(Edit::FreeTransform(
@@ -388,7 +506,7 @@ pub(crate) fn pro_tools_panel(d: Desk) -> Vec<NodeId> {
             ));
         }),
         equal_row(vec![
-            button(PRO_CANVAS_EXPAND, false, move || {
+            button(i18n::tr(loc, PRO_CANVAS_EXPAND_PAIR), false, move || {
                 d.change(|doc: &mut Document| {
                     let (w, h): (u32, u32) = doc.active_image().dimensions();
                     let nw: u32 = ((w as f32) * 1.1).round().max(1.0) as u32;
@@ -402,12 +520,14 @@ pub(crate) fn pro_tools_panel(d: Desk) -> Vec<NodeId> {
                     Ok(DONE.into())
                 });
             }),
-            button(PRO_RESIZE_LANCZOS, false, move || {
-                match dimensions(&d.width.get_untracked(), &d.height.get_untracked()) {
+            button(
+                i18n::tr(loc, PRO_RESIZE_LANCZOS_PAIR),
+                false,
+                move || match dimensions(&d.width.get_untracked(), &d.height.get_untracked()) {
                     Ok((w, h)) => d.edit(Edit::ResizeFiltered(w, h, ResampleFilter::Lanczos3)),
                     Err(msg) => d.message(&msg),
-                }
-            }),
+                },
+            ),
         ]),
     ]
 }
@@ -463,7 +583,70 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
     let has_color_fx: bool = cur_style.get_color_overlay().is_some();
     let group_count: usize = doc.groups().len();
     let active_idx: usize = doc.active();
+    let comps: &[LayerComp] = doc.layer_comps();
     let mut nodes: Vec<NodeId> = vec![
+        title(i18n::tr(loc, PRO_COMPS_TITLE)),
+        equal_row(vec![
+            button(i18n::tr(loc, PRO_COMP_SAVE), false, move || {
+                d.change(|current: &mut Document| {
+                    let cname: String = format!("Comp {}", current.layer_comps().len() + 1);
+                    current.edit(Edit::SaveLayerComp(cname, String::new(), true, true, true))?;
+                    Ok(DONE.into())
+                });
+            }),
+            button(i18n::tr(loc, PRO_COMP_APPLY), false, move || {
+                let empty_msg: String = i18n::t_untracked(d, PRO_COMP_EMPTY).to_owned();
+                d.change(move |current: &mut Document| {
+                    let Some(last) = current.layer_comps().last() else {
+                        return Err(empty_msg);
+                    };
+                    let target: String = last.get_name().to_owned();
+                    current.edit(Edit::ApplyLayerComp(target))?;
+                    Ok(DONE.into())
+                });
+            }),
+        ]),
+    ];
+    for comp in comps {
+        let cname: String = comp.get_name().to_owned();
+        let cname_apply: String = cname.clone();
+        let cname_remove: String = cname.clone();
+        nodes.push(equal_row(vec![
+            button(&cname, false, move || {
+                d.edit(Edit::ApplyLayerComp(cname_apply.clone()));
+            }),
+            button("×", false, move || {
+                d.edit(Edit::RemoveLayerComp(cname_remove.clone()));
+            }),
+        ]));
+    }
+    nodes.extend([
+        equal_row(vec![
+            button(i18n::tr(loc, PRO_SEL_COLOR_RANGE), false, move || {
+                d.edit(Edit::SelectColorRange(
+                    [0.45, 0.45, 0.45],
+                    0.35,
+                    SelectionOp::Replace,
+                ));
+            }),
+            button(i18n::tr(loc, PRO_SEL_LUMA_MASK), false, move || {
+                d.edit(Edit::SelectLuminosityRange(
+                    0.20,
+                    0.35,
+                    0.80,
+                    0.95,
+                    SelectionOp::Replace,
+                ));
+            }),
+        ]),
+        equal_row(vec![
+            button(i18n::tr(loc, PRO_SEL_FOCUS_AREA), false, move || {
+                d.edit(Edit::SelectFocusArea(0.25, 0.15, SelectionOp::Replace));
+            }),
+            button(i18n::tr(loc, PRO_LIQUIFY_QUICK), false, move || {
+                apply_quick_liquify(d);
+            }),
+        ]),
         title(i18n::tr(loc, PRO_GROUP_TITLE)),
         equal_row(vec![
             button(i18n::tr(loc, i18n::L_GRP_CREATE), false, move || {
@@ -535,7 +718,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                 },
             ),
         ]),
-    ];
+    ]);
     if group_count > 0 {
         nodes.push(label(&format!(
             "Groups: {group_count} · Layer #{}",
@@ -1046,6 +1229,48 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
         button(i18n::tr(loc, i18n::L_PRO_BACK), false, move || {
             d.extras.pro_astro.set(false);
         }),
+        title(i18n::tr(loc, PRO_ASTRO_W4_TITLE)),
+        equal_row(vec![
+            button(i18n::tr(loc, PRO_AUTO_DBE_BTN), true, move || {
+                d.change(|doc: &mut Document| {
+                    let opts: DbeOptions = DbeOptions::default();
+                    let (corrected, _model): (Rgba32FImage, Rgba32FImage) =
+                        Astro::extract_background_dbe(doc.active_image(), &opts)?;
+                    doc.edit(Edit::Filter(corrected))?;
+                    Ok(DONE.into())
+                });
+            }),
+            button(i18n::tr(loc, PRO_STAR_REDUCE_BTN), false, move || {
+                d.change(|doc: &mut Document| {
+                    let opts: StarReduceOptions = StarReduceOptions::default();
+                    let out: Rgba32FImage = Astro::reduce_stars_morph(doc.active_image(), &opts)?;
+                    doc.edit(Edit::Filter(out))?;
+                    Ok(DONE.into())
+                });
+            }),
+            button(i18n::tr(loc, PRO_CORE_REPAIR_BTN), false, move || {
+                d.change(|doc: &mut Document| {
+                    let opts: StarRepairOptions = StarRepairOptions::default();
+                    let out: Rgba32FImage = Astro::repair_star_cores(doc.active_image(), &opts)?;
+                    doc.edit(Edit::Filter(out))?;
+                    Ok(DONE.into())
+                });
+            }),
+        ]),
+        equal_row(vec![
+            button(PRO_NB_SHO, false, move || {
+                run_narrowband_palette(d, NarrowbandPalette::ShoHubble);
+            }),
+            button(PRO_NB_HOO, false, move || {
+                run_narrowband_palette(d, NarrowbandPalette::HooBicolor);
+            }),
+            button(PRO_NB_FORAXX, false, move || {
+                run_narrowband_palette(d, NarrowbandPalette::Foraxx);
+            }),
+            button(PRO_NB_HARGB, false, move || {
+                run_narrowband_palette(d, NarrowbandPalette::HaRgbContinuum);
+            }),
+        ]),
         title(i18n::tr(loc, PRO_ASTRO_M4_TITLE)),
         equal_row(vec![
             button(i18n::tr(loc, i18n::L_STARLESS), true, move || {
@@ -1259,6 +1484,54 @@ fn run_drizzle(d: Desk, scale: u32) {
         },
         move |next: Arc<Snapshot>| d.accept(next, true),
     );
+}
+
+/// Applies a centered commercial Liquify quick preset stroke on the active layer.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+fn apply_quick_liquify(d: Desk) {
+    let mode: LiquifyMode = match d.extras.liquify_mode.get_untracked() {
+        1 => LiquifyMode::Bloat,
+        2 => LiquifyMode::Pucker,
+        3 => LiquifyMode::TwirlCw,
+        4 => LiquifyMode::TwirlCcw,
+        _ => LiquifyMode::Push,
+    };
+    d.change(move |doc: &mut Document| {
+        let (w, h): (u32, u32) = doc.active_image().dimensions();
+        let cx: f32 = (w as f32) * 0.5;
+        let cy: f32 = (h as f32) * 0.5;
+        let r: f32 = ((w.min(h) as f32) * 0.22).clamp(6.0, 256.0);
+        let pts: Vec<(f32, f32)> = vec![(cx - r * 0.35, cy), (cx + r * 0.35, cy - r * 0.12)];
+        let stroke: LiquifyStroke = LiquifyStroke::new(pts, mode, r, 0.5, 0.65);
+        doc.edit(Edit::ApplyLiquify(vec![stroke], ResampleFilter::Bicubic))?;
+        Ok(DONE.into())
+    });
+}
+
+/// Blends narrowband channels (or visible layers / active layer fallback) using a selected [`NarrowbandPalette`].
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `NarrowbandPalette` - Target false-color or continuum palette.
+fn run_narrowband_palette(d: Desk, palette: NarrowbandPalette) {
+    d.change(move |doc: &mut Document| {
+        let mut opts: NarrowbandOptions = NarrowbandOptions::default();
+        opts.set_palette(palette);
+        let imgs: Vec<&Rgba32FImage> = doc.images();
+        let active: &Rgba32FImage = doc.active_image();
+        let ha: &Rgba32FImage = imgs.first().copied().unwrap_or(active);
+        let oiii: &Rgba32FImage = imgs.get(1).copied().unwrap_or(active);
+        let sii: &Rgba32FImage = imgs.get(2).copied().unwrap_or(active);
+        let rgb: &Rgba32FImage = imgs.get(3).copied().unwrap_or(active);
+        let out: Rgba32FImage =
+            Astro::blend_narrowband(ha, Some(oiii), Some(sii), Some(rgb), &opts)?;
+        doc.edit(Edit::Filter(out))?;
+        Ok(DONE.into())
+    });
 }
 
 /// Builds a Master Bias, Master Dark, or Master Flat from visible document layers.

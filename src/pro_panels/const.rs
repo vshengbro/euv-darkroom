@@ -182,3 +182,88 @@ pub(crate) const PRO_SF_MINIMUM: (&str, &str) = ("最小值", "Minimum");
 pub(crate) const PRO_SF_MAXIMUM: (&str, &str) = ("最大值", "Maximum");
 pub(crate) const PRO_TILT_CURV_LBL: &str = "Tilt / Curvature";
 pub(crate) const PRO_TILT_HFR_LBL: &str = "HFR ΔX / ΔY";
+pub(crate) const PRO_FILM_TITLE: (&str, &str) = (
+    "胶片模拟与创意光学  /  FILM & CREATIVE",
+    "FILM STOCKS & CREATIVE",
+);
+pub(crate) const PRO_FILM_PORTRA: &str = "Portra 400";
+pub(crate) const PRO_FILM_VELVIA: &str = "Velvia 50";
+pub(crate) const PRO_FILM_KODA: &str = "Kodachrome 64";
+pub(crate) const PRO_FILM_CINESTILL: &str = "CineStill 800T";
+pub(crate) const PRO_FILM_TRIX: &str = "Tri-X 400";
+pub(crate) const PRO_FILM_HP5: &str = "HP5 Plus";
+pub(crate) const PRO_ORTON_BTN: (&str, &str) = ("奥顿柔光", "Orton Glow");
+pub(crate) const PRO_TILTSHIFT_BTN: (&str, &str) = ("移轴虚化", "Tilt-Shift");
+pub(crate) const PRO_CUBE_BTN: (&str, &str) = ("导出 .cube LUT", "Export .cube");
+pub(crate) const PRO_CUBE_TITLE: &str = "Darkroom Look";
+pub(crate) const PRO_CUBE_SIZE_PREFIX: &str = "LUT_3D_SIZE";
+pub(crate) const PRO_CUBE_SIZE_FALLBACK: &str = "LUT_3D_SIZE 17";
+pub(crate) const PRO_CUBE_DONE: (&str, &str) =
+    ("3D .cube LUT 烘焙导出完成", "3D .cube LUT baked & ready");
+pub(crate) const PRO_LOCAL_MODES_EN: [&str; 4] = ["Radial", "Linear", "Luma", "Color"];
+pub(crate) const PRO_DENOISE_MODES_EN: [&str; 4] = ["NLM", "Wavelet", "Guided", "Bilateral"];
+pub(crate) const PRO_DENOISE_TITLE_PAIR: (&str, &str) = (PRO_DENOISE_TITLE, "MULTI-METHOD DENOISE");
+pub(crate) const PRO_DENOISE_LUMA_PAIR: (&str, &str) = (PRO_DENOISE_LUMA, "Luma Denoise");
+pub(crate) const PRO_DENOISE_CHROMA_PAIR: (&str, &str) = (PRO_DENOISE_CHROMA, "Chroma Denoise");
+pub(crate) const PRO_DENOISE_DETAIL_PAIR: (&str, &str) = (PRO_DENOISE_DETAIL, "Detail Preserve");
+pub(crate) const PRO_DENOISE_APPLY_PAIR: (&str, &str) = (PRO_DENOISE_APPLY, "Apply Denoise");
+pub(crate) const PRO_SHARP_TITLE_PAIR: (&str, &str) = (PRO_SHARP_TITLE, "SHARPEN & FILMIC GRADE");
+pub(crate) const PRO_USM_PAIR: (&str, &str) = (PRO_USM_BTN, "USM Sharpen");
+pub(crate) const PRO_HP_PAIR: (&str, &str) = (PRO_HP_BTN, "High Pass");
+pub(crate) const PRO_ACES_PAIR: (&str, &str) = (PRO_TONE_ACES, "ACES");
+pub(crate) const PRO_AGX_PAIR: (&str, &str) = (PRO_TONE_AGX, "AgX");
+pub(crate) const PRO_FILMIC_PAIR: (&str, &str) = (PRO_TONE_FILMIC, "Filmic");
+pub(crate) const PRO_SPLIT_PAIR: (&str, &str) = (PRO_SPLIT_TONE_BTN, "Split Tone");
+pub(crate) const PRO_GRAIN_PAIR: (&str, &str) = (PRO_GRAIN_BTN, "Film Grain");
+pub(crate) const PRO_OPTICS_TITLE_PAIR: (&str, &str) = (PRO_OPTICS_TITLE, "LENS OPTICS & STACK");
+pub(crate) const PRO_DISTORTION_PAIR: (&str, &str) = (PRO_DISTORTION, "Distortion k1");
+pub(crate) const PRO_VIGNETTE_PAIR: (&str, &str) = (PRO_VIGNETTE_FIX, "Vignette Fix");
+pub(crate) const PRO_STRAIGHTEN_PAIR: (&str, &str) = (PRO_STRAIGHTEN, "Straighten°");
+pub(crate) const PRO_LENS_APPLY_PAIR: (&str, &str) = (PRO_LENS_APPLY, "Apply Lens Fix");
+pub(crate) const PRO_ABE_PAIR: (&str, &str) = (PRO_ABE_BTN, "Poly Background ABE");
+pub(crate) const PRO_FOCUS_PAIR: (&str, &str) = (PRO_FOCUS_STACK, "Focus Stack");
+pub(crate) const PRO_HDR_PAIR: (&str, &str) = (PRO_HDR_MERGE, "HDR Merge");
+pub(crate) const PRO_COMPS_TITLE: (&str, &str) = (
+    "图层复合与智能选区  /  COMPS & SELECT",
+    "LAYER COMPS & SMART SELECT",
+);
+pub(crate) const PRO_COMP_SAVE: (&str, &str) = ("保存复合", "Save Comp");
+pub(crate) const PRO_COMP_APPLY: (&str, &str) = ("应用复合", "Apply Comp");
+pub(crate) const PRO_COMP_EMPTY: (&str, &str) = ("暂无已保存图层复合", "Save a Layer Comp first");
+pub(crate) const PRO_SEL_COLOR_RANGE: (&str, &str) = ("色彩范围", "Color Range");
+pub(crate) const PRO_SEL_LUMA_MASK: (&str, &str) = ("亮度选区", "Luma Mask");
+pub(crate) const PRO_SEL_FOCUS_AREA: (&str, &str) = ("焦点区域", "Focus Area");
+pub(crate) const PRO_LIQUIFY_QUICK: (&str, &str) = ("液化预设", "Liquify");
+pub(crate) const PRO_ASTRO_W4_TITLE: (&str, &str) = (
+    "动态去背景与窄带调色  /  DBE & NARROWBAND",
+    "DBE, NARROWBAND & STARS",
+);
+pub(crate) const PRO_AUTO_DBE_BTN: (&str, &str) = ("自动 DBE", "Auto DBE");
+pub(crate) const PRO_STAR_REDUCE_BTN: (&str, &str) = ("星点缩星", "Star Reduce");
+pub(crate) const PRO_CORE_REPAIR_BTN: (&str, &str) = ("星核修复", "Core Repair");
+pub(crate) const PRO_NB_SHO: &str = "SHO";
+pub(crate) const PRO_NB_HOO: &str = "HOO";
+pub(crate) const PRO_NB_FORAXX: &str = "Foraxx";
+pub(crate) const PRO_NB_HARGB: &str = "HaRGB";
+pub(crate) const PRO_LIQUIFY_MODES_EN: [&str; 5] =
+    ["Push", "Bloat", "Pucker", "TwirlCW", "TwirlCCW"];
+pub(crate) const PRO_CHAN_TITLE_PAIR: (&str, &str) = (PRO_CHAN_TITLE, "CHANNELS & EDGE REFINE");
+pub(crate) const PRO_CHAN_HINT_PAIR: (&str, &str) = (PRO_CHAN_HINT, "Channel Name");
+pub(crate) const PRO_CHAN_SAVE_PAIR: (&str, &str) = (PRO_CHAN_SAVE, "Save Ch");
+pub(crate) const PRO_CHAN_LOAD_PAIR: (&str, &str) = (PRO_CHAN_LOAD, "Load Ch");
+pub(crate) const PRO_CHAN_DEL_PAIR: (&str, &str) = (PRO_CHAN_DEL, "Del Ch");
+pub(crate) const PRO_SEL_SMOOTH_PAIR: (&str, &str) = (PRO_SEL_SMOOTH, "Smooth");
+pub(crate) const PRO_SEL_BORDER_PAIR: (&str, &str) = (PRO_SEL_BORDER, "Border");
+pub(crate) const PRO_SEL_EDGE_PAIR: (&str, &str) = (PRO_SEL_EDGE, "Refine Edge");
+pub(crate) const PRO_LIQUIFY_TITLE_PAIR: (&str, &str) = (PRO_LIQUIFY_TITLE, "LIQUIFY MODE");
+pub(crate) const PRO_GRAD_TITLE_PAIR: (&str, &str) = (PRO_GRAD_TITLE, "MULTI-STOP GRADIENT");
+pub(crate) const PRO_GRAD_LINEAR_PAIR: (&str, &str) = (PRO_GRAD_LINEAR, "Linear");
+pub(crate) const PRO_GRAD_RADIAL_PAIR: (&str, &str) = (PRO_GRAD_RADIAL, "Radial");
+pub(crate) const PRO_GRAD_ANGLE_PAIR: (&str, &str) = (PRO_GRAD_ANGLE, "Angle");
+pub(crate) const PRO_GRAD_DIAMOND_PAIR: (&str, &str) = (PRO_GRAD_DIAMOND, "Diamond");
+pub(crate) const PRO_XFORM_TITLE_PAIR: (&str, &str) = (PRO_XFORM_TITLE, "FREE TRANSFORM & CANVAS");
+pub(crate) const PRO_SCALE_PAIR: (&str, &str) = (PRO_SCALE, "Scale");
+pub(crate) const PRO_ROT_PAIR: (&str, &str) = (PRO_ROT_DEG, "Rotation°");
+pub(crate) const PRO_FREE_XFORM_PAIR: (&str, &str) = (PRO_FREE_XFORM, "Apply Transform");
+pub(crate) const PRO_CANVAS_EXPAND_PAIR: (&str, &str) = (PRO_CANVAS_EXPAND, "Expand +10%");
+pub(crate) const PRO_RESIZE_LANCZOS_PAIR: (&str, &str) = (PRO_RESIZE_LANCZOS, "Lanczos3 Resize");
