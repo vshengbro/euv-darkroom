@@ -217,9 +217,16 @@ fn collect_referenced_session_ids_depth(
         HK_REF_SESSION,
         HK_MAP_SESSION,
         HK_DEPTH_SESSION,
-        HK_R_SESSION,
-        HK_G_SESSION,
-        HK_B_SESSION,
+        HK_HA_SESSION,
+        HK_OIII_SESSION,
+        HK_SII_SESSION,
+        HK_RGB_SESSION,
+        HK_STARS_SESSION,
+        HK_OUTPUT_SESSION,
+        HK_SKY_MODEL_SESSION,
+        HK_LOW_REJ_SESSION,
+        HK_HIGH_REJ_SESSION,
+        HK_TO_PHOTO_SESSION,
     ] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             out.insert(s.to_string());
@@ -239,17 +246,38 @@ fn collect_referenced_session_ids_depth(
             }
         }
     }
+    if tool == TOOL_WORKSPACE_OPEN_MANY
+        && let Some(arr) = args.get(HK_FILES).and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.get(KEY_SESSION_ID).and_then(Value::as_str) {
+                out.insert(s.to_string());
+            }
+        }
+    }
     if (tool == TOOL_PIPELINE_RUN || tool == TOOL_PIPELINE_BENCHMARK)
         && let Some(steps) = args.get(KEY_STEPS).and_then(Value::as_array)
     {
-        for step in steps {
+        for (step_idx, step) in steps.iter().enumerate() {
             if let Some(st) = step.get(KEY_TOOL).and_then(Value::as_str) {
                 let s_args: Value = step
                     .get(KEY_ARGS)
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
                 let s_sid: Option<&str> = s_args.get(KEY_SESSION_ID).and_then(Value::as_str);
-                collect_referenced_session_ids_depth(st, s_sid, &s_args, None, depth + 1, out);
+                let step_fallback: Option<&str> = if step_idx == 0 && sid.is_none() {
+                    active_sid
+                } else {
+                    None
+                };
+                collect_referenced_session_ids_depth(
+                    st,
+                    s_sid,
+                    &s_args,
+                    step_fallback,
+                    depth + 1,
+                    out,
+                );
             }
         }
     }
@@ -310,6 +338,7 @@ pub(crate) fn tool_requires_hub_or_multi(tool: &str, args: &Value) -> bool {
             | TOOL_ASTRO_LOCAL_NORMALIZE
             | TOOL_ASTRO_ALIGN_SURFACE_FFT
             | TOOL_ASTRO_BLEND_NARROWBAND
+            | TOOL_ASTRO_RECOMPOSE_STARS
             | TOOL_ASTRO_REPROJECT_WCS_MOSAIC
             | TOOL_VIDEO_MATCH_CLIP_COLOR
             | TOOL_FILTER_DISPLACEMENT_MAP
@@ -318,6 +347,18 @@ pub(crate) fn tool_requires_hub_or_multi(tool: &str, args: &Value) -> bool {
             | TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE
     ) {
         return true;
+    }
+    for aux_key in [
+        HK_OUTPUT_SESSION,
+        HK_SKY_MODEL_SESSION,
+        HK_STARS_SESSION,
+        HK_LOW_REJ_SESSION,
+        HK_HIGH_REJ_SESSION,
+        HK_TO_PHOTO_SESSION,
+    ] {
+        if args.get(aux_key).and_then(Value::as_str).is_some() {
+            return true;
+        }
     }
     if tool == TOOL_PIPELINE_RUN || tool == TOOL_PIPELINE_BENCHMARK {
         let refs: BTreeSet<String> = collect_referenced_session_ids(tool, None, args, None);
@@ -410,4 +451,56 @@ pub(crate) fn acquire_ordered_session_locks<'a>(
         guards.push((sid.clone(), guard));
     }
     guards
+}
+
+/// Extracts the target session ID referenced by a `darkroom://session/...` MCP resource URI.
+///
+/// # Arguments
+/// - `&str` - Candidate MCP resource URI string.
+///
+/// # Returns
+/// `Option<&str>` - Referenced session ID when the URI targets a session summary, preview, or scopes image.
+pub(crate) fn extract_resource_session_id(uri: &str) -> Option<&str> {
+    let rest: &str = uri.strip_prefix(HK_SESSION_PREFIX)?;
+    if let Some(sid) = rest.strip_suffix(HK_PREVIEW_PNG) {
+        if sid.is_empty() || sid.contains('/') {
+            return None;
+        }
+        return Some(sid);
+    }
+    if let Some(sid) = rest.strip_suffix(HK_SCOPES_PNG) {
+        if sid.is_empty() || sid.contains('/') {
+            return None;
+        }
+        return Some(sid);
+    }
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Applies the exact key-level delta between `before` and `after` onto a shared map without clobbering unrelated concurrent keys.
+///
+/// # Arguments
+/// - `&mut BTreeMap<String, V>` - Shared hub map receiving merged updates.
+/// - `&BTreeMap<String, V>` - Pre-call snapshot captured before ephemeral execution.
+/// - `&BTreeMap<String, V>` - Post-call snapshot produced by ephemeral execution.
+pub(crate) fn merge_map_delta<V>(
+    target: &mut BTreeMap<String, V>,
+    before: &BTreeMap<String, V>,
+    after: &BTreeMap<String, V>,
+) where
+    V: Clone + PartialEq,
+{
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            let _: Option<V> = target.remove(key);
+        }
+    }
+    for (key, val) in after {
+        if before.get(key) != Some(val) {
+            target.insert(key.clone(), val.clone());
+        }
+    }
 }

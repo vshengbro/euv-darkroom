@@ -1110,7 +1110,7 @@ fn execute_engine_lane(
     worker.set_active_session(Some(sid.clone()));
     let mut rows: Vec<ParallelTaskRow> = Vec::with_capacity(group.len());
     let mut lane_failed: bool = false;
-    for task in &group {
+    for (pos, task) in group.iter().enumerate() {
         let cancelled: bool = parent_cancel
             .as_ref()
             .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
@@ -1128,6 +1128,23 @@ fn execute_engine_lane(
                 rolled_back: false,
                 elapsed_ms: 0.0,
             });
+            if atomic_per_session {
+                for rem_task in &group[pos + 1..] {
+                    rows.push(ParallelTaskRow {
+                        index: rem_task.get_index(),
+                        id: rem_task.get_id().clone(),
+                        tool: rem_task.get_tool().clone(),
+                        session_id: Some(sid.clone()),
+                        ok: false,
+                        revision: 0,
+                        result: Value::Null,
+                        error: Some(ERR_TASK_ROLLED_BACK.to_string()),
+                        rolled_back: true,
+                        elapsed_ms: 0.0,
+                    });
+                }
+                break;
+            }
             continue;
         }
         let t0: BenchTimer = bench_start();
@@ -1155,6 +1172,20 @@ fn execute_engine_lane(
             elapsed_ms: elapsed,
         });
         if lane_failed && atomic_per_session {
+            for rem_task in &group[pos + 1..] {
+                rows.push(ParallelTaskRow {
+                    index: rem_task.get_index(),
+                    id: rem_task.get_id().clone(),
+                    tool: rem_task.get_tool().clone(),
+                    session_id: Some(sid.clone()),
+                    ok: false,
+                    revision: 0,
+                    result: Value::Null,
+                    error: Some(ERR_TASK_ROLLED_BACK.to_string()),
+                    rolled_back: true,
+                    elapsed_ms: 0.0,
+                });
+            }
             break;
         }
     }
@@ -1196,16 +1227,62 @@ fn execute_tasks_on_engine(
     mapped_sessions: Option<usize>,
 ) -> Result<(Option<String>, u64, Value), String> {
     let wall_start: BenchTimer = bench_start();
-    let mut lane_tasks: BTreeMap<String, Vec<ParsedParallelTask>> = BTreeMap::new();
-    let mut sequential_tasks: Vec<ParsedParallelTask> = Vec::new();
+    let active_snap: Option<String> = engine.active_session().map(str::to_string);
+    let mut first_other_for_sid: BTreeMap<String, usize> = BTreeMap::new();
+    let mut global_other_idx: Option<usize> = None;
+    let mut is_single_lane_flags: Vec<bool> = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let can_lane: bool = if let Some(sid) = task.session_id() {
+        let single: bool = if let Some(sid) = task.session_id() {
             engine.get_sessions().contains_key(sid)
                 && !hub::tool_requires_hub_or_multi(task.get_tool(), task.get_args())
         } else {
             false
         };
-        if can_lane && let Some(sid) = task.session_id() {
+        is_single_lane_flags.push(single);
+        if !single {
+            let refs: BTreeSet<String> = hub::collect_referenced_session_ids(
+                task.get_tool(),
+                task.session_id(),
+                task.get_args(),
+                active_snap.as_deref(),
+            );
+            if refs.is_empty() {
+                global_other_idx = Some(
+                    global_other_idx
+                        .map_or(task.get_index(), |cur: usize| cur.min(task.get_index())),
+                );
+            } else {
+                for rsid in refs {
+                    first_other_for_sid
+                        .entry(rsid)
+                        .and_modify(|cur: &mut usize| *cur = (*cur).min(task.get_index()))
+                        .or_insert(task.get_index());
+                }
+            }
+        }
+    }
+    let mut ordered_sids: BTreeSet<String> = BTreeSet::new();
+    for (pos, task) in tasks.iter().enumerate() {
+        if is_single_lane_flags[pos]
+            && let Some(sid) = task.session_id()
+        {
+            let blocked_by_sid: bool = first_other_for_sid
+                .get(sid)
+                .is_some_and(|&o_idx: &usize| o_idx < task.get_index());
+            let blocked_by_global: bool =
+                global_other_idx.is_some_and(|g_idx: usize| g_idx < task.get_index());
+            if blocked_by_sid || blocked_by_global {
+                ordered_sids.insert(sid.to_string());
+            }
+        }
+    }
+    let mut lane_tasks: BTreeMap<String, Vec<ParsedParallelTask>> = BTreeMap::new();
+    let mut sequential_tasks: Vec<ParsedParallelTask> = Vec::new();
+    for (pos, task) in tasks.iter().enumerate() {
+        if is_single_lane_flags[pos]
+            && let Some(sid) = task.session_id()
+            && !ordered_sids.contains(sid)
+        {
             lane_tasks
                 .entry(sid.to_string())
                 .or_default()
@@ -1290,7 +1367,26 @@ fn execute_tasks_on_engine(
         }
         all_rows.extend(rows);
     }
+    let parent_cancel_seq: Option<Arc<AtomicBool>> = engine.cancel_flag_arc();
     for task in &sequential_tasks {
+        let cancelled: bool = parent_cancel_seq
+            .as_ref()
+            .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
+        if cancelled || (fail_fast && ctx.get_fail_flag().load(Ordering::SeqCst)) {
+            all_rows.push(ParallelTaskRow {
+                index: task.get_index(),
+                id: task.get_id().clone(),
+                tool: task.get_tool().clone(),
+                session_id: task.session_id().map(str::to_string),
+                ok: false,
+                revision: 0,
+                result: Value::Null,
+                error: Some(ERR_JOB_CANCELLED.to_string()),
+                rolled_back: false,
+                elapsed_ms: 0.0,
+            });
+            continue;
+        }
         let t0: BenchTimer = bench_start();
         let resp: AgentResponse = execute_single_task_on_engine(engine, task);
         let elapsed: f64 = bench_elapsed_ms(t0);
@@ -1686,16 +1782,81 @@ fn workspace_transfer_grade_engine(
     Ok((Some(dst_sid), rev, result))
 }
 
+/// Reports whether a background job submitted on standalone [`AgentEngine`] needs visibility into all open sessions.
+///
+/// # Arguments
+/// - `&str` - Dotted tool identifier.
+/// - `&Value` - Tool argument object.
+/// - `usize` - Current recursion depth.
+///
+/// # Returns
+/// `bool` - `true` when the detached worker requires a snapshot of all open workspace sessions.
+fn tool_needs_all_sessions(tool: &str, args: &Value, depth: usize) -> bool {
+    if depth >= MAX_CALL_DEPTH {
+        return true;
+    }
+    if matches!(
+        tool,
+        TOOL_WORKSPACE_LIST_PROJECTS
+            | TOOL_WORKSPACE_MEMORY_STATS
+            | TOOL_SESSION_LIST
+            | TOOL_MACRO_PLAY
+    ) {
+        return true;
+    }
+    if tool == TOOL_PARALLEL_MAP_SESSIONS {
+        return args.get(KP_SESSION_IDS).and_then(Value::as_array).is_none();
+    }
+    if tool == TOOL_PIPELINE_RUN || tool == TOOL_PIPELINE_BENCHMARK {
+        if args.get(KEY_DRY_RUN).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        if let Some(steps) = args.get(KEY_STEPS).and_then(Value::as_array) {
+            for step in steps {
+                if let Some(st) = step.get(KEY_TOOL).and_then(Value::as_str) {
+                    let s_args: Value = step
+                        .get(KEY_ARGS)
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if tool_needs_all_sessions(st, &s_args, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if tool == TOOL_PARALLEL_EXECUTE
+        && let Some(tasks) = args.get(KEY_ARG_TASKS).and_then(Value::as_array)
+    {
+        for task in tasks {
+            if let Some(tt) = task.get(KEY_TOOL).and_then(Value::as_str) {
+                let t_args: Value = task
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                if tool_needs_all_sessions(tt, &t_args, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Commits any pending session deltas from a finished standalone [`AgentEngine`] async job.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine receiving completed job mutations.
 /// - `&str` - Completed job ID.
 fn commit_engine_job_delta(engine: &mut AgentEngine, job_id: &str) {
-    let Some((changed, removed)) = engine.get_job_manager().take_pending_engine_delta(job_id)
+    let Some((changed, removed, worker_next_num)) =
+        engine.get_job_manager().take_pending_engine_delta(job_id)
     else {
         return;
     };
+    if worker_next_num > engine.get_next_session_num() {
+        engine.set_next_session_num(worker_next_num);
+    }
     for rem_sid in removed {
         engine.evict_scopes_for_session(&rem_sid);
         let _: Option<SessionEntry> = engine.get_mut_sessions().remove(&rem_sid);
@@ -1751,7 +1912,7 @@ fn jobs_submit_engine(
     *worker.get_mut_ui_bridge() = Arc::clone(engine.get_ui_bridge());
     worker.set_next_session_num(engine.get_next_session_num());
     let mut initial_revs: BTreeMap<String, u64> = BTreeMap::new();
-    let copy_all: bool = referenced.is_empty() && inner_tool == TOOL_PARALLEL_MAP_SESSIONS;
+    let copy_all: bool = tool_needs_all_sessions(&inner_tool, &inner_args, 0);
     if copy_all {
         for (k, v) in engine.get_sessions() {
             initial_revs.insert(k.clone(), v.get_revision());
@@ -1803,7 +1964,8 @@ fn jobs_submit_engine(
                         changed.insert(k.clone(), cur.clone());
                     }
                 }
-                (resp, Some(changed), removed)
+                let final_next_num: u64 = worker.get_next_session_num();
+                (resp, Some(changed), removed, final_next_num)
             },
         )?;
     let _: Arc<AtomicBool> = cancel_flag;

@@ -1387,3 +1387,417 @@ fn wave7_real_multi_media_parallel_dsc0148_dsc0146_and_ride_mp4() {
     assert_eq!(fs::metadata(nef2).expect("nef2").len(), nef2_len_before);
     assert_eq!(fs::metadata(mp4).expect("mp4").len(), mp4_len_before);
 }
+
+#[test]
+fn wave7_bounce_295_multi_session_close_preset_sync_and_clone_id_counter() {
+    let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    hub.attach_photo(
+        "victim".to_string(),
+        Document::new(make_gradient_pattern_w7(32, 32, 1)).expect("victim"),
+    );
+    let close_pipe: AgentResponse = hub.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "steps": [
+                {"tool": "filter.high_pass", "args": {"session_id": "victim", "radius": 2.0}},
+                {"tool": "session.close", "args": {"session_id": "victim"}}
+            ]
+        }),
+    ));
+    assert!(
+        close_pipe.get_ok(),
+        "pipeline close failed: {:?}",
+        close_pipe.error()
+    );
+    assert!(
+        !hub.session_ids().contains(&"victim".to_string()),
+        "closed session must be removed from hub.sessions, got {:?}",
+        hub.session_ids()
+    );
+    let listed: AgentResponse = hub.call(AgentRequest::new(
+        "workspace.list_projects".to_string(),
+        None,
+        json!({}),
+    ));
+    assert!(listed.get_ok());
+    let projects: &Vec<Value> = listed.get_result()["projects"]
+        .as_array()
+        .expect("projects");
+    for p in projects {
+        assert_ne!(
+            p["session_id"].as_str(),
+            Some("__hub_placeholder__"),
+            "placeholder zombie leaked into workspace.list_projects"
+        );
+    }
+    assert_eq!(projects.len(), 0);
+    let preset_pipe: AgentResponse = hub.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "steps": [
+                {
+                    "tool": "preset.save",
+                    "args": {
+                        "name": "my_pipe_preset",
+                        "description": "saved inside pipeline",
+                        "steps": [
+                            {"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.15}}}
+                        ]
+                    }
+                }
+            ]
+        }),
+    ));
+    assert!(
+        preset_pipe.get_ok(),
+        "pipeline preset.save failed: {:?}",
+        preset_pipe.error()
+    );
+    let plist: AgentResponse = hub.call(AgentRequest::new(
+        "preset.list".to_string(),
+        None,
+        json!({}),
+    ));
+    assert!(plist.get_ok());
+    let preset_names: Vec<&str> = plist.get_result()["presets"]
+        .as_array()
+        .expect("presets")
+        .iter()
+        .filter_map(|p: &Value| p["name"].as_str())
+        .collect();
+    assert!(
+        preset_names.contains(&"my_pipe_preset"),
+        "preset saved inside pipeline.run must persist in hub preset.list, got {preset_names:?}"
+    );
+    let id_hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    let c1: AgentResponse = id_hub.call(AgentRequest::new(
+        "session.create_photo".to_string(),
+        None,
+        json!({"width": 16, "height": 16}),
+    ));
+    assert!(c1.get_ok());
+    let s1: String = c1.session_id().expect("s1").to_string();
+    let c2: AgentResponse = id_hub.call(AgentRequest::new(
+        "session.clone".to_string(),
+        Some(s1.clone()),
+        json!({}),
+    ));
+    assert!(c2.get_ok(), "clone failed: {:?}", c2.error());
+    let s2: String = c2.session_id().expect("s2").to_string();
+    assert_ne!(s1, s2);
+    let c3: AgentResponse = id_hub.call(AgentRequest::new(
+        "session.create_photo".to_string(),
+        None,
+        json!({"width": 16, "height": 16}),
+    ));
+    assert!(c3.get_ok());
+    let s3: String = c3.session_id().expect("s3").to_string();
+    assert_ne!(
+        s3, s2,
+        "create_photo after clone must not collide with cloned session id"
+    );
+    assert_eq!(
+        id_hub.session_ids().len(),
+        3,
+        "expected 3 distinct open sessions, got {:?}",
+        id_hub.session_ids()
+    );
+}
+
+#[test]
+fn wave7_bounce_295_shared_mcp_batch_read_after_write_consistency() {
+    let hub: Arc<ConcurrentAgentHub> = Arc::new(ConcurrentAgentHub::new());
+    hub.attach_photo(
+        "p1".to_string(),
+        Document::new(make_gradient_pattern_w7(64, 64, 4)).expect("p1"),
+    );
+    for iter in 1..=20_u64 {
+        let batch: String = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "filter.high_pass",
+                    "arguments": {"session_id": "p1", "radius": 2.0}
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect.summary",
+                    "arguments": {"session_id": "p1"}
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "darkroom://session/p1"}
+            }
+        ])
+        .to_string();
+        let reply_str: String = SharedMcpServer::handle_line(&hub, &batch).expect("batch reply");
+        let arr: Vec<Value> = from_str(&reply_str).expect("batch json");
+        assert_eq!(arr.len(), 3);
+        let summary_text: &str = arr[1]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("summary text");
+        let summary_env: Value = from_str(summary_text).expect("summary env");
+        let summary_rev: u64 = summary_env["revision"].as_u64().unwrap_or(0);
+        assert_eq!(
+            summary_rev, iter,
+            "stale inspect.summary read in batch iter {iter}: got rev={summary_rev}"
+        );
+        let res_text: &str = arr[2]["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("res text");
+        let res_json: Value = from_str(res_text).expect("res json");
+        let res_rev: u64 = res_json["revision"].as_u64().unwrap_or(0);
+        assert_eq!(
+            res_rev, iter,
+            "stale resources/read in batch iter {iter}: got rev={res_rev}"
+        );
+    }
+}
+
+#[test]
+fn wave7_bounce_295_hub_astro_blend_narrowband_and_recompose_stars() {
+    let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    let ha_img: Rgba32FImage = Rgba32FImage::from_pixel(24, 24, Rgba([0.6, 0.6, 0.6, 1.0]));
+    let oiii_img: Rgba32FImage = Rgba32FImage::from_pixel(24, 24, Rgba([0.4, 0.4, 0.4, 1.0]));
+    let sii_img: Rgba32FImage = Rgba32FImage::from_pixel(24, 24, Rgba([0.8, 0.8, 0.8, 1.0]));
+    hub.attach_photo("ha".to_string(), Document::new(ha_img).expect("ha"));
+    hub.attach_photo("oiii".to_string(), Document::new(oiii_img).expect("oiii"));
+    hub.attach_photo("sii".to_string(), Document::new(sii_img).expect("sii"));
+    let nb_resp: AgentResponse = hub.call(AgentRequest::new(
+        "astro.blend_narrowband".to_string(),
+        None,
+        json!({
+            "ha_session_id": "ha",
+            "oiii_session_id": "oiii",
+            "sii_session_id": "sii",
+            "palette": "ShoHubble",
+            "output_session_id": "sho_out"
+        }),
+    ));
+    assert!(
+        nb_resp.get_ok(),
+        "hub astro.blend_narrowband failed: {:?}",
+        nb_resp.error()
+    );
+    let sho_px: [f32; 4] = hub
+        .with_photo_document("sho_out", |d: &Document| d.render().get_pixel(12, 12).0)
+        .expect("sho_out must exist");
+    assert!(
+        sho_px[0] > 0.1 && sho_px[1] > 0.1 && sho_px[2] > 0.1,
+        "unexpected SHO blended pixel: {sho_px:?}"
+    );
+    let neb_img: Rgba32FImage = Rgba32FImage::from_pixel(24, 24, Rgba([0.2, 0.1, 0.15, 1.0]));
+    let stars_img: Rgba32FImage = Rgba32FImage::from_pixel(24, 24, Rgba([0.5, 0.5, 0.5, 1.0]));
+    hub.attach_photo("nebula".to_string(), Document::new(neb_img).expect("neb"));
+    hub.attach_photo(
+        "stars".to_string(),
+        Document::new(stars_img).expect("stars"),
+    );
+    let rec_resp: AgentResponse = hub.call(AgentRequest::new(
+        "astro.recompose_stars".to_string(),
+        Some("nebula".to_string()),
+        json!({
+            "stars_session_id": "stars",
+            "mode": "Screen",
+            "strength": 1.0
+        }),
+    ));
+    assert!(
+        rec_resp.get_ok(),
+        "hub astro.recompose_stars failed: {:?}",
+        rec_resp.error()
+    );
+    let rec_px: [f32; 4] = hub
+        .with_photo_document("nebula", |d: &Document| d.render().get_pixel(12, 12).0)
+        .expect("nebula");
+    assert!(
+        rec_px[0] > 0.5 && rec_px[1] > 0.5,
+        "recomposed stars pixel must be brighter than nebula alone: {rec_px:?}"
+    );
+}
+
+#[test]
+fn wave7_bounce_295_parallel_execute_atomic_trailing_rows_and_cross_lane_order() {
+    let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    let mut engine: AgentEngine = AgentEngine::new();
+    for sid in ["p1", "p2"] {
+        let img: Rgba32FImage = make_gradient_pattern_w7(32, 32, 2);
+        hub.attach_photo(sid.to_string(), Document::new(img.clone()).expect("h"));
+        engine.attach_photo(sid.to_string(), Document::new(img).expect("e"));
+    }
+    let payload: Value = json!({
+        "concurrency": 4,
+        "atomic_per_session": true,
+        "fail_fast": false,
+        "tasks": [
+            {"id": "t0", "tool": "filter.high_pass", "session_id": "p1", "args": {"radius": 999999.0}},
+            {"id": "t1", "tool": "filter.high_pass", "session_id": "p1", "args": {"radius": 2.0}},
+            {"id": "t2", "tool": "filter.high_pass", "session_id": "p2", "args": {"radius": 2.0}}
+        ]
+    });
+    let h_resp: AgentResponse = hub.call(AgentRequest::new(
+        "parallel.execute".to_string(),
+        None,
+        payload.clone(),
+    ));
+    let e_resp: AgentResponse = engine.call(AgentRequest::new(
+        "parallel.execute".to_string(),
+        None,
+        payload,
+    ));
+    for (label, resp) in [("hub", h_resp), ("engine", e_resp)] {
+        assert!(
+            resp.get_ok(),
+            "{label} parallel.execute failed: {:?}",
+            resp.error()
+        );
+        let res: &Value = resp.get_result();
+        assert_eq!(res["total"].as_u64(), Some(3), "{label} total must be 3");
+        let rows: &Vec<Value> = res["results"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3, "{label} results must keep all 3 tasks");
+        assert_eq!(rows[0]["id"].as_str(), Some("t0"));
+        assert_eq!(rows[0]["ok"].as_bool(), Some(false));
+        assert_eq!(rows[0]["rolled_back"].as_bool(), Some(true));
+        assert_eq!(rows[1]["id"].as_str(), Some("t1"));
+        assert_eq!(rows[1]["ok"].as_bool(), Some(false));
+        assert_eq!(rows[1]["rolled_back"].as_bool(), Some(true));
+        assert_eq!(rows[2]["id"].as_str(), Some("t2"));
+        assert_eq!(rows[2]["ok"].as_bool(), Some(true));
+        assert_eq!(rows[2]["rolled_back"].as_bool(), Some(false));
+    }
+    for iter in 0..10 {
+        let sid: String = format!("p_ord_{iter}");
+        hub.attach_photo(
+            sid.clone(),
+            Document::new(make_gradient_pattern_w7(32, 32, iter as u32 + 1)).expect("ord"),
+        );
+        let ord_resp: AgentResponse = hub.call(AgentRequest::new(
+            "parallel.execute".to_string(),
+            None,
+            json!({
+                "concurrency": 4,
+                "tasks": [
+                    {"id": "hp", "tool": "filter.high_pass", "session_id": sid, "args": {"radius": 2.0}},
+                    {"id": "close", "tool": "session.close", "session_id": sid, "args": {}}
+                ]
+            }),
+        ));
+        assert!(ord_resp.get_ok());
+        assert_eq!(ord_resp.get_result()["succeeded"].as_u64(), Some(2));
+        assert_eq!(ord_resp.get_result()["failed"].as_u64(), Some(0));
+        assert!(!hub.session_ids().contains(&sid));
+    }
+}
+
+#[test]
+fn wave7_bounce_295_dry_run_workspace_transfers_and_engine_jobs_list_projects() {
+    let mut engine: AgentEngine = AgentEngine::new();
+    engine.attach_photo(
+        "p1".to_string(),
+        Document::new(make_gradient_pattern_w7(24, 24, 1)).expect("p1"),
+    );
+    engine.attach_photo(
+        "p2".to_string(),
+        Document::new(make_gradient_pattern_w7(24, 24, 2)).expect("p2"),
+    );
+    engine.attach_video(
+        "v1".to_string(),
+        make_memory_video_session_w7(32, 24, [0.3, 0.4, 0.5, 1.0]),
+    );
+    let bad_layer_domain: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "workspace.transfer_layer", "args": {"source_session_id": "p1", "target_session_id": "v1"}}
+            ]
+        }),
+    ));
+    assert!(
+        !bad_layer_domain.get_ok(),
+        "dry_run must reject workspace.transfer_layer(p1 -> v1)"
+    );
+    let bad_layer_ghost: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "workspace.transfer_layer", "args": {"source_session_id": "ghost", "target_session_id": "p1"}}
+            ]
+        }),
+    ));
+    assert!(
+        !bad_layer_ghost.get_ok(),
+        "dry_run must reject workspace.transfer_layer(ghost -> p1)"
+    );
+    let bad_clip_grade: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "workspace.transfer_grade", "args": {"source_session_id": "p1", "target_session_id": "v1", "mode": "clip_grade"}}
+            ]
+        }),
+    ));
+    assert!(
+        !bad_clip_grade.get_ok(),
+        "dry_run must reject workspace.transfer_grade(p1 -> v1, mode=clip_grade)"
+    );
+    let ok_transfers: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "workspace.transfer_layer", "args": {"source_session_id": "p1", "target_session_id": "p2"}},
+                {"tool": "workspace.transfer_grade", "args": {"source_session_id": "p1", "target_session_id": "v1", "mode": "oklab_match"}}
+            ]
+        }),
+    ));
+    assert!(
+        ok_transfers.get_ok(),
+        "valid transfer dry_run must pass: {:?}",
+        ok_transfers.error()
+    );
+    let mut single_eng: AgentEngine = AgentEngine::new();
+    single_eng.attach_photo(
+        "p1".to_string(),
+        Document::new(make_gradient_pattern_w7(16, 16, 3)).expect("p1"),
+    );
+    let sub: AgentResponse = single_eng.call(AgentRequest::new(
+        "jobs.submit".to_string(),
+        None,
+        json!({"tool": "workspace.list_projects", "args": {}}),
+    ));
+    assert!(sub.get_ok(), "jobs.submit failed: {:?}", sub.error());
+    let jid: String = sub.get_result()["job_id"]
+        .as_str()
+        .expect("jid")
+        .to_string();
+    let awaited: AgentResponse = single_eng.call(AgentRequest::new(
+        "jobs.await".to_string(),
+        None,
+        json!({"job_id": jid, "timeout_ms": 15000}),
+    ));
+    assert!(awaited.get_ok());
+    assert_eq!(awaited.get_result()["status"].as_str(), Some("completed"));
+    assert_eq!(
+        awaited.get_result()["result"]["count"].as_u64(),
+        Some(1),
+        "standalone AgentEngine jobs.submit(workspace.list_projects) must see all open sessions"
+    );
+}

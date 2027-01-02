@@ -34,6 +34,9 @@ pub(crate) struct JobRecord {
     pub(crate) pending_sessions: Option<BTreeMap<String, SessionEntry>>,
     /// Session IDs closed by standalone [`AgentEngine`] detached workers.
     pub(crate) pending_removed: BTreeSet<String>,
+    /// Final `next_session_num` counter produced by standalone [`AgentEngine`] detached workers.
+    #[get(type(copy))]
+    pub(crate) pending_next_session_num: u64,
     /// Whether standalone worker session deltas have already been committed into [`AgentEngine`].
     #[get(type(copy))]
     pub(crate) committed: bool,
@@ -148,6 +151,42 @@ pub(crate) struct SessionRestoreGuard<'a> {
     pub(crate) sid: String,
     /// Whether the session entry has already been explicitly restored.
     pub(crate) restored: bool,
+}
+
+/// Panic-safe RAII guard temporarily moving multiple [`SessionEntry`] values into an ephemeral [`AgentEngine`].
+pub(crate) struct MultiSessionRestoreGuard<'a> {
+    /// Held per-session read or write lock guards acquired in ascending lexicographical order.
+    pub(crate) guards: Vec<(String, OrderedSessionGuard<'a>)>,
+    /// Ephemeral multi-session engine executing the tool call.
+    pub(crate) engine: AgentEngine,
+    /// Whether all write-locked sessions have already been explicitly finalized.
+    pub(crate) restored: bool,
+}
+
+/// Aggregated results extracted from one locked multi-session dispatch block before releasing per-session locks.
+pub(crate) struct MultiSessionRunOutcome {
+    /// Emitted outbound MCP progress notifications.
+    pub(crate) notifs: Vec<String>,
+    /// Structured tool response envelope.
+    pub(crate) resp: AgentResponse,
+    /// Newly created auxiliary sessions to insert under hub sandbox budgets.
+    pub(crate) aux_sessions: BTreeMap<String, SessionEntry>,
+    /// Existing sessions whose revision changed and require cache eviction.
+    pub(crate) mutated_sids: Vec<String>,
+    /// Locked sessions closed during execution to remove from the hub registry after lock release.
+    pub(crate) closed_sids: BTreeSet<String>,
+    /// Final monotonic session counter observed on the ephemeral engine.
+    pub(crate) next_session_num: u64,
+    /// Pre-call preset map snapshot for delta merging when presets changed.
+    pub(crate) presets_before: BTreeMap<String, AgentPreset>,
+    /// Post-call preset map snapshot when presets changed on success.
+    pub(crate) presets_after: Option<BTreeMap<String, AgentPreset>>,
+    /// Pre-call macro map snapshot for delta merging when macros changed.
+    pub(crate) macros_before: BTreeMap<String, AgentMacro>,
+    /// Post-call macro map snapshot when macros changed on success.
+    pub(crate) macros_after: Option<BTreeMap<String, AgentMacro>>,
+    /// Newly created session ID that became active inside the ephemeral engine.
+    pub(crate) activated_aux_sid: Option<String>,
 }
 
 /// Shared concurrency flags and counters passed to each parallel hub lane.

@@ -88,5 +88,7 @@ pub(crate) const ERR_GRADE_MODE_CLIP_ONLY: &str =
     "clip_grade mode requires both source and target sessions to be video timelines";
 pub(crate) const ERR_VIDEO_NO_CLIPS: &str = "video session contains no video clips";
 pub(crate) const ERR_JOB_RECURSIVE_CALL: &str = "jobs.submit cannot wrap jobs.submit or jobs.await";
+pub(crate) const ERR_TASK_ROLLED_BACK: &str =
+    "task skipped because session lane rolled back after an earlier failure";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ERR_VIDEO_FILE_NOT_FOUND: &str = "video media file does not exist";

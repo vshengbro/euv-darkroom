@@ -427,6 +427,14 @@ pub(crate) fn register_dry_run_virtual_sessions(
     {
         session_is_photo.insert(dst.to_string(), is_photo);
     }
+    if step_tool == TOOL_SESSION_CLOSE
+        && let Some(closed_sid) = step_sid
+    {
+        let _: Option<bool> = session_is_photo.remove(closed_sid);
+        if current_sid.as_deref() == Some(closed_sid) {
+            *current_sid = session_is_photo.keys().next().cloned();
+        }
+    }
     for aux_key in [
         KEY_ARG_OUTPUT_SESSION,
         KEY_ARG_SKY_MODEL_SESSION,
@@ -437,6 +445,72 @@ pub(crate) fn register_dry_run_virtual_sessions(
     ] {
         if let Some(aux_sid) = step_args.get(aux_key).and_then(Value::as_str) {
             session_is_photo.insert(aux_sid.to_string(), true);
+        }
+    }
+    Ok(())
+}
+
+/// Validates session existence and domain compatibility for `workspace.transfer_layer` and `workspace.transfer_grade` during `dry_run`.
+///
+/// # Arguments
+/// - `&str` - Step or task tool identifier.
+/// - `&Value` - Tool argument object.
+/// - `Option<&str>` - Resolved fallback target session ID.
+/// - `&BTreeMap<String, bool>` - Open and virtual session domain map (`true` = photo, `false` = video).
+///
+/// # Returns
+/// `Result<(), (Option<String>, String)>` - `Ok(())` when valid or `(offending_session_id, error_message)`.
+pub(crate) fn validate_dry_run_transfer_step(
+    tool: &str,
+    args: &Value,
+    fallback_sid: Option<&str>,
+    session_is_photo: &BTreeMap<String, bool>,
+) -> Result<(), (Option<String>, String)> {
+    if tool != TOOL_WORKSPACE_TRANSFER_LAYER && tool != TOOL_WORKSPACE_TRANSFER_GRADE {
+        return Ok(());
+    }
+    let Some(src_sid) = args.get(KEY_ARG_SOURCE_SESSION).and_then(Value::as_str) else {
+        return Err((None, ERR_NO_SESSION.to_string()));
+    };
+    let Some(&src_is_photo) = session_is_photo.get(src_sid) else {
+        return Err((
+            Some(src_sid.to_string()),
+            format!("{ERR_NO_SESSION}: {src_sid}"),
+        ));
+    };
+    let dst_sid_opt: Option<&str> = args
+        .get(KEY_ARG_TARGET_SESSION)
+        .and_then(Value::as_str)
+        .or(fallback_sid);
+    let Some(dst_sid) = dst_sid_opt else {
+        return Err((None, ERR_NO_SESSION.to_string()));
+    };
+    let Some(&dst_is_photo) = session_is_photo.get(dst_sid) else {
+        return Err((
+            Some(dst_sid.to_string()),
+            format!("{ERR_NO_SESSION}: {dst_sid}"),
+        ));
+    };
+    if tool == TOOL_WORKSPACE_TRANSFER_LAYER {
+        if !src_is_photo {
+            return Err((
+                Some(src_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
+        }
+        if !dst_is_photo {
+            return Err((
+                Some(dst_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
+        }
+    } else if tool == TOOL_WORKSPACE_TRANSFER_GRADE {
+        let mode: &str = args.get(KEY_ARG_MODE).and_then(Value::as_str).unwrap_or("");
+        if mode == MODE_CLIP_GRADE && (src_is_photo || dst_is_photo) {
+            return Err((
+                Some(dst_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
         }
     }
     Ok(())

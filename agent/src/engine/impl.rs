@@ -1150,6 +1150,14 @@ impl AgentEngine {
                         .get(KEY_SESSION_ID)
                         .and_then(Value::as_str)
                         .or_else(|| task_args.get(KEY_SESSION_ID).and_then(Value::as_str));
+                    if let Err((err_sid, err_msg)) = validate_dry_run_transfer_step(
+                        task_tool,
+                        &task_args,
+                        task_sid.or(current_sid.as_deref()),
+                        &session_is_photo,
+                    ) {
+                        return dry_run_failure(idx, err_sid.or(current_sid), err_msg);
+                    }
                     if let Some(sid_str) = task_sid
                         && let Some(&is_photo) = session_is_photo.get(sid_str)
                     {
@@ -1195,6 +1203,14 @@ impl AgentEngine {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| current_sid.clone());
+            if let Err((err_sid, err_msg)) = validate_dry_run_transfer_step(
+                step_tool,
+                &step_args,
+                step_sid.as_deref(),
+                &session_is_photo,
+            ) {
+                return dry_run_failure(idx, err_sid.or(current_sid), err_msg);
+            }
             if let Some(ref sid_str) = step_sid
                 && let Some(&is_photo) = session_is_photo.get(sid_str)
             {
