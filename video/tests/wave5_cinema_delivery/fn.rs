@@ -328,3 +328,99 @@ fn ride_mp4_1080p_wave5_chroma_match_halation_and_anamorphic_benchmarks() {
         1000.0 / ana_ms.max(0.001),
     );
 }
+
+#[test]
+fn ffmpeg_chapters_handles_non_finite_and_huge_timestamps_without_overflow_or_inversion() {
+    let mut solo: TimelineProject = TimelineProject::new("SoloInf".to_string(), 1920, 1080, 30.0);
+    let sid: u64 = solo.allocate_id();
+    solo.get_mut_markers().push(TimelineMarker::new(
+        sid,
+        f64::INFINITY,
+        "InfMarker".to_string(),
+    ));
+    let solo_meta: String = solo.export_ffmpeg_chapters_metadata();
+    let mut solo_starts: Vec<u64> = Vec::new();
+    let mut solo_ends: Vec<u64> = Vec::new();
+    for line in solo_meta.lines() {
+        if let Some(rest) = line.strip_prefix("START=") {
+            solo_starts.push(rest.parse::<u64>().unwrap());
+        } else if let Some(rest) = line.strip_prefix("END=") {
+            solo_ends.push(rest.parse::<u64>().unwrap());
+        }
+    }
+    assert_eq!(solo_starts.len(), 1);
+    assert_eq!(solo_ends.len(), 1);
+    assert!(solo_ends[0] >= solo_starts[0]);
+    let mut proj: TimelineProject =
+        TimelineProject::new("Adversarial".to_string(), 1920, 1080, 30.0);
+    let specs: [(f64, f64, &str); 5] = [
+        (f64::INFINITY, f64::INFINITY, "InfDur"),
+        (f64::NAN, f64::NAN, "NanMarker"),
+        (1.0e20, 1.0e20, "HugeMarker"),
+        (-5.0, -10.0, "NegMarker"),
+        (12.5, 0.0, "NormalMarker"),
+    ];
+    for &(t, dur, name) in &specs {
+        let id: u64 = proj.allocate_id();
+        let mut m: TimelineMarker = TimelineMarker::new(id, t, name.to_string());
+        m.set_duration_sec(dur);
+        proj.get_mut_markers().push(m);
+    }
+    let text_chapters: String = proj.export_chapters_text();
+    assert_eq!(text_chapters.lines().count(), 5);
+    let ffmeta: String = proj.export_ffmpeg_chapters_metadata();
+    let mut starts: Vec<u64> = Vec::new();
+    let mut ends: Vec<u64> = Vec::new();
+    for line in ffmeta.lines() {
+        if let Some(rest) = line.strip_prefix("START=") {
+            starts.push(rest.parse::<u64>().unwrap());
+        } else if let Some(rest) = line.strip_prefix("END=") {
+            ends.push(rest.parse::<u64>().unwrap());
+        }
+    }
+    assert_eq!(starts.len(), 5);
+    assert_eq!(ends.len(), 5);
+    for (&s, &e) in starts.iter().zip(ends.iter()) {
+        assert!(e >= s, "END {e} < START {s}");
+    }
+}
+
+#[test]
+fn shot_color_match_preserves_scene_referred_hdr_self_match_without_sdr_clipping() {
+    let hdr: Rgba32FImage = Rgba32FImage::from_fn(32, 32, |x: u32, y: u32| {
+        let u: f32 = x as f32 / 31.0;
+        let v: f32 = y as f32 / 31.0;
+        Rgba([0.2 + 3.8 * u, 0.2 + 3.0 * v, 0.2 + 2.2 * u * v, 1.0])
+    });
+    let matched_full: Rgba32FImage = VideoIo::match_clip_color(&hdr, &hdr, 1.0);
+    let matched_half: Rgba32FImage = VideoIo::match_clip_color(&hdr, &hdr, 0.5);
+    let mut max_err_full: f32 = 0.0;
+    let mut max_err_half: f32 = 0.0;
+    for ((&a, &b), &c) in hdr
+        .as_raw()
+        .iter()
+        .zip(matched_full.as_raw().iter())
+        .zip(matched_half.as_raw().iter())
+    {
+        assert!(b.is_finite() && c.is_finite());
+        max_err_full = max_err_full.max((a - b).abs());
+        max_err_half = max_err_half.max((a - c).abs());
+    }
+    assert!(max_err_full < 1.0e-3, "max_err_full={max_err_full}");
+    assert!(max_err_half < 1.0e-3, "max_err_half={max_err_half}");
+    let bright_hdr: Rgba32FImage = Rgba32FImage::from_fn(16, 16, |x: u32, y: u32| {
+        let u: f32 = x as f32 / 15.0;
+        let v: f32 = y as f32 / 15.0;
+        Rgba([0.1 + 9.9 * u, 0.1 + 6.4 * v, 0.1 + 3.9 * u, 1.0])
+    });
+    let bright_match: Rgba32FImage = VideoIo::match_clip_color(&bright_hdr, &bright_hdr, 1.0);
+    let mut bright_err: f32 = 0.0;
+    for (&a, &b) in bright_hdr.as_raw().iter().zip(bright_match.as_raw().iter()) {
+        assert!(b.is_finite());
+        bright_err = bright_err.max((a - b).abs());
+    }
+    assert!(bright_err < 1.0e-3, "bright_err={bright_err}");
+    let extreme: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([3.0e38, 1.0e38, 0.5, 1.0]));
+    let extreme_out: Rgba32FImage = VideoIo::match_clip_color(&extreme, &extreme, 1.0);
+    assert!(extreme_out.as_raw().iter().all(|v: &f32| v.is_finite()));
+}

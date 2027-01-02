@@ -2425,9 +2425,11 @@ pub(crate) fn match_clip_color_impl(
                         continue;
                     }
                     let mapped_lab: [f32; 3] = [
-                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.25) as f32,
-                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-0.5, 0.5) as f32,
-                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-0.5, 0.5) as f32,
+                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.0e4) as f32,
+                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-1.0e4, 1.0e4)
+                            as f32,
+                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-1.0e4, 1.0e4)
+                            as f32,
                     ];
                     let rgb: [f32; 3] = ColorMath::oklab_to_linear(mapped_lab);
                     *d = [
@@ -2461,9 +2463,11 @@ pub(crate) fn match_clip_color_impl(
                     }
                     let p: [f32; 4] = sanitize_pixel(raw);
                     let mapped_lab: [f32; 3] = [
-                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.25) as f32,
-                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-0.5, 0.5) as f32,
-                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-0.5, 0.5) as f32,
+                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.0e4) as f32,
+                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-1.0e4, 1.0e4)
+                            as f32,
+                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-1.0e4, 1.0e4)
+                            as f32,
                     ];
                     let rgb: [f32; 3] = ColorMath::oklab_to_linear(mapped_lab);
                     let mr: f32 = if rgb[0].is_finite() {

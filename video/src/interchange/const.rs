@@ -61,3 +61,5 @@ pub(crate) const FCPXML_BODY_CLOSE: &str = "                    </spine>\n      
 pub(crate) const FFMETADATA_HEADER: &str = ";FFMETADATA1\n";
 /// FFmpeg metadata chapter section marker.
 pub(crate) const FFMETADATA_CHAPTER: &str = "[CHAPTER]\nTIMEBASE=1/1000\n";
+/// Maximum chapter timestamp in seconds (`99:59:59`) clamped before millisecond conversion.
+pub(crate) const MAX_CHAPTER_TIME_SEC: f64 = 359_999.0;

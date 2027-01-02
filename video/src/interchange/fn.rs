@@ -587,6 +587,21 @@ pub(crate) fn export_project_fcpxml(project: &TimelineProject) -> String {
     out
 }
 
+/// Converts a timeline timestamp or duration in seconds into finite clamped chapter milliseconds.
+///
+/// # Arguments
+/// - `f64` - Timestamp or duration in seconds.
+///
+/// # Returns
+/// - `u64` - Finite millisecond timestamp clamped to `0..=MAX_CHAPTER_TIME_SEC * 1000`.
+fn sec_to_chapter_ms(sec: f64) -> u64 {
+    if sec.is_finite() && sec > 0.0 {
+        (sec.min(MAX_CHAPTER_TIME_SEC) * 1000.0).round() as u64
+    } else {
+        0
+    }
+}
+
 /// Formats a non-negative chapter timestamp as `MM:SS` (or `HH:MM:SS` when `>= 1 hour` or `use_hours`).
 ///
 /// # Arguments
@@ -597,7 +612,7 @@ pub(crate) fn export_project_fcpxml(project: &TimelineProject) -> String {
 /// - `String` - YouTube-compatible chapter timestamp string.
 fn format_chapter_timestamp(sec: f64, use_hours: bool) -> String {
     let total: u64 = if sec.is_finite() && sec > 0.0 {
-        sec.floor().min(359_999.0) as u64
+        sec.floor().min(MAX_CHAPTER_TIME_SEC) as u64
     } else {
         0
     };
@@ -646,11 +661,11 @@ pub(crate) fn export_project_chapters_text(project: &TimelineProject) -> String 
         return String::new();
     }
     markers.sort_by(|a: &&TimelineMarker, b: &&TimelineMarker| {
-        a.get_time_sec().total_cmp(&b.get_time_sec())
+        sec_to_chapter_ms(a.get_time_sec()).cmp(&sec_to_chapter_ms(b.get_time_sec()))
     });
     let use_hours: bool = markers
         .iter()
-        .any(|m: &&TimelineMarker| m.get_time_sec() >= 3600.0);
+        .any(|m: &&TimelineMarker| m.get_time_sec().is_finite() && m.get_time_sec() >= 3600.0);
     let mut out: String = String::new();
     for marker in markers {
         let ts: String = format_chapter_timestamp(marker.get_time_sec(), use_hours);
@@ -675,18 +690,19 @@ pub(crate) fn export_project_chapters_text(project: &TimelineProject) -> String 
 pub(crate) fn export_project_ffmpeg_chapters(project: &TimelineProject) -> String {
     let mut markers: Vec<&TimelineMarker> = project.get_markers().iter().collect();
     markers.sort_by(|a: &&TimelineMarker, b: &&TimelineMarker| {
-        a.get_time_sec().total_cmp(&b.get_time_sec())
+        sec_to_chapter_ms(a.get_time_sec()).cmp(&sec_to_chapter_ms(b.get_time_sec()))
     });
     let mut out: String = String::from(FFMETADATA_HEADER);
-    let proj_end_ms: u64 = (project.duration_sec().max(0.0) * 1000.0).round() as u64;
+    let proj_end_ms: u64 = sec_to_chapter_ms(project.duration_sec());
     for (idx, marker) in markers.iter().enumerate() {
-        let start_ms: u64 = (marker.get_time_sec().max(0.0) * 1000.0).round() as u64;
-        let end_ms: u64 = if marker.get_duration_sec() > 0.0 {
-            start_ms.saturating_add((marker.get_duration_sec() * 1000.0).round() as u64)
+        let start_ms: u64 = sec_to_chapter_ms(marker.get_time_sec());
+        let dur_ms: u64 = sec_to_chapter_ms(marker.get_duration_sec());
+        let end_ms: u64 = if dur_ms > 0 {
+            start_ms.saturating_add(dur_ms)
         } else if let Some(next_m) = markers.get(idx + 1) {
-            ((next_m.get_time_sec().max(0.0) * 1000.0).round() as u64).max(start_ms)
+            sec_to_chapter_ms(next_m.get_time_sec()).max(start_ms)
         } else {
-            proj_end_ms.max(start_ms + 1000)
+            proj_end_ms.max(start_ms.saturating_add(1000))
         };
         let escaped: String = escape_ffmetadata(marker.get_name());
         let title: &str = if escaped.trim().is_empty() {
