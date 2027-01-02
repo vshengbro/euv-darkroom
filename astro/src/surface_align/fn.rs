@@ -150,7 +150,8 @@ pub(crate) fn sample_rgba_filtered(
         ResampleFilter::Nearest => {
             let ix: usize = x.round().clamp(0.0, max_x) as usize;
             let iy: usize = y.round().clamp(0.0, max_y) as usize;
-            sanitize_rgba(src[iy * w + ix])
+            let p: [f32; 4] = sanitize_rgba(src[iy * w + ix]);
+            if p[3] <= 0.0 { [0.0; 4] } else { p }
         }
         ResampleFilter::Bilinear => sample_bilinear_rgba(src, w, h, x, y),
         ResampleFilter::Bicubic => sample_separable_rgba(src, w, h, x, y, 2, false),
@@ -158,7 +159,7 @@ pub(crate) fn sample_rgba_filtered(
     }
 }
 
-/// Evaluates bilinear interpolation over four surrounding pixels in `f64` precision.
+/// Evaluates premultiplied bilinear interpolation over four surrounding pixels in `f64` precision.
 ///
 /// # Arguments
 ///
@@ -170,7 +171,7 @@ pub(crate) fn sample_rgba_filtered(
 ///
 /// # Returns
 ///
-/// - `[f32; 4]` - Finite straight-alpha bilinear sample.
+/// - `[f32; 4]` - Finite straight-alpha bilinear sample free of hidden-RGB bleed and dark fringes.
 fn sample_bilinear_rgba(src: &[[f32; 4]], w: usize, h: usize, x: f64, y: f64) -> [f32; 4] {
     let x0: usize = x.floor() as usize;
     let y0: usize = y.floor() as usize;
@@ -186,20 +187,26 @@ fn sample_bilinear_rgba(src: &[[f32; 4]], w: usize, h: usize, x: f64, y: f64) ->
     let p10: [f32; 4] = sanitize_rgba(src[y0 * w + x1]);
     let p01: [f32; 4] = sanitize_rgba(src[y1 * w + x0]);
     let p11: [f32; 4] = sanitize_rgba(src[y1 * w + x1]);
+    let wa00: f64 = w00 * f64::from(p00[3]);
+    let wa10: f64 = w10 * f64::from(p10[3]);
+    let wa01: f64 = w01 * f64::from(p01[3]);
+    let wa11: f64 = w11 * f64::from(p11[3]);
+    let acc_a: f64 = wa00 + wa10 + wa01 + wa11;
+    if acc_a <= 1.0e-6 {
+        return [0.0; 4];
+    }
+    let inv_a: f64 = 1.0 / acc_a;
     let lim: f64 = f64::from(f32::MAX);
     let mut out: [f32; 4] = [0.0; 4];
     for ch in 0..3 {
-        let v: f64 = f64::from(p00[ch]) * w00
-            + f64::from(p10[ch]) * w10
-            + f64::from(p01[ch]) * w01
-            + f64::from(p11[ch]) * w11;
+        let v: f64 = (f64::from(p00[ch]) * wa00
+            + f64::from(p10[ch]) * wa10
+            + f64::from(p01[ch]) * wa01
+            + f64::from(p11[ch]) * wa11)
+            * inv_a;
         out[ch] = v.clamp(-lim, lim) as f32;
     }
-    let a: f64 = f64::from(p00[3]) * w00
-        + f64::from(p10[3]) * w10
-        + f64::from(p01[3]) * w01
-        + f64::from(p11[3]) * w11;
-    out[3] = a.clamp(0.0, 1.0) as f32;
+    out[3] = acc_a.clamp(0.0, 1.0) as f32;
     out
 }
 
@@ -264,23 +271,24 @@ fn sample_separable_rgba(
             let sx: usize = (ix + kx as isize - radius + 1).clamp(0, w_last) as usize;
             let weight: f64 = wx * wy;
             let p: [f32; 4] = sanitize_rgba(src[row + sx]);
-            acc[0] += f64::from(p[0]) * weight;
-            acc[1] += f64::from(p[1]) * weight;
-            acc[2] += f64::from(p[2]) * weight;
-            acc[3] += f64::from(p[3]) * weight;
+            let wa: f64 = weight * f64::from(p[3]);
+            acc[0] += f64::from(p[0]) * wa;
+            acc[1] += f64::from(p[1]) * wa;
+            acc[2] += f64::from(p[2]) * wa;
+            acc[3] += wa;
             w_sum += weight;
         }
     }
-    if w_sum.abs() <= 1.0e-12 {
+    if w_sum.abs() <= 1.0e-12 || acc[3] <= 1.0e-6 {
         return [0.0; 4];
     }
-    let inv: f64 = 1.0 / w_sum;
+    let inv_a: f64 = 1.0 / acc[3];
     let lim: f64 = f64::from(f32::MAX);
     [
-        (acc[0] * inv).clamp(-lim, lim) as f32,
-        (acc[1] * inv).clamp(-lim, lim) as f32,
-        (acc[2] * inv).clamp(-lim, lim) as f32,
-        (acc[3] * inv).clamp(0.0, 1.0) as f32,
+        (acc[0] * inv_a).clamp(-lim, lim) as f32,
+        (acc[1] * inv_a).clamp(-lim, lim) as f32,
+        (acc[2] * inv_a).clamp(-lim, lim) as f32,
+        (acc[3] / w_sum).clamp(0.0, 1.0) as f32,
     ]
 }
 

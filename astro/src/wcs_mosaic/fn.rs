@@ -278,11 +278,9 @@ fn resolve_output_canvas(
     if u64::from(out_w) * u64::from(out_h) > WCS_MOSAIC_MAX_PIXELS {
         return Err(String::from(WCS_MOSAIC_BOUNDS_ERROR));
     }
-    if options.try_get_output_wcs().is_none() {
-        let new_crpix1: f64 = base_wcs.get_crpix1() - x0;
-        let new_crpix2: f64 = base_wcs.get_crpix2() - y0;
-        base_wcs.set_crpix1(new_crpix1).set_crpix2(new_crpix2);
-    }
+    let new_crpix1: f64 = base_wcs.get_crpix1() - x0;
+    let new_crpix2: f64 = base_wcs.get_crpix2() - y0;
+    base_wcs.set_crpix1(new_crpix1).set_crpix2(new_crpix2);
     Ok((base_wcs, out_w, out_h))
 }
 

@@ -201,6 +201,38 @@ fn astro_core_release_perf_benchmark() {
     let rl_big_out: Rgba32FImage =
         Astro::deconvolve_rl_regularized(&field_ref, &rl_big_opts).unwrap();
     let ms_rl_big: f64 = t_rl_big.elapsed().as_secs_f64() * 1000.0;
+    let ksize_fft: usize = 31;
+    let rad_fft: isize = (ksize_fft / 2) as isize;
+    let mut fft_k: Vec<f32> = vec![0.0; ksize_fft * ksize_fft];
+    let mut fft_sum: f64 = 0.0;
+    for ky in 0..ksize_fft {
+        let dy_k: f64 = (ky as isize - rad_fft) as f64;
+        for kx in 0..ksize_fft {
+            let dx_k: f64 = (kx as isize - rad_fft) as f64;
+            let val: f64 = (-(dx_k * dx_k / 42.0 + dy_k * dy_k / 14.0)).exp()
+                + (-((dx_k - dy_k).powi(2) / 2.2 + (dx_k + dy_k).powi(2) / 96.0)).exp() * 0.4
+                + (-(((dx_k - 4.0).powi(2) + (dy_k + 3.0).powi(2)) / 14.0)).exp() * 0.35;
+            fft_k[ky * ksize_fft + kx] = val as f32;
+            fft_sum += val;
+        }
+    }
+    for v in &mut fft_k {
+        *v = (f64::from(*v) / fft_sum) as f32;
+    }
+    let mut fft_psf: MoffatPsf = MoffatPsf::default();
+    fft_psf.set_kernel_size(ksize_fft).set_kernel(fft_k);
+    let mut rl_fft_opts: DeconvolveRegularizedOptions = DeconvolveRegularizedOptions::default();
+    rl_fft_opts
+        .set_psf(Some(fft_psf))
+        .set_iterations(6)
+        .set_luma_only(true);
+    let field_480: Rgba32FImage = bench_starfield(480, 480, 85, 0.0, 0.0, 0.0);
+    let _warm_rl_fft: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&field_480, &rl_fft_opts).unwrap();
+    let t_rl_fft: Instant = Instant::now();
+    let rl_fft_out: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&field_480, &rl_fft_opts).unwrap();
+    let ms_rl_fft: f64 = t_rl_fft.elapsed().as_secs_f64() * 1000.0;
     let field_shift: Rgba32FImage = bench_starfield(512, 512, 85, 0.0, 5.4, -3.2);
     let _warm_surf: (Rgba32FImage, f32, f32, f32) =
         Astro::align_surface_fft(&field_ref, &field_shift, ResampleFilter::Bicubic).unwrap();
@@ -258,12 +290,13 @@ fn astro_core_release_perf_benchmark() {
     assert_eq!(rep_out.dimensions(), (512, 512));
     assert_eq!(wien_out.dimensions(), (512, 512));
     assert_eq!(rl_big_out.dimensions(), (512, 512));
+    assert_eq!(rl_fft_out.dimensions(), (480, 480));
     assert_eq!(surf_out.dimensions(), (512, 512));
     assert_eq!(hdrmt_out.dimensions(), (512, 512));
     assert!(wmos_out.width() >= 256 && wmos_out.height() >= 256);
     assert_eq!(stf4k_out.dimensions(), (3840, 2160));
     assert!(star_rep.get_count() >= 50);
     println!(
-        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms rl_psf={ms_rl_psf:.2}ms rl_asym21={ms_rl_big:.2}ms wiener21={ms_wien:.2}ms star_reg_85={ms_reg:.2}ms surface_fft={ms_surf:.2}ms starless={ms_sl:.2}ms dbe={ms_dbe:.2}ms hdrmt={ms_hdrmt:.2}ms wcs_mosaic={ms_wmos:.2}ms autostf_4k={ms_stf4k:.2}ms measure_stars={ms_stars:.2}ms reduce_stars={ms_red:.2}ms repair_stars={ms_rep:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms winsor7={ms_win:.2}ms kappasigma7={ms_ks:.2}ms arcsinh={ms_arc:.2}ms autostf={ms_stf:.2}ms scnr={ms_scnr:.2}ms"
+        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms rl_psf={ms_rl_psf:.2}ms rl_asym21={ms_rl_big:.2}ms rl_fft31_480={ms_rl_fft:.2}ms wiener21={ms_wien:.2}ms star_reg_85={ms_reg:.2}ms surface_fft={ms_surf:.2}ms starless={ms_sl:.2}ms dbe={ms_dbe:.2}ms hdrmt={ms_hdrmt:.2}ms wcs_mosaic={ms_wmos:.2}ms autostf_4k={ms_stf4k:.2}ms measure_stars={ms_stars:.2}ms reduce_stars={ms_red:.2}ms repair_stars={ms_rep:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms winsor7={ms_win:.2}ms kappasigma7={ms_ks:.2}ms arcsinh={ms_arc:.2}ms autostf={ms_stf:.2}ms scnr={ms_scnr:.2}ms"
     );
 }

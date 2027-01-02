@@ -1260,8 +1260,7 @@ fn run_regularized_rl_plane(
     let tv_eps: f32 = (sky_noise * 0.5).max(1.0e-4);
     let tv_lambda: f32 = reg_weight * 0.45;
     let dark_sky_floor: f32 = (sky_bg - 0.5 * sky_noise).max(0.0);
-    let use_fft_conv: bool =
-        sep_psf.is_none() && ksize >= FFT_RL_MIN_KSIZE && count >= FFT_RL_MIN_PIXELS;
+    let use_fft_conv: bool = sep_psf.is_none() && should_use_fft_rl(w, h, ksize);
     if use_fft_conv
         && let Some(plan) =
             build_fft_rl_plan(w, h, kernel, kernel_t, ksize, options.get_iterations())
@@ -1573,10 +1572,49 @@ fn decompose_separable_psf(kernel: &[f32], ksize: usize) -> Option<SepPsf> {
         let vf: Vec<f32> = v.iter().map(|&val: &f64| (val * dc_scale) as f32).collect();
         let ur: Vec<f32> = uf.iter().rev().copied().collect();
         let vr: Vec<f32> = vf.iter().rev().copied().collect();
-        fwd.push((uf, vf));
-        adj.push((ur, vr));
+        fwd.push((ur, vr));
+        adj.push((uf, vf));
     }
     Some(SepPsf { fwd, adj })
+}
+
+/// Evaluates whether 2D FFT convolution beats strip-vectorized spatial `convolve_2d` for RL.
+///
+/// # Arguments
+///
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `usize` - Odd PSF kernel side length.
+///
+/// # Returns
+///
+/// - `bool` - `true` when padded FFT complexity strictly undercuts spatial `w * h * ksize^2` cost.
+fn should_use_fft_rl(w: usize, h: usize, ksize: usize) -> bool {
+    if ksize < FFT_RL_MIN_KSIZE || w.saturating_mul(h) < FFT_RL_MIN_PIXELS {
+        return false;
+    }
+    let Some(pw) = w.checked_add(ksize - 1) else {
+        return false;
+    };
+    let Some(ph) = h.checked_add(ksize - 1) else {
+        return false;
+    };
+    let Some(fw) = pw.checked_next_power_of_two() else {
+        return false;
+    };
+    let Some(fh) = ph.checked_next_power_of_two() else {
+        return false;
+    };
+    let Some(fft_n) = fw.checked_mul(fh) else {
+        return false;
+    };
+    let log2_n: u64 = u64::from(fft_n.trailing_zeros()).max(1);
+    let spatial_ops: u64 = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(ksize as u64)
+        .saturating_mul(ksize as u64);
+    let fft_ops: u64 = (fft_n as u64).saturating_mul(log2_n);
+    spatial_ops >= fft_ops.saturating_mul(FFT_RL_COST_RATIO)
 }
 
 /// Convolves one strip with a low-rank separable PSF using a preallocated horizontal scratch slice.

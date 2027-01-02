@@ -11,8 +11,9 @@ pub(crate) const DECONV_REG_ERROR: &str = "regularization_weight must be finite 
 pub(crate) const DECONV_DERING_ERROR: &str = "deringing parameters must be finite and in 0.0..=1.0";
 pub(crate) const DECONV_KERNEL_ERROR: &str =
     "custom MoffatPsf kernel must be odd square, finite, non-negative and positive sum";
-pub(crate) const FFT_RL_MIN_KSIZE: usize = 9;
+pub(crate) const FFT_RL_MIN_KSIZE: usize = 21;
 pub(crate) const FFT_RL_MIN_PIXELS: usize = 256;
+pub(crate) const FFT_RL_COST_RATIO: u64 = 20;
 pub(crate) const FFT_HDR_SCALE_THRESHOLD: f64 = 1.0e12;
 pub(crate) const STAMP_RAD: i32 = 7;
 pub(crate) const STAMP_SIZE: usize = 15;

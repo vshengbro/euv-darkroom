@@ -250,3 +250,173 @@ fn align_surface_fft_recovers_subpixel_shift_below_0_05_px_and_aligns() {
         .is_err()
     );
 }
+
+fn peak_xy(img: &Rgba32FImage) -> (u32, u32) {
+    let mut best: f32 = f32::NEG_INFINITY;
+    let mut pos: (u32, u32) = (0, 0);
+    for (x, y, px) in img.enumerate_pixels() {
+        if px.0[0] > best {
+            best = px.0[0];
+            pos = (x, y);
+        }
+    }
+    pos
+}
+
+fn offcenter_separable_psf(size: usize, ox: f64, oy: f64) -> Vec<f32> {
+    let rad: f64 = (size / 2) as f64;
+    let mut u: Vec<f64> = vec![0.0; size];
+    let mut v: Vec<f64> = vec![0.0; size];
+    for i in 0..size {
+        let d_y: f64 = i as f64 - (rad + oy);
+        let d_x: f64 = i as f64 - (rad + ox);
+        u[i] = (-(d_y * d_y) / 3.0).exp();
+        v[i] = (-(d_x * d_x) / 3.0).exp();
+    }
+    let mut k: Vec<f32> = vec![0.0; size * size];
+    let mut sum: f64 = 0.0;
+    for ky in 0..size {
+        for kx in 0..size {
+            let val: f64 = u[ky] * v[kx];
+            k[ky * size + kx] = val as f32;
+            sum += val;
+        }
+    }
+    let inv: f64 = 1.0 / sum;
+    for val in &mut k {
+        *val = (f64::from(*val) * inv) as f32;
+    }
+    k
+}
+
+fn offcenter_nonseparable_psf(size: usize, ox: f64, oy: f64) -> Vec<f32> {
+    let rad: f64 = (size / 2) as f64;
+    let mut k: Vec<f32> = vec![0.0; size * size];
+    let mut sum: f64 = 0.0;
+    for ky in 0..size {
+        let dy: f64 = ky as f64 - (rad + oy);
+        for kx in 0..size {
+            let dx: f64 = kx as f64 - (rad + ox);
+            let main_lobe: f64 = (-(dx * dx + dy * dy) / 2.6).exp();
+            let diag: f64 = (-((dx - dy).powi(2) / 1.2 + (dx + dy).powi(2) / 18.0)).exp() * 0.25;
+            let lobe_b: f64 = (-(((dx - 2.0).powi(2) + (dy + 1.5).powi(2)) / 2.2)).exp() * 0.22;
+            let val: f64 = main_lobe + diag + lobe_b;
+            k[ky * size + kx] = val as f32;
+            sum += val;
+        }
+    }
+    let inv: f64 = 1.0 / sum;
+    for val in &mut k {
+        *val = (f64::from(*val) * inv) as f32;
+    }
+    k
+}
+
+#[test]
+fn offcenter_asymmetric_psf_recovers_exact_star_centroid_across_all_rl_and_wiener_paths() {
+    let sharp: Rgba32FImage = Rgba32FImage::from_fn(96, 96, |x: u32, y: u32| {
+        let d2: f32 = (x as f32 - 48.0).powi(2) + (y as f32 - 48.0).powi(2);
+        let star: f32 = (-d2 / 1.4).exp() * 1.6;
+        Rgba([0.04 + star, 0.04 + star, 0.04 + star, 1.0])
+    });
+    let sep_k: Vec<f32> = offcenter_separable_psf(15, 3.0, -1.0);
+    let blurred_sep: Rgba32FImage = convolve_oracle_rgba(&sharp, &sep_k, 15);
+    assert_eq!(peak_xy(&blurred_sep), (51, 47));
+    let mut psf_sep: MoffatPsf = MoffatPsf::default();
+    psf_sep.set_kernel_size(15).set_kernel(sep_k);
+    let mut rl_sep_opts: DeconvolveRegularizedOptions = DeconvolveRegularizedOptions::default();
+    rl_sep_opts
+        .set_psf(Some(psf_sep.clone()))
+        .set_iterations(10)
+        .set_regularization_weight(0.01)
+        .set_luma_only(true);
+    let out_sep: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&blurred_sep, &rl_sep_opts).unwrap();
+    assert_eq!(
+        peak_xy(&out_sep),
+        (48, 48),
+        "separable RL shifted peak wrong way: {:?}",
+        peak_xy(&out_sep)
+    );
+    let mut wien_opts: WienerDeconvolveOptions = WienerDeconvolveOptions::default();
+    wien_opts
+        .set_psf(Some(psf_sep))
+        .set_noise_to_signal(1.0e-4)
+        .set_luma_only(true);
+    let out_wien: Rgba32FImage = Astro::deconvolve_wiener_psf(&blurred_sep, &wien_opts).unwrap();
+    assert_eq!(peak_xy(&out_wien), (48, 48));
+    let small_k: Vec<f32> = offcenter_nonseparable_psf(7, 1.0, -1.0);
+    let blurred_small: Rgba32FImage = convolve_oracle_rgba(&sharp, &small_k, 7);
+    let mut psf_small: MoffatPsf = MoffatPsf::default();
+    psf_small.set_kernel_size(7).set_kernel(small_k);
+    let mut rl_small_opts: DeconvolveRegularizedOptions = rl_sep_opts.clone();
+    rl_small_opts.set_psf(Some(psf_small));
+    let out_small: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&blurred_small, &rl_small_opts).unwrap();
+    assert_eq!(peak_xy(&out_small), (48, 48));
+    let big_k: Vec<f32> = offcenter_nonseparable_psf(31, 3.0, -2.0);
+    let blurred_big: Rgba32FImage = convolve_oracle_rgba(&sharp, &big_k, 31);
+    let mut psf_big: MoffatPsf = MoffatPsf::default();
+    psf_big.set_kernel_size(31).set_kernel(big_k);
+    let mut rl_big_opts: DeconvolveRegularizedOptions = rl_sep_opts;
+    rl_big_opts
+        .set_psf(Some(psf_big))
+        .set_iterations(12)
+        .set_deringing_dark(0.0)
+        .set_deringing_bright(0.0);
+    let out_big: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&blurred_big, &rl_big_opts).unwrap();
+    assert_eq!(peak_xy(&out_big), (48, 48));
+}
+
+#[test]
+fn straight_alpha_hidden_rgb_and_dark_fringe_do_not_bleed_in_align_surface_fft() {
+    let w: u32 = 128;
+    let h: u32 = 128;
+    let shift_x: f64 = 4.5;
+    let shift_y: f64 = -3.5;
+    let reference: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        if (24..104).contains(&x) && (24..104).contains(&y) {
+            let rgb: [f32; 3] = surface_pattern(f64::from(x), f64::from(y));
+            Rgba([rgb[0], 0.2, 0.2, 1.0])
+        } else {
+            Rgba([0.0, 1.0, 0.0, 0.0])
+        }
+    });
+    let target: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let sx: f64 = f64::from(x) - shift_x;
+        let sy: f64 = f64::from(y) - shift_y;
+        if (24.0..104.0).contains(&sx) && (24.0..104.0).contains(&sy) {
+            let rgb: [f32; 3] = surface_pattern(sx, sy);
+            Rgba([rgb[0], 0.2, 0.2, 1.0])
+        } else if x < 64 {
+            Rgba([0.0, 1.0, 0.0, 0.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+        ResampleFilter::Lanczos3,
+    ] {
+        let (aligned, _dx, _dy, _peak): (Rgba32FImage, f32, f32, f32) =
+            Astro::align_surface_fft(&reference, &target, filter).unwrap();
+        let mut max_g_err: f32 = 0.0;
+        let mut max_b_err: f32 = 0.0;
+        for px in aligned.pixels() {
+            if px.0[3] > 0.01 {
+                max_g_err = max_g_err.max((px.0[1] - 0.2).abs());
+                max_b_err = max_b_err.max((px.0[2] - 0.2).abs());
+            }
+        }
+        assert!(
+            max_g_err < 1.0e-3,
+            "{filter:?}: hidden green bleed max_g_err={max_g_err}"
+        );
+        assert!(
+            max_b_err < 1.0e-3,
+            "{filter:?}: dark fringe max_b_err={max_b_err}"
+        );
+    }
+}

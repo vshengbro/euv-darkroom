@@ -235,3 +235,99 @@ fn project_catalog_objects_maps_sky_entries_with_bounds_and_angular_scale() {
     assert!(Astro::project_catalog_objects(&wcs, 512, 384, &[bad_rad]).is_err());
     assert!(Astro::project_catalog_objects(&wcs, 0, 384, &catalog).is_err());
 }
+
+#[test]
+fn reproject_wcs_mosaic_premultiplies_alpha_and_frames_custom_output_wcs_auto_bounds() {
+    let panel: Rgba32FImage = Rgba32FImage::from_fn(64, 64, |x: u32, y: u32| {
+        if (14..50).contains(&x) && (14..50).contains(&y) {
+            Rgba([0.8, 0.4, 0.2, 1.0])
+        } else if x < 32 {
+            Rgba([0.0, 1.0, 0.0, 0.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let wcs_rot: WcsSolution = build_tan_sip_wcs(
+        (180.0, 20.0),
+        (32.0, 32.0),
+        (2.0, 15.0),
+        Vec::new(),
+        Vec::new(),
+    );
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+        ResampleFilter::Lanczos3,
+    ] {
+        let mut opts: WcsMosaicOptions = WcsMosaicOptions::default();
+        opts.set_match_background(false).set_resample(filter);
+        let (mosaic, _out_wcs): (Rgba32FImage, WcsSolution) =
+            Astro::reproject_wcs_mosaic(&[(&panel, &wcs_rot)], &opts).unwrap();
+        let mut visible: usize = 0;
+        let mut max_rgb_err: f32 = 0.0;
+        for px in mosaic.pixels() {
+            if px.0[3] > 0.01 {
+                visible += 1;
+                max_rgb_err = max_rgb_err
+                    .max((px.0[0] - 0.8).abs())
+                    .max((px.0[1] - 0.4).abs())
+                    .max((px.0[2] - 0.2).abs());
+            }
+        }
+        assert!(visible > 900, "{filter:?}: visible={visible}");
+        assert!(
+            max_rgb_err < 1.0e-3,
+            "{filter:?}: straight-alpha hidden-RGB/fringe err={max_rgb_err}"
+        );
+    }
+    let wcs0: WcsSolution = build_tan_sip_wcs(
+        (180.0, 20.0),
+        (32.0, 32.0),
+        (2.0, 0.0),
+        Vec::new(),
+        Vec::new(),
+    );
+    let wcs1: WcsSolution = build_tan_sip_wcs(
+        (180.0 - 0.025, 20.0 + 0.006),
+        (32.0, 32.0),
+        (2.0, 10.0),
+        Vec::new(),
+        Vec::new(),
+    );
+    let custom_out: WcsSolution = build_tan_sip_wcs(
+        (180.0 - 0.0125, 20.0 + 0.003),
+        (0.0, 0.0),
+        (2.0, 0.0),
+        Vec::new(),
+        Vec::new(),
+    );
+    let solid0: Rgba32FImage = Rgba32FImage::from_pixel(64, 64, Rgba([0.5, 0.5, 0.5, 1.0]));
+    let solid1: Rgba32FImage = Rgba32FImage::from_pixel(64, 64, Rgba([0.5, 0.5, 0.5, 1.0]));
+    let mut auto_custom_opts: WcsMosaicOptions = WcsMosaicOptions::default();
+    auto_custom_opts
+        .set_output_wcs(Some(custom_out))
+        .set_output_width(0)
+        .set_output_height(0)
+        .set_match_background(false);
+    let (mosaic, shifted_wcs): (Rgba32FImage, WcsSolution) =
+        Astro::reproject_wcs_mosaic(&[(&solid0, &wcs0), (&solid1, &wcs1)], &auto_custom_opts)
+            .unwrap();
+    let (mw, mh): (u32, u32) = mosaic.dimensions();
+    for &(wcs_p, cx, cy) in &[(&wcs0, 32.0, 32.0), (&wcs1, 32.0, 32.0)] {
+        let (ra, dec): (f64, f64) = Astro::wcs_pixel_to_sky(wcs_p, cx, cy).unwrap();
+        let (ox, oy): (f64, f64) = Astro::wcs_sky_to_pixel(&shifted_wcs, ra, dec).unwrap();
+        assert!(
+            ox >= 0.0 && ox < f64::from(mw) && oy >= 0.0 && oy < f64::from(mh),
+            "panel center ({ox}, {oy}) fell outside {mw}x{mh} auto-framed custom WCS canvas"
+        );
+    }
+    let covered: usize = mosaic
+        .pixels()
+        .filter(|p: &&Rgba<f32>| p.0[3] > 0.5)
+        .count();
+    let frac: f64 = covered as f64 / (mw as usize * mh as usize) as f64;
+    assert!(
+        frac > 0.55,
+        "custom output_wcs with 0x0 auto dims clipped canvas: coverage={frac:.3}"
+    );
+}
