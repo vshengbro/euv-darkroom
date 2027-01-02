@@ -5,19 +5,23 @@
 mod astro;
 mod color;
 mod common;
+mod isobmff;
 mod metadata;
 mod preview;
 mod psd;
+mod tiff;
 
 pub use {
-    astro::SerWindow,
+    astro::{DngEncodeOptions, SerWindow},
     color::IccProfileInfo,
     common::{
         AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, PngSpeed,
         RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
     },
+    isobmff::IsobmffInfo,
     metadata::{MediaMetadata, XmpSidecar},
     psd::{PsdBlend, PsdLayer, PsdSectionDivider},
+    tiff::{BigTiffIfdInfo, BigTiffInfo, TiffCompression},
 };
 
 pub use darkroom_core::WorkingColorSpace;
@@ -30,18 +34,18 @@ pub(crate) use darkroom_core::{BlendMode, ColorMath};
 pub(crate) use image::ImageBuffer;
 pub(crate) use image::{
     AnimationDecoder, ColorType, Delay, DynamicImage, ExtendedColorType, Frame, Frames,
-    GenericImageView, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader,
+    GenericImageView, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader, Rgba,
     Rgba32FImage, RgbaImage,
     codecs::{
         gif::{GifDecoder, GifEncoder, Repeat},
         jpeg::JpegEncoder,
         png::{ApngDecoder, CompressionType, FilterType, PngDecoder, PngEncoder},
-        tiff::TiffEncoder,
         webp::WebPEncoder,
     },
     imageops,
     metadata::Orientation,
 };
+pub(crate) use isobmff::*;
 pub(crate) use lombok_macros::{Data, Getter, Setter};
 pub(crate) use metadata::*;
 pub(crate) use psd::*;
@@ -63,6 +67,7 @@ pub(crate) use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicBool, Ordering},
 };
+pub(crate) use tiff::*;
 pub(crate) use {
     flate2::{Compress, Compression, FlushCompress, Status, read::ZlibDecoder, write::ZlibEncoder},
     std::{

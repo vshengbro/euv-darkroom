@@ -1800,7 +1800,7 @@ fn extract_psd_xmp(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// Extract an embedded Adobe XMP RDF/XML packet from PNG, JPEG, TIFF/RAW, or PSD/PSB bytes.
+/// Extract an embedded Adobe XMP RDF/XML packet from PNG, JPEG, TIFF/RAW, PSD/PSB, or ISOBMFF bytes.
 ///
 /// # Arguments
 /// - `&[u8]` - Encoded image file bytes.
@@ -1820,5 +1820,396 @@ pub(crate) fn extract_xmp_packet(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(PSD_SIGNATURE) {
         return extract_psd_xmp(bytes);
     }
+    if is_isobmff_image(bytes) {
+        return inspect_isobmff_detailed(bytes)
+            .ok()
+            .and_then(|(_, _, _, xmp): IsobmffDetailed| xmp);
+    }
     extract_tiff_xmp(bytes)
+}
+
+/// Append one RIFF chunk `(fourcc, size_le, payload, optional_pad_byte)` to `out`.
+///
+/// # Arguments
+/// - `&mut Vec<u8>` - Destination RIFF byte buffer.
+/// - `&[u8; 4]` - Four-byte chunk identifier.
+/// - `&[u8]` - Chunk payload bytes.
+///
+/// # Returns
+/// `Result<(), String>` - Success or an overflow error when chunk exceeds 4GB.
+fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) -> Result<(), String> {
+    let size: u32 = u32::try_from(payload.len()).map_err(|_| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() & 1 == 1 {
+        out.push(0);
+    }
+    Ok(())
+}
+
+/// Encode a 24-bit unsigned little-endian integer into 3 bytes.
+///
+/// # Arguments
+/// - `u32` - Value in `0..=0x00FF_FFFF`.
+///
+/// # Returns
+/// `[u8; 3]` - Little-endian 24-bit bytes.
+fn encode_u24_le(value: u32) -> [u8; 3] {
+    [
+        (value & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        ((value >> 16) & 0xFF) as u8,
+    ]
+}
+
+/// Decode a 24-bit unsigned little-endian integer from 3 bytes.
+///
+/// # Arguments
+/// - `&[u8]` - Slice with at least 3 bytes.
+///
+/// # Returns
+/// `u32` - Decoded unsigned integer.
+fn decode_u24_le(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+}
+
+/// Check whether a WebP RIFF byte stream contains an animated `ANIM`/`ANMF` container.
+///
+/// # Arguments
+/// - `&[u8]` - Encoded WebP file bytes.
+///
+/// # Returns
+/// `bool` - True when the stream starts with `RIFF....WEBP` and contains an `ANMF` chunk.
+pub(crate) fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 20 || &bytes[0..4] != WEBP_RIFF_TAG || &bytes[8..12] != WEBP_FOURCC {
+        return false;
+    }
+    let mut pos: usize = 12;
+    let mut steps: usize = 0;
+    while pos + 8 <= bytes.len() && steps < 64 {
+        steps += 1;
+        let fourcc: &[u8] = &bytes[pos..pos + 4];
+        let size: usize = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if fourcc == WEBP_CHUNK_ANIM || fourcc == WEBP_CHUNK_ANMF {
+            return true;
+        }
+        let Some(next) = pos
+            .checked_add(8)
+            .and_then(|v: usize| v.checked_add(size))
+            .and_then(|v: usize| v.checked_add(size & 1))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Encode timed linear frames into a pure-Rust RIFF/WebP `VP8X`/`ANIM`/`ANMF` multi-frame stream.
+///
+/// # Arguments
+/// - `&[AnimationFrame]` - Ordered frames sharing one canvas size.
+/// - `u32` - Loop count (`0` for infinite playback, clamped to `u16::MAX`).
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Complete animated WebP container bytes or an error.
+pub(crate) fn encode_webp_animation(
+    frames: &[AnimationFrame],
+    loop_count: u32,
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err(FORMAT_ERROR_FRAMES.to_string());
+    }
+    validate_frame_count(frames.len())?;
+    let (width, height): (u32, u32) = frames[0].get_image().dimensions();
+    validate_dimensions(width, height)?;
+    if width > 0x0100_0000 || height > 0x0100_0000 {
+        return Err(FORMAT_ERROR_DIMENSIONS.to_string());
+    }
+    let frame_pixels: usize = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
+    let total_pixels: usize = frame_pixels
+        .checked_mul(frames.len())
+        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
+    validate_total_pixels(total_pixels)?;
+    for frame in frames {
+        validate_image(frame.get_image())?;
+        if frame.get_image().dimensions() != (width, height) {
+            return Err(FORMAT_ERROR_DIMENSIONS.to_string());
+        }
+    }
+    let encoded_frames: Vec<(Vec<u8>, u32)> = frames
+        .par_iter()
+        .map(|frame: &AnimationFrame| -> Result<(Vec<u8>, u32), String> {
+            let rgba8: Vec<u8> = to_srgb8(frame.get_image());
+            let mut single: Vec<u8> = Vec::new();
+            WebPEncoder::new_lossless(&mut single)
+                .encode(&rgba8, width, height, ExtendedColorType::Rgba8)
+                .map_err(map_image_error)?;
+            if single.len() < 20 || &single[0..4] != WEBP_RIFF_TAG || &single[8..12] != WEBP_FOURCC
+            {
+                return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+            }
+            Ok((single[12..].to_vec(), frame.get_delay_ms()))
+        })
+        .collect::<Result<Vec<(Vec<u8>, u32)>, String>>()?;
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(WEBP_FOURCC);
+    let mut vp8x: [u8; 10] = [0; 10];
+    vp8x[0] = 0x12;
+    vp8x[4..7].copy_from_slice(&encode_u24_le(width - 1));
+    vp8x[7..10].copy_from_slice(&encode_u24_le(height - 1));
+    push_riff_chunk(&mut body, WEBP_CHUNK_VP8X, &vp8x)?;
+    let mut anim: [u8; 6] = [0; 6];
+    let loops_u16: u16 = loop_count.min(u32::from(u16::MAX)) as u16;
+    anim[4..6].copy_from_slice(&loops_u16.to_le_bytes());
+    push_riff_chunk(&mut body, WEBP_CHUNK_ANIM, &anim)?;
+    for (bitstream_chunks, delay_ms) in encoded_frames {
+        let mut anmf: Vec<u8> = Vec::with_capacity(16 + bitstream_chunks.len());
+        anmf.extend_from_slice(&encode_u24_le(0));
+        anmf.extend_from_slice(&encode_u24_le(0));
+        anmf.extend_from_slice(&encode_u24_le(width - 1));
+        anmf.extend_from_slice(&encode_u24_le(height - 1));
+        anmf.extend_from_slice(&encode_u24_le(delay_ms.min(0x00FF_FFFF)));
+        anmf.push(0x02);
+        anmf.extend_from_slice(&bitstream_chunks);
+        push_riff_chunk(&mut body, WEBP_CHUNK_ANMF, &anmf)?;
+    }
+    let riff_size: u32 =
+        u32::try_from(body.len()).map_err(|_| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+    let mut out: Vec<u8> = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(WEBP_RIFF_TAG);
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Wrap raw `ANMF` sub-frame chunks (`VP8L`, `VP8 `, or `ALPH`+`VP8 `) into a standalone WebP stream.
+///
+/// # Arguments
+/// - `&[u8]` - Frame bitstream sub-chunks from inside an `ANMF` chunk.
+/// - `u32` - Frame width in pixels.
+/// - `u32` - Frame height in pixels.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Standalone RIFF/WebP stream decodable by standard WebP decoders.
+fn wrap_anmf_subchunks(subchunks: &[u8], fw: u32, fh: u32) -> Result<Vec<u8>, String> {
+    let mut has_alph: bool = false;
+    let mut has_image: bool = false;
+    let mut pos: usize = 0;
+    let mut clean: Vec<u8> = Vec::with_capacity(subchunks.len());
+    while pos + 8 <= subchunks.len() {
+        let fourcc: &[u8] = &subchunks[pos..pos + 4];
+        let size: usize = u32::from_le_bytes([
+            subchunks[pos + 4],
+            subchunks[pos + 5],
+            subchunks[pos + 6],
+            subchunks[pos + 7],
+        ]) as usize;
+        let data_end: usize = pos
+            .checked_add(8)
+            .and_then(|v: usize| v.checked_add(size))
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        if data_end > subchunks.len() {
+            return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+        }
+        let next: usize = data_end
+            .checked_add(size & 1)
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?
+            .min(subchunks.len());
+        if fourcc == WEBP_CHUNK_ALPH {
+            has_alph = true;
+            let tag: [u8; 4] = fourcc
+                .try_into()
+                .map_err(|_| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+            push_riff_chunk(&mut clean, &tag, &subchunks[pos + 8..data_end])?;
+        } else if fourcc == WEBP_CHUNK_VP8L || fourcc == WEBP_CHUNK_VP8 {
+            has_image = true;
+            let tag: [u8; 4] = fourcc
+                .try_into()
+                .map_err(|_| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+            push_riff_chunk(&mut clean, &tag, &subchunks[pos + 8..data_end])?;
+        }
+        pos = next;
+    }
+    if !has_image {
+        return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(clean.len() + 24);
+    body.extend_from_slice(WEBP_FOURCC);
+    if has_alph {
+        let mut vp8x: [u8; 10] = [0; 10];
+        vp8x[0] = 0x10;
+        vp8x[4..7].copy_from_slice(&encode_u24_le(fw.saturating_sub(1)));
+        vp8x[7..10].copy_from_slice(&encode_u24_le(fh.saturating_sub(1)));
+        push_riff_chunk(&mut body, WEBP_CHUNK_VP8X, &vp8x)?;
+    }
+    body.extend_from_slice(&clean);
+    let riff_size: u32 =
+        u32::try_from(body.len()).map_err(|_| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+    let mut out: Vec<u8> = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(WEBP_RIFF_TAG);
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Decode a pure-Rust animated (or static) WebP RIFF stream into timed linear [`AnimationFrame`]s.
+///
+/// # Arguments
+/// - `&[u8]` - Complete WebP file bytes.
+///
+/// # Returns
+/// `Result<Vec<AnimationFrame>, String>` - Decoded animation frames or a descriptive error.
+pub(crate) fn decode_webp_animation(bytes: &[u8]) -> Result<Vec<AnimationFrame>, String> {
+    validate_input(bytes)?;
+    if bytes.len() < 12 || &bytes[0..4] != WEBP_RIFF_TAG || &bytes[8..12] != WEBP_FOURCC {
+        return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+    }
+    if !is_animated_webp(bytes) {
+        let mut imgs: Vec<Rgba32FImage> = decode_raster(bytes, ImageFormat::WebP)?;
+        let img: Rgba32FImage = imgs
+            .pop()
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        return Ok(vec![AnimationFrame::new(img, 100)?]);
+    }
+    let riff_declared: usize =
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let riff_end: usize = 8_usize
+        .checked_add(riff_declared)
+        .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?
+        .min(bytes.len());
+    let mut canvas_w: u32 = 0;
+    let mut canvas_h: u32 = 0;
+    let mut bg_rgba: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+    let mut anmf_chunks: Vec<&[u8]> = Vec::new();
+    let mut pos: usize = 12;
+    let lut8: &[f32; SRGB_U8_LUT_LEN] = srgb_u8_to_linear_lut();
+    while pos + 8 <= riff_end {
+        let fourcc: &[u8] = &bytes[pos..pos + 4];
+        let size: usize = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start: usize = pos + 8;
+        let data_end: usize = data_start
+            .checked_add(size)
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        if data_end > riff_end {
+            return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+        }
+        let payload: &[u8] = &bytes[data_start..data_end];
+        if fourcc == WEBP_CHUNK_VP8X && payload.len() >= 10 {
+            canvas_w = decode_u24_le(&payload[4..7]) + 1;
+            canvas_h = decode_u24_le(&payload[7..10]) + 1;
+        } else if fourcc == WEBP_CHUNK_ANIM && payload.len() >= 6 {
+            bg_rgba = [
+                lut8[usize::from(payload[2])],
+                lut8[usize::from(payload[1])],
+                lut8[usize::from(payload[0])],
+                f32::from(payload[3]) / 255.0,
+            ];
+        } else if fourcc == WEBP_CHUNK_ANMF {
+            if anmf_chunks.len() >= MAX_FRAMES {
+                return Err(FORMAT_ERROR_FRAMES.to_string());
+            }
+            anmf_chunks.push(payload);
+        }
+        pos = data_end
+            .checked_add(size & 1)
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+    }
+    validate_dimensions(canvas_w, canvas_h)?;
+    if anmf_chunks.is_empty() {
+        return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+    }
+    let frame_pixels: usize = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)
+        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
+    let total_pixels: usize = frame_pixels
+        .checked_mul(anmf_chunks.len())
+        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
+    validate_total_pixels(total_pixels)?;
+    let mut canvas: Rgba32FImage = Rgba32FImage::from_pixel(canvas_w, canvas_h, Rgba(bg_rgba));
+    let mut out_frames: Vec<AnimationFrame> = Vec::with_capacity(anmf_chunks.len());
+    for payload in anmf_chunks {
+        if payload.len() < 24 {
+            return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+        }
+        let fx: u32 = decode_u24_le(&payload[0..3])
+            .checked_mul(2)
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        let fy: u32 = decode_u24_le(&payload[3..6])
+            .checked_mul(2)
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        let fw: u32 = decode_u24_le(&payload[6..9]) + 1;
+        let fh: u32 = decode_u24_le(&payload[9..12]) + 1;
+        let delay_ms: u32 = decode_u24_le(&payload[12..15]);
+        let flags: u8 = payload[15];
+        let dispose_bg: bool = (flags & 0x01) != 0;
+        let no_blend: bool = (flags & 0x02) != 0;
+        let x_out: bool = fx.checked_add(fw).is_none_or(|e: u32| e > canvas_w);
+        let y_out: bool = fy.checked_add(fh).is_none_or(|e: u32| e > canvas_h);
+        if x_out || y_out {
+            return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+        }
+        let standalone: Vec<u8> = wrap_anmf_subchunks(&payload[16..], fw, fh)?;
+        let mut decoded_vec: Vec<Rgba32FImage> = decode_raster(&standalone, ImageFormat::WebP)?;
+        let sub_img: Rgba32FImage = decoded_vec
+            .pop()
+            .ok_or_else(|| FORMAT_ERROR_WEBP_ANIM.to_string())?;
+        if sub_img.dimensions() != (fw, fh) {
+            return Err(FORMAT_ERROR_WEBP_ANIM.to_string());
+        }
+        let cw: usize = canvas_w as usize;
+        let fw_u: usize = fw as usize;
+        let src_px: &[[f32; 4]] = sub_img.as_raw().as_chunks::<4>().0;
+        let dst_px: &mut [[f32; 4]] = canvas.as_mut().as_chunks_mut::<4>().0;
+        for row in 0..fh as usize {
+            let cy: usize = fy as usize + row;
+            let src_row: &[[f32; 4]] = &src_px[row * fw_u..(row + 1) * fw_u];
+            let dst_row: &mut [[f32; 4]] =
+                &mut dst_px[cy * cw + fx as usize..cy * cw + fx as usize + fw_u];
+            if no_blend {
+                dst_row.copy_from_slice(src_row);
+            } else {
+                for (d, s) in dst_row.iter_mut().zip(src_row.iter()) {
+                    let sa: f32 = s[3].clamp(0.0, 1.0);
+                    let da: f32 = d[3].clamp(0.0, 1.0);
+                    let out_a: f32 = sa + da * (1.0 - sa);
+                    if out_a > 1.0e-6 {
+                        for c in 0..3 {
+                            d[c] = (s[c] * sa + d[c] * da * (1.0 - sa)) / out_a;
+                        }
+                        d[3] = out_a;
+                    } else {
+                        *d = [0.0, 0.0, 0.0, 0.0];
+                    }
+                }
+            }
+        }
+        out_frames.push(AnimationFrame::new(canvas.clone(), delay_ms)?);
+        if dispose_bg {
+            let dst_clear: &mut [[f32; 4]] = canvas.as_mut().as_chunks_mut::<4>().0;
+            for row in 0..fh as usize {
+                let cy: usize = fy as usize + row;
+                let dst_row: &mut [[f32; 4]] =
+                    &mut dst_clear[cy * cw + fx as usize..cy * cw + fx as usize + fw_u];
+                dst_row.fill(bg_rgba);
+            }
+        }
+    }
+    Ok(out_frames)
 }

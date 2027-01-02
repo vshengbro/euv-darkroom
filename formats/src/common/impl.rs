@@ -124,6 +124,21 @@ impl Formats {
                         .collect()
                 })
             }
+            EXT_TIF | EXT_TIFF => {
+                if let Some(res) = try_decode_tiff_fast(bytes) {
+                    res
+                } else {
+                    decode_raster(bytes, ImageFormat::Tiff)
+                }
+            }
+            EXT_WEBP if is_animated_webp(bytes) => {
+                decode_webp_animation(bytes).map(|frames: Vec<AnimationFrame>| {
+                    frames
+                        .into_iter()
+                        .map(|frame: AnimationFrame| frame.image)
+                        .collect()
+                })
+            }
             _ => {
                 let format: ImageFormat = ImageFormat::from_extension(&extension)
                     .ok_or_else(|| format!("{FORMAT_ERROR_EXTENSION}: {extension}"))?;
@@ -134,6 +149,17 @@ impl Formats {
                 }
             }
         }
+    }
+
+    /// Decode and develop a RAW or DNG image using neutral As-Shot Linear sRGB defaults.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Encoded RAW or DNG file bytes.
+    ///
+    /// # Returns
+    /// `Result<Rgba32FImage, String>` - Developed linear RGBA32F image or an error.
+    pub fn decode_raw(bytes: &[u8]) -> Result<Rgba32FImage, String> {
+        Self::decode_raw_with_options(bytes, &RawDevelopOptions::default())
     }
 
     /// Decode and develop a RAW or DNG image with configurable white balance, exposure, demosaic, and color space.
@@ -262,16 +288,15 @@ impl Formats {
                     .map_err(map_image_error)?;
             }
             EXT_TIF | EXT_TIFF => {
-                let data: Vec<u8> = to_srgb16(image);
-                TiffEncoder::new(Cursor::new(&mut output))
-                    .write_image(
-                        &data,
-                        image.width(),
-                        image.height(),
-                        ExtendedColorType::Rgba16,
-                    )
-                    .map_err(map_image_error)?;
+                return encode_tiff_pages_fast(
+                    from_ref(image),
+                    ExportBitDepth::Bits16,
+                    TiffCompression::Uncompressed,
+                    None,
+                    None,
+                );
             }
+            EXT_DNG => return encode_dng_linear16(image, &DngEncodeOptions::default()),
             EXT_JPG | EXT_JPEG => {
                 let data: Vec<u8> = to_srgb8_rgb(image);
                 JpegEncoder::new_with_quality(&mut output, JPEG_QUALITY)
@@ -366,39 +391,24 @@ impl Formats {
                     output = embed_png_xmp(&output, options.get_xmp_xml())?;
                 }
             }
-            EXT_TIF | EXT_TIFF => match options.get_bit_depth() {
-                ExportBitDepth::Bits8 => {
-                    let data: Vec<u8> = to_srgb8(src);
-                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
-                        TiffEncoder::new(Cursor::new(&mut output));
-                    let _: bool = encoder.set_icc_profile(icc).is_ok();
-                    encoder
-                        .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba8)
-                        .map_err(map_image_error)?;
+            EXT_TIF | EXT_TIFF => {
+                let xmp_opt: Option<&str> =
+                    (!options.get_xmp_xml().is_empty()).then_some(options.get_xmp_xml().as_str());
+                return encode_tiff_pages_fast(
+                    from_ref(src),
+                    options.get_bit_depth(),
+                    TiffCompression::Uncompressed,
+                    Some(&icc),
+                    xmp_opt,
+                );
+            }
+            EXT_DNG => {
+                let mut dng_opts: DngEncodeOptions = DngEncodeOptions::default();
+                if !options.get_xmp_xml().is_empty() {
+                    dng_opts.set_xmp_xml(options.get_xmp_xml().clone());
                 }
-                ExportBitDepth::Bits16 => {
-                    let data: Vec<u8> = to_srgb16(src);
-                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
-                        TiffEncoder::new(Cursor::new(&mut output));
-                    let _: bool = encoder.set_icc_profile(icc).is_ok();
-                    encoder
-                        .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba16)
-                        .map_err(map_image_error)?;
-                }
-                ExportBitDepth::Float16 | ExportBitDepth::Float32 => {
-                    let data: Vec<u8> = src
-                        .as_raw()
-                        .iter()
-                        .flat_map(|v: &f32| v.to_ne_bytes())
-                        .collect();
-                    let mut encoder: TiffEncoder<Cursor<&mut Vec<u8>>> =
-                        TiffEncoder::new(Cursor::new(&mut output));
-                    let _: bool = encoder.set_icc_profile(icc).is_ok();
-                    encoder
-                        .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba32F)
-                        .map_err(map_image_error)?;
-                }
-            },
+                return encode_dng_linear16(src, &dng_opts);
+            }
             EXT_JPG | EXT_JPEG => {
                 let data: Vec<u8> = if options.get_flatten_alpha() {
                     to_srgb8_rgb_matte(src, options.get_matte_rgb())
@@ -466,15 +476,16 @@ impl Formats {
         match ext.as_str() {
             EXT_GIF => encode_gif_animation(frames, loop_count),
             EXT_APNG | EXT_PNG => encode_apng_animation(frames, loop_count),
+            EXT_WEBP => encode_webp_animation(frames, loop_count),
             _ => Err(format!("{FORMAT_ERROR_ANIMATION}: {ext}")),
         }
     }
 
-    /// Decode an Animated GIF or APNG byte stream into timed linear frames.
+    /// Decode an Animated GIF, APNG, or WebP byte stream into timed linear frames.
     ///
     /// # Arguments
     /// - `&[u8]` - Encoded animation bytes.
-    /// - `&str` - Source extension (`gif`, `apng`, or `png`).
+    /// - `&str` - Source extension (`gif`, `apng`, `png`, or `webp`).
     ///
     /// # Returns
     /// `Result<Vec<AnimationFrame>, String>` - Decoded timed frames or an error.
@@ -484,6 +495,7 @@ impl Formats {
         match ext.as_str() {
             EXT_GIF => decode_gif_animation(bytes),
             EXT_APNG | EXT_PNG => decode_apng_animation(bytes),
+            EXT_WEBP => decode_webp_animation(bytes),
             _ => Err(format!("{FORMAT_ERROR_ANIMATION}: {ext}")),
         }
     }
@@ -540,6 +552,11 @@ impl Formats {
         if ext == EXT_TIF || ext == EXT_TIFF {
             return extract_tiff_icc_profile(bytes);
         }
+        if [EXT_AVIF, EXT_HEIC, EXT_HEIF].contains(&ext.as_str()) || is_isobmff_image(bytes) {
+            return inspect_isobmff_detailed(bytes)
+                .ok()
+                .and_then(|(_, icc, _, _): IsobmffDetailed| icc);
+        }
         let fmt: ImageFormat = ImageFormat::from_extension(&ext)?;
         let mut decoder: Box<dyn ImageDecoder> = Box::new(
             ImageReader::with_format(Cursor::new(bytes), fmt)
@@ -592,5 +609,67 @@ impl Formats {
     /// `Result<IccProfileInfo, String>` - Parsed profile diagnostics or a validation error.
     pub fn inspect_icc_profile(bytes: &[u8]) -> Result<IccProfileInfo, String> {
         inspect_icc_profile(bytes)
+    }
+
+    /// Encode a linear RGBA32F image as a spec-compliant 16-bit Linear Adobe DNG 1.4 file.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Linear RGBA32F image in Linear sRGB working space.
+    /// - `&DngEncodeOptions` - Camera calibration, orientation, EXIF, and XMP configuration.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Complete DNG 1.4 bytes or a validation error.
+    pub fn encode_dng(image: &Rgba32FImage, options: &DngEncodeOptions) -> Result<Vec<u8>, String> {
+        encode_dng_linear16(image, options)
+    }
+
+    /// Encode one or more linear RGBA32F images into a multi-page TIFF 6.0 file in parallel.
+    ///
+    /// # Arguments
+    /// - `&[Rgba32FImage]` - Ordered page images (each page may have independent dimensions).
+    /// - `ExportBitDepth` - Sample precision (`Bits8`, `Bits16`, or `Float32`).
+    /// - `TiffCompression` - Strip compression (`Uncompressed`, `PackBits`, or `Deflate`).
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Complete multi-page TIFF bytes or a descriptive error.
+    pub fn encode_tiff_multipage(
+        pages: &[Rgba32FImage],
+        bit_depth: ExportBitDepth,
+        compression: TiffCompression,
+    ) -> Result<Vec<u8>, String> {
+        encode_tiff_pages_fast(pages, bit_depth, compression, None, None)
+    }
+
+    /// Decode all pages of a classic multi-page TIFF file into ordered linear RGBA32F images.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Complete TIFF file bytes.
+    ///
+    /// # Returns
+    /// `Result<Vec<Rgba32FImage>, String>` - Decoded page images in IFD order or an error.
+    pub fn decode_tiff_multipage(bytes: &[u8]) -> Result<Vec<Rgba32FImage>, String> {
+        decode_tiff_multipage_bytes(bytes)
+    }
+
+    /// Inspect a BigTIFF (`version = 43`) header and IFD chain with zero pixel allocation.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - BigTIFF byte slice.
+    ///
+    /// # Returns
+    /// `Result<BigTiffInfo, String>` - Streaming BigTIFF summary or a validation error.
+    pub fn inspect_bigtiff(bytes: &[u8]) -> Result<BigTiffInfo, String> {
+        inspect_bigtiff_bytes(bytes)
+    }
+
+    /// Inspect an AVIF, HEIC, or HEIF ISOBMFF container without decoding compressed pixel bitstreams.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Complete ISOBMFF container bytes.
+    ///
+    /// # Returns
+    /// `Result<IsobmffInfo, String>` - Parsed ISOBMFF box metadata or a validation error.
+    pub fn inspect_isobmff(bytes: &[u8]) -> Result<IsobmffInfo, String> {
+        inspect_isobmff_bytes(bytes)
     }
 }
