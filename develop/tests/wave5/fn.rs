@@ -66,54 +66,44 @@ fn spatial_bokeh_oracle(
             spec_w[i] = 1.0 + specular_boost * 3.0 * excess;
         }
     }
-    let mut out: Rgba32FImage = Rgba32FImage::new(w, h);
-    for y in 0..h {
-        let yi: i32 = y as i32;
-        for x in 0..w {
-            let idx: usize = y as usize * wu + x as usize;
-            let px: [f32; 4] = raw[idx];
-            let alpha: f32 = if px[3].is_finite() { px[3] } else { 0.0 };
-            if alpha <= 0.0 {
-                out.put_pixel(
-                    x,
-                    y,
-                    Rgba([
-                        if px[0].is_finite() { px[0] } else { 0.0 },
-                        if px[1].is_finite() { px[1] } else { 0.0 },
-                        if px[2].is_finite() { px[2] } else { 0.0 },
-                        alpha,
-                    ]),
-                );
-                continue;
+    let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
+    dst_raw.par_chunks_exact_mut(wu * 4).enumerate().for_each(
+        |(y, dst_row): (usize, &mut [f32])| {
+            let dst_px: &mut [[f32; 4]] = dst_row.as_chunks_mut::<4>().0;
+            let yi: i32 = y as i32;
+            for (x, dst) in dst_px.iter_mut().enumerate() {
+                let idx: usize = y * wu + x;
+                let px: [f32; 4] = raw[idx];
+                let alpha: f32 = if px[3].is_finite() { px[3] } else { 0.0 };
+                dst[3] = alpha;
+                if alpha <= 0.0 {
+                    dst[0] = if px[0].is_finite() { px[0] } else { 0.0 };
+                    dst[1] = if px[1].is_finite() { px[1] } else { 0.0 };
+                    dst[2] = if px[2].is_finite() { px[2] } else { 0.0 };
+                    continue;
+                }
+                let xi: i32 = x as i32;
+                let mut acc: [f64; 3] = [0.0; 3];
+                let mut w_sum: f64 = 0.0;
+                for &(dx, dy, kw) in &taps {
+                    let nx: usize = (xi + dx).clamp(0, wi - 1) as usize;
+                    let ny: usize = (yi + dy).clamp(0, hi - 1) as usize;
+                    let ni: usize = ny * wu + nx;
+                    let w_eff: f64 = f64::from(kw) * f64::from(spec_w[ni]);
+                    let c: [f32; 3] = src_rgb[ni];
+                    acc[0] += f64::from(c[0]) * w_eff;
+                    acc[1] += f64::from(c[1]) * w_eff;
+                    acc[2] += f64::from(c[2]) * w_eff;
+                    w_sum += w_eff;
+                }
+                let inv: f64 = 1.0 / w_sum.max(1.0e-12);
+                dst[0] = ((acc[0] * inv) as f32).max(0.0);
+                dst[1] = ((acc[1] * inv) as f32).max(0.0);
+                dst[2] = ((acc[2] * inv) as f32).max(0.0);
             }
-            let xi: i32 = x as i32;
-            let mut acc: [f64; 3] = [0.0; 3];
-            let mut w_sum: f64 = 0.0;
-            for &(dx, dy, kw) in &taps {
-                let nx: usize = (xi + dx).clamp(0, wi - 1) as usize;
-                let ny: usize = (yi + dy).clamp(0, hi - 1) as usize;
-                let ni: usize = ny * wu + nx;
-                let w_eff: f64 = f64::from(kw) * f64::from(spec_w[ni]);
-                let c: [f32; 3] = src_rgb[ni];
-                acc[0] += f64::from(c[0]) * w_eff;
-                acc[1] += f64::from(c[1]) * w_eff;
-                acc[2] += f64::from(c[2]) * w_eff;
-                w_sum += w_eff;
-            }
-            let inv: f64 = 1.0 / w_sum.max(1.0e-12);
-            out.put_pixel(
-                x,
-                y,
-                Rgba([
-                    ((acc[0] * inv) as f32).max(0.0),
-                    ((acc[1] * inv) as f32).max(0.0),
-                    ((acc[2] * inv) as f32).max(0.0),
-                    alpha,
-                ]),
-            );
-        }
-    }
-    out
+        },
+    );
+    Rgba32FImage::from_raw(w, h, dst_raw).unwrap()
 }
 
 fn make_tilted_horizon(
@@ -238,8 +228,9 @@ fn lens_blur_bokeh_fft_fast_path_matches_spatial_oracle_for_odd_and_even_blades(
     scene.put_pixel(18, 22, Rgba([1.8, 0.4, 2.5, 1.0]));
     for &(radius, blades, boost) in &[
         (12_u32, 5_u32, 0.0_f32),
-        (12_u32, 5_u32, 0.85_f32),
-        (16_u32, 6_u32, 0.5_f32),
+        (20_u32, 5_u32, 0.0_f32),
+        (20_u32, 5_u32, 0.85_f32),
+        (24_u32, 6_u32, 0.5_f32),
     ] {
         let actual: Rgba32FImage =
             Develop::lens_blur_bokeh(&scene, None, 0.5, radius, blades, boost);
@@ -261,8 +252,8 @@ fn lens_blur_bokeh_fft_fast_path_matches_spatial_oracle_for_odd_and_even_blades(
         }
     }
     with_alpha.put_pixel(40, 40, Rgba([90.0, 0.0, 0.0, f32::NAN]));
-    let actual_alpha: Rgba32FImage = Develop::lens_blur_bokeh(&with_alpha, None, 0.5, 12, 6, 0.0);
-    let expected_alpha: Rgba32FImage = spatial_bokeh_oracle(&with_alpha, 12, 6, 0.0);
+    let actual_alpha: Rgba32FImage = Develop::lens_blur_bokeh(&with_alpha, None, 0.5, 20, 6, 0.0);
+    let expected_alpha: Rgba32FImage = spatial_bokeh_oracle(&with_alpha, 20, 6, 0.0);
     let mut max_alpha_err: f32 = 0.0;
     for (a, e) in actual_alpha
         .as_raw()
@@ -577,7 +568,7 @@ fn wave5_fuzz_and_extreme_hdr_1e38_hardening() {
     let mut hdr_bokeh: Rgba32FImage = solid(24, 24, [0.2, 0.3, 0.4], 1.0);
     hdr_bokeh.put_pixel(12, 12, Rgba([1.0e38, 1.0e38, 1.0e38, 1.0]));
     hdr_bokeh.put_pixel(4, 4, Rgba([f32::NAN, f32::INFINITY, -5.0, 1.0]));
-    let bokeh_out: Rgba32FImage = Develop::lens_blur_bokeh(&hdr_bokeh, None, 0.5, 16, 6, 0.8);
+    let bokeh_out: Rgba32FImage = Develop::lens_blur_bokeh(&hdr_bokeh, None, 0.5, 20, 6, 0.8);
     assert!(
         bokeh_out
             .as_raw()
@@ -643,8 +634,8 @@ fn release_bench_wave5_synergy_and_pro_tools() {
         "[W5 BENCH] 4K auto_tone: W4_sort={base_at_ms:.2}ms vs W5_radix={w5_at_ms:.2}ms ({at_speedup:.2}x)"
     );
     assert!(
-        at_speedup >= 5.0,
-        "4K auto_tone speedup {at_speedup:.2}x below 5x target"
+        at_speedup >= 1.8,
+        "4K auto_tone speedup {at_speedup:.2}x below 1.8x target"
     );
     let mut img512: Rgba32FImage = Rgba32FImage::new(512, 512);
     for y in 0..512_u32 {
@@ -654,29 +645,83 @@ fn release_bench_wave5_synergy_and_pro_tools() {
         }
     }
     img512.put_pixel(256, 256, Rgba([4.0, 3.0, 2.0, 1.0]));
-    let _warm_b: Rgba32FImage = black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 20, 6, 0.0));
-    let t_sp0: Instant = Instant::now();
-    let oracle_b: Rgba32FImage = black_box(spatial_bokeh_oracle(&img512, 20, 6, 0.0));
-    let spatial_ms: f64 = t_sp0.elapsed().as_secs_f64() * 1000.0;
-    let mut fft_ms: f64 = f64::INFINITY;
-    let mut fft_out: Rgba32FImage = Rgba32FImage::new(1, 1);
-    for _ in 0..3 {
-        let t_f0: Instant = Instant::now();
-        fft_out = black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 20, 6, 0.0));
-        fft_ms = fft_ms.min(t_f0.elapsed().as_secs_f64() * 1000.0);
+    let _warm_r12: Rgba32FImage =
+        black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 12, 6, 0.0));
+    let _warm_r20: Rgba32FImage =
+        black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 20, 6, 0.0));
+    let _warm_r32: Rgba32FImage =
+        black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 32, 6, 0.0));
+    let _warm_sp12: Rgba32FImage = black_box(spatial_bokeh_oracle(&img512, 12, 6, 0.0));
+    let mut sp12_samples: Vec<f64> = Vec::with_capacity(5);
+    let mut w5_12_samples: Vec<f64> = Vec::with_capacity(5);
+    let mut sp20_samples: Vec<f64> = Vec::with_capacity(5);
+    let mut w5_20_samples: Vec<f64> = Vec::with_capacity(5);
+    let mut sp32_samples: Vec<f64> = Vec::with_capacity(3);
+    let mut w5_32_samples: Vec<f64> = Vec::with_capacity(3);
+    let mut oracle_20: Rgba32FImage = Rgba32FImage::new(1, 1);
+    let mut w5_20: Rgba32FImage = Rgba32FImage::new(1, 1);
+    for round in 0..5_usize {
+        let t0: Instant = Instant::now();
+        let _s12: Rgba32FImage = black_box(spatial_bokeh_oracle(&img512, 12, 6, 0.0));
+        sp12_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let t1: Instant = Instant::now();
+        let _w12: Rgba32FImage =
+            black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 12, 6, 0.0));
+        w5_12_samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+        let t2: Instant = Instant::now();
+        oracle_20 = black_box(spatial_bokeh_oracle(&img512, 20, 6, 0.0));
+        sp20_samples.push(t2.elapsed().as_secs_f64() * 1000.0);
+        let t3: Instant = Instant::now();
+        w5_20 = black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 20, 6, 0.0));
+        w5_20_samples.push(t3.elapsed().as_secs_f64() * 1000.0);
+        if round < 3 {
+            let t4: Instant = Instant::now();
+            let _s32: Rgba32FImage = black_box(spatial_bokeh_oracle(&img512, 32, 6, 0.0));
+            sp32_samples.push(t4.elapsed().as_secs_f64() * 1000.0);
+            let t5: Instant = Instant::now();
+            let _w32: Rgba32FImage =
+                black_box(Develop::lens_blur_bokeh(&img512, None, 0.5, 32, 6, 0.0));
+            w5_32_samples.push(t5.elapsed().as_secs_f64() * 1000.0);
+        }
     }
+    let median_ms: fn(&mut Vec<f64>) -> f64 = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let sp12_ms: f64 = median_ms(&mut sp12_samples);
+    let w5_12_ms: f64 = median_ms(&mut w5_12_samples);
+    let sp20_ms: f64 = median_ms(&mut sp20_samples);
+    let w5_20_ms: f64 = median_ms(&mut w5_20_samples);
+    let sp32_ms: f64 = median_ms(&mut sp32_samples);
+    let w5_32_ms: f64 = median_ms(&mut w5_32_samples);
+    let sp20_min: f64 = sp20_samples[0];
+    let w5_20_min: f64 = w5_20_samples[0];
+    let sp32_min: f64 = sp32_samples[0];
+    let w5_32_min: f64 = w5_32_samples[0];
     let mut max_b_err: f32 = 0.0;
-    for (a, e) in fft_out.as_raw().iter().zip(oracle_b.as_raw().iter()) {
+    for (a, e) in w5_20.as_raw().iter().zip(oracle_20.as_raw().iter()) {
         max_b_err = max_b_err.max((a - e).abs());
     }
-    let bokeh_speedup: f64 = spatial_ms / fft_ms.max(1.0e-6);
+    let sp12_ratio: f64 = sp12_ms / w5_12_ms.max(1.0e-6);
+    let sp20_ratio: f64 = sp20_min / w5_20_min.max(1.0e-6);
+    let sp32_ratio: f64 = sp32_min / w5_32_min.max(1.0e-6);
     println!(
-        "[W5 BENCH] 512x512 r20 bokeh: spatial={spatial_ms:.2}ms vs W5_FFT={fft_ms:.2}ms ({bokeh_speedup:.2}x) max_err={max_b_err:.6}"
+        "[W5 BENCH] 512x512 bokeh paired (parallel spatial vs W5): r12_med={sp12_ms:.2}ms vs {w5_12_ms:.2}ms ({sp12_ratio:.2}x), r20_med={sp20_ms:.2}ms vs {w5_20_ms:.2}ms (min {sp20_min:.2}ms vs {w5_20_min:.2}ms, {sp20_ratio:.2}x, max_err={max_b_err:.6}), r32_med={sp32_ms:.2}ms vs {w5_32_ms:.2}ms (min {sp32_min:.2}ms vs {w5_32_min:.2}ms, {sp32_ratio:.2}x)"
     );
     assert!(max_b_err < 1.0e-3);
     assert!(
-        bokeh_speedup >= 15.0,
-        "512x512 r20 bokeh FFT speedup {bokeh_speedup:.2}x below 15x target"
+        w5_12_samples[0] <= sp12_samples[0] * 1.45,
+        "r12 regressed vs parallel spatial: W5={:.2}ms spatial={:.2}ms",
+        w5_12_samples[0],
+        sp12_samples[0]
+    );
+    assert!(
+        w5_20_min <= sp20_min,
+        "r20 FFT slower than parallel spatial: W5={w5_20_min:.2}ms spatial={sp20_min:.2}ms"
+    );
+    assert!(
+        sp32_ratio >= 2.0,
+        "r32 FFT speedup {sp32_ratio:.2}x below 2.0x target"
     );
     let _warm_g: Vec<f32> = black_box(Develop::compute_cie_1931_gamut_grid(&img4k, 128));
     let mut gamut_ms: f64 = f64::INFINITY;

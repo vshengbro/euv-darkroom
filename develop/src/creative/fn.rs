@@ -348,6 +348,46 @@ pub(crate) fn build_polygonal_bokeh_fft_kernel(radius: u32, blades: u32) -> (Vec
     (dense, side)
 }
 
+/// Decide whether the `O(N log N)` 2D FFT convolution fast path beats parallel spatial gather after accounting for power-of-two FFT padding and plane count.
+///
+/// # Arguments
+///
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+/// - `u32` - Uniform polygonal bokeh radius in pixels.
+/// - `bool` - Whether a 4th weight plane convolution is required (`specular_boost > 0` or transparent pixels).
+///
+/// # Returns
+///
+/// - `bool` - `true` when FFT convolution is strictly favored over parallel spatial gather.
+pub(crate) fn bokeh_should_use_fft(w: usize, h: usize, radius: u32, has_non_unit_w: bool) -> bool {
+    if radius < BOKEH_FFT_MIN_RADIUS || w.min(h) < 16 {
+        return false;
+    }
+    let k_span: usize = (2 * radius) as usize;
+    let Some(fft_w) = w
+        .checked_add(k_span)
+        .and_then(usize::checked_next_power_of_two)
+    else {
+        return false;
+    };
+    let Some(fft_h) = h
+        .checked_add(k_span)
+        .and_then(usize::checked_next_power_of_two)
+    else {
+        return false;
+    };
+    let Some(fft_px) = fft_w.checked_mul(fft_h) else {
+        return false;
+    };
+    let planes: f64 = if has_non_unit_w { 4.0 } else { 3.0 };
+    let log2_n: f64 = (fft_px as f64).log2().max(1.0);
+    let r_f: f64 = f64::from(radius);
+    let spatial_work: f64 = (w as f64) * (h as f64) * r_f * r_f;
+    let fft_work: f64 = planes * (fft_px as f64) * log2_n;
+    spatial_work >= fft_work * BOKEH_FFT_COST_FACTOR
+}
+
 /// Execute the `O(N log N)` 2D FFT convolution fast path for uniform-depth large-radius polygonal lens bokeh.
 ///
 /// # Arguments

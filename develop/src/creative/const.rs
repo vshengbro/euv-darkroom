@@ -61,7 +61,9 @@ pub(crate) const FREQ_SEP_LF_EPS: f32 = 0.009;
 /// Maximum low-frequency guided-filter radius for portrait frequency separation.
 pub(crate) const MAX_FREQ_SEP_RADIUS: u32 = 24;
 /// Minimum uniform bokeh radius routed to the `O(N log N)` 2D FFT convolution fast path.
-pub(crate) const BOKEH_FFT_MIN_RADIUS: u32 = 12;
+pub(crate) const BOKEH_FFT_MIN_RADIUS: u32 = 20;
+/// Minimum spatial-to-FFT work ratio required before dispatching to `ImageMath::fft_convolve_2d`.
+pub(crate) const BOKEH_FFT_COST_FACTOR: f64 = 1.50;
 /// Maximum linear channel magnitude allowed on the `f32` FFT bokeh path before falling back to `f64` spatial gather.
 pub(crate) const BOKEH_FFT_MAX_CHANNEL: f32 = 1.0e12;
 /// Minimum OKLCh hue selectivity half-width in degrees for CaptureOne-style skin uniformity.

@@ -580,37 +580,36 @@ impl Develop {
                     }
                 },
             );
-        let (has_non_unit_w, max_val): (bool, f32) = src_rgb
-            .par_iter()
-            .zip(spec_w.par_iter())
-            .fold(
-                || (false, 0.0_f32),
-                |(non_unit, peak): (bool, f32), (rgb, &sw): (&[f32; 3], &f32)| {
-                    let p: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
-                    let nu: bool = non_unit || (sw - 1.0).abs() > 1.0e-5;
-                    (nu, peak.max(p))
-                },
-            )
-            .reduce(
-                || (false, 0.0_f32),
-                |(nu0, p0): (bool, f32), (nu1, p1): (bool, f32)| (nu0 || nu1, p0.max(p1)),
-            );
         let valid_depth: Option<&[f32]> = depth_map.filter(|d: &&[f32]| d.len() == n);
-        if valid_depth.is_none()
-            && r_max >= BOKEH_FFT_MIN_RADIUS
-            && wu >= 16
-            && hu >= 16
-            && max_val <= BOKEH_FFT_MAX_CHANNEL
-            && let Some(fft_raw) = lens_blur_bokeh_fft(
-                pixels,
-                &src_rgb,
-                &spec_w,
-                (wu, hu),
-                (r_max, blade_count),
-                has_non_unit_w,
-            )
-        {
-            return Rgba32FImage::from_raw(w, h, fft_raw).unwrap_or_else(|| image.clone());
+        if valid_depth.is_none() && r_max >= BOKEH_FFT_MIN_RADIUS && wu.min(hu) >= 16 {
+            let (has_non_unit_w, max_val): (bool, f32) = src_rgb
+                .par_iter()
+                .zip(spec_w.par_iter())
+                .fold(
+                    || (false, 0.0_f32),
+                    |(non_unit, peak): (bool, f32), (rgb, &sw): (&[f32; 3], &f32)| {
+                        let p: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
+                        let nu: bool = non_unit || (sw - 1.0).abs() > 1.0e-5;
+                        (nu, peak.max(p))
+                    },
+                )
+                .reduce(
+                    || (false, 0.0_f32),
+                    |(nu0, p0): (bool, f32), (nu1, p1): (bool, f32)| (nu0 || nu1, p0.max(p1)),
+                );
+            if max_val <= BOKEH_FFT_MAX_CHANNEL
+                && bokeh_should_use_fft(wu, hu, r_max, has_non_unit_w)
+                && let Some(fft_raw) = lens_blur_bokeh_fft(
+                    pixels,
+                    &src_rgb,
+                    &spec_w,
+                    (wu, hu),
+                    (r_max, blade_count),
+                    has_non_unit_w,
+                )
+            {
+                return Rgba32FImage::from_raw(w, h, fft_raw).unwrap_or_else(|| image.clone());
+            }
         }
         let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
         if let Some(depth_slice) = valid_depth {
