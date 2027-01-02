@@ -1,5 +1,57 @@
 use super::*;
 
+/// Inherent implementation of [`MediaMetadata`].
+impl MediaMetadata {
+    /// Return signed decimal GPS latitude in degrees when present.
+    ///
+    /// # Returns
+    /// `Option<f64>` - Latitude in degrees (North positive, South negative).
+    pub fn gps_latitude(&self) -> Option<f64> {
+        let Self { gps_latitude, .. } = self;
+        *gps_latitude
+    }
+
+    /// Return signed decimal GPS longitude in degrees when present.
+    ///
+    /// # Returns
+    /// `Option<f64>` - Longitude in degrees (East positive, West negative).
+    pub fn gps_longitude(&self) -> Option<f64> {
+        let Self { gps_longitude, .. } = self;
+        *gps_longitude
+    }
+
+    /// Return signed GPS altitude in meters above sea level when present.
+    ///
+    /// # Returns
+    /// `Option<f64>` - Altitude in meters.
+    pub fn gps_altitude_m(&self) -> Option<f64> {
+        let Self { gps_altitude_m, .. } = self;
+        *gps_altitude_m
+    }
+}
+
+/// Inherent implementation of [`XmpSidecar`].
+impl XmpSidecar {
+    /// Parse an Adobe XMP sidecar XML document into structured metadata and Camera Raw settings.
+    ///
+    /// # Arguments
+    /// - `&str` - UTF-8 XMP sidecar XML text.
+    ///
+    /// # Returns
+    /// `Result<Self, String>` - Parsed XMP sidecar or a format error.
+    pub fn parse(xml: &str) -> Result<Self, String> {
+        parse_xmp_sidecar(xml)
+    }
+
+    /// Serialize this XMP sidecar into an Adobe Lightroom / Camera Raw compatible `.xmp` XML packet.
+    ///
+    /// # Returns
+    /// `String` - Complete XMP sidecar XML document.
+    pub fn to_xml(&self) -> String {
+        serialize_xmp_sidecar(self)
+    }
+}
+
 /// Checked access to classic TIFF directories, relative to the embedded header.
 impl<'a> TiffReader<'a> {
     /// Verify the byte order and classic TIFF signature.
@@ -28,6 +80,7 @@ impl<'a> TiffReader<'a> {
         }
         Some(reader)
     }
+
     /// Read a word without alignment assumptions.
     ///
     /// # Arguments
@@ -49,6 +102,7 @@ impl<'a> TiffReader<'a> {
             u16::from_be_bytes(bytes)
         })
     }
+
     /// Read a directory pointer or numeric component.
     ///
     /// # Arguments
@@ -70,6 +124,148 @@ impl<'a> TiffReader<'a> {
             u32::from_be_bytes(bytes)
         })
     }
+
+    /// Read a sanitized ASCII string tag value bounded by `META_MAX_TEXT` and `META_MAX_CHARS`.
+    ///
+    /// # Arguments
+    /// - `usize` - Inline 4-byte value/offset slot address.
+    /// - `u32` - Declared component count.
+    ///
+    /// # Returns
+    /// `Option<String>` - Trimmed non-empty string if valid UTF-8.
+    fn read_ascii(&self, slot: usize, count: u32) -> Option<String> {
+        let length: usize = count as usize;
+        if !(1..=META_MAX_TEXT).contains(&length) {
+            return None;
+        }
+        let start: usize = if length <= 4 {
+            slot
+        } else {
+            self.u32(slot)? as usize
+        };
+        let raw: &[u8] = self.get_bytes().get(start..start.checked_add(length)?)?;
+        let text: String = str::from_utf8(raw)
+            .ok()?
+            .chars()
+            .take(META_MAX_CHARS)
+            .map(|ch: char| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let value: &str = text.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// Read a 3-rational DMS triplet from a GPS IFD entry into decimal degrees.
+    ///
+    /// # Arguments
+    /// - `usize` - Inline 4-byte value/offset slot address.
+    /// - `u16` - Declared TIFF field type.
+    /// - `u32` - Declared component count.
+    ///
+    /// # Returns
+    /// `Option<f64>` - Unsigned decimal degrees when all three rationals are valid.
+    fn read_gps_dms(&self, slot: usize, kind: u16, count: u32) -> Option<f64> {
+        if kind != TYPE_RATIONAL || count < 3 {
+            return None;
+        }
+        let start: usize = self.u32(slot)? as usize;
+        let mut parts: [f64; 3] = [0.0; 3];
+        for (i, part) in parts.iter_mut().enumerate() {
+            let base: usize = start.checked_add(i * 8)?;
+            let n: u32 = self.u32(base)?;
+            let d: u32 = self.u32(base.checked_add(4)?)?;
+            if d == 0 {
+                return None;
+            }
+            *part = f64::from(n) / f64::from(d);
+        }
+        let deg: f64 = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0;
+        deg.is_finite().then_some(deg)
+    }
+
+    /// Parse a bounded GPS IFD into decimal latitude, longitude, and altitude.
+    ///
+    /// # Arguments
+    /// - `usize` - GPS IFD byte offset relative to the TIFF header.
+    /// - `&mut GpsCoordinates` - Output `(lat, lon, alt)` tuple.
+    fn read_gps_ifd(&self, offset: usize, gps: &mut GpsCoordinates) {
+        let count: usize = match self.u16(offset) {
+            Some(value) if value <= META_MAX_ENTRIES => value as usize,
+            _ => return,
+        };
+        let mut lat_ref: Option<String> = None;
+        let mut lon_ref: Option<String> = None;
+        let mut lat_deg: Option<f64> = None;
+        let mut lon_deg: Option<f64> = None;
+        let mut alt_ref: u8 = 0;
+        let mut alt_m: Option<f64> = None;
+        for index in 0..count {
+            let entry: usize = match offset.checked_add(2 + index * 12) {
+                Some(v) => v,
+                None => break,
+            };
+            let tag: u16 = match self.u16(entry) {
+                Some(v) => v,
+                None => continue,
+            };
+            let kind: u16 = match self.u16(entry + 2) {
+                Some(v) => v,
+                None => continue,
+            };
+            let items: u32 = match self.u32(entry + 4) {
+                Some(v) => v,
+                None => continue,
+            };
+            let slot: usize = entry + 8;
+            match tag {
+                GPS_TAG_LAT_REF if kind == TYPE_ASCII => {
+                    lat_ref = self.read_ascii(slot, items);
+                }
+                GPS_TAG_LON_REF if kind == TYPE_ASCII => {
+                    lon_ref = self.read_ascii(slot, items);
+                }
+                GPS_TAG_LAT => {
+                    lat_deg = self.read_gps_dms(slot, kind, items);
+                }
+                GPS_TAG_LON => {
+                    lon_deg = self.read_gps_dms(slot, kind, items);
+                }
+                GPS_TAG_ALT_REF if kind == TYPE_BYTE && items >= 1 => {
+                    if let Some(&b) = self.get_bytes().get(slot) {
+                        alt_ref = b;
+                    }
+                }
+                GPS_TAG_ALT if kind == TYPE_RATIONAL && items == 1 => {
+                    if let Some(start) = self.u32(slot).map(|v: u32| v as usize)
+                        && let (Some(n), Some(d)) = (self.u32(start), self.u32(start + 4))
+                        && d > 0
+                    {
+                        alt_m = Some(f64::from(n) / f64::from(d));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(deg) = lat_deg {
+            let signed: f64 = if lat_ref.as_deref() == Some("S") {
+                -deg
+            } else {
+                deg
+            };
+            gps.0 = Some(signed);
+        }
+        if let Some(deg) = lon_deg {
+            let signed: f64 = if lon_ref.as_deref() == Some("W") {
+                -deg
+            } else {
+                deg
+            };
+            gps.1 = Some(signed);
+        }
+        if let Some(meters) = alt_m {
+            gps.2 = Some(if alt_ref == 1 { -meters } else { meters });
+        }
+    }
+
     /// Resolve and format a single permitted camera field, never a raw byte dump.
     ///
     /// # Arguments
@@ -78,15 +274,23 @@ impl<'a> TiffReader<'a> {
     /// - `u16` - EXIF tag.
     /// - `u16` - Declared storage type.
     /// - `u32` - Number of stored components.
+    /// - `bool` - Whether expanded metadata tags beyond core camera info are included.
     ///
     /// # Returns
     ///
     /// - `Option<String>` - Sanitized text or a measured value with units.
-    fn field(&self, entry: usize, tag: u16, kind: u16, count: u32) -> Option<String> {
+    fn field(
+        &self,
+        entry: usize,
+        tag: u16,
+        kind: u16,
+        count: u32,
+        extended: bool,
+    ) -> Option<String> {
         let slot: usize = entry + 8;
         match tag {
             key if kind == TYPE_ASCII
-                && [
+                && ([
                     TAG_MAKE,
                     TAG_MODEL,
                     TAG_LENS_MODEL,
@@ -94,26 +298,10 @@ impl<'a> TiffReader<'a> {
                     TAG_DATETIME_ORIGINAL,
                     TAG_OFFSET,
                 ]
-                .contains(&key) =>
+                .contains(&key)
+                    || (extended && [TAG_SOFTWARE, TAG_ARTIST, TAG_COPYRIGHT].contains(&key))) =>
             {
-                let length: usize = count as usize;
-                if !(1..=META_MAX_TEXT).contains(&length) {
-                    return None;
-                }
-                let start: usize = if length <= 4 {
-                    slot
-                } else {
-                    self.u32(slot)? as usize
-                };
-                let raw: &[u8] = self.get_bytes().get(start..start.checked_add(length)?)?;
-                let text: String = str::from_utf8(raw)
-                    .ok()?
-                    .chars()
-                    .take(META_MAX_CHARS)
-                    .map(|ch: char| if ch.is_control() { ' ' } else { ch })
-                    .collect();
-                let value: &str = text.trim();
-                (!value.is_empty()).then(|| value.to_owned())
+                self.read_ascii(slot, count)
             }
             TAG_ISO if count == 1 => {
                 let iso: u32 = match kind {
@@ -143,9 +331,71 @@ impl<'a> TiffReader<'a> {
                     _ => format!("{value} s"),
                 })
             }
+            TAG_EXPOSURE_BIAS
+                if extended && count == 1 && matches!(kind, TYPE_SRATIONAL | TYPE_RATIONAL) =>
+            {
+                let start: usize = self.u32(slot)? as usize;
+                let n: i32 = self.u32(start)? as i32;
+                let d: i32 = self.u32(start.checked_add(4)?)? as i32;
+                if d == 0 {
+                    return None;
+                }
+                let ev: f64 = f64::from(n) / f64::from(d);
+                Some(format!("{ev:+.2} EV"))
+            }
+            TAG_METERING_MODE if extended && count == 1 && kind == TYPE_SHORT => {
+                let code: u16 = self.u16(slot)?;
+                Some(
+                    match code {
+                        1 => METERING_AVERAGE,
+                        2 => METERING_CENTER,
+                        3 => METERING_SPOT,
+                        4 => METERING_MULTI_SPOT,
+                        5 => METERING_PATTERN,
+                        6 => METERING_PARTIAL,
+                        _ => METERING_UNKNOWN,
+                    }
+                    .to_string(),
+                )
+            }
+            TAG_FLASH if extended && count == 1 && kind == TYPE_SHORT => {
+                let code: u16 = self.u16(slot)?;
+                Some(
+                    if code & 1 != 0 {
+                        FLASH_FIRED
+                    } else {
+                        FLASH_NOT_FIRED
+                    }
+                    .to_string(),
+                )
+            }
+            TAG_FOCAL_35MM if extended && count == 1 && kind == TYPE_SHORT => {
+                let mm: u16 = self.u16(slot)?;
+                (mm > 0).then(|| format!("{mm} mm"))
+            }
+            TAG_WHITE_BALANCE if extended && count == 1 && kind == TYPE_SHORT => {
+                let code: u16 = self.u16(slot)?;
+                Some(if code == 0 { WB_AUTO } else { WB_MANUAL }.to_string())
+            }
+            TAG_ORIENTATION if extended && count == 1 && kind == TYPE_SHORT => {
+                let code: u16 = self.u16(slot)?;
+                (1..=8).contains(&code).then(|| code.to_string())
+            }
+            TAG_COLOR_SPACE if extended && count == 1 && kind == TYPE_SHORT => {
+                let code: u16 = self.u16(slot)?;
+                Some(
+                    if code == 1 {
+                        COLOR_SPACE_SRGB
+                    } else {
+                        COLOR_SPACE_UNCALIBRATED
+                    }
+                    .to_string(),
+                )
+            }
             _ => None,
         }
     }
+
     /// Read the first numeric scalar from a SHORT or LONG TIFF entry.
     ///
     /// # Arguments
@@ -182,7 +432,36 @@ impl<'a> TiffReader<'a> {
             _ => None,
         }
     }
-    /// Resolve single or multi-entry child IFD offsets (EXIF or SubIFDs).
+
+    /// Extract raw bytes of a TIFF IPTC-NAA (`0x83BB`) tag when present.
+    ///
+    /// # Arguments
+    /// - `usize` - Validated entry address.
+    /// - `u16` - Declared storage type.
+    /// - `u32` - Number of stored elements.
+    ///
+    /// # Returns
+    /// `Option<&'a [u8]>` - Raw IPTC IIM payload bytes.
+    fn read_iptc_tag(&self, entry: usize, kind: u16, count: u32) -> Option<&'a [u8]> {
+        let elem_size: usize = match kind {
+            TYPE_BYTE | TYPE_ASCII | TYPE_UNDEFINED => 1,
+            TYPE_LONG => 4,
+            _ => return None,
+        };
+        let byte_len: usize = (count as usize).checked_mul(elem_size)?;
+        if !(5..=65_536).contains(&byte_len) {
+            return None;
+        }
+        let slot: usize = entry + 8;
+        let start: usize = if byte_len <= 4 {
+            slot
+        } else {
+            self.u32(slot)? as usize
+        };
+        self.get_bytes().get(start..start.checked_add(byte_len)?)
+    }
+
+    /// Resolve single or multi-entry child IFD offsets (EXIF, SubIFDs, or GPS).
     ///
     /// # Arguments
     ///
@@ -225,22 +504,25 @@ impl<'a> TiffReader<'a> {
         }
         out
     }
-    /// Traverse bounded directories once, preferring local fields, EXIF, then SubIFDs.
+
+    /// Traverse bounded directories once, collecting camera tags and optionally GPS/IPTC/extended EXIF.
     ///
     /// # Arguments
     ///
     /// - `usize` - Byte offset relative to the TIFF header.
     /// - `usize` - Current subdirectory depth.
     /// - `&mut BTreeMap<u16, String>` - First valid value per recognized tag.
-    /// - `&mut Option<(u32, u32, u32)>` - Largest `(width, height, bit_depth)` discovered across IFDs.
+    /// - `&mut Option<TiffGeometry>` - Largest `(width, height, bit_depth)` discovered across IFDs.
     /// - `&mut Vec<usize>` - Visited offsets for cycle and count limits.
+    /// - `Option<(&mut GpsCoordinates, &mut Vec<u8>)>` - Optional extended GPS/IPTC sinks.
     pub(super) fn read_ifd(
         &self,
         offset: usize,
         depth: usize,
         values: &mut BTreeMap<u16, String>,
-        best_geom: &mut Option<(u32, u32, u32)>,
+        best_geom: &mut Option<TiffGeometry>,
         visited: &mut Vec<usize>,
+        mut extended: Option<(&mut GpsCoordinates, &mut Vec<u8>)>,
     ) {
         if depth > META_MAX_DEPTH || visited.len() >= META_MAX_IFDS || visited.contains(&offset) {
             return;
@@ -260,6 +542,7 @@ impl<'a> TiffReader<'a> {
         {
             return;
         }
+        let is_extended: bool = extended.is_some();
         let mut ifd_w: Option<u32> = None;
         let mut ifd_h: Option<u32> = None;
         let mut ifd_bits: Option<u32> = None;
@@ -289,11 +572,29 @@ impl<'a> TiffReader<'a> {
                 ifd_bits = self.first_u32(entry, field_type, items);
                 continue;
             }
-            if matches!(tag, TAG_EXIF | TAG_SUBIFD) || tag == TAG_GPS {
+            if tag == TAG_IPTC_NAA {
+                if let Some((_, iptc_sink)) = extended.as_mut()
+                    && iptc_sink.is_empty()
+                    && let Some(raw_iptc) = self.read_iptc_tag(entry, field_type, items)
+                {
+                    iptc_sink.extend_from_slice(raw_iptc);
+                }
+                continue;
+            }
+            if tag == TAG_GPS {
+                if let Some((gps_sink, _)) = extended.as_mut() {
+                    let offsets: Vec<usize> = self.child_ifd_offsets(entry, field_type, items);
+                    for pointer in offsets {
+                        self.read_gps_ifd(pointer, gps_sink);
+                    }
+                }
+                continue;
+            }
+            if matches!(tag, TAG_EXIF | TAG_SUBIFD) {
                 continue;
             }
             if !values.contains_key(&tag)
-                && let Some(value) = self.field(entry, tag, field_type, items)
+                && let Some(value) = self.field(entry, tag, field_type, items, is_extended)
             {
                 values.insert(tag, value);
             }
@@ -333,7 +634,12 @@ impl<'a> TiffReader<'a> {
                 if tag == child_tag {
                     let offsets: Vec<usize> = self.child_ifd_offsets(entry, field_type, items);
                     for pointer in offsets {
-                        self.read_ifd(pointer, depth + 1, values, best_geom, visited);
+                        let sub_ext: Option<(&mut GpsCoordinates, &mut Vec<u8>)> = extended
+                            .as_mut()
+                            .map(|(g, i): &mut (&mut GpsCoordinates, &mut Vec<u8>)| {
+                                (&mut **g, &mut **i)
+                            });
+                        self.read_ifd(pointer, depth + 1, values, best_geom, visited, sub_ext);
                     }
                 }
             }
@@ -341,7 +647,7 @@ impl<'a> TiffReader<'a> {
         if let Some(next) = self.u32(table_end)
             && next >= 8
         {
-            self.read_ifd(next as usize, depth, values, best_geom, visited);
+            self.read_ifd(next as usize, depth, values, best_geom, visited, extended);
         }
     }
 }

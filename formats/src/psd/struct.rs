@@ -11,6 +11,9 @@ pub struct PsdLayer {
     /// Layer opacity in the inclusive range 0..=1.
     #[get(type(copy))]
     pub(crate) opacity: f32,
+    /// Layer fill opacity (`iOpa`) in the inclusive range 0..=1.
+    #[get(type(copy))]
+    pub(crate) fill_opacity: f32,
     /// Photoshop blend mode.
     #[get(type(copy))]
     pub(crate) blend: PsdBlend,
@@ -25,6 +28,12 @@ pub struct PsdLayer {
     /// Whether compositing is restricted by the underlying layer alpha.
     #[get(type(copy))]
     pub(crate) clipped: bool,
+    /// Layer folder group section divider type (`lsct`).
+    #[get(type(copy))]
+    pub(crate) section_divider: PsdSectionDivider,
+    /// Whether a folder group uses Photoshop Pass Through blending.
+    #[get(type(copy))]
+    pub(crate) section_pass_through: bool,
 }
 
 #[derive(Getter, Setter)]
@@ -36,10 +45,29 @@ pub(crate) struct Reader<'a> {
     pub(crate) position: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PsdDocInfo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u16,
+    pub(crate) color_mode: u16,
+    pub(crate) version: u16,
+    pub(crate) compat: bool,
+}
+
+pub(crate) struct PsdLayerExtra {
+    pub(crate) name: String,
+    pub(crate) mask: Option<PsdMaskRecord>,
+    pub(crate) fill_opacity: f32,
+    pub(crate) section_divider: PsdSectionDivider,
+    pub(crate) section_pass_through: bool,
+}
+
 pub(crate) struct PsdLayerRecord {
     pub(crate) name: String,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
+    pub(crate) fill_opacity: f32,
     pub(crate) blend: PsdBlend,
     pub(crate) rect: [i32; 4],
     pub(crate) ids: Vec<i16>,
@@ -47,6 +75,8 @@ pub(crate) struct PsdLayerRecord {
     pub(crate) mask: Option<PsdMaskRecord>,
     pub(crate) clipped: bool,
     pub(crate) has_alpha: bool,
+    pub(crate) section_divider: PsdSectionDivider,
+    pub(crate) section_pass_through: bool,
 }
 
 pub(crate) struct PsdMaskRecord {

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Decode a bounded PSD v1 or PSB v2 RGB file into ordered layers.
+/// Decode a bounded PSD v1 or PSB v2 file into ordered bottom-to-top layers.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete PSD file bytes.
@@ -11,7 +11,7 @@ pub(crate) fn decode_psd(bytes: &[u8]) -> Result<Vec<PsdLayer>, String> {
     decode_psd_inner(bytes, false)
 }
 
-/// Decode a PSD v1 or PSB v2 RGB file with permissive Adobe Photoshop compatibility.
+/// Decode a PSD v1 or PSB v2 file with permissive Adobe Photoshop compatibility.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete PSD or PSB file bytes.
@@ -22,7 +22,23 @@ pub(crate) fn decode_psd_compat(bytes: &[u8]) -> Result<Vec<PsdLayer>, String> {
     decode_psd_inner(bytes, true)
 }
 
-/// Internal PSD/PSB decoder supporting both strict and permissive modes.
+/// Return the number of base color channels for a supported PSD color mode.
+///
+/// # Arguments
+/// - `u16` - PSD header color mode identifier.
+///
+/// # Returns
+/// `Result<u16, String>` - Color channel count or an unsupported-mode error.
+fn color_mode_channels(color_mode: u16) -> Result<u16, String> {
+    match color_mode {
+        PSD_GRAYSCALE_MODE => Ok(1),
+        PSD_RGB_MODE | PSD_LAB_MODE => Ok(3),
+        PSD_CMYK_MODE => Ok(4),
+        _ => Err(PSD_ERROR_MODE.to_string()),
+    }
+}
+
+/// Internal PSD/PSB decoder supporting strict and permissive compatibility modes.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete PSD file bytes.
@@ -45,10 +61,12 @@ fn decode_psd_inner(bytes: &[u8], compat: bool) -> Result<Vec<PsdLayer>, String>
     let height: u32 = reader.u32()?;
     let width: u32 = reader.u32()?;
     let depth: u16 = reader.u16()?;
-    if reader.u16()? != PSD_RGB_MODE {
-        return Err(PSD_ERROR_MODE.to_string());
-    }
-    if (!compat && !(3..=PSD_COMPOSITE_CHANNELS).contains(&channels)) || (compat && channels < 3) {
+    let color_mode: u16 = reader.u16()?;
+    let color_channels: u16 = color_mode_channels(color_mode)?;
+    let max_strict_channels: u16 = color_channels + 1;
+    if (!compat && !(color_channels..=max_strict_channels).contains(&channels))
+        || (compat && channels < color_channels)
+    {
         return Err(PSD_ERROR_CHANNELS.to_string());
     }
     if ![PSD_DEPTH_8, PSD_DEPTH_16, PSD_DEPTH_32].contains(&depth) {
@@ -68,19 +86,18 @@ fn decode_psd_inner(bytes: &[u8], compat: bool) -> Result<Vec<PsdLayer>, String>
     skip_section(&mut reader, PSD_VERSION)?;
     let layer_mask_length: usize = reader.length(version)?;
     let layer_mask: &[u8] = reader.take(layer_mask_length)?;
-    let layers: Vec<PsdLayer> =
-        parse_layer_mask(layer_mask, width, height, depth, version, compat)?;
+    let doc: PsdDocInfo = PsdDocInfo {
+        width,
+        height,
+        depth,
+        color_mode,
+        version,
+        compat,
+    };
+    let layers: Vec<PsdLayer> = parse_layer_mask(layer_mask, doc)?;
     if layers.is_empty() {
-        let image: Rgba32FImage = decode_composite(
-            &mut reader,
-            (width, height),
-            depth,
-            channels,
-            true,
-            version,
-            compat,
-        )?
-        .ok_or_else(|| PSD_ERROR_TRUNCATED.to_string())?;
+        let image: Rgba32FImage = decode_composite(&mut reader, doc, channels, true)?
+            .ok_or_else(|| PSD_ERROR_TRUNCATED.to_string())?;
         return Ok(vec![PsdLayer::new(
             PSD_BACKGROUND_NAME.to_string(),
             true,
@@ -90,15 +107,7 @@ fn decode_psd_inner(bytes: &[u8], compat: bool) -> Result<Vec<PsdLayer>, String>
         )?]);
     }
     if !compat || !reader.is_empty() {
-        decode_composite(
-            &mut reader,
-            (width, height),
-            depth,
-            channels,
-            false,
-            version,
-            compat,
-        )?;
+        let _: Option<Rgba32FImage> = decode_composite(&mut reader, doc, channels, false)?;
     }
     Ok(layers)
 }
@@ -111,18 +120,23 @@ fn decode_psd_inner(bytes: &[u8], compat: bool) -> Result<Vec<PsdLayer>, String>
 /// # Returns
 /// `Result<Vec<u8>, String>` - PSD bytes or a descriptive error.
 pub(crate) fn encode_psd(layers: &[PsdLayer]) -> Result<Vec<u8>, String> {
-    encode_document(layers, PSD_VERSION)
+    encode_document(layers, PSD_VERSION, ExportBitDepth::Float32)
 }
 
-/// Encode ordered layers using the requested PSD or PSB version.
+/// Encode ordered layers using the requested PSD/PSB version and sample bit depth.
 ///
 /// # Arguments
 /// - `&[PsdLayer]` - Validated layers sharing one canvas.
 /// - `u16` - PSD version one or PSB version two.
+/// - `ExportBitDepth` - Target channel bit depth (`Bits8`, `Bits16`, or `Float32`).
 ///
 /// # Returns
 /// `Result<Vec<u8>, String>` - Encoded bytes or a validation error.
-pub(crate) fn encode_document(layers: &[PsdLayer], version: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_document(
+    layers: &[PsdLayer],
+    version: u16,
+    bit_depth: ExportBitDepth,
+) -> Result<Vec<u8>, String> {
     if layers.is_empty() {
         return Err(PSD_ERROR_LAYERS.to_string());
     }
@@ -145,36 +159,62 @@ pub(crate) fn encode_document(layers: &[PsdLayer], version: u16) -> Result<Vec<u
         if !layer.get_opacity().is_finite() || !(0.0..=1.0).contains(&layer.get_opacity()) {
             return Err(PSD_ERROR_OPACITY.to_string());
         }
-    }
-    let mut bytes: Vec<u8> = psd_header(width, height, PSD_DEPTH_32, version);
-    let layer_mask_offset: usize = bytes.len();
-    let _: Result<(), String> = push_length(&mut bytes, 0, version);
-    let mut layer_info: Vec<u8> = Vec::new();
-    push_i16(
-        &mut layer_info,
-        i16::try_from(layers.len()).map_err(|_| PSD_ERROR_LAYERS.to_string())?,
-    );
-    let mut channel_data: Vec<Vec<Vec<u8>>> = Vec::new();
-    for layer in layers {
-        let (record, blocks): (Vec<u8>, Vec<Vec<u8>>) =
-            encode_layer(layer, width, height, version)?;
-        layer_info.extend_from_slice(&record);
-        channel_data.push(blocks);
-    }
-    for blocks in channel_data {
-        for block in blocks {
-            layer_info.extend_from_slice(&block);
+        if !layer.get_fill_opacity().is_finite() || !(0.0..=1.0).contains(&layer.get_fill_opacity())
+        {
+            return Err(PSD_ERROR_FILL_OPACITY.to_string());
         }
     }
-    push_length(&mut bytes, layer_info.len(), version)?;
-    bytes.extend_from_slice(&layer_info);
+    let depth: u16 = match bit_depth {
+        ExportBitDepth::Bits8 => PSD_DEPTH_8,
+        ExportBitDepth::Bits16 => PSD_DEPTH_16,
+        ExportBitDepth::Float32 => PSD_DEPTH_32,
+    };
+    let encoded_layers: Vec<(Vec<u8>, Vec<Vec<u8>>)> = layers
+        .par_iter()
+        .map(|layer: &PsdLayer| encode_layer(layer, width, height, depth, version))
+        .collect::<Result<Vec<(Vec<u8>, Vec<Vec<u8>>)>, String>>()?;
+    let layer_info_len: usize = 2 + encoded_layers
+        .iter()
+        .map(|(record, blocks): &(Vec<u8>, Vec<Vec<u8>>)| {
+            record.len()
+                + blocks
+                    .iter()
+                    .map(|block: &Vec<u8>| block.len())
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    let composite: Rgba32FImage = composite_layers(layers, width, height)?;
+    let composite_planes: Vec<Vec<u8>> = (0..PSD_LAYER_CHANNELS as usize)
+        .into_par_iter()
+        .map(|channel: usize| extract_plane_depth(&composite, channel, depth))
+        .collect();
+    let composite_bytes: usize = composite_planes
+        .iter()
+        .map(|plane: &Vec<u8>| plane.len())
+        .sum::<usize>();
+    let mut bytes: Vec<u8> = Vec::with_capacity(64 + layer_info_len + composite_bytes);
+    bytes.extend_from_slice(&psd_header(width, height, depth, version));
+    let layer_mask_offset: usize = bytes.len();
+    let _: Result<(), String> = push_length(&mut bytes, 0, version);
+    push_length(&mut bytes, layer_info_len, version)?;
+    push_i16(
+        &mut bytes,
+        i16::try_from(layers.len()).map_err(|_| PSD_ERROR_LAYERS.to_string())?,
+    );
+    for (record, _) in &encoded_layers {
+        bytes.extend_from_slice(record);
+    }
+    for (_, blocks) in encoded_layers {
+        for block in blocks {
+            bytes.extend_from_slice(&block);
+        }
+    }
     push_u32(&mut bytes, 0);
     let layer_mask_length: usize = bytes.len() - layer_mask_offset - length_width(version);
     write_length(&mut bytes, layer_mask_offset, layer_mask_length, version)?;
-    let composite: Rgba32FImage = composite_layers(layers, width, height)?;
     push_u16(&mut bytes, PSD_COMPRESSION_RAW);
-    for channel in 0..PSD_LAYER_CHANNELS {
-        bytes.extend_from_slice(&extract_plane(&composite, channel as usize));
+    for plane in composite_planes {
+        bytes.extend_from_slice(&plane);
     }
     if version == PSD_VERSION && bytes.len() > MAX_INPUT_BYTES {
         return Err(PSD_ERROR_OUTPUT.to_string());
@@ -182,7 +222,7 @@ pub(crate) fn encode_document(layers: &[PsdLayer], version: u16) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Composite visible layers from bottom to top in linear light.
+/// Composite visible content layers from bottom to top in linear light.
 ///
 /// # Arguments
 /// - `&[PsdLayer]` - Validated file-ordered layers.
@@ -201,15 +241,25 @@ fn composite_layers(layers: &[PsdLayer], width: u32, height: u32) -> Result<Rgba
         Vec::new()
     };
     let mut previous_clipped: bool = false;
+    let mut last_content: Option<usize> = None;
     for (index, layer) in layers.iter().enumerate() {
-        let clipped: bool = layer.get_clipped() && index > 0 && layers[index - 1].get_visible();
-        if !layer.get_visible() {
-            previous_clipped = false;
+        if layer.get_section_divider() != PsdSectionDivider::Normal {
             continue;
         }
-        let opacity: f32 = layer.get_opacity();
+        let base_index: Option<usize> = if layer.get_clipped() {
+            last_content.filter(|prev: &usize| layers[*prev].get_visible())
+        } else {
+            None
+        };
+        if !layer.get_visible() {
+            previous_clipped = false;
+            last_content = Some(index);
+            continue;
+        }
+        let opacity: f32 = layer.get_opacity() * layer.get_fill_opacity();
         if opacity == 0.0 {
-            previous_clipped = clipped;
+            previous_clipped = base_index.is_some();
+            last_content = Some(index);
             continue;
         }
         let blend: PsdBlend = layer.get_blend();
@@ -218,13 +268,14 @@ fn composite_layers(layers: &[PsdLayer], width: u32, height: u32) -> Result<Rgba
         } else {
             None
         };
-        if clipped {
-            let base: &PsdLayer = &layers[index - 1];
+        if let Some(prev_idx) = base_index {
+            let base: &PsdLayer = &layers[prev_idx];
             let base_mask: Option<&[f32]> = if base.get_mask_enabled() {
                 base.mask()
             } else {
                 None
             };
+            let base_opacity: f32 = base.get_opacity() * base.get_fill_opacity();
             let inherit_previous: bool = previous_clipped;
             pixels
                 .par_chunks_exact_mut(4)
@@ -232,21 +283,21 @@ fn composite_layers(layers: &[PsdLayer], width: u32, height: u32) -> Result<Rgba
                 .enumerate()
                 .zip(previous_clip.par_iter_mut())
                 .with_min_len(4096)
-                .for_each(|((index, (out, pixel)), inherited): ClippedPixel<'_>| {
-                    let base_alpha: f32 = base.get_image().as_raw()[index * 4 + 3]
-                        * base_mask.map_or(1.0, |values: &[f32]| values[index])
-                        * base.get_opacity();
+                .for_each(|((pixel_idx, (out, pixel)), inherited): ClippedPixel<'_>| {
+                    let base_alpha: f32 = base.get_image().as_raw()[pixel_idx * 4 + 3]
+                        * base_mask.map_or(1.0, |values: &[f32]| values[pixel_idx])
+                        * base_opacity;
                     let clip: f32 = base_alpha * if inherit_previous { *inherited } else { 1.0 };
                     *inherited = clip;
                     let alpha: f32 = pixel[3]
-                        * mask.map_or(1.0, |values: &[f32]| values[index])
+                        * mask.map_or(1.0, |values: &[f32]| values[pixel_idx])
                         * opacity
                         * clip;
                     if alpha <= 0.0 {
                         return;
                     }
-                    let x: u32 = (index % width as usize) as u32;
-                    let y: u32 = (index / width as usize) as u32;
+                    let x: u32 = (pixel_idx % width as usize) as u32;
+                    let y: u32 = (pixel_idx / width as usize) as u32;
                     composite_pixel(out, [pixel[0], pixel[1], pixel[2], alpha], blend, x, y);
                 });
             previous_clipped = true;
@@ -257,17 +308,18 @@ fn composite_layers(layers: &[PsdLayer], width: u32, height: u32) -> Result<Rgba
                 .zip(layer.get_image().as_raw().par_chunks_exact(4))
                 .enumerate()
                 .with_min_len(4096)
-                .for_each(|(index, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
+                .for_each(|(pixel_idx, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
                     let alpha: f32 =
-                        pixel[3] * mask.map_or(1.0, |values: &[f32]| values[index]) * opacity;
+                        pixel[3] * mask.map_or(1.0, |values: &[f32]| values[pixel_idx]) * opacity;
                     if alpha <= 0.0 {
                         return;
                     }
-                    let x: u32 = (index % width as usize) as u32;
-                    let y: u32 = (index / width as usize) as u32;
+                    let x: u32 = (pixel_idx % width as usize) as u32;
+                    let y: u32 = (pixel_idx / width as usize) as u32;
                     composite_pixel(out, [pixel[0], pixel[1], pixel[2], alpha], blend, x, y);
                 });
         }
+        last_content = Some(index);
     }
     validate_image(&output)?;
     Ok(output)
@@ -296,6 +348,7 @@ fn composite_pixel(output: &mut [f32], source: [f32; 4], blend: PsdBlend, x: u32
 /// - `u32` - Canvas width.
 /// - `u32` - Canvas height.
 /// - `u16` - Bits per sample.
+/// - `u16` - PSD v1 or PSB v2 version.
 ///
 /// # Returns
 /// `Vec<u8>` - Header through the image-resources section.
@@ -330,35 +383,24 @@ fn skip_section(reader: &mut Reader<'_>, version: u16) -> Result<(), String> {
 ///
 /// # Arguments
 /// - `&[u8]` - Layer-and-mask section bytes.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
-/// - `u16` - Bits per sample.
-/// - `u16` - PSD or PSB file version.
-/// - `bool` - Permissive compatibility mode.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 ///
 /// # Returns
 /// `Result<Vec<PsdLayer>, String>` - File-ordered layers or a descriptive error.
-fn parse_layer_mask(
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    depth: u16,
-    version: u16,
-    compat: bool,
-) -> Result<Vec<PsdLayer>, String> {
+fn parse_layer_mask(bytes: &[u8], doc: PsdDocInfo) -> Result<Vec<PsdLayer>, String> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let mut reader: Reader<'_> = Reader::new(bytes);
-    let layer_info_length: usize = reader.length(version)?;
+    let layer_info_length: usize = reader.length(doc.version)?;
     let layer_info: &[u8] = reader.take(layer_info_length)?;
-    let global_mask_length: usize = if !compat || reader.remaining() >= 4 {
+    let global_mask_length: usize = if !doc.compat || reader.remaining() >= 4 {
         reader.u32()? as usize
     } else {
         0
     };
     if global_mask_length != 0 {
-        if compat {
+        if doc.compat {
             reader.skip(global_mask_length)?;
         } else {
             return Err(PSD_ERROR_MASK.to_string());
@@ -366,16 +408,15 @@ fn parse_layer_mask(
     }
     let mut lr_layers: Option<Vec<PsdLayer>> = None;
     if !reader.is_empty() {
-        if !compat {
+        if !doc.compat {
             return Err(PSD_ERROR_LENGTH.to_string());
         }
-        lr_layers = parse_additional_layer_sections(&mut reader, width, height, depth, version)?;
+        lr_layers = parse_additional_layer_sections(&mut reader, doc)?;
     }
     if layer_info.is_empty() {
         return Ok(lr_layers.unwrap_or_default());
     }
-    let parsed: Vec<PsdLayer> =
-        parse_layer_info_block(layer_info, width, height, depth, version, compat)?;
+    let parsed: Vec<PsdLayer> = parse_layer_info_block(layer_info, doc)?;
     if parsed.is_empty() {
         return Ok(lr_layers.unwrap_or_default());
     }
@@ -386,20 +427,18 @@ fn parse_layer_mask(
 ///
 /// # Arguments
 /// - `&mut Reader<'_>` - Reader positioned after global layer mask info.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
-/// - `u16` - Bit depth.
-/// - `u16` - PSD or PSB version.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 ///
 /// # Returns
 /// `Result<Option<Vec<PsdLayer>>, String>` - Decoded layers if `Lr16`/`Lr32` was present.
 fn parse_additional_layer_sections(
     reader: &mut Reader<'_>,
-    width: u32,
-    height: u32,
-    depth: u16,
-    version: u16,
+    doc: PsdDocInfo,
 ) -> Result<Option<Vec<PsdLayer>>, String> {
+    let compat_doc: PsdDocInfo = PsdDocInfo {
+        compat: true,
+        ..doc
+    };
     while reader.remaining() >= 12 {
         let sig: &[u8] = reader.take(4)?;
         if sig != PSD_RESOURCE_SIGNATURE && sig != PSD_RESOURCE_SIGNATURE_64 {
@@ -410,7 +449,7 @@ fn parse_additional_layer_sections(
             .try_into()
             .map_err(|_| PSD_ERROR_TRUNCATED.to_string())?;
         let is_64_key: bool =
-            version == PSB_VERSION && (&key == PSD_INFO_LR16 || &key == PSD_INFO_LR32);
+            doc.version == PSB_VERSION && (&key == PSD_INFO_LR16 || &key == PSD_INFO_LR32);
         let len: usize = if is_64_key {
             reader.length(PSB_VERSION)?
         } else {
@@ -423,8 +462,7 @@ fn parse_additional_layer_sections(
         let data: &[u8] = reader.take(padded_len)?;
         let payload: &[u8] = &data[..len.min(data.len())];
         if &key == PSD_INFO_LR16 || &key == PSD_INFO_LR32 {
-            let layers: Vec<PsdLayer> =
-                parse_layer_info_block(payload, width, height, depth, version, true)?;
+            let layers: Vec<PsdLayer> = parse_layer_info_block(payload, compat_doc)?;
             if !layers.is_empty() {
                 return Ok(Some(layers));
             }
@@ -433,30 +471,19 @@ fn parse_additional_layer_sections(
     Ok(None)
 }
 
-/// Parses one layer-info section payload into ordered `PsdLayer` entries.
+/// Parses one layer-info section payload into ordered `PsdLayer` entries in parallel.
 ///
 /// # Arguments
 /// - `&[u8]` - Layer-info bytes starting with signed layer count.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
-/// - `u16` - Bit depth.
-/// - `u16` - PSD or PSB version.
-/// - `bool` - Permissive Adobe compatibility mode.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 ///
 /// # Returns
 /// `Result<Vec<PsdLayer>, String>` - Decoded layers.
-fn parse_layer_info_block(
-    layer_info: &[u8],
-    width: u32,
-    height: u32,
-    depth: u16,
-    version: u16,
-    compat: bool,
-) -> Result<Vec<PsdLayer>, String> {
+fn parse_layer_info_block(layer_info: &[u8], doc: PsdDocInfo) -> Result<Vec<PsdLayer>, String> {
     let mut layer_reader: Reader<'_> = Reader::new(layer_info);
     let count: usize = usize::from(layer_reader.i16()?.unsigned_abs());
     if count == 0 {
-        if !compat && !layer_reader.is_empty() {
+        if !doc.compat && !layer_reader.is_empty() {
             let global_info_length: usize = layer_reader.u32()? as usize;
             if global_info_length != 0 || !layer_reader.is_empty() {
                 return Err(PSD_ERROR_LENGTH.to_string());
@@ -465,8 +492,8 @@ fn parse_layer_info_block(
         return Ok(Vec::new());
     }
     validate_frame_count(count)?;
-    let canvas_pixels: usize = (width as usize)
-        .checked_mul(height as usize)
+    let canvas_pixels: usize = (doc.width as usize)
+        .checked_mul(doc.height as usize)
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     let mut total_pixels: usize = 0_usize;
     let mut records: Vec<PsdLayerRecord> = Vec::with_capacity(count);
@@ -475,27 +502,28 @@ fn parse_layer_info_block(
             .checked_add(canvas_pixels)
             .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
         validate_total_pixels(total_pixels)?;
-        records.push(parse_layer_record(
-            &mut layer_reader,
-            width,
-            height,
-            version,
-            compat,
-        )?);
+        records.push(parse_layer_record(&mut layer_reader, doc)?);
     }
-    let mut layers: Vec<PsdLayer> = Vec::with_capacity(count);
+    let mut sliced: Vec<(PsdLayerRecord, Vec<&[u8]>)> = Vec::with_capacity(count);
     for record in records {
-        layers.push(decode_layer_record(
-            record,
-            &mut layer_reader,
-            width,
-            height,
-            depth,
-            version,
-            compat,
-        )?);
+        let mut required_bytes: usize = 0_usize;
+        for length in &record.lengths {
+            required_bytes = required_bytes
+                .checked_add(usize::try_from(*length).map_err(|_| PSD_ERROR_LENGTH.to_string())?)
+                .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+        }
+        if required_bytes > layer_reader.remaining() {
+            return Err(PSD_ERROR_TRUNCATED.to_string());
+        }
+        let mut blocks: Vec<&[u8]> = Vec::with_capacity(record.lengths.len());
+        for length in &record.lengths {
+            let block_len: usize =
+                usize::try_from(*length).map_err(|_| PSD_ERROR_LENGTH.to_string())?;
+            blocks.push(layer_reader.take(block_len)?);
+        }
+        sliced.push((record, blocks));
     }
-    if !compat && !layer_reader.is_empty() {
+    if !doc.compat && !layer_reader.is_empty() {
         let padding_length: usize = layer_reader.remaining();
         if padding_length > 4 {
             return Err(PSD_ERROR_LENGTH.to_string());
@@ -505,83 +533,84 @@ fn parse_layer_info_block(
             return Err(PSD_ERROR_LENGTH.to_string());
         }
     }
-    Ok(layers)
+    sliced
+        .into_par_iter()
+        .map(|(record, blocks): (PsdLayerRecord, Vec<&[u8]>)| {
+            decode_layer_record(record, &blocks, doc)
+        })
+        .collect()
+}
+
+/// Map a PSD layer channel ID into a fixed 6-slot table `[c0, c1, c2, c3, alpha, mask]`.
+///
+/// # Arguments
+/// - `i16` - Signed PSD channel identifier.
+/// - `u16` - Number of color channels in the document's color mode.
+///
+/// # Returns
+/// `Option<usize>` - Slot index when the channel ID is valid for the color mode.
+fn channel_slot(id: i16, color_channels: u16) -> Option<usize> {
+    if id >= 0 && (id as u16) < color_channels {
+        Some(id as usize)
+    } else if id == PSD_CHANNEL_ALPHA {
+        Some(4)
+    } else if id == PSD_CHANNEL_MASK {
+        Some(5)
+    } else {
+        None
+    }
 }
 
 /// Parse one layer record without reading its channel payload.
 ///
 /// # Arguments
 /// - `&mut Reader<'_>` - Cursor positioned at the layer rectangle.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
-/// - `u16` - PSD or PSB file version.
-/// - `bool` - Permissive compatibility mode.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 ///
 /// # Returns
 /// `Result<PsdLayerRecord, String>` - Validated layer metadata or a descriptive error.
-fn parse_layer_record(
-    reader: &mut Reader<'_>,
-    canvas_width: u32,
-    canvas_height: u32,
-    version: u16,
-    compat: bool,
-) -> Result<PsdLayerRecord, String> {
+fn parse_layer_record(reader: &mut Reader<'_>, doc: PsdDocInfo) -> Result<PsdLayerRecord, String> {
     let top: i32 = reader.i32()?;
     let left: i32 = reader.i32()?;
     let bottom: i32 = reader.i32()?;
     let right: i32 = reader.i32()?;
-    if compat {
-        if right < left || bottom < top {
-            return Err(PSD_ERROR_RECT.to_string());
-        }
-    } else {
-        let out_of_bounds: bool = left < 0
-            || top < 0
-            || right <= left
-            || bottom <= top
-            || i64::from(right) > i64::from(canvas_width)
-            || i64::from(bottom) > i64::from(canvas_height);
-        if out_of_bounds {
-            return Err(PSD_ERROR_RECT.to_string());
-        }
+    if right < left || bottom < top {
+        return Err(PSD_ERROR_RECT.to_string());
     }
+    let color_channels: u16 = color_mode_channels(doc.color_mode)?;
     let channel_count: u16 = reader.u16()?;
-    if !compat && channel_count != PSD_LAYER_CHANNELS && channel_count != PSD_LAYER_CHANNELS + 1 {
+    if !doc.compat && channel_count != color_channels + 1 && channel_count != color_channels + 2 {
         return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
     }
-    if compat && channel_count < 3 {
+    if doc.compat && channel_count < color_channels {
         return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
     }
     let mut ids: Vec<i16> = Vec::with_capacity(usize::from(channel_count));
     let mut lengths: Vec<u64> = Vec::with_capacity(usize::from(channel_count));
-    let mut seen: [bool; 5] = [false; 5];
+    let mut seen: [bool; 6] = [false; 6];
     for _ in 0..channel_count {
         let id: i16 = reader.i16()?;
-        let length: u64 = reader.length(version)? as u64;
-        let known: Option<usize> = match id {
-            PSD_CHANNEL_RED => Some(0),
-            PSD_CHANNEL_GREEN => Some(1),
-            PSD_CHANNEL_BLUE => Some(2),
-            PSD_CHANNEL_ALPHA => Some(3),
-            PSD_CHANNEL_MASK => Some(4),
-            _ => None,
-        };
-        if let Some(channel) = known {
-            if seen[channel] {
+        let length: u64 = reader.length(doc.version)? as u64;
+        if let Some(slot) = channel_slot(id, color_channels) {
+            if seen[slot] {
                 return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
             }
-            seen[channel] = true;
-        } else if !compat {
+            seen[slot] = true;
+        } else if !doc.compat {
             return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
         }
         ids.push(id);
         lengths.push(length);
     }
-    if compat {
-        if seen[..3].contains(&false) {
-            return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
-        }
-    } else if seen[..4].contains(&false) || (channel_count == 4) == seen[4] {
+    let missing_color: bool = seen[..usize::from(color_channels)].contains(&false);
+    let strict_missing: bool = missing_color || !seen[4];
+    let mask_mismatch: bool = (channel_count == color_channels + 1) == seen[5];
+    let invalid_channels: bool = if doc.compat {
+        missing_color
+    } else {
+        strict_missing || mask_mismatch
+    };
+    if invalid_channels {
         return Err(PSD_ERROR_LAYER_CHANNELS.to_string());
     }
     if reader.take(PSD_RESOURCE_SIGNATURE.len())? != PSD_RESOURCE_SIGNATURE {
@@ -593,185 +622,153 @@ fn parse_layer_record(
         .map_err(|_| PSD_ERROR_TRUNCATED.to_string())?;
     let blend: PsdBlend = match parse_blend(&blend_code) {
         Ok(mode) => mode,
-        Err(_) if compat => PsdBlend::Normal,
+        Err(_) if doc.compat => PsdBlend::Normal,
         Err(err) => return Err(err),
     };
     let opacity: f32 = f32::from(reader.u8()?) / 255.0;
     let clipped: u8 = reader.u8()?;
-    if !compat && clipped > 1 {
+    if !doc.compat && clipped > 1 {
         return Err(PSD_ERROR_CLIPPING.to_string());
     }
     let flags: u8 = reader.u8()?;
-    if !compat && flags & !PSD_FLAG_SUPPORTED != 0 {
+    if !doc.compat && flags & !PSD_FLAG_SUPPORTED != 0 {
         return Err(PSD_ERROR_FLAGS.to_string());
     }
     reader.skip(1)?;
     let extra_length: usize = reader.u32()? as usize;
     let extra_bytes: &[u8] = reader.take(extra_length)?;
-    let (name, mask): (String, Option<PsdMaskRecord>) =
-        parse_layer_extra(extra_bytes, canvas_width, canvas_height, compat)?;
+    let extra: PsdLayerExtra = parse_layer_extra(extra_bytes, doc.width, doc.height, doc.compat)?;
+    if !doc.compat {
+        let allow_empty: bool = extra.section_divider != PsdSectionDivider::Normal;
+        let empty_bad: bool = if allow_empty {
+            right < left || bottom < top
+        } else {
+            right <= left || bottom <= top
+        };
+        let out_of_bounds: bool = left < 0
+            || top < 0
+            || empty_bad
+            || i64::from(right) > i64::from(doc.width)
+            || i64::from(bottom) > i64::from(doc.height);
+        if out_of_bounds {
+            return Err(PSD_ERROR_RECT.to_string());
+        }
+    }
     Ok(PsdLayerRecord {
-        name,
+        name: extra.name,
         visible: flags & PSD_FLAG_VISIBLE == 0,
         opacity,
+        fill_opacity: extra.fill_opacity,
         blend,
         rect: [left, top, right, bottom],
         ids,
         lengths,
-        mask,
+        mask: extra.mask,
         clipped: clipped == 1,
-        has_alpha: seen[3],
+        has_alpha: seen[4],
+        section_divider: extra.section_divider,
+        section_pass_through: extra.section_pass_through,
     })
 }
 
-/// Decode channel payloads that follow all layer records.
+/// Decode channel payloads for one layer into a full-canvas linear RGBA32F `PsdLayer`.
 ///
 /// # Arguments
 /// - `PsdLayerRecord` - Validated layer metadata.
-/// - `&mut Reader<'_>` - Cursor positioned at the layer channel payload.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
-/// - `u16` - Bits per sample.
-/// - `u16` - PSD or PSB file version.
-/// - `bool` - Permissive compatibility mode.
+/// - `&[&'a [u8]]` - Pre-sliced channel payloads matching `record.ids`.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 ///
 /// # Returns
 /// `Result<PsdLayer, String>` - Validated full-canvas layer or a descriptive error.
-fn decode_layer_record(
+fn decode_layer_record<'a>(
     record: PsdLayerRecord,
-    reader: &mut Reader<'_>,
-    canvas_width: u32,
-    canvas_height: u32,
-    depth: u16,
-    version: u16,
-    compat: bool,
+    raw_blocks: &[&'a [u8]],
+    doc: PsdDocInfo,
 ) -> Result<PsdLayer, String> {
-    let mut required_channel_bytes: usize = 0_usize;
-    for length in &record.lengths {
-        required_channel_bytes = required_channel_bytes
-            .checked_add(usize::try_from(*length).map_err(|_| PSD_ERROR_LENGTH.to_string())?)
-            .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-    }
-    if required_channel_bytes > reader.remaining() {
-        return Err(PSD_ERROR_TRUNCATED.to_string());
-    }
+    let color_channels: u16 = color_mode_channels(doc.color_mode)?;
     let [left, top, right, bottom]: [i32; 4] = record.rect;
     let width: u32 = (i64::from(right) - i64::from(left)) as u32;
     let height: u32 = (i64::from(bottom) - i64::from(top)) as u32;
-    let canvas_pixels: usize = (canvas_width as usize)
-        .checked_mul(canvas_height as usize)
+    let canvas_pixels: usize = (doc.width as usize)
+        .checked_mul(doc.height as usize)
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     let sample_count: usize = canvas_pixels
         .checked_mul(4)
         .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
-    let mut rgba: Vec<f32> = vec![0.0; sample_count];
-    if !record.has_alpha && width > 0 && height > 0 {
-        for y in 0..height as usize {
-            let cy: i64 = i64::from(top) + y as i64;
-            if cy < 0 || cy >= i64::from(canvas_height) {
-                continue;
+    let mask_dims: (u32, u32) =
+        record
+            .mask
+            .as_ref()
+            .map_or((doc.width, doc.height), |m: &PsdMaskRecord| {
+                (
+                    (i64::from(m.rect[2]) - i64::from(m.rect[0])).max(0) as u32,
+                    (i64::from(m.rect[3]) - i64::from(m.rect[1])).max(0) as u32,
+                )
+            });
+    let decoded_channels: Vec<DecodedChannelSlot<'a>> = record
+        .ids
+        .par_iter()
+        .zip(raw_blocks.par_iter())
+        .map(|(&id, &raw_block): (&i16, &&'a [u8])| {
+            let Some(slot) = channel_slot(id, color_channels) else {
+                return Ok((None, None));
+            };
+            let (pw, ph): (u32, u32) = if slot == 5 {
+                mask_dims
+            } else {
+                (width, height)
+            };
+            if pw == 0 || ph == 0 {
+                return Ok((Some(slot), None));
             }
-            for x in 0..width as usize {
-                let cx: i64 = i64::from(left) + x as i64;
-                if cx >= 0 && cx < i64::from(canvas_width) {
-                    let target: usize = (cy as usize * canvas_width as usize + cx as usize) * 4 + 3;
-                    rgba[target] = 1.0;
-                }
-            }
+            let mut channel_reader: Reader<'a> = Reader::new(raw_block);
+            let compression: u16 = channel_reader.u16()?;
+            let plane: Cow<'a, [u8]> = decode_plane_cow(
+                &mut channel_reader,
+                compression,
+                pw,
+                ph,
+                doc.depth,
+                if doc.compat {
+                    None
+                } else {
+                    Some(raw_block.len())
+                },
+                doc.version,
+            )?;
+            validate_plane_finite(&plane, doc.depth)?;
+            Ok((Some(slot), Some(plane)))
+        })
+        .collect::<Result<Vec<DecodedChannelSlot<'a>>, String>>()?;
+    let mut slot_planes: [Option<Cow<'a, [u8]>>; 6] = [None, None, None, None, None, None];
+    for (slot_opt, plane_opt) in decoded_channels {
+        if let (Some(slot), Some(plane)) = (slot_opt, plane_opt) {
+            slot_planes[slot] = Some(plane);
         }
     }
     let mut decoded_mask: Option<PsdMaskRecord> = record.mask;
-    for index in 0..record.ids.len() {
-        let length: usize =
-            usize::try_from(record.lengths[index]).map_err(|_| PSD_ERROR_LENGTH.to_string())?;
-        let raw_block: &[u8] = reader.take(length)?;
-        let id: i16 = record.ids[index];
-        let is_known: bool = matches!(
-            id,
-            PSD_CHANNEL_RED
-                | PSD_CHANNEL_GREEN
-                | PSD_CHANNEL_BLUE
-                | PSD_CHANNEL_ALPHA
-                | PSD_CHANNEL_MASK
-        );
-        if !is_known {
-            continue;
-        }
-        let is_mask: bool = id == PSD_CHANNEL_MASK;
-        let (pw, ph): (u32, u32) = if is_mask {
-            let mrect: [i32; 4] = decoded_mask.as_ref().map_or(
-                [0, 0, canvas_width as i32, canvas_height as i32],
-                |m: &PsdMaskRecord| m.rect,
-            );
-            (
-                (i64::from(mrect[2]) - i64::from(mrect[0])).max(0) as u32,
-                (i64::from(mrect[3]) - i64::from(mrect[1])).max(0) as u32,
-            )
-        } else {
-            (width, height)
-        };
-        if pw == 0 || ph == 0 {
-            continue;
-        }
-        let mut channel_reader: Reader<'_> = Reader::new(raw_block);
-        let compression: u16 = channel_reader.u16()?;
-        let plane: Vec<u8> = decode_plane(
-            &mut channel_reader,
-            compression,
-            pw,
-            ph,
-            depth,
-            if compat { None } else { Some(length) },
-            version,
-        )?;
-        if is_mask {
-            let mask: &mut PsdMaskRecord = decoded_mask
-                .as_mut()
-                .ok_or_else(|| PSD_ERROR_MASK.to_string())?;
-            let [ml, mt, _, _]: [i32; 4] = mask.rect;
-            let mask_width: usize = pw as usize;
-            let mask_height: usize = ph as usize;
-            for row in 0..mask_height {
-                let cy: i64 = i64::from(mt) + row as i64;
-                if cy < 0 || cy >= i64::from(canvas_height) {
-                    continue;
-                }
-                for column in 0..mask_width {
-                    let cx: i64 = i64::from(ml) + column as i64;
-                    if cx < 0 || cx >= i64::from(canvas_width) {
-                        continue;
-                    }
-                    let source_index: usize = row * mask_width + column;
-                    let target_index: usize = cy as usize * canvas_width as usize + cx as usize;
-                    let mut sample: f32 = decode_sample(&plane, source_index, depth, false);
-                    if mask.invert {
-                        sample = 1.0 - sample;
-                    }
-                    if let Some(target) = mask.samples.get_mut(target_index) {
-                        *target = sample.clamp(0.0, 1.0);
-                    }
-                }
-            }
-            continue;
-        }
-        let channel: usize = match id {
-            PSD_CHANNEL_RED => 0,
-            PSD_CHANNEL_GREEN => 1,
-            PSD_CHANNEL_BLUE => 2,
-            PSD_CHANNEL_ALPHA => 3,
-            _ => return Err(PSD_ERROR_LAYER_CHANNELS.to_string()),
-        };
-        scatter_plane(
-            &mut rgba,
-            &plane,
-            (canvas_width, canvas_height),
-            [left, top, right, bottom],
-            depth,
-            channel,
-            compat,
-        )?;
+    if let Some(mask_plane) = slot_planes[5].as_deref() {
+        let mask: &mut PsdMaskRecord = decoded_mask
+            .as_mut()
+            .ok_or_else(|| PSD_ERROR_MASK.to_string())?;
+        scatter_mask_plane(mask, mask_plane, (doc.width, doc.height), doc.depth);
     }
-    let image: Rgba32FImage = Rgba32FImage::from_raw(canvas_width, canvas_height, rgba)
+    let mut rgba: Vec<f32> = vec![0.0; sample_count];
+    if width > 0 && height > 0 {
+        let color_refs: [Option<&[u8]>; 5] = [
+            slot_planes[0].as_deref(),
+            slot_planes[1].as_deref(),
+            slot_planes[2].as_deref(),
+            slot_planes[3].as_deref(),
+            if record.has_alpha {
+                slot_planes[4].as_deref()
+            } else {
+                None
+            },
+        ];
+        assemble_rgba_planes(&mut rgba, &color_refs, record.rect, doc)?;
+    }
+    let image: Rgba32FImage = Rgba32FImage::from_raw(doc.width, doc.height, rgba)
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     let mut layer: PsdLayer = PsdLayer::new(
         record.name,
@@ -780,11 +777,272 @@ fn decode_layer_record(
         record.blend,
         image,
     )?
-    .with_clipped(record.clipped);
+    .with_fill_opacity(record.fill_opacity)?
+    .with_clipped(record.clipped)
+    .with_section_divider(record.section_divider)
+    .with_section_pass_through(record.section_pass_through);
     if let Some(mask) = decoded_mask {
         layer = layer.with_mask(mask.samples, mask.enabled)?;
     }
     Ok(layer)
+}
+
+/// Scatter a decoded layer mask plane into its full-canvas mask buffer.
+///
+/// # Arguments
+/// - `&mut PsdMaskRecord` - Destination mask buffer and metadata.
+/// - `&[u8]` - Decoded planar mask sample bytes.
+/// - `(u32, u32)` - Canvas width and height.
+/// - `u16` - Bits per sample.
+///
+/// # Returns
+/// `()` - Updates `mask.samples` in place.
+fn scatter_mask_plane(mask: &mut PsdMaskRecord, plane: &[u8], canvas_dims: (u32, u32), depth: u16) {
+    let (canvas_width, canvas_height): (u32, u32) = canvas_dims;
+    let [ml, mt, mr, mb]: [i32; 4] = mask.rect;
+    let mask_width: usize = (i64::from(mr) - i64::from(ml)).max(0) as usize;
+    let mask_height: usize = (i64::from(mb) - i64::from(mt)).max(0) as usize;
+    for row in 0..mask_height {
+        let cy: i64 = i64::from(mt) + row as i64;
+        if cy < 0 || cy >= i64::from(canvas_height) {
+            continue;
+        }
+        for column in 0..mask_width {
+            let cx: i64 = i64::from(ml) + column as i64;
+            if cx < 0 || cx >= i64::from(canvas_width) {
+                continue;
+            }
+            let source_index: usize = row * mask_width + column;
+            let target_index: usize = cy as usize * canvas_width as usize + cx as usize;
+            let mut sample: f32 = decode_raw_unit(plane, source_index, depth);
+            if mask.invert {
+                sample = 1.0 - sample;
+            }
+            if let Some(target) = mask.samples.get_mut(target_index) {
+                *target = sample.clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Convert planar PSD color/alpha buffers in Grayscale, RGB, CMYK, or Lab into linear RGBA32F.
+///
+/// # Arguments
+/// - `&mut [f32]` - Full-canvas destination RGBA buffer.
+/// - `&[Option<&[u8]>; 5]` - Planar slices `[c0, c1, c2, c3, alpha]`.
+/// - `[i32; 4]` - Source rectangle `[left, top, right, bottom]`.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, and compat flags.
+///
+/// # Returns
+/// `Result<(), String>` - Success or a rectangle bounds error.
+fn assemble_rgba_planes(
+    rgba: &mut [f32],
+    planes: &[Option<&[u8]>; 5],
+    rect: [i32; 4],
+    doc: PsdDocInfo,
+) -> Result<(), String> {
+    let [left, top, right, bottom]: [i32; 4] = rect;
+    let width: usize = (i64::from(right) - i64::from(left)).max(0) as usize;
+    let height: usize = (i64::from(bottom) - i64::from(top)).max(0) as usize;
+    if !doc.compat
+        && (left < 0
+            || top < 0
+            || i64::from(right) > i64::from(doc.width)
+            || i64::from(bottom) > i64::from(doc.height))
+    {
+        return Err(PSD_ERROR_RECT.to_string());
+    }
+    let y_start: usize = (0_i64.max(-i64::from(top))) as usize;
+    let y_end: usize = height.min((i64::from(doc.height) - i64::from(top)).max(0) as usize);
+    let x_start: usize = (0_i64.max(-i64::from(left))) as usize;
+    let x_end: usize = width.min((i64::from(doc.width) - i64::from(left)).max(0) as usize);
+    if y_start >= y_end || x_start >= x_end {
+        return Ok(());
+    }
+    let canvas_stride: usize = doc.width as usize * 4;
+    let dst_y_start: usize = (i64::from(top) + y_start as i64) as usize;
+    let dst_y_end: usize = (i64::from(top) + y_end as i64) as usize;
+    let dst_x_start: usize = (i64::from(left) + x_start as i64) as usize;
+    let lut8: &[f32; SRGB_U8_LUT_LEN] = srgb_u8_to_linear_lut();
+    let lut16: &[f32] = srgb_u16_to_linear_lut();
+    let c0: &[u8] = planes[0].unwrap_or(&[]);
+    let c1: &[u8] = planes[1].unwrap_or(&[]);
+    let c2: &[u8] = planes[2].unwrap_or(&[]);
+    let c3: &[u8] = planes[3].unwrap_or(&[]);
+    let alpha_plane: Option<&[u8]> = planes[4];
+    rgba[dst_y_start * canvas_stride..dst_y_end * canvas_stride]
+        .par_chunks_exact_mut(canvas_stride)
+        .enumerate()
+        .for_each(|(rel_y, dst_row): (usize, &mut [f32])| {
+            let src_y: usize = y_start + rel_y;
+            let src_row_base: usize = src_y * width;
+            let dst_slice: &mut [f32] =
+                &mut dst_row[dst_x_start * 4..(dst_x_start + (x_end - x_start)) * 4];
+            match doc.color_mode {
+                PSD_RGB_MODE => {
+                    for (dx, px) in dst_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let sidx: usize = src_row_base + x_start + dx;
+                        px[0] = decode_srgb_fast(c0, sidx, doc.depth, lut8, lut16);
+                        px[1] = decode_srgb_fast(c1, sidx, doc.depth, lut8, lut16);
+                        px[2] = decode_srgb_fast(c2, sidx, doc.depth, lut8, lut16);
+                        px[3] =
+                            alpha_plane.map_or(1.0, |a: &[u8]| decode_raw_unit(a, sidx, doc.depth));
+                    }
+                }
+                PSD_GRAYSCALE_MODE => {
+                    for (dx, px) in dst_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let sidx: usize = src_row_base + x_start + dx;
+                        let g: f32 = decode_srgb_fast(c0, sidx, doc.depth, lut8, lut16);
+                        px[0] = g;
+                        px[1] = g;
+                        px[2] = g;
+                        px[3] =
+                            alpha_plane.map_or(1.0, |a: &[u8]| decode_raw_unit(a, sidx, doc.depth));
+                    }
+                }
+                PSD_CMYK_MODE => {
+                    for (dx, px) in dst_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let sidx: usize = src_row_base + x_start + dx;
+                        let ci: f32 = decode_raw_unit(c0, sidx, doc.depth);
+                        let mi: f32 = decode_raw_unit(c1, sidx, doc.depth);
+                        let yi: f32 = decode_raw_unit(c2, sidx, doc.depth);
+                        let ki: f32 = decode_raw_unit(c3, sidx, doc.depth);
+                        let rgb: [f32; 3] = cmyk_inverted_to_linear_srgb([ci, mi, yi, ki]);
+                        px[0] = rgb[0];
+                        px[1] = rgb[1];
+                        px[2] = rgb[2];
+                        px[3] =
+                            alpha_plane.map_or(1.0, |a: &[u8]| decode_raw_unit(a, sidx, doc.depth));
+                    }
+                }
+                PSD_LAB_MODE => {
+                    for (dx, px) in dst_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let sidx: usize = src_row_base + x_start + dx;
+                        let (l_star, a_star, b_star): (f32, f32, f32) =
+                            decode_lab_triplet(c0, c1, c2, sidx, doc.depth);
+                        let rgb: [f32; 3] = lab_d50_to_linear_srgb([l_star, a_star, b_star]);
+                        px[0] = rgb[0];
+                        px[1] = rgb[1];
+                        px[2] = rgb[2];
+                        px[3] =
+                            alpha_plane.map_or(1.0, |a: &[u8]| decode_raw_unit(a, sidx, doc.depth));
+                    }
+                }
+                _ => {}
+            }
+        });
+    Ok(())
+}
+
+/// Decode one sRGB-encoded or 32-bit linear planar sample using cached LUTs.
+///
+/// # Arguments
+/// - `&[u8]` - Source planar bytes.
+/// - `usize` - Pixel index within the plane.
+/// - `u16` - Bits per sample.
+/// - `&[f32; SRGB_U8_LUT_LEN]` - Cached 8-bit sRGB-to-linear LUT.
+/// - `&[f32]` - Cached 16-bit sRGB-to-linear LUT.
+///
+/// # Returns
+/// `f32` - Linear sample value.
+fn decode_srgb_fast(
+    plane: &[u8],
+    pixel: usize,
+    depth: u16,
+    lut8: &[f32; SRGB_U8_LUT_LEN],
+    lut16: &[f32],
+) -> f32 {
+    match depth {
+        PSD_DEPTH_8 => lut8[usize::from(plane[pixel])],
+        PSD_DEPTH_16 => {
+            let offset: usize = pixel * 2;
+            let code: u16 = u16::from_be_bytes([plane[offset], plane[offset + 1]]);
+            lut16[usize::from(code)]
+        }
+        PSD_DEPTH_32 => {
+            let offset: usize = pixel * 4;
+            f32::from_be_bytes([
+                plane[offset],
+                plane[offset + 1],
+                plane[offset + 2],
+                plane[offset + 3],
+            ])
+        }
+        _ => 0.0,
+    }
+}
+
+/// Decode one un-curved normalized planar sample (`0..=1` for 8/16-bit, raw float for 32-bit).
+///
+/// # Arguments
+/// - `&[u8]` - Source planar bytes.
+/// - `usize` - Pixel index within the plane.
+/// - `u16` - Bits per sample.
+///
+/// # Returns
+/// `f32` - Linear unit sample value.
+fn decode_raw_unit(plane: &[u8], pixel: usize, depth: u16) -> f32 {
+    match depth {
+        PSD_DEPTH_8 => f32::from(plane[pixel]) * (1.0 / 255.0),
+        PSD_DEPTH_16 => {
+            let offset: usize = pixel * 2;
+            f32::from(u16::from_be_bytes([plane[offset], plane[offset + 1]])) * (1.0 / 65_535.0)
+        }
+        PSD_DEPTH_32 => {
+            let offset: usize = pixel * 4;
+            f32::from_be_bytes([
+                plane[offset],
+                plane[offset + 1],
+                plane[offset + 2],
+                plane[offset + 3],
+            ])
+        }
+        _ => 0.0,
+    }
+}
+
+/// Decode one Photoshop CIE Lab pixel triplet `(L*, a*, b*)` from three planar buffers.
+///
+/// # Arguments
+/// - `&[u8]` - `L*` channel plane.
+/// - `&[u8]` - `a*` channel plane.
+/// - `&[u8]` - `b*` channel plane.
+/// - `usize` - Pixel index within each plane.
+/// - `u16` - Bits per sample.
+///
+/// # Returns
+/// `(f32, f32, f32)` - CIE Lab `(L*, a*, b*)` coordinates.
+fn decode_lab_triplet(
+    l_plane: &[u8],
+    a_plane: &[u8],
+    b_plane: &[u8],
+    pixel: usize,
+    depth: u16,
+) -> (f32, f32, f32) {
+    match depth {
+        PSD_DEPTH_8 => (
+            f32::from(l_plane[pixel]) * (100.0 / 255.0),
+            f32::from(a_plane[pixel]) - 128.0,
+            f32::from(b_plane[pixel]) - 128.0,
+        ),
+        PSD_DEPTH_16 => {
+            let off: usize = pixel * 2;
+            let l_raw: u16 = u16::from_be_bytes([l_plane[off], l_plane[off + 1]]);
+            let a_raw: u16 = u16::from_be_bytes([a_plane[off], a_plane[off + 1]]);
+            let b_raw: u16 = u16::from_be_bytes([b_plane[off], b_plane[off + 1]]);
+            (
+                f32::from(l_raw) * (100.0 / 65_535.0),
+                (f32::from(a_raw) - 32_768.0) / 256.0,
+                (f32::from(b_raw) - 32_768.0) / 256.0,
+            )
+        }
+        PSD_DEPTH_32 => (
+            decode_raw_unit(l_plane, pixel, PSD_DEPTH_32),
+            decode_raw_unit(a_plane, pixel, PSD_DEPTH_32),
+            decode_raw_unit(b_plane, pixel, PSD_DEPTH_32),
+        ),
+        _ => (0.0, 0.0, 0.0),
+    }
 }
 
 /// Decode a Pascal layer name from ASCII or UTF-8 bytes.
@@ -798,7 +1056,7 @@ fn decode_layer_name(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Parse layer metadata and resolve the Unicode name.
+/// Parse layer extra data including mask, Unicode name, `lsct` section divider, and `iOpa` fill opacity.
 ///
 /// # Arguments
 /// - `&[u8]` - Layer extra-data bytes.
@@ -807,13 +1065,13 @@ fn decode_layer_name(bytes: &[u8]) -> String {
 /// - `bool` - Permissive compatibility mode.
 ///
 /// # Returns
-/// `Result<(String, Option<PsdMaskRecord>), String>` - Layer name and mask metadata or an error.
+/// `Result<PsdLayerExtra, String>` - Parsed extra metadata or a validation error.
 fn parse_layer_extra(
     bytes: &[u8],
     canvas_width: u32,
     canvas_height: u32,
     compat: bool,
-) -> Result<(String, Option<PsdMaskRecord>), String> {
+) -> Result<PsdLayerExtra, String> {
     let mut reader: Reader<'_> = Reader::new(bytes);
     let mask_length: usize = reader.u32()? as usize;
     let mask: Option<PsdMaskRecord> = if mask_length == 0 {
@@ -834,6 +1092,11 @@ fn parse_layer_extra(
     let padding: usize = (4 - ((name_length + 1) % 4)) % 4;
     reader.skip(padding)?;
     let mut unicode_name: Option<String> = None;
+    let mut fill_opacity: f32 = 1.0;
+    let mut seen_fill_opacity: bool = false;
+    let mut section_divider: PsdSectionDivider = PsdSectionDivider::Normal;
+    let mut section_pass_through: bool = false;
+    let mut seen_section: bool = false;
     while !reader.is_empty() {
         let sig: &[u8] = reader.take(PSD_RESOURCE_SIGNATURE.len())?;
         if sig != PSD_RESOURCE_SIGNATURE && !(compat && sig == PSD_RESOURCE_SIGNATURE_64) {
@@ -879,6 +1142,45 @@ fn parse_layer_extra(
                 unicode_name =
                     Some(String::from_utf16(&units).map_err(|_| PSD_ERROR_NAME.to_string())?);
             }
+            PSD_INFO_SECTION => {
+                if (!compat && (seen_section || ![4, 12, 16].contains(&data.len())))
+                    || data.len() < 4
+                {
+                    return Err(PSD_ERROR_LAYER_INFO.to_string());
+                }
+                let code: u32 = u32::from_be_bytes(
+                    data[..4]
+                        .try_into()
+                        .map_err(|_| PSD_ERROR_LAYER_INFO.to_string())?,
+                );
+                section_divider = match code {
+                    0 => PsdSectionDivider::Normal,
+                    1 => PsdSectionDivider::OpenFolder,
+                    2 => PsdSectionDivider::ClosedFolder,
+                    3 => PsdSectionDivider::BoundingSectionDivider,
+                    _ if compat => PsdSectionDivider::Normal,
+                    _ => return Err(PSD_ERROR_LAYER_INFO.to_string()),
+                };
+                if data.len() >= 12 {
+                    if &data[4..8] != PSD_RESOURCE_SIGNATURE {
+                        if !compat {
+                            return Err(PSD_ERROR_LAYER_INFO.to_string());
+                        }
+                    } else if &data[8..12] == PSD_BLEND_PASS_THROUGH {
+                        section_pass_through = true;
+                    }
+                }
+                seen_section = true;
+            }
+            PSD_INFO_FILL_OPACITY => {
+                if (!compat && (seen_fill_opacity || (data.len() != 1 && data.len() != 4)))
+                    || data.is_empty()
+                {
+                    return Err(PSD_ERROR_LAYER_INFO.to_string());
+                }
+                fill_opacity = f32::from(data[0]) / 255.0;
+                seen_fill_opacity = true;
+            }
             _ if [
                 PSD_INFO_ID,
                 PSD_INFO_PROTECTED,
@@ -892,21 +1194,25 @@ fn parse_layer_extra(
             _ => return Err(PSD_ERROR_LAYER_INFO.to_string()),
         }
     }
-    Ok((unicode_name.unwrap_or(name), mask))
+    Ok(PsdLayerExtra {
+        name: unicode_name.unwrap_or(name),
+        mask,
+        fill_opacity,
+        section_divider,
+        section_pass_through,
+    })
 }
 
 /// Parses a PSD layer mask metadata record honoring default fill color and invert flag.
 ///
 /// # Arguments
-///
 /// - `&[u8]` - Layer mask metadata bytes.
 /// - `u32` - Canvas width.
 /// - `u32` - Canvas height.
 /// - `bool` - Permissive compatibility mode.
 ///
 /// # Returns
-///
-/// - `Result<PsdMaskRecord, String>` - Initialized mask buffer and bounds.
+/// `Result<PsdMaskRecord, String>` - Initialized mask buffer and bounds.
 fn parse_layer_mask_data(
     bytes: &[u8],
     canvas_width: u32,
@@ -967,29 +1273,22 @@ fn parse_layer_mask_data(
     })
 }
 
-/// Validate and optionally decode the composite image.
+/// Validate and optionally decode the composite image with zero-copy RAW validation.
 ///
 /// # Arguments
 /// - `&mut Reader<'_>` - Cursor positioned at composite compression.
-/// - `(u32, u32)` - Canvas width and height.
-/// - `u16` - Bits per sample.
+/// - `PsdDocInfo` - Document dimensions, bit depth, color mode, version, and compat flags.
 /// - `u16` - Composite channel count.
 /// - `bool` - Whether to retain decoded RGBA samples.
-/// - `u16` - PSD or PSB file version.
-/// - `bool` - Permissive compatibility mode.
 ///
 /// # Returns
 /// `Result<Option<Rgba32FImage>, String>` - Optional image or a descriptive error.
 fn decode_composite(
     reader: &mut Reader<'_>,
-    dims: (u32, u32),
-    depth: u16,
+    doc: PsdDocInfo,
     channels: u16,
     keep: bool,
-    version: u16,
-    compat: bool,
 ) -> Result<Option<Rgba32FImage>, String> {
-    let (width, height): (u32, u32) = dims;
     let compression: u16 = reader.u16()?;
     if ![
         PSD_COMPRESSION_RAW,
@@ -1001,120 +1300,114 @@ fn decode_composite(
     {
         return Err(PSD_ERROR_COMPRESSION.to_string());
     }
-    let pixels: usize = (width as usize)
-        .checked_mul(height as usize)
+    let pixels: usize = (doc.width as usize)
+        .checked_mul(doc.height as usize)
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-    let row_bytes: usize = (width as usize)
-        .checked_mul(usize::from(depth / 8))
+    let row_bytes: usize = (doc.width as usize)
+        .checked_mul(usize::from(doc.depth / 8))
+        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+    let plane_bytes: usize = row_bytes
+        .checked_mul(doc.height as usize)
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     if compression == PSD_COMPRESSION_RAW {
-        let plane_bytes: usize = row_bytes
-            .checked_mul(height as usize)
-            .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
         let composite_bytes: usize = plane_bytes
             .checked_mul(channels as usize)
             .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
         if composite_bytes > reader.remaining() {
             return Err(PSD_ERROR_TRUNCATED.to_string());
         }
+        if !keep {
+            for _ in 0..channels as usize {
+                let plane: &[u8] = reader.take(plane_bytes)?;
+                validate_plane_finite(plane, doc.depth)?;
+            }
+            if !doc.compat && !reader.is_empty() {
+                return Err(PSD_ERROR_LENGTH.to_string());
+            }
+            return Ok(None);
+        }
     }
     let mut row_lengths: Vec<u32> = Vec::new();
     if compression == PSD_COMPRESSION_RLE {
-        let entries: usize = (height as usize)
+        let entries: usize = (doc.height as usize)
             .checked_mul(channels as usize)
             .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-        row_lengths = read_rle_row_lengths(reader, entries, version)?;
+        row_lengths = read_rle_row_lengths(reader, entries, doc.version)?;
     }
-    let sample_count: usize = pixels
-        .checked_mul(4)
-        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
-    let mut rgba: Vec<f32> = if keep {
-        vec![0.0; sample_count]
-    } else {
-        Vec::new()
-    };
-    let plane_bytes: usize = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-    let zip_planes: Option<Vec<Vec<u8>>> = if matches!(
+    let mut decoded_planes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(channels as usize);
+    if matches!(
         compression,
         PSD_COMPRESSION_ZIP | PSD_COMPRESSION_ZIP_PREDICTION
     ) {
-        let total_height: u32 = height
+        let total_height: u32 = doc
+            .height
             .checked_mul(u32::from(channels))
             .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-        let mut planes: Vec<u8> = decode_zip_plane(reader, width, total_height, depth)?;
+        let mut planes: Vec<u8> = decode_zip_plane(reader, doc.width, total_height, doc.depth)?;
         if compression == PSD_COMPRESSION_ZIP_PREDICTION {
-            undo_prediction(&mut planes, width, depth)?;
+            undo_prediction(&mut planes, doc.width, doc.depth)?;
         }
-        Some(
-            planes
-                .chunks_exact(plane_bytes)
-                .map(|plane: &[u8]| plane.to_vec())
-                .collect(),
-        )
+        for chunk in planes.chunks_exact(plane_bytes) {
+            validate_plane_finite(chunk, doc.depth)?;
+            decoded_planes.push(Cow::Owned(chunk.to_vec()));
+        }
+    } else if compression == PSD_COMPRESSION_RAW {
+        for _ in 0..channels as usize {
+            let plane: &[u8] = reader.take(plane_bytes)?;
+            validate_plane_finite(plane, doc.depth)?;
+            decoded_planes.push(Cow::Borrowed(plane));
+        }
     } else {
-        None
-    };
-    for channel in 0..channels as usize {
-        let plane: Vec<u8> = if let Some(planes) = &zip_planes {
-            planes
-                .get(channel)
-                .cloned()
-                .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?
-        } else {
-            match compression {
-                PSD_COMPRESSION_RAW => decode_plane(
-                    reader,
-                    PSD_COMPRESSION_RAW,
-                    width,
-                    height,
-                    depth,
-                    None,
-                    version,
-                )?,
-                _ => {
-                    let mut output: Vec<u8> = Vec::new();
-                    for row in 0..height as usize {
-                        let index: usize = channel * height as usize + row;
-                        let length: usize = usize::try_from(
-                            *row_lengths
-                                .get(index)
-                                .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?,
-                        )
-                        .map_err(|_| PSD_ERROR_LENGTH.to_string())?;
-                        let compressed: &[u8] = reader.take(length)?;
-                        output.extend_from_slice(&decode_packbits(compressed, row_bytes)?);
-                    }
-                    output
-                }
+        for channel in 0..channels as usize {
+            let mut row_slices: Vec<&[u8]> = Vec::with_capacity(doc.height as usize);
+            for row in 0..doc.height as usize {
+                let index: usize = channel * doc.height as usize + row;
+                let length: usize = usize::try_from(
+                    *row_lengths
+                        .get(index)
+                        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?,
+                )
+                .map_err(|_| PSD_ERROR_LENGTH.to_string())?;
+                row_slices.push(reader.take(length)?);
             }
-        };
-        validate_plane_finite(&plane, depth)?;
-        if keep && channel < 4 {
-            for pixel in 0..pixels {
-                rgba[pixel * 4 + channel] = decode_sample(&plane, pixel, depth, channel < 3);
-            }
+            let output: Vec<u8> = decode_rle_rows(&row_slices, row_bytes, plane_bytes)?;
+            validate_plane_finite(&output, doc.depth)?;
+            decoded_planes.push(Cow::Owned(output));
         }
     }
-    if !compat && !reader.is_empty() {
+    if !doc.compat && !reader.is_empty() {
         return Err(PSD_ERROR_LENGTH.to_string());
     }
     if !keep {
         return Ok(None);
     }
-    if channels == 3 {
-        for pixel in 0..pixels {
-            rgba[pixel * 4 + 3] = 1.0;
-        }
+    let color_channels: usize = usize::from(color_mode_channels(doc.color_mode)?);
+    let mut color_refs: [Option<&[u8]>; 5] = [None; 5];
+    for (ch, slot) in color_refs.iter_mut().enumerate().take(color_channels) {
+        *slot = decoded_planes.get(ch).map(|p: &Cow<'_, [u8]>| p.as_ref());
     }
-    let image: Rgba32FImage =
-        Rgba32FImage::from_raw(width, height, rgba).ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+    if decoded_planes.len() > color_channels {
+        color_refs[4] = decoded_planes
+            .get(color_channels)
+            .map(|p: &Cow<'_, [u8]>| p.as_ref());
+    }
+    let sample_count: usize = pixels
+        .checked_mul(4)
+        .ok_or_else(|| FORMAT_ERROR_MEMORY.to_string())?;
+    let mut rgba: Vec<f32> = vec![0.0; sample_count];
+    assemble_rgba_planes(
+        &mut rgba,
+        &color_refs,
+        [0, 0, doc.width as i32, doc.height as i32],
+        doc,
+    )?;
+    let image: Rgba32FImage = Rgba32FImage::from_raw(doc.width, doc.height, rgba)
+        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     validate_image(&image)?;
     Ok(Some(image))
 }
 
-/// Reject non-finite values in a 32-bit float plane.
+/// Reject non-finite values in a 32-bit float plane in parallel.
 ///
 /// # Arguments
 /// - `&[u8]` - Big-endian planar sample bytes.
@@ -1123,13 +1416,22 @@ fn decode_composite(
 /// # Returns
 /// `Result<(), String>` - Success or a non-finite-sample error.
 fn validate_plane_finite(plane: &[u8], depth: u16) -> Result<(), String> {
-    if depth == PSD_DEPTH_32
-        && plane
-            .as_chunks::<4>()
-            .0
+    if depth != PSD_DEPTH_32 {
+        return Ok(());
+    }
+    let chunks: &[[u8; 4]] = plane.as_chunks::<4>().0;
+    let has_nonfinite: bool = if chunks.len() >= 16_384 {
+        chunks.par_chunks(4096).any(|block: &[[u8; 4]]| {
+            block
+                .iter()
+                .any(|sample: &[u8; 4]| !f32::from_be_bytes(*sample).is_finite())
+        })
+    } else {
+        chunks
             .iter()
             .any(|sample: &[u8; 4]| !f32::from_be_bytes(*sample).is_finite())
-    {
+    };
+    if has_nonfinite {
         return Err(FORMAT_ERROR_NONFINITE.to_string());
     }
     Ok(())
@@ -1166,10 +1468,40 @@ fn read_rle_row_lengths(
     Ok(lengths)
 }
 
-/// Decode one raw or PackBits channel plane.
+/// Decode PackBits-compressed row slices into one contiguous plane in parallel.
 ///
 /// # Arguments
-/// - `&mut Reader<'_>` - Cursor positioned at the channel row table or samples.
+/// - `&[&[u8]]` - Compressed PackBits byte slices, one per row.
+/// - `usize` - Uncompressed byte length of one row.
+/// - `usize` - Total uncompressed byte length of the plane.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Decoded planar bytes or a malformed-stream error.
+fn decode_rle_rows(
+    row_slices: &[&[u8]],
+    row_bytes: usize,
+    plane_length: usize,
+) -> Result<Vec<u8>, String> {
+    let mut output: Vec<u8> = vec![0; plane_length];
+    if row_slices.len() >= 32 {
+        output
+            .par_chunks_exact_mut(row_bytes)
+            .zip(row_slices.par_iter())
+            .try_for_each(|(dst, &compressed): (&mut [u8], &&[u8])| {
+                decode_packbits_into(compressed, dst)
+            })?;
+    } else {
+        for (dst, &compressed) in output.chunks_exact_mut(row_bytes).zip(row_slices.iter()) {
+            decode_packbits_into(compressed, dst)?;
+        }
+    }
+    Ok(output)
+}
+
+/// Decode one RAW, PackBits, ZIP, or ZIP-prediction channel plane without copying RAW bytes.
+///
+/// # Arguments
+/// - `&mut Reader<'a>` - Cursor positioned at the channel row table or samples.
 /// - `u16` - Channel compression method.
 /// - `u32` - Plane width.
 /// - `u32` - Plane height.
@@ -1178,16 +1510,16 @@ fn read_rle_row_lengths(
 /// - `u16` - PSD or PSB file version.
 ///
 /// # Returns
-/// `Result<Vec<u8>, String>` - Planar sample bytes or a descriptive error.
-fn decode_plane(
-    reader: &mut Reader<'_>,
+/// `Result<Cow<'a, [u8]>, String>` - Borrowed or owned planar sample bytes or a descriptive error.
+fn decode_plane_cow<'a>(
+    reader: &mut Reader<'a>,
     compression: u16,
     width: u32,
     height: u32,
     depth: u16,
     expected_length: Option<usize>,
     version: u16,
-) -> Result<Vec<u8>, String> {
+) -> Result<Cow<'a, [u8]>, String> {
     let row_bytes: usize = (width as usize)
         .checked_mul(usize::from(depth / 8))
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
@@ -1202,16 +1534,16 @@ fn decode_plane(
             if expected_length.is_some_and(|value: usize| value != expected_plane_length) {
                 return Err(PSD_ERROR_LENGTH.to_string());
             }
-            Ok(reader.take(plane_length)?.to_vec())
+            Ok(Cow::Borrowed(reader.take(plane_length)?))
         }
         PSD_COMPRESSION_RLE => {
             let start_remaining: usize = reader.remaining();
             let row_lengths: Vec<u32> = read_rle_row_lengths(reader, height as usize, version)?;
-            let mut output: Vec<u8> = Vec::new();
+            let mut row_slices: Vec<&[u8]> = Vec::with_capacity(height as usize);
             for length in row_lengths {
-                let compressed: &[u8] = reader
-                    .take(usize::try_from(length).map_err(|_| PSD_ERROR_LENGTH.to_string())?)?;
-                output.extend_from_slice(&decode_packbits(compressed, row_bytes)?);
+                let len: usize =
+                    usize::try_from(length).map_err(|_| PSD_ERROR_LENGTH.to_string())?;
+                row_slices.push(reader.take(len)?);
             }
             let consumed: usize = start_remaining - reader.remaining();
             let expected_channel_length: usize = consumed
@@ -1220,22 +1552,17 @@ fn decode_plane(
             if expected_length.is_some_and(|value: usize| value != expected_channel_length) {
                 return Err(PSD_ERROR_LENGTH.to_string());
             }
-            Ok(output)
+            Ok(Cow::Owned(decode_rle_rows(
+                &row_slices,
+                row_bytes,
+                plane_length,
+            )?))
         }
         PSD_COMPRESSION_ZIP | PSD_COMPRESSION_ZIP_PREDICTION => {
             let start_remaining: usize = reader.remaining();
-            let output: Vec<u8> = decode_zip_plane(reader, width, height, depth)?;
+            let mut output: Vec<u8> = decode_zip_plane(reader, width, height, depth)?;
             if compression == PSD_COMPRESSION_ZIP_PREDICTION {
-                let mut output: Vec<u8> = output;
                 undo_prediction(&mut output, width, depth)?;
-                let consumed: usize = start_remaining - reader.remaining();
-                let expected_channel_length: usize = consumed
-                    .checked_add(2)
-                    .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-                if expected_length.is_some_and(|value: usize| value != expected_channel_length) {
-                    return Err(PSD_ERROR_LENGTH.to_string());
-                }
-                return Ok(output);
             }
             let consumed: usize = start_remaining - reader.remaining();
             let expected_channel_length: usize = consumed
@@ -1244,71 +1571,69 @@ fn decode_plane(
             if expected_length.is_some_and(|value: usize| value != expected_channel_length) {
                 return Err(PSD_ERROR_LENGTH.to_string());
             }
-            Ok(output)
+            Ok(Cow::Owned(output))
         }
         _ => Err(PSD_ERROR_COMPRESSION.to_string()),
     }
 }
 
-/// Body of the `undo_prediction` free function.
+/// Undo PSD/PSB horizontal ZIP prediction across rows in parallel.
 ///
 /// # Arguments
-///
-/// - `&mut [u8]` - Mutable reference to a `[u8]` (mutated in place).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u16` - A `u16` parameter.
+/// - `&mut [u8]` - Planar channel bytes to restore in place.
+/// - `u32` - Plane width in pixels.
+/// - `u16` - Bits per sample (`8`, `16`, or `32`).
 ///
 /// # Returns
-///
-/// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
+/// `Result<(), String>` - Success or a row-length overflow error.
 fn undo_prediction(data: &mut [u8], width: u32, depth: u16) -> Result<(), String> {
     let row_bytes: usize = (width as usize)
         .checked_mul(usize::from(depth / 8))
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     if depth == PSD_DEPTH_16 {
-        for row in data.chunks_exact_mut(row_bytes) {
-            let mut previous: u16 = 0;
-            for sample in row.as_chunks_mut::<2>().0 {
-                let value: u16 = u16::from_be_bytes(*sample);
-                previous = previous.wrapping_add(value);
-                *sample = previous.to_be_bytes();
-            }
-        }
+        data.par_chunks_exact_mut(row_bytes)
+            .for_each(|row: &mut [u8]| {
+                let mut previous: u16 = 0;
+                for sample in row.as_chunks_mut::<2>().0 {
+                    let value: u16 = u16::from_be_bytes(*sample);
+                    previous = previous.wrapping_add(value);
+                    *sample = previous.to_be_bytes();
+                }
+            });
         return Ok(());
     }
-    for row in data.chunks_exact_mut(row_bytes) {
-        let mut previous: u8 = 0;
-        for value in row {
-            previous = previous.wrapping_add(*value);
-            *value = previous;
-        }
-    }
-    if depth == PSD_DEPTH_32 {
-        for row in data.chunks_exact_mut(row_bytes) {
-            let mut restored: Vec<u8> = vec![0; row.len()];
-            for pixel in 0..width as usize {
-                for byte in 0..4 {
-                    restored[pixel * 4 + byte] = row[byte * width as usize + pixel];
-                }
+    let w: usize = width as usize;
+    data.par_chunks_exact_mut(row_bytes)
+        .for_each(|row: &mut [u8]| {
+            let mut previous: u8 = 0;
+            for value in row.iter_mut() {
+                previous = previous.wrapping_add(*value);
+                *value = previous;
             }
-            row.copy_from_slice(&restored);
-        }
-    }
+            if depth == PSD_DEPTH_32 {
+                let mut restored: Vec<u8> = vec![0; row.len()];
+                for pixel in 0..w {
+                    restored[pixel * 4] = row[pixel];
+                    restored[pixel * 4 + 1] = row[w + pixel];
+                    restored[pixel * 4 + 2] = row[w * 2 + pixel];
+                    restored[pixel * 4 + 3] = row[w * 3 + pixel];
+                }
+                row.copy_from_slice(&restored);
+            }
+        });
     Ok(())
 }
 
-/// Body of the `decode_zip_plane` free function.
+/// Inflate one zlib-compressed channel plane and advance the cursor.
 ///
 /// # Arguments
-///
-/// - `&mut Reader<'_>` - Mutable reference to a `Reader<'_>` (mutated in place).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u16` - A `u16` parameter.
+/// - `&mut Reader<'_>` - Cursor positioned at the zlib stream.
+/// - `u32` - Plane width.
+/// - `u32` - Plane height.
+/// - `u16` - Bits per sample.
 ///
 /// # Returns
-///
-/// - `Result<Vec<u8>, String>` - Result of the operation; an `Err` variant on failure.
+/// `Result<Vec<u8>, String>` - Inflated bytes or a compression error.
 fn decode_zip_plane(
     reader: &mut Reader<'_>,
     width: u32,
@@ -1324,7 +1649,7 @@ fn decode_zip_plane(
         .get(reader.get_position()..)
         .ok_or_else(|| PSD_ERROR_TRUNCATED.to_string())?;
     let mut decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
-    let mut output: Vec<u8> = Vec::new();
+    let mut output: Vec<u8> = Vec::with_capacity(expected);
     let read: io::Result<usize> = decoder
         .by_ref()
         .take((expected + 1) as u64)
@@ -1341,128 +1666,49 @@ fn decode_zip_plane(
     Ok(output)
 }
 
-/// Decode one bounded PackBits row.
+/// Decode one bounded PackBits row directly into a pre-allocated output slice.
 ///
 /// # Arguments
 /// - `&[u8]` - Compressed row bytes.
-/// - `usize` - Expected decoded row length.
+/// - `&mut [u8]` - Destination row slice with exact expected byte length.
 ///
 /// # Returns
-/// `Result<Vec<u8>, String>` - Decoded row or a malformed-stream error.
-fn decode_packbits(compressed: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+/// `Result<(), String>` - Success or a malformed-stream error.
+fn decode_packbits_into(compressed: &[u8], out: &mut [u8]) -> Result<(), String> {
+    let expected: usize = out.len();
     let mut reader: Reader<'_> = Reader::new(compressed);
-    let mut output: Vec<u8> = Vec::new();
+    let mut written: usize = 0;
     while !reader.is_empty() {
         let control: u8 = reader.u8()?;
         match control {
             0..=127 => {
                 let length: usize = usize::from(control) + 1;
-                output.extend_from_slice(reader.take(length)?);
+                let end: usize = written
+                    .checked_add(length)
+                    .ok_or_else(|| PSD_ERROR_PACKBITS.to_string())?;
+                if end > expected {
+                    return Err(PSD_ERROR_PACKBITS.to_string());
+                }
+                out[written..end].copy_from_slice(reader.take(length)?);
+                written = end;
             }
             128 => {}
             129..=255 => {
                 let length: usize = 257 - usize::from(control);
                 let value: u8 = reader.u8()?;
-                output.resize(
-                    output
-                        .len()
-                        .checked_add(length)
-                        .ok_or_else(|| PSD_ERROR_PACKBITS.to_string())?,
-                    value,
-                );
-            }
-        }
-        if output.len() > expected {
-            return Err(PSD_ERROR_PACKBITS.to_string());
-        }
-    }
-    if output.len() != expected {
-        return Err(PSD_ERROR_PACKBITS.to_string());
-    }
-    Ok(output)
-}
-
-/// Decode one planar sample into normalized linear RGBA form.
-///
-/// # Arguments
-/// - `&[u8]` - Planar sample bytes.
-/// - `usize` - Pixel index within the plane.
-/// - `u16` - Bits per sample.
-/// - `bool` - Whether sRGB-to-linear transfer applies.
-///
-/// # Returns
-/// `f32` - Decoded sample.
-fn decode_sample(plane: &[u8], pixel: usize, depth: u16, color: bool) -> f32 {
-    match depth {
-        PSD_DEPTH_8 => {
-            let value: f32 = f32::from(plane[pixel]) / 255.0;
-            if color { srgb_to_linear(value) } else { value }
-        }
-        PSD_DEPTH_16 => {
-            let offset: usize = pixel * 2;
-            let value: f32 = f32::from(u16::from_be_bytes(
-                plane[offset..offset + 2].try_into().unwrap_or([0; 2]),
-            )) / 65_535.0;
-            if color { srgb_to_linear(value) } else { value }
-        }
-        PSD_DEPTH_32 => {
-            let offset: usize = pixel * 4;
-            f32::from_be_bytes(plane[offset..offset + 4].try_into().unwrap_or([0; 4]))
-        }
-        _ => 0.0,
-    }
-}
-
-/// Scatter one decoded plane into a full-canvas RGBA buffer, clipping out-of-bounds pixels in compat mode.
-///
-/// # Arguments
-/// - `&mut [f32]` - Destination RGBA samples.
-/// - `&[u8]` - Source planar samples.
-/// - `(u32, u32)` - Canvas width and height.
-/// - `[i32; 4]` - Layer left, top, right, and bottom bounds.
-/// - `u16` - Bits per sample.
-/// - `usize` - Destination RGBA channel index.
-/// - `bool` - Permissive compatibility clipping.
-///
-/// # Returns
-/// `Result<(), String>` - Success or a rectangle error.
-fn scatter_plane(
-    rgba: &mut [f32],
-    plane: &[u8],
-    canvas_dims: (u32, u32),
-    rect: [i32; 4],
-    depth: u16,
-    channel: usize,
-    compat: bool,
-) -> Result<(), String> {
-    let (canvas_width, canvas_height): (u32, u32) = canvas_dims;
-    let [left, top, right, bottom]: [i32; 4] = rect;
-    let width: usize = (i64::from(right) - i64::from(left)).max(0) as usize;
-    let height: usize = (i64::from(bottom) - i64::from(top)).max(0) as usize;
-    for y in 0..height {
-        let cy: i64 = i64::from(top) + y as i64;
-        if cy < 0 || cy >= i64::from(canvas_height) {
-            if compat {
-                continue;
-            }
-            return Err(PSD_ERROR_RECT.to_string());
-        }
-        for x in 0..width {
-            let cx: i64 = i64::from(left) + x as i64;
-            if cx < 0 || cx >= i64::from(canvas_width) {
-                if compat {
-                    continue;
+                let end: usize = written
+                    .checked_add(length)
+                    .ok_or_else(|| PSD_ERROR_PACKBITS.to_string())?;
+                if end > expected {
+                    return Err(PSD_ERROR_PACKBITS.to_string());
                 }
-                return Err(PSD_ERROR_RECT.to_string());
+                out[written..end].fill(value);
+                written = end;
             }
-            let source: usize = y * width + x;
-            let target: usize = (cy as usize * canvas_width as usize + cx as usize) * 4 + channel;
-            let value: f32 = decode_sample(plane, source, depth, channel < 3);
-            let sample: &mut f32 = rgba
-                .get_mut(target)
-                .ok_or_else(|| PSD_ERROR_RECT.to_string())?;
-            *sample = value;
         }
+    }
+    if written != expected {
+        return Err(PSD_ERROR_PACKBITS.to_string());
     }
     Ok(())
 }
@@ -1546,12 +1792,13 @@ fn blend_code(blend: PsdBlend) -> &'static [u8; 4] {
     }
 }
 
-/// Encode one layer record and retain its channel payloads.
+/// Encode one layer record and compress its channel payloads in parallel.
 ///
 /// # Arguments
 /// - `&PsdLayer` - Layer to encode.
 /// - `u32` - Canvas width.
 /// - `u32` - Canvas height.
+/// - `u16` - Target bit depth (`8`, `16`, or `32`).
 /// - `u16` - PSD or PSB file version.
 ///
 /// # Returns
@@ -1560,37 +1807,29 @@ fn encode_layer(
     layer: &PsdLayer,
     width: u32,
     height: u32,
+    depth: u16,
     version: u16,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    for channel in 0..PSD_LAYER_CHANNELS as usize {
-        let plane: Vec<u8> = extract_plane(layer.get_image(), channel);
-        let block: Vec<u8> = if version == PSB_VERSION {
-            match encode_zip_prediction_plane(&plane, width, height)? {
-                Some(block) => block,
-                None => encode_channel(&plane, width, height, version)?,
-            }
-        } else {
-            encode_channel(&plane, width, height, version)?
-        };
-        blocks.push(block);
-    }
-    if let Some(samples) = layer.mask() {
-        let plane: Vec<u8> = samples
-            .iter()
-            .flat_map(|value: &f32| value.clamp(0.0, 1.0).to_be_bytes())
-            .collect();
-        let block: Vec<u8> = if version == PSB_VERSION {
-            match encode_zip_prediction_plane(&plane, width, height)? {
-                Some(block) => block,
-                None => encode_channel(&plane, width, height, version)?,
-            }
-        } else {
-            encode_channel(&plane, width, height, version)?
-        };
-        blocks.push(block);
-    }
     let has_mask: bool = layer.mask().is_some();
+    let total_channels: usize = PSD_LAYER_CHANNELS as usize + usize::from(has_mask);
+    let blocks: Vec<Vec<u8>> = (0..total_channels)
+        .into_par_iter()
+        .map(|index: usize| {
+            let plane: Vec<u8> = if index < PSD_LAYER_CHANNELS as usize {
+                extract_plane_depth(layer.get_image(), index, depth)
+            } else {
+                extract_mask_plane_depth(layer.mask().unwrap_or(&[]), depth)
+            };
+            if version == PSB_VERSION {
+                match encode_zip_prediction_plane_depth(&plane, width, depth)? {
+                    Some(block) => Ok(block),
+                    None => encode_channel_depth(&plane, width, height, depth, version),
+                }
+            } else {
+                encode_channel_depth(&plane, width, height, depth, version)
+            }
+        })
+        .collect::<Result<Vec<Vec<u8>>, String>>()?;
     let mut record: Vec<u8> = Vec::new();
     push_i32(&mut record, 0);
     push_i32(&mut record, 0);
@@ -1628,6 +1867,12 @@ fn encode_layer(
     push_u32(&mut extra, 0);
     push_pascal_name(&mut extra, layer.get_name_ref())?;
     push_unicode_name(&mut extra, layer.get_name_ref())?;
+    push_fill_opacity(&mut extra, layer.get_fill_opacity());
+    push_section_divider(
+        &mut extra,
+        layer.get_section_divider(),
+        layer.get_section_pass_through(),
+    );
     push_u32(
         &mut record,
         u32::try_from(extra.len()).map_err(|_| PSD_ERROR_OUTPUT.to_string())?,
@@ -1636,18 +1881,64 @@ fn encode_layer(
     Ok((record, blocks))
 }
 
-/// Body of the `push_layer_mask` free function.
+/// Append an optional `iOpa` fill opacity block when fill opacity differs from 1.0.
 ///
 /// # Arguments
-///
-/// - `&mut Vec<u8>` - Mutable reference to a `Vec<u8>` (mutated in place).
-/// - `&PsdLayer` - Shared reference to a `PsdLayer`.
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
+/// - `&mut Vec<u8>` - Layer extra-data destination buffer.
+/// - `f32` - Layer fill opacity in `0..=1`.
 ///
 /// # Returns
+/// `()` - Appends an `iOpa` additional-info block when non-default.
+fn push_fill_opacity(bytes: &mut Vec<u8>, fill_opacity: f32) {
+    if (fill_opacity - 1.0).abs() <= 1.0e-6 {
+        return;
+    }
+    let byte: u8 = (fill_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    bytes.extend_from_slice(PSD_RESOURCE_SIGNATURE);
+    bytes.extend_from_slice(PSD_INFO_FILL_OPACITY);
+    push_u32(bytes, 4);
+    bytes.extend_from_slice(&[byte, 0, 0, 0]);
+}
+
+/// Append an optional `lsct` section divider block for layer folder group markers.
 ///
-/// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
+/// # Arguments
+/// - `&mut Vec<u8>` - Layer extra-data destination buffer.
+/// - `PsdSectionDivider` - Layer section divider type.
+/// - `bool` - Whether the folder uses Pass Through blending.
+///
+/// # Returns
+/// `()` - Appends an `lsct` additional-info block when `divider != Normal`.
+fn push_section_divider(bytes: &mut Vec<u8>, divider: PsdSectionDivider, pass_through: bool) {
+    let code: u32 = match divider {
+        PsdSectionDivider::Normal => return,
+        PsdSectionDivider::OpenFolder => 1,
+        PsdSectionDivider::ClosedFolder => 2,
+        PsdSectionDivider::BoundingSectionDivider => 3,
+    };
+    bytes.extend_from_slice(PSD_RESOURCE_SIGNATURE);
+    bytes.extend_from_slice(PSD_INFO_SECTION);
+    if pass_through {
+        push_u32(bytes, 12);
+        push_u32(bytes, code);
+        bytes.extend_from_slice(PSD_RESOURCE_SIGNATURE);
+        bytes.extend_from_slice(PSD_BLEND_PASS_THROUGH);
+    } else {
+        push_u32(bytes, 4);
+        push_u32(bytes, code);
+    }
+}
+
+/// Write the layer mask metadata record inside layer extra data.
+///
+/// # Arguments
+/// - `&mut Vec<u8>` - Destination extra-data buffer.
+/// - `&PsdLayer` - Source layer.
+/// - `u32` - Canvas width.
+/// - `u32` - Canvas height.
+///
+/// # Returns
+/// `Result<(), String>` - Success or an output-size error.
 fn push_layer_mask(
     bytes: &mut Vec<u8>,
     layer: &PsdLayer,
@@ -1674,79 +1965,207 @@ fn push_layer_mask(
     Ok(())
 }
 
-/// Extract one big-endian float channel from an RGBA image.
+/// Extract one big-endian 8-bit, 16-bit, or 32-bit float channel plane in parallel.
 ///
 /// # Arguments
-/// - `&Rgba32FImage` - Source linear image.
-/// - `usize` - RGBA channel index.
+/// - `&Rgba32FImage` - Source linear RGBA32F image.
+/// - `usize` - RGBA channel index (`0..4`).
+/// - `u16` - Target bit depth (`8`, `16`, or `32`).
 ///
 /// # Returns
-/// `Vec<u8>` - Planar 32-bit float bytes.
-fn extract_plane(image: &Rgba32FImage, channel: usize) -> Vec<u8> {
-    let mut plane: Vec<u8> = Vec::with_capacity(image.as_raw().len());
-    for pixel in image.as_raw().as_chunks::<4>().0 {
-        plane.extend_from_slice(&pixel[channel].to_be_bytes());
+/// `Vec<u8>` - Big-endian planar channel bytes.
+fn extract_plane_depth(image: &Rgba32FImage, channel: usize, depth: u16) -> Vec<u8> {
+    let raw: &[f32] = image.as_raw();
+    let pixels: usize = raw.len() / 4;
+    let is_color: bool = channel < 3;
+    match depth {
+        PSD_DEPTH_8 => {
+            let srgb8_lut: &[u8] = linear_to_srgb_u8_lut();
+            let mut plane: Vec<u8> = vec![0; pixels];
+            plane
+                .par_iter_mut()
+                .zip(raw.par_chunks_exact(4))
+                .with_min_len(4096)
+                .for_each(|(dst, px): (&mut u8, &[f32])| {
+                    *dst = if is_color {
+                        srgb8_lut[(px[channel].clamp(0.0, 1.0) * 65_535.0).round() as usize]
+                    } else {
+                        (px[3].clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
+                });
+            plane
+        }
+        PSD_DEPTH_16 => {
+            let srgb16_table: &[f64] = srgb_u16_curve_table();
+            let mut plane: Vec<u8> = vec![0; pixels * 2];
+            plane
+                .par_chunks_exact_mut(2)
+                .zip(raw.par_chunks_exact(4))
+                .with_min_len(4096)
+                .for_each(|(dst, px): (&mut [u8], &[f32])| {
+                    let code: u16 = if is_color {
+                        linear_to_srgb_u16(px[channel], srgb16_table)
+                    } else {
+                        (px[3].clamp(0.0, 1.0) * 65_535.0).round() as u16
+                    };
+                    dst.copy_from_slice(&code.to_be_bytes());
+                });
+            plane
+        }
+        _ => {
+            let mut plane: Vec<u8> = vec![0; pixels * 4];
+            plane
+                .par_chunks_exact_mut(4)
+                .zip(raw.par_chunks_exact(4))
+                .with_min_len(4096)
+                .for_each(|(dst, px): (&mut [u8], &[f32])| {
+                    dst.copy_from_slice(&px[channel].to_be_bytes());
+                });
+            plane
+        }
     }
-    plane
 }
 
-/// Body of the `encode_zip_prediction_plane` free function.
+/// Extract a layer mask plane at 8-bit, 16-bit, or 32-bit float depth in parallel.
 ///
 /// # Arguments
-///
-/// - `&[u8]` - Shared reference to a `[u8]`.
-/// - `u32` - A 32-bit unsigned integer (`u32`).
-/// - `u32` - A 32-bit unsigned integer (`u32`).
+/// - `&[f32]` - Full-canvas linear mask samples in `0..=1`.
+/// - `u16` - Target bit depth (`8`, `16`, or `32`).
 ///
 /// # Returns
-///
-/// - `Result<Option<Vec<u8>>, String>` - Result of the operation; an `Err` variant on failure.
-fn encode_zip_prediction_plane(
-    plane: &[u8],
-    width: u32,
-    _height: u32,
-) -> Result<Option<Vec<u8>>, String> {
-    let row_bytes: usize = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-    let mut output: Vec<u8> = Vec::new();
-    push_u16(&mut output, PSD_COMPRESSION_ZIP_PREDICTION);
-    let mut predicted: Vec<u8> = Vec::with_capacity(plane.len());
-    for row in plane.chunks_exact(row_bytes) {
-        for byte in 0..4 {
-            for pixel in 0..width as usize {
-                predicted.push(row[pixel * 4 + byte]);
-            }
+/// `Vec<u8>` - Big-endian planar mask bytes.
+fn extract_mask_plane_depth(samples: &[f32], depth: u16) -> Vec<u8> {
+    match depth {
+        PSD_DEPTH_8 => samples
+            .par_iter()
+            .map(|value: &f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect(),
+        PSD_DEPTH_16 => {
+            let mut plane: Vec<u8> = vec![0; samples.len() * 2];
+            plane
+                .par_chunks_exact_mut(2)
+                .zip(samples.par_iter())
+                .with_min_len(4096)
+                .for_each(|(dst, value): (&mut [u8], &f32)| {
+                    let code: u16 = (value.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                    dst.copy_from_slice(&code.to_be_bytes());
+                });
+            plane
         }
-        let start: usize = predicted.len() - row_bytes;
-        for index in (start + 1..predicted.len()).rev() {
-            predicted[index] = predicted[index].wrapping_sub(predicted[index - 1]);
+        _ => {
+            let mut plane: Vec<u8> = vec![0; samples.len() * 4];
+            plane
+                .par_chunks_exact_mut(4)
+                .zip(samples.par_iter())
+                .with_min_len(4096)
+                .for_each(|(dst, value): (&mut [u8], &f32)| {
+                    dst.copy_from_slice(&value.clamp(0.0, 1.0).to_be_bytes());
+                });
+            plane
         }
     }
-    let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::default());
+}
+
+/// Compress a channel plane using PSD/PSB ZIP with horizontal prediction for 8/16/32-bit depth.
+///
+/// # Arguments
+/// - `&[u8]` - Uncompressed big-endian planar channel bytes.
+/// - `u32` - Plane width in pixels.
+/// - `u16` - Bits per sample (`8`, `16`, or `32`).
+///
+/// # Returns
+/// `Result<Option<Vec<u8>>, String>` - Compression-tagged ZIP-prediction block or an error.
+fn encode_zip_prediction_plane_depth(
+    plane: &[u8],
+    width: u32,
+    depth: u16,
+) -> Result<Option<Vec<u8>>, String> {
+    let row_bytes: usize = (width as usize)
+        .checked_mul(usize::from(depth / 8))
+        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+    let w: usize = width as usize;
+    let mut predicted: Vec<u8> = vec![0; plane.len()];
+    match depth {
+        PSD_DEPTH_8 => {
+            predicted
+                .par_chunks_exact_mut(row_bytes)
+                .zip(plane.par_chunks_exact(row_bytes))
+                .for_each(|(dst, src): (&mut [u8], &[u8])| {
+                    let mut prev: u8 = 0;
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s.wrapping_sub(prev);
+                        prev = s;
+                    }
+                });
+        }
+        PSD_DEPTH_16 => {
+            predicted
+                .par_chunks_exact_mut(row_bytes)
+                .zip(plane.par_chunks_exact(row_bytes))
+                .for_each(|(dst, src): (&mut [u8], &[u8])| {
+                    let mut prev: u16 = 0;
+                    for (d, s) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<2>().0.iter())
+                    {
+                        let cur: u16 = u16::from_be_bytes(*s);
+                        *d = cur.wrapping_sub(prev).to_be_bytes();
+                        prev = cur;
+                    }
+                });
+        }
+        _ => {
+            predicted
+                .par_chunks_exact_mut(row_bytes)
+                .zip(plane.par_chunks_exact(row_bytes))
+                .for_each(|(dst, src): (&mut [u8], &[u8])| {
+                    for pixel in 0..w {
+                        dst[pixel] = src[pixel * 4];
+                        dst[w + pixel] = src[pixel * 4 + 1];
+                        dst[w * 2 + pixel] = src[pixel * 4 + 2];
+                        dst[w * 3 + pixel] = src[pixel * 4 + 3];
+                    }
+                    for index in (1..row_bytes).rev() {
+                        dst[index] = dst[index].wrapping_sub(dst[index - 1]);
+                    }
+                });
+        }
+    }
+    let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder
         .write_all(&predicted)
         .map_err(|_| PSD_ERROR_COMPRESSION.to_string())?;
     let compressed: Vec<u8> = encoder
         .finish()
         .map_err(|_| PSD_ERROR_COMPRESSION.to_string())?;
+    let mut output: Vec<u8> = Vec::with_capacity(2 + compressed.len());
+    push_u16(&mut output, PSD_COMPRESSION_ZIP_PREDICTION);
     output.extend_from_slice(&compressed);
     Ok(Some(output))
 }
 
-/// Encode a channel using PackBits or raw fallback.
+/// Encode a channel plane using PackBits RLE or RAW fallback for any supported bit depth.
 ///
 /// # Arguments
-/// - `&[u8]` - Planar 32-bit float samples.
+/// - `&[u8]` - Planar sample bytes.
 /// - `u32` - Plane width.
 /// - `u32` - Plane height.
+/// - `u16` - Bits per sample (`8`, `16`, or `32`).
 /// - `u16` - PSD v1 or PSB v2 file version.
 ///
 /// # Returns
 /// `Result<Vec<u8>, String>` - Compression-tagged channel bytes or a size error.
-fn encode_channel(plane: &[u8], width: u32, height: u32, version: u16) -> Result<Vec<u8>, String> {
+fn encode_channel_depth(
+    plane: &[u8],
+    width: u32,
+    height: u32,
+    depth: u16,
+    version: u16,
+) -> Result<Vec<u8>, String> {
     let row_bytes: usize = (width as usize)
-        .checked_mul(4)
+        .checked_mul(usize::from(depth / 8))
         .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
     let max_row: usize = if version == PSB_VERSION {
         u32::MAX as usize
@@ -1754,7 +2173,7 @@ fn encode_channel(plane: &[u8], width: u32, height: u32, version: u16) -> Result
         usize::from(u16::MAX)
     };
     if row_bytes > max_row {
-        let mut block: Vec<u8> = Vec::new();
+        let mut block: Vec<u8> = Vec::with_capacity(2 + plane.len());
         push_u16(&mut block, PSD_COMPRESSION_RAW);
         block.extend_from_slice(plane);
         return Ok(block);
@@ -1762,16 +2181,16 @@ fn encode_channel(plane: &[u8], width: u32, height: u32, version: u16) -> Result
     if let Some(block) = encode_rle_plane(plane, row_bytes, height, version)? {
         return Ok(block);
     }
-    let mut block: Vec<u8> = Vec::new();
+    let mut block: Vec<u8> = Vec::with_capacity(2 + plane.len());
     push_u16(&mut block, PSD_COMPRESSION_RAW);
     block.extend_from_slice(plane);
     Ok(block)
 }
 
-/// Encode a complete PackBits channel when every row length fits.
+/// Encode a complete PackBits channel in parallel when every row length fits.
 ///
 /// # Arguments
-/// - `&[u8]` - Planar 32-bit float samples.
+/// - `&[u8]` - Planar sample bytes.
 /// - `usize` - Bytes per row.
 /// - `u32` - Plane height.
 /// - `u16` - PSD v1 or PSB v2 file version.
@@ -1789,25 +2208,32 @@ fn encode_rle_plane(
     } else {
         usize::from(u16::MAX)
     };
-    let mut rows: Vec<Vec<u8>> = Vec::new();
-    for row in 0..height as usize {
-        let start: usize = row
-            .checked_mul(row_bytes)
-            .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-        let end: usize = start
-            .checked_add(row_bytes)
-            .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
-        let compressed: Vec<u8> = encode_packbits_row(
-            plane
-                .get(start..end)
-                .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?,
-        );
-        if compressed.len() > max_row {
+    let expected_bytes: usize = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+    if plane.len() != expected_bytes {
+        return Err(PSD_ERROR_LENGTH.to_string());
+    }
+    let rows: Vec<Vec<u8>> = if height >= 32 {
+        plane
+            .par_chunks_exact(row_bytes)
+            .map(encode_packbits_row)
+            .collect()
+    } else {
+        plane
+            .chunks_exact(row_bytes)
+            .map(encode_packbits_row)
+            .collect()
+    };
+    let mut payload_len: usize = 0_usize;
+    for row in &rows {
+        if row.len() > max_row {
             return Ok(None);
         }
-        rows.push(compressed);
+        payload_len += row.len();
     }
-    let mut output: Vec<u8> = Vec::new();
+    let table_len: usize = rows.len() * if version == PSB_VERSION { 4 } else { 2 };
+    let mut output: Vec<u8> = Vec::with_capacity(2 + table_len + payload_len);
     push_u16(&mut output, PSD_COMPRESSION_RLE);
     for row in &rows {
         if version == PSB_VERSION {
@@ -1836,33 +2262,33 @@ fn encode_rle_plane(
 /// # Returns
 /// `Vec<u8>` - PackBits row bytes.
 fn encode_packbits_row(row: &[u8]) -> Vec<u8> {
-    let mut output: Vec<u8> = Vec::new();
+    let len: usize = row.len();
+    let mut output: Vec<u8> = Vec::with_capacity(len + (len >> 6) + 4);
     let mut position: usize = 0;
-    while position < row.len() {
-        let mut run: usize = 1;
-        while run < 128 && position + run < row.len() && row[position + run] == row[position] {
-            run += 1;
-        }
-        if run >= 3 {
+    while position < len {
+        let b0: u8 = row[position];
+        if position + 2 < len && row[position + 1] == b0 && row[position + 2] == b0 {
+            let mut run: usize = 3;
+            let max_run: usize = (len - position).min(128);
+            while run < max_run && row[position + run] == b0 {
+                run += 1;
+            }
             output.push((257 - run) as u8);
-            output.push(row[position]);
+            output.push(b0);
             position += run;
             continue;
         }
         let start: usize = position;
-        position += run;
-        while position < row.len() && position - start < 128 {
-            let mut next_run: usize = 1;
-            while next_run < 128
-                && position + next_run < row.len()
-                && row[position + next_run] == row[position]
+        position += 1;
+        let limit: usize = (start + 128).min(len);
+        while position < limit {
+            if position + 2 < len
+                && row[position] == row[position + 1]
+                && row[position] == row[position + 2]
             {
-                next_run += 1;
-            }
-            if next_run >= 3 {
                 break;
             }
-            position += next_run.min(128 - (position - start));
+            position += 1;
         }
         let literal: &[u8] = &row[start..position];
         output.push((literal.len() - 1) as u8);
@@ -1895,7 +2321,7 @@ fn push_pascal_name(bytes: &mut Vec<u8>, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Append the Unicode layer-name additional-info block.
+/// Append the Unicode layer-name additional-info block when needed.
 ///
 /// # Arguments
 /// - `&mut Vec<u8>` - Destination byte buffer.
@@ -1904,14 +2330,14 @@ fn push_pascal_name(bytes: &mut Vec<u8>, name: &str) -> Result<(), String> {
 /// # Returns
 /// `Result<(), String>` - Success or a name-size error.
 fn push_unicode_name(bytes: &mut Vec<u8>, name: &str) -> Result<(), String> {
-    let mut units: Vec<u16> = Vec::new();
+    if name.is_ascii() && name.len() <= PSD_NAME_MAX {
+        return Ok(());
+    }
+    let mut units: Vec<u16> = Vec::with_capacity(name.len());
     for value in name.chars() {
         let mut buffer: [u16; 2] = [0; 2];
         let encoded: &mut [u16] = value.encode_utf16(&mut buffer);
         units.extend_from_slice(encoded);
-    }
-    if name.is_ascii() && name.len() <= PSD_NAME_MAX {
-        return Ok(());
     }
     let data_length: usize = units
         .len()
@@ -1934,30 +2360,26 @@ fn push_unicode_name(bytes: &mut Vec<u8>, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Body of the `length_width` free function.
+/// Return the byte width of a PSD v1 (4) or PSB v2 (8) length field.
 ///
 /// # Arguments
-///
-/// - `u16` - A `u16` parameter.
+/// - `u16` - PSD or PSB file version.
 ///
 /// # Returns
-///
-/// - `usize` - A non-negative integer.
+/// `usize` - Length field width in bytes.
 fn length_width(version: u16) -> usize {
     if version == PSB_VERSION { 8 } else { 4 }
 }
 
-/// Body of the `push_length` free function.
+/// Append a 32-bit (PSD) or 64-bit (PSB) big-endian section length.
 ///
 /// # Arguments
-///
-/// - `&mut Vec<u8>` - Mutable reference to a `Vec<u8>` (mutated in place).
-/// - `usize` - A non-negative integer (`usize`).
-/// - `u16` - A `u16` parameter.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+/// - `usize` - Byte length value.
+/// - `u16` - PSD or PSB file version.
 ///
 /// # Returns
-///
-/// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
+/// `Result<(), String>` - Success or an output-bounds error.
 fn push_length(bytes: &mut Vec<u8>, value: usize, version: u16) -> Result<(), String> {
     if version == PSB_VERSION {
         let value: u64 = u64::try_from(value).map_err(|_| PSD_ERROR_OUTPUT.to_string())?;
@@ -1971,18 +2393,16 @@ fn push_length(bytes: &mut Vec<u8>, value: usize, version: u16) -> Result<(), St
     Ok(())
 }
 
-/// Body of the `write_length` free function.
+/// Patch a 32-bit (PSD) or 64-bit (PSB) big-endian section length in place.
 ///
 /// # Arguments
-///
-/// - `&mut [u8]` - Mutable reference to a `[u8]` (mutated in place).
-/// - `usize` - A non-negative integer (`usize`).
-/// - `usize` - A non-negative integer (`usize`).
-/// - `u16` - A `u16` parameter.
+/// - `&mut [u8]` - Destination byte buffer.
+/// - `usize` - Byte offset of the length field.
+/// - `usize` - Byte length value.
+/// - `u16` - PSD or PSB file version.
 ///
 /// # Returns
-///
-/// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
+/// `Result<(), String>` - Success or an output-bounds error.
 fn write_length(bytes: &mut [u8], offset: usize, value: usize, version: u16) -> Result<(), String> {
     if version == PSB_VERSION {
         let value: u64 = u64::try_from(value).map_err(|_| PSD_ERROR_OUTPUT.to_string())?;

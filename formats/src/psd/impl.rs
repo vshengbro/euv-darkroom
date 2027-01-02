@@ -164,11 +164,14 @@ impl PsdLayer {
             name,
             visible,
             opacity,
+            fill_opacity: 1.0,
             blend,
             image,
             mask: None,
             mask_enabled: true,
             clipped: false,
+            section_divider: PsdSectionDivider::Normal,
+            section_pass_through: false,
         })
     }
 
@@ -203,6 +206,51 @@ impl PsdLayer {
     /// `Self` - Layer with updated clipping metadata.
     pub fn with_clipped(self, clipped: bool) -> Self {
         Self { clipped, ..self }
+    }
+
+    /// Set the layer fill opacity (`iOpa`) in the inclusive range 0..=1.
+    ///
+    /// # Arguments
+    /// - `f32` - Fill opacity in the inclusive range 0..=1.
+    ///
+    /// # Returns
+    /// `Result<Self, String>` - Layer with updated fill opacity or a validation error.
+    pub fn with_fill_opacity(self, fill_opacity: f32) -> Result<Self, String> {
+        if !fill_opacity.is_finite() || !(0.0..=1.0).contains(&fill_opacity) {
+            return Err(PSD_ERROR_FILL_OPACITY.to_string());
+        }
+        Ok(Self {
+            fill_opacity,
+            ..self
+        })
+    }
+
+    /// Set the Photoshop folder group section divider (`lsct`) marker.
+    ///
+    /// # Arguments
+    /// - `PsdSectionDivider` - Folder section divider variant.
+    ///
+    /// # Returns
+    /// `Self` - Layer with updated section divider metadata.
+    pub fn with_section_divider(self, section_divider: PsdSectionDivider) -> Self {
+        Self {
+            section_divider,
+            ..self
+        }
+    }
+
+    /// Set whether a folder group uses Photoshop Pass Through blending.
+    ///
+    /// # Arguments
+    /// - `bool` - Whether Pass Through mode is enabled.
+    ///
+    /// # Returns
+    /// `Self` - Layer with updated Pass Through metadata.
+    pub fn with_section_pass_through(self, section_pass_through: bool) -> Self {
+        Self {
+            section_pass_through,
+            ..self
+        }
     }
 
     /// Borrow the full-canvas mask samples when present.
@@ -340,6 +388,21 @@ impl Formats {
         encode_psd(layers)
     }
 
+    /// Encode bottom-to-top layers as a PSD v1 RGB file at 8-bit, 16-bit, or 32-bit float depth.
+    ///
+    /// # Arguments
+    /// - `&[PsdLayer]` - Validated layers sharing one full-canvas size.
+    /// - `ExportBitDepth` - Channel sample bit depth (`Bits8`, `Bits16`, or `Float32`).
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - PSD bytes or a descriptive error.
+    pub fn encode_psd_with_depth(
+        layers: &[PsdLayer],
+        bit_depth: ExportBitDepth,
+    ) -> Result<Vec<u8>, String> {
+        encode_document(layers, PSD_VERSION, bit_depth)
+    }
+
     /// Encode bottom-to-top layers as a PSB v2 RGB file with 32-bit float samples.
     /// Layer channels prefer ZIP prediction compression and fall back to RAW/RLE.
     ///
@@ -349,6 +412,21 @@ impl Formats {
     /// # Returns
     /// `Result<Vec<u8>, String>` - PSB bytes or a descriptive error.
     pub fn encode_psb(layers: &[PsdLayer]) -> Result<Vec<u8>, String> {
-        encode_document(layers, PSB_VERSION)
+        encode_document(layers, PSB_VERSION, ExportBitDepth::Float32)
+    }
+
+    /// Encode bottom-to-top layers as a PSB v2 RGB file at 8-bit, 16-bit, or 32-bit float depth.
+    ///
+    /// # Arguments
+    /// - `&[PsdLayer]` - Validated layers sharing one full-canvas size.
+    /// - `ExportBitDepth` - Channel sample bit depth (`Bits8`, `Bits16`, or `Float32`).
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - PSB bytes or a descriptive error.
+    pub fn encode_psb_with_depth(
+        layers: &[PsdLayer],
+        bit_depth: ExportBitDepth,
+    ) -> Result<Vec<u8>, String> {
+        encode_document(layers, PSB_VERSION, bit_depth)
     }
 }

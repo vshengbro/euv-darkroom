@@ -66,3 +66,13 @@ pub(crate) const ICC_CURV_ENTRIES: usize = 256;
 pub(crate) const ICC_DECODE_LUT_LEN: usize = 1024;
 /// TIFF tag identifier for embedded ICC color profiles (`0x8773`).
 pub(crate) const TIFF_TAG_ICC_PROFILE: u16 = 34_675;
+/// Number of entries in the 8-bit sRGB-to-linear lookup table.
+pub(crate) const SRGB_U8_LUT_LEN: usize = 256;
+/// Number of entries in the 16-bit sRGB-to-linear and linear-to-sRGB8 lookup tables.
+pub(crate) const SRGB_U16_LUT_LEN: usize = 65_536;
+/// CIE Lab inverse transfer threshold constant `6 / 29`.
+pub(crate) const LAB_DELTA: f32 = 6.0 / 29.0;
+/// CIE Lab linear slope constant `3 * (6 / 29)^2`.
+pub(crate) const LAB_DELTA_SQ_3: f32 = 3.0 * LAB_DELTA * LAB_DELTA;
+/// CIE Lab linear offset constant `4 / 29`.
+pub(crate) const LAB_OFFSET: f32 = 4.0 / 29.0;

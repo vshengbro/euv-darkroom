@@ -83,7 +83,7 @@ where
     if flips == (false, false, false) {
         rgba.par_chunks_exact_mut(4)
             .zip(pixels.par_iter())
-            .with_min_len(4096)
+            .with_min_len(8192)
             .for_each(|(dst, sample): (&mut [f32], &T)| match convert(sample) {
                 Some(pixel) => dst.copy_from_slice(&pixel),
                 None => invalid.store(true, Ordering::Relaxed),
@@ -164,7 +164,7 @@ pub(crate) fn decode_raw(bytes: &[u8]) -> Result<Vec<Rgba32FImage>, String> {
     decode_raw_configured(bytes, &RawDevelopOptions::default())
 }
 
-/// Decode and develop a native RAW image applying user development options.
+/// Decode and develop a native RAW image applying full rawler 0.9.0 demosaic, highlight, and half-size overrides.
 ///
 /// # Arguments
 /// - `&[u8]` - Encoded RAW bytes.
@@ -180,6 +180,8 @@ pub(crate) fn decode_raw_configured(
     let use_orient: bool = options.get_use_camera_orientation();
     let white_balance: RawWhiteBalance = options.get_white_balance();
     let highlight_mode: RawHighlightMode = options.get_highlight_mode();
+    let demosaic_alg: DemosaicAlgorithm = options.get_demosaic();
+    let half_size: bool = options.get_half_size() || demosaic_alg == DemosaicAlgorithm::HalfSize;
     let mut image: Rgba32FImage = raw_catch(
         || -> Result<Rgba32FImage, String> {
             let source: rawsource::RawSource = rawsource::RawSource::new_from_slice(bytes);
@@ -221,9 +223,30 @@ pub(crate) fn decode_raw_configured(
                 imgop::develop::RawDevelop::new_with(&steps);
             develop.highlights = match highlight_mode {
                 RawHighlightMode::Clip => HighlightMode::Clip,
-                RawHighlightMode::Blend | RawHighlightMode::Reconstruct => HighlightMode::Compress,
+                RawHighlightMode::Blend
+                | RawHighlightMode::Reconstruct
+                | RawHighlightMode::Compress => HighlightMode::Compress,
+            };
+            develop.bayer_demosaic = match demosaic_alg {
+                DemosaicAlgorithm::Auto | DemosaicAlgorithm::Ppg | DemosaicAlgorithm::HalfSize => {
+                    BayerDemosaic::Ppg
+                }
+                DemosaicAlgorithm::Ahd => BayerDemosaic::Ahd,
+                DemosaicAlgorithm::Vng => BayerDemosaic::Vng,
+                DemosaicAlgorithm::Rcd => BayerDemosaic::Rcd,
+                DemosaicAlgorithm::Bilinear => BayerDemosaic::Bilinear,
+            };
+            develop.xtrans_demosaic = match demosaic_alg {
+                DemosaicAlgorithm::Vng => XTransDemosaic::Vng,
+                _ => XTransDemosaic::Markesteijn,
+            };
+            let demosaic_quality: DemosaicQuality = if half_size {
+                DemosaicQuality::Preview
+            } else {
+                DemosaicQuality::Quality
             };
             let render_opts: RenderOptions = RenderOptions {
+                demosaic: demosaic_quality,
                 extended_range: highlight_mode != RawHighlightMode::Clip,
                 ..develop.render_options()
             };
@@ -234,7 +257,9 @@ pub(crate) fn decode_raw_configured(
         RAW_ERROR_PANIC,
     )
     .unwrap_or_else(|message: String| Err(format!("{RAW_ERROR_DEVELOP}: {message}")))?;
-    apply_raw_develop_options(&mut image, options)?;
-    validate_image(&image)?;
+    let modified: bool = apply_raw_develop_options(&mut image, options)?;
+    if modified {
+        validate_image(&image)?;
+    }
     Ok(vec![image])
 }

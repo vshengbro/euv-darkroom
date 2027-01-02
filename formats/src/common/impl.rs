@@ -9,6 +9,7 @@ impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             jpeg_quality: JPEG_QUALITY,
+            webp_quality: WEBP_QUALITY_DEFAULT,
             bit_depth: ExportBitDepth::Bits16,
             flatten_alpha: true,
             matte_rgb: [0.0, 0.0, 0.0],
@@ -31,7 +32,25 @@ impl Default for RawDevelopOptions {
             output_space: WorkingColorSpace::LinearSrgb,
             denoise_strength: 0.0,
             use_camera_orientation: true,
+            demosaic: DemosaicAlgorithm::Auto,
+            half_size: false,
         }
+    }
+}
+
+/// Inherent implementation of [`AnimationFrame`].
+impl AnimationFrame {
+    /// Construct a validated animation frame with linear pixels and millisecond display delay.
+    ///
+    /// # Arguments
+    /// - `Rgba32FImage` - Linear straight-alpha RGBA32F pixel buffer.
+    /// - `u32` - Display delay in milliseconds.
+    ///
+    /// # Returns
+    /// `Result<Self, String>` - Validated animation frame or an error.
+    pub fn new(image: Rgba32FImage, delay_ms: u32) -> Result<Self, String> {
+        validate_image(&image)?;
+        Ok(Self { image, delay_ms })
     }
 }
 
@@ -74,6 +93,20 @@ impl Formats {
             EXT_SER => decode_ser(bytes),
             EXT_FITS | EXT_FIT => decode_fits(bytes),
             EXT_EXR => decode_raster(bytes, ImageFormat::OpenExr),
+            EXT_APNG => decode_apng_animation(bytes).map(|frames: Vec<AnimationFrame>| {
+                frames
+                    .into_iter()
+                    .map(|frame: AnimationFrame| frame.image)
+                    .collect()
+            }),
+            EXT_PNG if is_apng_bytes(bytes) => {
+                decode_apng_animation(bytes).map(|frames: Vec<AnimationFrame>| {
+                    frames
+                        .into_iter()
+                        .map(|frame: AnimationFrame| frame.image)
+                        .collect()
+                })
+            }
             _ => {
                 let format: ImageFormat = ImageFormat::from_extension(&extension)
                     .ok_or_else(|| format!("{FORMAT_ERROR_EXTENSION}: {extension}"))?;
@@ -86,7 +119,7 @@ impl Formats {
         }
     }
 
-    /// Decode and develop a RAW or DNG image with configurable white balance, exposure and color space.
+    /// Decode and develop a RAW or DNG image with configurable white balance, exposure, demosaic, and color space.
     ///
     /// # Arguments
     /// - `&[u8]` - Encoded RAW or DNG file bytes.
@@ -110,6 +143,60 @@ impl Formats {
         decode_dng_pure(bytes, options)
     }
 
+    /// Demosaic a single-channel Bayer CFA sensor plane using directional edge-aware Malvar-He-Cutler 5x5 interpolation.
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Normalized CFA samples in row-major order.
+    /// - `u32` - Sensor width in pixels.
+    /// - `u32` - Sensor height in pixels.
+    /// - `[u8; 4]` - 2x2 Bayer pattern using `0 = R`, `1 = G`, `2 = B`.
+    ///
+    /// # Returns
+    /// `Result<Rgba32FImage, String>` - Demosaiced linear RGBA32F image or an error.
+    pub fn demosaic_bayer_mhc(
+        samples: &[f32],
+        width: u32,
+        height: u32,
+        cfa_pattern: [u8; 4],
+    ) -> Result<Rgba32FImage, String> {
+        validate_dimensions(width, height)?;
+        let tile: [usize; 4] = [
+            usize::from(cfa_pattern[0]),
+            usize::from(cfa_pattern[1]),
+            usize::from(cfa_pattern[2]),
+            usize::from(cfa_pattern[3]),
+        ];
+        if tile.iter().any(|&c: &usize| c > 2) {
+            return Err(FORMAT_ERROR_DIMENSIONS.to_string());
+        }
+        demosaic_bayer_mhc_rows(samples, width, height, tile)
+            .ok_or_else(|| FORMAT_ERROR_DIMENSIONS.to_string())
+    }
+
+    /// Demosaic a single-channel Fuji X-Trans 6x6 CFA sensor plane using directional edge-aware interpolation.
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Normalized CFA samples in row-major order.
+    /// - `u32` - Sensor width in pixels.
+    /// - `u32` - Sensor height in pixels.
+    /// - `&[u8; 36]` - 6x6 X-Trans pattern using `0 = R`, `1 = G`, `2 = B`.
+    ///
+    /// # Returns
+    /// `Result<Rgba32FImage, String>` - Demosaiced linear RGBA32F image or an error.
+    pub fn demosaic_xtrans(
+        samples: &[f32],
+        width: u32,
+        height: u32,
+        cfa_pattern: &[u8; 36],
+    ) -> Result<Rgba32FImage, String> {
+        validate_dimensions(width, height)?;
+        if cfa_pattern.iter().any(|&c: &u8| c > 2) {
+            return Err(FORMAT_ERROR_DIMENSIONS.to_string());
+        }
+        demosaic_xtrans_rows(samples, width, height, cfa_pattern)
+            .ok_or_else(|| FORMAT_ERROR_DIMENSIONS.to_string())
+    }
+
     /// Read non-sensitive camera and exposure metadata without decoding pixels.
     ///
     /// # Arguments
@@ -121,7 +208,7 @@ impl Formats {
         camera_metadata(bytes)
     }
 
-    /// Inspect structured camera, FITS, SER, PSD or raster file metadata without full pixel export.
+    /// Inspect structured camera, GPS, IPTC, FITS, SER, PSD or raster file metadata without full pixel export.
     ///
     /// # Arguments
     /// - `&[u8]` - Encoded file bytes.
@@ -206,6 +293,16 @@ impl Formats {
                     .map_err(map_image_error)?;
             }
             EXT_FITS | EXT_FIT => return encode_fits(image),
+            EXT_PDF => return encode_pdf_document(image),
+            EXT_SVG => return encode_svg_document(image),
+            EXT_GIF => {
+                let frame: AnimationFrame = AnimationFrame::new(image.clone(), 100)?;
+                return encode_gif_animation(from_ref(&frame), 0);
+            }
+            EXT_APNG => {
+                let frame: AnimationFrame = AnimationFrame::new(image.clone(), 100)?;
+                return encode_apng_animation(from_ref(&frame), 0);
+            }
             _ => return Err(format!("{FORMAT_ERROR_ENCODE}: {extension}")),
         }
         Ok(output)
@@ -216,7 +313,7 @@ impl Formats {
     /// # Arguments
     /// - `&Rgba32FImage` - Linear RGBA32F image in Linear sRGB working space.
     /// - `&str` - Target format extension without dot.
-    /// - `&ExportOptions` - Precision, JPEG quality, matte and color space configuration.
+    /// - `&ExportOptions` - Precision, JPEG/WebP quality, matte and color space configuration.
     ///
     /// # Returns
     /// `Result<Vec<u8>, String>` - Encoded file bytes or a descriptive error.
@@ -228,6 +325,9 @@ impl Formats {
         validate_image(image)?;
         if !(1..=100).contains(&options.get_jpeg_quality()) {
             return Err(FORMAT_ERROR_QUALITY.to_string());
+        }
+        if !(1..=100).contains(&options.get_webp_quality()) {
+            return Err(FORMAT_ERROR_WEBP_QUALITY.to_string());
         }
         let converted: Rgba32FImage = convert_image_space(image, options.get_color_space());
         let src: &Rgba32FImage = &converted;
@@ -300,7 +400,8 @@ impl Formats {
                     .map_err(map_image_error)?;
             }
             EXT_WEBP => {
-                let data: Vec<u8> = to_srgb8(src);
+                let mut data: Vec<u8> = to_srgb8(src);
+                quantize_webp_srgb8(&mut data, options.get_webp_quality());
                 let mut encoder: WebPEncoder<&mut Vec<u8>> = WebPEncoder::new_lossless(&mut output);
                 let _: bool = encoder.set_icc_profile(icc).is_ok();
                 encoder
@@ -317,10 +418,101 @@ impl Formats {
                     .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba32F)
                     .map_err(map_image_error)?;
             }
-            EXT_FITS | EXT_FIT => return encode_fits(src),
+            EXT_FITS | EXT_FIT => {
+                return encode_fits_with_options(src, options.get_bit_depth(), &BTreeMap::new());
+            }
+            EXT_PDF => return encode_pdf_document(src),
+            EXT_SVG => return encode_svg_document(src),
+            EXT_GIF => {
+                let frame: AnimationFrame = AnimationFrame::new(src.clone(), 100)?;
+                return encode_gif_animation(from_ref(&frame), 0);
+            }
+            EXT_APNG => {
+                let frame: AnimationFrame = AnimationFrame::new(src.clone(), 100)?;
+                return encode_apng_animation(from_ref(&frame), 0);
+            }
             _ => return Err(format!("{FORMAT_ERROR_ENCODE}: {extension}")),
         }
         Ok(output)
+    }
+
+    /// Encode timed linear frames as an Animated GIF or APNG file.
+    ///
+    /// # Arguments
+    /// - `&[AnimationFrame]` - Ordered animation frames sharing one canvas size.
+    /// - `&str` - Target extension (`gif` or `apng`/`png`).
+    /// - `u32` - Loop count (`0` for infinite playback).
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Encoded animation bytes or an error.
+    pub fn encode_animation(
+        frames: &[AnimationFrame],
+        extension: &str,
+        loop_count: u32,
+    ) -> Result<Vec<u8>, String> {
+        let ext: String = normalized_extension(extension);
+        match ext.as_str() {
+            EXT_GIF => encode_gif_animation(frames, loop_count),
+            EXT_APNG | EXT_PNG => encode_apng_animation(frames, loop_count),
+            _ => Err(format!("{FORMAT_ERROR_ANIMATION}: {ext}")),
+        }
+    }
+
+    /// Decode an Animated GIF or APNG byte stream into timed linear frames.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Encoded animation bytes.
+    /// - `&str` - Source extension (`gif`, `apng`, or `png`).
+    ///
+    /// # Returns
+    /// `Result<Vec<AnimationFrame>, String>` - Decoded timed frames or an error.
+    pub fn decode_animation(bytes: &[u8], extension: &str) -> Result<Vec<AnimationFrame>, String> {
+        validate_input(bytes)?;
+        let ext: String = normalized_extension(extension);
+        match ext.as_str() {
+            EXT_GIF => decode_gif_animation(bytes),
+            EXT_APNG | EXT_PNG => decode_apng_animation(bytes),
+            _ => Err(format!("{FORMAT_ERROR_ANIMATION}: {ext}")),
+        }
+    }
+
+    /// Export a linear RGBA32F image as a pure-Rust PDF 1.4 document.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Linear straight-alpha image.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - PDF 1.4 bytes or an error.
+    pub fn encode_pdf(image: &Rgba32FImage) -> Result<Vec<u8>, String> {
+        encode_pdf_document(image)
+    }
+
+    /// Export a linear RGBA32F image as a self-contained SVG 1.1 document.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Linear straight-alpha image.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - SVG UTF-8 bytes or an error.
+    pub fn encode_svg(image: &Rgba32FImage) -> Result<Vec<u8>, String> {
+        encode_svg_document(image)
+    }
+
+    /// Encode a linear image as FITS with explicit sample precision and preserved custom header keywords.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Linear straight-alpha image.
+    /// - `ExportBitDepth` - Requested FITS storage precision (`Bits8`, `Bits16`, or `Float32`).
+    /// - `&BTreeMap<String, String>` - Additional FITS header keywords to preserve.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Encoded FITS bytes or an error.
+    pub fn encode_fits_with_headers(
+        image: &Rgba32FImage,
+        bit_depth: ExportBitDepth,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, String> {
+        encode_fits_with_options(image, bit_depth, headers)
     }
 
     /// Extract an embedded ICC color profile from PNG, JPEG, TIFF, or WebP bytes.

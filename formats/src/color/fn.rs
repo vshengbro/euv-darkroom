@@ -1,6 +1,80 @@
 use super::*;
 
-/// Convert an sRGB transfer value to linear light.
+/// Evaluate exact IEC 61966-2-1 sRGB to linear-light transfer.
+///
+/// # Arguments
+/// - `f32` - Encoded sRGB sample.
+///
+/// # Returns
+/// `f32` - Linear-light value.
+fn srgb_to_linear_exact(value: f32) -> f32 {
+    if value <= SRGB_LINEAR_THRESHOLD {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Return the lazily initialized 256-entry 8-bit sRGB-to-linear lookup table.
+///
+/// # Returns
+/// `&'static [f32; SRGB_U8_LUT_LEN]` - Precomputed linear values for all 8-bit sRGB codes.
+pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; SRGB_U8_LUT_LEN] {
+    SRGB_U8_TO_LINEAR_LUT.get_or_init(|| {
+        let mut table: [f32; SRGB_U8_LUT_LEN] = [0.0; SRGB_U8_LUT_LEN];
+        for (index, slot) in table.iter_mut().enumerate() {
+            *slot = srgb_to_linear_exact(index as f32 / 255.0);
+        }
+        table
+    })
+}
+
+/// Return the lazily initialized 65536-entry 16-bit sRGB-to-linear lookup table.
+///
+/// # Returns
+/// `&'static [f32]` - Precomputed linear values for all 16-bit sRGB codes.
+pub(crate) fn srgb_u16_to_linear_lut() -> &'static [f32] {
+    SRGB_U16_TO_LINEAR_LUT
+        .get_or_init(|| {
+            (0..SRGB_U16_LUT_LEN)
+                .map(|index: usize| srgb_to_linear_exact(index as f32 / 65_535.0))
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Return the lazily initialized 65536-entry linear-to-8-bit sRGB lookup table.
+///
+/// # Returns
+/// `&'static [u8]` - Precomputed 8-bit sRGB codes across `[0, 1]` linear light.
+pub(crate) fn linear_to_srgb_u8_lut() -> &'static [u8] {
+    LINEAR_TO_SRGB_U8_LUT
+        .get_or_init(|| {
+            (0..SRGB_U16_LUT_LEN)
+                .map(|index: usize| {
+                    let linear: f32 = index as f32 / 65_535.0;
+                    (linear_to_srgb(linear) * 255.0).round() as u8
+                })
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Return the lazily initialized float-bit sRGB power-curve table for 16-bit quantization.
+///
+/// # Returns
+/// `&'static [f64]` - Cached power-curve endpoints covering `SRGB_START..=SRGB_END`.
+pub(crate) fn srgb_u16_curve_table() -> &'static [f64] {
+    SRGB_U16_CURVE_TABLE
+        .get_or_init(|| {
+            (SRGB_START..=SRGB_END)
+                .map(|index: u32| srgb_code(f32::from_bits(index << SRGB_SHIFT)))
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Convert an sRGB transfer value to linear light using the cached 65536-entry LUT on `[0, 1]`.
 ///
 /// # Arguments
 /// - `f32` - Encoded sRGB value.
@@ -8,10 +82,15 @@ use super::*;
 /// # Returns
 /// `f32` - Linear-light value.
 pub(crate) fn srgb_to_linear(value: f32) -> f32 {
-    if value <= SRGB_LINEAR_THRESHOLD {
-        value / 12.92
+    if (0.0..=1.0).contains(&value) {
+        let lut: &[f32] = srgb_u16_to_linear_lut();
+        let scaled: f32 = value * 65_535.0;
+        let lo: usize = scaled as usize;
+        let hi: usize = (lo + 1).min(SRGB_U16_LUT_LEN - 1);
+        let frac: f32 = scaled - lo as f32;
+        lut[lo] + (lut[hi] - lut[lo]) * frac
     } else {
-        ((value + 0.055) / 1.055).powf(2.4)
+        srgb_to_linear_exact(value)
     }
 }
 
@@ -31,28 +110,6 @@ pub(crate) fn linear_to_srgb(value: f32) -> f32 {
     }
 }
 
-/// Convert an 8-bit sRGB sample to linear light.
-///
-/// # Arguments
-/// - `u8` - Encoded sRGB byte.
-///
-/// # Returns
-/// `f32` - Linear-light sample.
-pub(crate) fn srgb_u8_to_linear(value: u8) -> f32 {
-    srgb_to_linear(f32::from(value) / 255.0)
-}
-
-/// Convert a linear-light sample to an 8-bit sRGB byte.
-///
-/// # Arguments
-/// - `f32` - Linear-light sample.
-///
-/// # Returns
-/// `u8` - Encoded sRGB byte.
-pub(crate) fn linear_to_srgb_u8(value: f32) -> u8 {
-    (linear_to_srgb(value) * 255.0).round() as u8
-}
-
 /// Compute the nonlinear sRGB branch in unrounded output codes.
 ///
 /// # Arguments
@@ -64,20 +121,69 @@ fn srgb_code(value: f32) -> f64 {
     (1.055 * f64::from(value).powf(1.0 / 2.4) - 0.055) * f64::from(u16::MAX)
 }
 
-/// Sample the power curve at 512 equal intervals per binary exponent.
-///
-/// # Arguments
-/// - `usize` - Pixel count; small exports skip the table.
+/// Return the cached D50 CIE XYZ to linear sRGB conversion matrix.
 ///
 /// # Returns
-/// `Vec<f64>` - Shared endpoints, including the final endpoint at one.
-pub(crate) fn srgb_table(pixels: usize) -> Vec<f64> {
-    if pixels < (SRGB_END - SRGB_START) as usize {
-        return Vec::new();
+/// `[[f32; 3]; 3]` - Combined Bradford D50-to-D65 and XYZ-to-sRGB 3x3 matrix.
+pub(crate) fn d50_xyz_to_linear_srgb_matrix() -> [[f32; 3]; 3] {
+    *D50_XYZ_TO_LINEAR_SRGB.get_or_init(|| {
+        let adapt: [[f32; 3]; 3] = ColorMath::bradford_adaptation_matrix(ICC_D50_XYZ, ICC_D65_XYZ);
+        icc_mat3_mul_mat3(ICC_XYZ_TO_SRGB, adapt)
+    })
+}
+
+/// Convert inverse CIE Lab transfer scalar to normalized XYZ component.
+///
+/// # Arguments
+/// - `f32` - Intermediate Lab coordinate.
+///
+/// # Returns
+/// `f32` - Normalized CIE XYZ component.
+fn lab_inv_f(t: f32) -> f32 {
+    if t > LAB_DELTA {
+        t * t * t
+    } else {
+        LAB_DELTA_SQ_3 * (t - LAB_OFFSET)
     }
-    (SRGB_START..=SRGB_END)
-        .map(|i: u32| srgb_code(f32::from_bits(i << SRGB_SHIFT)))
-        .collect()
+}
+
+/// Convert Photoshop D50 CIE Lab `(L*, a*, b*)` to linear sRGB.
+///
+/// # Arguments
+/// - `[f32; 3]` - CIE Lab triplet with `L*` in `0..=100` and `a*, b*` in `-128..=127`.
+///
+/// # Returns
+/// `[f32; 3]` - Linear sRGB triplet.
+pub(crate) fn lab_d50_to_linear_srgb(lab: [f32; 3]) -> [f32; 3] {
+    let fy: f32 = (lab[0] + 16.0) / 116.0;
+    let fx: f32 = fy + lab[1] / 500.0;
+    let fz: f32 = fy - lab[2] / 200.0;
+    let xyz_d50: [f32; 3] = [
+        ICC_D50_XYZ[0] * lab_inv_f(fx),
+        ICC_D50_XYZ[1] * lab_inv_f(fy),
+        ICC_D50_XYZ[2] * lab_inv_f(fz),
+    ];
+    let rgb: [f32; 3] = icc_mat3_mul(d50_xyz_to_linear_srgb_matrix(), xyz_d50);
+    [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)]
+}
+
+/// Convert inverted Photoshop CMYK samples (where `1.0` equals 0% ink) to linear sRGB.
+///
+/// # Arguments
+/// - `[f32; 4]` - Normalized inverted `[1 - C, 1 - M, 1 - Y, 1 - K]` samples in `[0, 1]`.
+///
+/// # Returns
+/// `[f32; 3]` - Linear sRGB triplet.
+pub(crate) fn cmyk_inverted_to_linear_srgb(inv_cmyk: [f32; 4]) -> [f32; 3] {
+    let k_inv: f32 = inv_cmyk[3].clamp(0.0, 1.0);
+    let r_srgb: f32 = (inv_cmyk[0].clamp(0.0, 1.0) * k_inv).clamp(0.0, 1.0);
+    let g_srgb: f32 = (inv_cmyk[1].clamp(0.0, 1.0) * k_inv).clamp(0.0, 1.0);
+    let b_srgb: f32 = (inv_cmyk[2].clamp(0.0, 1.0) * k_inv).clamp(0.0, 1.0);
+    [
+        srgb_to_linear(r_srgb),
+        srgb_to_linear(g_srgb),
+        srgb_to_linear(b_srgb),
+    ]
 }
 
 /// Encode one linear channel without double rounding at a half-code boundary.
@@ -493,6 +599,37 @@ pub(crate) fn parse_icc_to_srgb(icc: &[u8]) -> Option<([[f32; 3]; 3], Vec<f32>)>
     Some((to_srgb, lut))
 }
 
+/// Return whether a parsed Matrix-TRC ICC profile is equivalent to standard IEC sRGB.
+///
+/// # Arguments
+/// - `&[[f32; 3]; 3]` - Parsed profile-RGB to linear-sRGB 3x3 matrix.
+/// - `&[f32]` - Parsed 1D transfer lookup table over `[0, 1]`.
+///
+/// # Returns
+/// `bool` - True when the profile matrix is identity and TRC matches the IEC sRGB curve.
+pub(crate) fn is_standard_srgb_icc(matrix: &[[f32; 3]; 3], trc_lut: &[f32]) -> bool {
+    if trc_lut.len() < 2 {
+        return false;
+    }
+    for (r, row) in matrix.iter().enumerate() {
+        for (c, &cell) in row.iter().enumerate() {
+            let expected: f32 = if r == c { 1.0 } else { 0.0 };
+            if (cell - expected).abs() > 5.0e-3 {
+                return false;
+            }
+        }
+    }
+    let last: f32 = (trc_lut.len() - 1) as f32;
+    let step: usize = (trc_lut.len() / 64).max(1);
+    for idx in (0..trc_lut.len()).step_by(step) {
+        let x: f32 = idx as f32 / last;
+        if (trc_lut[idx] - srgb_to_linear_exact(x)).abs() > 2.5e-3 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Convert display-encoded pixels in place into linear sRGB using a parsed ICC profile matrix and TRC LUT.
 ///
 /// # Arguments
@@ -536,10 +673,12 @@ pub(crate) fn extract_tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 8 {
         return None;
     }
-    let little: bool = match &bytes[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
+    let little: bool = if &bytes[0..2] == TIFF_LITTLE {
+        true
+    } else if &bytes[0..2] == TIFF_BIG {
+        false
+    } else {
+        return None;
     };
     if read_tiff_u16(bytes, 2, little)? != 42 {
         return None;

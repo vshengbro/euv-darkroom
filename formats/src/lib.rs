@@ -12,11 +12,11 @@ mod psd;
 pub use {
     astro::SerWindow,
     common::{
-        ExportBitDepth, ExportOptions, Formats, RawDevelopOptions, RawHighlightMode,
-        RawWhiteBalance,
+        AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats,
+        RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
     },
-    metadata::MediaMetadata,
-    psd::{PsdBlend, PsdLayer},
+    metadata::{MediaMetadata, XmpSidecar},
+    psd::{PsdBlend, PsdLayer, PsdSectionDivider},
 };
 
 pub use darkroom_core::WorkingColorSpace;
@@ -28,11 +28,16 @@ pub(crate) use darkroom_core::{BlendMode, ColorMath};
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 pub(crate) use image::ImageBuffer;
 pub(crate) use image::{
-    AnimationDecoder, ColorType, DynamicImage, ExtendedColorType, Frame, Frames, ImageDecoder,
-    ImageEncoder, ImageError, ImageFormat, ImageReader, Rgba, Rgba32FImage, RgbaImage,
+    AnimationDecoder, ColorType, Delay, DynamicImage, ExtendedColorType, Frame, Frames,
+    GenericImageView, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader,
+    Rgba32FImage, RgbaImage,
     codecs::{
-        gif::GifDecoder, jpeg::JpegEncoder, openexr::OpenExrEncoder, png::PngEncoder,
-        tiff::TiffEncoder, webp::WebPEncoder,
+        gif::{GifDecoder, GifEncoder, Repeat},
+        jpeg::JpegEncoder,
+        openexr::OpenExrEncoder,
+        png::{ApngDecoder, PngDecoder, PngEncoder},
+        tiff::TiffEncoder,
+        webp::WebPEncoder,
     },
     imageops,
     metadata::Orientation,
@@ -46,7 +51,7 @@ pub(crate) use rawler::{
     imgop::{
         self,
         highlights::HighlightMode,
-        render::{RenderOptions, RenderedImage},
+        render::{BayerDemosaic, DemosaicQuality, RenderOptions, RenderedImage, XTransDemosaic},
     },
     rawsource,
 };
@@ -61,8 +66,11 @@ pub(crate) use std::{
 pub(crate) use {
     flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder},
     std::{
+        borrow::Cow,
         collections::BTreeMap,
         io::{self, Cursor, Read, Write},
+        slice::from_ref,
         str,
+        sync::OnceLock,
     },
 };
