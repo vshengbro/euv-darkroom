@@ -137,6 +137,25 @@ pub(crate) fn encode_document(
     version: u16,
     bit_depth: ExportBitDepth,
 ) -> Result<Vec<u8>, String> {
+    encode_document_with_icc(layers, version, bit_depth, None)
+}
+
+/// Encode ordered layers as a PSD v1 or PSB v2 file with an optional ICC profile (`0x040F`).
+///
+/// # Arguments
+/// - `&[PsdLayer]` - Validated layers sharing one canvas.
+/// - `u16` - PSD version one or PSB version two.
+/// - `ExportBitDepth` - Target channel bit depth (`Bits8`, `Bits16`, or `Float32`).
+/// - `Option<&[u8]>` - Optional raw ICC profile embedded in Image Resource Block `1039`.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Encoded bytes or a validation error.
+pub(crate) fn encode_document_with_icc(
+    layers: &[PsdLayer],
+    version: u16,
+    bit_depth: ExportBitDepth,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     if layers.is_empty() {
         return Err(PSD_ERROR_LAYERS.to_string());
     }
@@ -217,8 +236,9 @@ pub(crate) fn encode_document(
         .iter()
         .map(|plane: &Vec<u8>| plane.len())
         .sum::<usize>();
-    let mut bytes: Vec<u8> = Vec::with_capacity(64 + layer_info_len + composite_bytes);
-    bytes.extend_from_slice(&psd_header(width, height, depth, version));
+    let icc_extra: usize = icc.map_or(0, |p: &[u8]| p.len() + 32);
+    let mut bytes: Vec<u8> = Vec::with_capacity(64 + icc_extra + layer_info_len + composite_bytes);
+    bytes.extend_from_slice(&psd_header(width, height, depth, version, icc));
     let layer_mask_offset: usize = bytes.len();
     let _: Result<(), String> = push_length(&mut bytes, 0, version);
     push_length(&mut bytes, layer_info_len, version)?;
@@ -382,17 +402,18 @@ fn composite_pixel(output: &mut [f32], source: [f32; 4], blend: PsdBlend, x: u32
     output.copy_from_slice(&result);
 }
 
-/// Build a PSD v1 or PSB v2 RGB header.
+/// Build a PSD v1 or PSB v2 RGB header with an optional ICC Image Resource Block (`0x040F`).
 ///
 /// # Arguments
 /// - `u32` - Canvas width.
 /// - `u32` - Canvas height.
 /// - `u16` - Bits per sample.
 /// - `u16` - PSD v1 or PSB v2 version.
+/// - `Option<&[u8]>` - Optional raw ICC color profile bytes.
 ///
 /// # Returns
 /// `Vec<u8>` - Header through the image-resources section.
-fn psd_header(width: u32, height: u32, depth: u16, version: u16) -> Vec<u8> {
+fn psd_header(width: u32, height: u32, depth: u16, version: u16, icc: Option<&[u8]>) -> Vec<u8> {
     let mut bytes: Vec<u8> = PSD_SIGNATURE.to_vec();
     push_u16(&mut bytes, version);
     bytes.extend_from_slice(&[0; 6]);
@@ -402,8 +423,73 @@ fn psd_header(width: u32, height: u32, depth: u16, version: u16) -> Vec<u8> {
     push_u16(&mut bytes, depth);
     push_u16(&mut bytes, PSD_RGB_MODE);
     push_u32(&mut bytes, 0);
+    if let Some(profile) = icc
+        && !profile.is_empty()
+        && let Ok(profile_len) = u32::try_from(profile.len())
+    {
+        let pad: usize = profile.len() & 1;
+        let block_len: usize = 12 + profile.len() + pad;
+        if let Ok(sec_len) = u32::try_from(block_len) {
+            push_u32(&mut bytes, sec_len);
+            bytes.extend_from_slice(PSD_RESOURCE_SIGNATURE);
+            push_u16(&mut bytes, PSD_ICC_RES_ID);
+            bytes.extend_from_slice(&[0, 0]);
+            push_u32(&mut bytes, profile_len);
+            bytes.extend_from_slice(profile);
+            if pad == 1 {
+                bytes.push(0);
+            }
+            return bytes;
+        }
+    }
     let _: Result<(), String> = push_length(&mut bytes, 0, PSD_VERSION);
     bytes
+}
+
+/// Extract an embedded ICC color profile from PSD/PSB Image Resource Block `0x040F` (`1039`).
+///
+/// # Arguments
+/// - `&[u8]` - Complete PSD or PSB file bytes.
+///
+/// # Returns
+/// `Option<Vec<u8>>` - Raw ICC profile bytes when embedded in the image-resources section.
+pub(crate) fn extract_psd_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 34 || &bytes[0..4] != PSD_SIGNATURE {
+        return None;
+    }
+    let version: u16 = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if version != PSD_VERSION && version != PSB_VERSION {
+        return None;
+    }
+    let color_len: usize =
+        u32::from_be_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]) as usize;
+    let res_len_off: usize = 30_usize.checked_add(color_len)?;
+    let res_len_bytes: [u8; 4] = bytes.get(res_len_off..res_len_off + 4)?.try_into().ok()?;
+    let res_len: usize = u32::from_be_bytes(res_len_bytes) as usize;
+    let res_start: usize = res_len_off.checked_add(4)?;
+    let res_end: usize = res_start.checked_add(res_len)?;
+    let res: &[u8] = bytes.get(res_start..res_end)?;
+    let mut pos: usize = 0;
+    while pos + 12 <= res.len() {
+        let sig: &[u8] = &res[pos..pos + 4];
+        if sig != PSD_RESOURCE_SIGNATURE && sig != PSD_RESOURCE_SIGNATURE_64 {
+            break;
+        }
+        let res_id: u16 = u16::from_be_bytes([res[pos + 4], res[pos + 5]]);
+        let name_len: usize = usize::from(res[pos + 6]);
+        let name_padded: usize = (1 + name_len) + ((1 + name_len) & 1);
+        let size_off: usize = pos.checked_add(6)?.checked_add(name_padded)?;
+        let size_bytes: [u8; 4] = res.get(size_off..size_off + 4)?.try_into().ok()?;
+        let data_len: usize = u32::from_be_bytes(size_bytes) as usize;
+        let data_start: usize = size_off.checked_add(4)?;
+        let data_end: usize = data_start.checked_add(data_len)?;
+        let payload: &[u8] = res.get(data_start..data_end)?;
+        if res_id == PSD_ICC_RES_ID && !payload.is_empty() {
+            return Some(payload.to_vec());
+        }
+        pos = data_end.checked_add(data_len & 1)?;
+    }
+    None
 }
 
 /// Consume one length-prefixed PSD section.

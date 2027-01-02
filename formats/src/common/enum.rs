@@ -26,6 +26,18 @@ pub enum PngSpeed {
     Best,
 }
 
+/// Lossless scanline compression codec used for OpenEXR export.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ExrCompression {
+    /// Uncompressed planar scanlines (`NO_COMPRESSION = 0`).
+    None,
+    /// Lossless single-scanline byte-separated delta and RLE (`RLE_COMPRESSION = 1`).
+    Rle,
+    /// Lossless 16-scanline byte-separated delta and zlib (`ZIP_COMPRESSION = 3`).
+    #[default]
+    Zip,
+}
+
 /// White balance mode used during RAW image development.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub enum RawWhiteBalance {

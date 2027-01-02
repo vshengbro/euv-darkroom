@@ -651,6 +651,246 @@ pub(crate) fn encode_tiff_pages_fast(
     Ok(out)
 }
 
+/// Convert sRGB channel intensities in `0..=1` to print-ready GCR CMYK ink fractions in `0..=1`.
+///
+/// # Arguments
+/// - `f32` - sRGB red intensity in `0..=1`.
+/// - `f32` - sRGB green intensity in `0..=1`.
+/// - `f32` - sRGB blue intensity in `0..=1`.
+///
+/// # Returns
+/// `[f32; 4]` - Gray Component Replacement `[C, M, Y, K]` ink coverage fractions.
+fn srgb_to_cmyk_gcr(r: f32, g: f32, b: f32) -> [f32; 4] {
+    let c0: f32 = (1.0 - r).clamp(0.0, 1.0);
+    let m0: f32 = (1.0 - g).clamp(0.0, 1.0);
+    let y0: f32 = (1.0 - b).clamp(0.0, 1.0);
+    let k: f32 = c0.min(m0).min(y0);
+    let inv_k: f32 = 1.0 - k;
+    if inv_k <= 1.0e-6 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [(c0 - k) / inv_k, (m0 - k) / inv_k, (y0 - k) / inv_k, k]
+    }
+}
+
+/// Convert one horizontal strip of linear RGBA32F pixels into little-endian 8-bit or 16-bit GCR CMYK bytes.
+///
+/// # Arguments
+/// - `&[[f32; 4]]` - Complete linear RGBA32F image pixels.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Starting row `y0`.
+/// - `usize` - Exclusive ending row `y1`.
+/// - `bool` - True for 16-bit CMYK samples, false for 8-bit CMYK samples.
+///
+/// # Returns
+/// `Vec<u8>` - Packed little-endian CMYK strip bytes.
+fn convert_cmyk_strip_le(
+    pixels: &[[f32; 4]],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    is_16bit: bool,
+) -> Vec<u8> {
+    let rows: usize = y1 - y0;
+    let slice: &[[f32; 4]] = &pixels[y0 * width..y1 * width];
+    let table: &[f64] = srgb_u16_curve_table();
+    let inv65535: f32 = 1.0 / 65_535.0;
+    if is_16bit {
+        let mut out: Vec<u8> = vec![0; rows * width * 8];
+        for (dst, px) in out.as_chunks_mut::<8>().0.iter_mut().zip(slice.iter()) {
+            let r: f32 = f32::from(linear_to_srgb_u16(px[0], table)) * inv65535;
+            let g: f32 = f32::from(linear_to_srgb_u16(px[1], table)) * inv65535;
+            let b: f32 = f32::from(linear_to_srgb_u16(px[2], table)) * inv65535;
+            let cmyk: [f32; 4] = srgb_to_cmyk_gcr(r, g, b);
+            let c: [u8; 2] = ((cmyk[0] * 65_535.0).round() as u16).to_le_bytes();
+            let m: [u8; 2] = ((cmyk[1] * 65_535.0).round() as u16).to_le_bytes();
+            let y: [u8; 2] = ((cmyk[2] * 65_535.0).round() as u16).to_le_bytes();
+            let k: [u8; 2] = ((cmyk[3] * 65_535.0).round() as u16).to_le_bytes();
+            dst[0] = c[0];
+            dst[1] = c[1];
+            dst[2] = m[0];
+            dst[3] = m[1];
+            dst[4] = y[0];
+            dst[5] = y[1];
+            dst[6] = k[0];
+            dst[7] = k[1];
+        }
+        out
+    } else {
+        let mut out: Vec<u8> = vec![0; rows * width * 4];
+        for (dst, px) in out.as_chunks_mut::<4>().0.iter_mut().zip(slice.iter()) {
+            let r: f32 = f32::from(linear_to_srgb_u16(px[0], table)) * inv65535;
+            let g: f32 = f32::from(linear_to_srgb_u16(px[1], table)) * inv65535;
+            let b: f32 = f32::from(linear_to_srgb_u16(px[2], table)) * inv65535;
+            let cmyk: [f32; 4] = srgb_to_cmyk_gcr(r, g, b);
+            dst[0] = (cmyk[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst[1] = (cmyk[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst[2] = (cmyk[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst[3] = (cmyk[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+}
+
+/// Encode a linear RGBA32F image into a print-ready GCR CMYK 8-bit or 16-bit TIFF 6.0 file in parallel.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Validated linear RGBA32F image.
+/// - `ExportBitDepth` - Sample precision (`Bits8` or `Bits16`).
+/// - `TiffCompression` - Strip compression (`Uncompressed`, `PackBits`, or `Deflate`).
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Complete separated CMYK TIFF 6.0 byte stream or an error.
+pub(crate) fn encode_cmyk_tiff_fast(
+    image: &Rgba32FImage,
+    bit_depth: ExportBitDepth,
+    compression: TiffCompression,
+) -> Result<Vec<u8>, String> {
+    validate_image(image)?;
+    let (bits_val, is_16bit): (u16, bool) = match bit_depth {
+        ExportBitDepth::Bits8 => (8, false),
+        ExportBitDepth::Bits16 => (16, true),
+        ExportBitDepth::Float16 | ExportBitDepth::Float32 => {
+            return Err(TIFF_ERROR_CMYK_DEPTH.to_string());
+        }
+    };
+    let width: u32 = image.width();
+    let height: u32 = image.height();
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    let rows_per_strip: u32 = TIFF_STRIP_ROWS.min(height).max(1);
+    let rps: usize = rows_per_strip as usize;
+    let num_strips: usize = h.div_ceil(rps);
+    let pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let strips: Vec<Vec<u8>> = (0..num_strips)
+        .into_par_iter()
+        .map(|strip_idx: usize| -> Result<Vec<u8>, String> {
+            let y0: usize = strip_idx * rps;
+            let y1: usize = (y0 + rps).min(h);
+            let mut raw: Vec<u8> = convert_cmyk_strip_le(pixels, w, y0, y1, is_16bit);
+            match compression {
+                TiffCompression::Uncompressed => Ok(raw),
+                TiffCompression::PackBits => Ok(packbits_encode_strip(&raw)),
+                TiffCompression::Deflate => {
+                    apply_tiff_horizontal_diff_le(&mut raw, w, 4, is_16bit);
+                    let mut zenc: ZlibEncoder<Vec<u8>> =
+                        ZlibEncoder::new(Vec::new(), Compression::fast());
+                    zenc.write_all(&raw)
+                        .map_err(|_| TIFF_ERROR_COMPRESSION.to_string())?;
+                    zenc.finish()
+                        .map_err(|_| TIFF_ERROR_COMPRESSION.to_string())
+                }
+            }
+        })
+        .collect::<Result<Vec<Vec<u8>>, String>>()?;
+    let comp_code: u16 = match compression {
+        TiffCompression::Uncompressed => TIFF_COMP_NONE,
+        TiffCompression::PackBits => TIFF_COMP_PACKBITS,
+        TiffCompression::Deflate => TIFF_COMP_DEFLATE,
+    };
+    let pred_code: u16 = match compression {
+        TiffCompression::Deflate => TIFF_PRED_HORIZONTAL,
+        TiffCompression::Uncompressed | TiffCompression::PackBits => TIFF_PRED_NONE,
+    };
+    let mut bits_vec: Vec<u8> = Vec::with_capacity(8);
+    let mut fmt_vec: Vec<u8> = Vec::with_capacity(8);
+    for _ in 0..4 {
+        bits_vec.extend_from_slice(&bits_val.to_le_bytes());
+        fmt_vec.extend_from_slice(&TIFF_SAMPLE_UINT.to_le_bytes());
+    }
+    let mut counts_bytes: Vec<u8> = Vec::with_capacity(strips.len() * 4);
+    let mut total_payload_bytes: usize = 0;
+    for strip in &strips {
+        let slen: u32 = u32::try_from(strip.len()).map_err(|_| TIFF_ERROR_ENCODE.to_string())?;
+        counts_bytes.extend_from_slice(&slen.to_le_bytes());
+        total_payload_bytes = total_payload_bytes
+            .checked_add(strip.len() + (strip.len() & 1))
+            .ok_or_else(|| TIFF_ERROR_ENCODE.to_string())?;
+    }
+    let mut entries: Vec<TiffIfdEntry> = Vec::with_capacity(16);
+    entries.push((TIFF_TAG_WIDTH, 4, 1, width.to_le_bytes().to_vec()));
+    entries.push((TIFF_TAG_HEIGHT, 4, 1, height.to_le_bytes().to_vec()));
+    entries.push((TIFF_TAG_BITS_PER_SAMPLE, 3, 4, bits_vec));
+    entries.push((TIFF_TAG_COMPRESSION, 3, 1, comp_code.to_le_bytes().to_vec()));
+    entries.push((
+        TIFF_TAG_PHOTOMETRIC,
+        3,
+        1,
+        TIFF_PHOTO_SEPARATED.to_le_bytes().to_vec(),
+    ));
+    entries.push((
+        TIFF_TAG_STRIP_OFFSETS,
+        4,
+        strips.len() as u32,
+        vec![0; strips.len() * 4],
+    ));
+    entries.push((TIFF_TAG_ORIENTATION, 3, 1, 1_u16.to_le_bytes().to_vec()));
+    entries.push((
+        TIFF_TAG_SAMPLES_PER_PIXEL,
+        3,
+        1,
+        4_u16.to_le_bytes().to_vec(),
+    ));
+    entries.push((
+        TIFF_TAG_ROWS_PER_STRIP,
+        4,
+        1,
+        rows_per_strip.to_le_bytes().to_vec(),
+    ));
+    entries.push((
+        TIFF_TAG_STRIP_BYTE_COUNTS,
+        4,
+        strips.len() as u32,
+        counts_bytes,
+    ));
+    entries.push((TIFF_TAG_PLANAR_CONFIG, 3, 1, 1_u16.to_le_bytes().to_vec()));
+    if pred_code != TIFF_PRED_NONE {
+        entries.push((TIFF_TAG_PREDICTOR, 3, 1, pred_code.to_le_bytes().to_vec()));
+    }
+    entries.push((
+        TIFF_TAG_INK_SET,
+        3,
+        1,
+        TIFF_INK_SET_CMYK.to_le_bytes().to_vec(),
+    ));
+    entries.push((TIFF_TAG_NUMBER_OF_INKS, 3, 1, 4_u16.to_le_bytes().to_vec()));
+    entries.push((TIFF_TAG_SAMPLE_FORMAT, 3, 4, fmt_vec));
+    let data_start: usize = 8_usize
+        .checked_add(measure_tiff_ifd(&entries))
+        .ok_or_else(|| TIFF_ERROR_ENCODE.to_string())?;
+    let total_size: usize = data_start
+        .checked_add(total_payload_bytes)
+        .ok_or_else(|| TIFF_ERROR_ENCODE.to_string())?;
+    let _: u32 = u32::try_from(total_size).map_err(|_| TIFF_ERROR_ENCODE.to_string())?;
+    let mut strip_cursor: usize = data_start;
+    let mut offsets_bytes: Vec<u8> = Vec::with_capacity(strips.len() * 4);
+    for strip in &strips {
+        let off_u32: u32 =
+            u32::try_from(strip_cursor).map_err(|_| TIFF_ERROR_ENCODE.to_string())?;
+        offsets_bytes.extend_from_slice(&off_u32.to_le_bytes());
+        strip_cursor += strip.len() + (strip.len() & 1);
+    }
+    for entry in &mut entries {
+        if entry.0 == TIFF_TAG_STRIP_OFFSETS {
+            entry.3 = offsets_bytes.clone();
+        }
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total_size);
+    out.extend_from_slice(TIFF_LITTLE);
+    out.extend_from_slice(&TIFF_MAGIC_CLASSIC.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    let ifd_bytes: Vec<u8> = serialize_tiff_ifd(&mut entries, 8, 0)?;
+    out.extend_from_slice(&ifd_bytes);
+    for strip in strips {
+        let odd: bool = strip.len() & 1 == 1;
+        out.extend_from_slice(&strip);
+        if odd {
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
+
 /// Parse one classic TIFF IFD into a tag map and the next IFD offset.
 ///
 /// # Arguments
@@ -796,6 +1036,7 @@ fn read_tiff_tag_usize_list(
 /// - `(u16, u16, u16, u16, u16)` - `(compression, predictor, bits, spp, sample_format)`.
 /// - `bool` - True for little-endian TIFF.
 /// - `bool` - True to convert integer sRGB codes through the sRGB-to-linear LUT.
+/// - `bool` - True when the strip stores separated 4-channel CMYK ink values.
 ///
 /// # Returns
 /// `Result<(), String>` - Success or a decompression/validation error.
@@ -806,6 +1047,7 @@ fn decode_tiff_strip_into_rgba(
     fmt: (u16, u16, u16, u16, u16),
     little: bool,
     apply_srgb_lut: bool,
+    is_cmyk: bool,
 ) -> Result<(), String> {
     let (width, strip_rows): (usize, usize) = dims;
     let (comp, pred, bits, spp, sample_fmt): (u16, u16, u16, u16, u16) = fmt;
@@ -850,6 +1092,53 @@ fn decode_tiff_strip_into_rgba(
     let inv255: f32 = 1.0 / 255.0;
     let inv65535: f32 = 1.0 / 65_535.0;
     let dst_px: &mut [[f32; 4]] = dst.as_chunks_mut::<4>().0;
+    if is_cmyk {
+        let lut_max: usize = lut16.len() - 1;
+        match (sample_fmt, bits, spp) {
+            (TIFF_SAMPLE_UINT, 8, 4) => {
+                for (d, s) in dst_px.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+                    let k_inv: f32 = 1.0 - f32::from(s[3]) * inv255;
+                    let r_s: f32 = (1.0 - f32::from(s[0]) * inv255) * k_inv;
+                    let g_s: f32 = (1.0 - f32::from(s[1]) * inv255) * k_inv;
+                    let b_s: f32 = (1.0 - f32::from(s[2]) * inv255) * k_inv;
+                    d[0] = lut16[((r_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[1] = lut16[((g_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[2] = lut16[((b_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[3] = 1.0;
+                }
+                return Ok(());
+            }
+            (TIFF_SAMPLE_UINT, 16, 4) => {
+                for (d, s) in dst_px.iter_mut().zip(src.as_chunks::<8>().0.iter()) {
+                    let (c, m, y, k): (u16, u16, u16, u16) = if little {
+                        (
+                            u16::from_le_bytes([s[0], s[1]]),
+                            u16::from_le_bytes([s[2], s[3]]),
+                            u16::from_le_bytes([s[4], s[5]]),
+                            u16::from_le_bytes([s[6], s[7]]),
+                        )
+                    } else {
+                        (
+                            u16::from_be_bytes([s[0], s[1]]),
+                            u16::from_be_bytes([s[2], s[3]]),
+                            u16::from_be_bytes([s[4], s[5]]),
+                            u16::from_be_bytes([s[6], s[7]]),
+                        )
+                    };
+                    let k_inv: f32 = 1.0 - f32::from(k) * inv65535;
+                    let r_s: f32 = (1.0 - f32::from(c) * inv65535) * k_inv;
+                    let g_s: f32 = (1.0 - f32::from(m) * inv65535) * k_inv;
+                    let b_s: f32 = (1.0 - f32::from(y) * inv65535) * k_inv;
+                    d[0] = lut16[((r_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[1] = lut16[((g_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[2] = lut16[((b_s.clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                    d[3] = 1.0;
+                }
+                return Ok(());
+            }
+            _ => return Err(TIFF_ERROR_LAYOUT.to_string()),
+        }
+    }
     match (sample_fmt, bits, spp) {
         (TIFF_SAMPLE_UINT, 8, 4) => {
             if apply_srgb_lut {
@@ -1084,7 +1373,8 @@ fn try_decode_classic_ifd_fast(
         return None;
     }
     let photo: u16 = read_tiff_tag_u32(bytes, tags, TIFF_TAG_PHOTOMETRIC, little)? as u16;
-    if photo != TIFF_PHOTO_RGB && photo != TIFF_PHOTO_MIN_BLACK {
+    let is_cmyk: bool = photo == TIFF_PHOTO_SEPARATED;
+    if photo != TIFF_PHOTO_RGB && photo != TIFF_PHOTO_MIN_BLACK && !is_cmyk {
         return None;
     }
     let planar: u16 =
@@ -1095,7 +1385,8 @@ fn try_decode_classic_ifd_fast(
     let spp: u16 =
         read_tiff_tag_u32(bytes, tags, TIFF_TAG_SAMPLES_PER_PIXEL, little).unwrap_or(1) as u16;
     let valid_photo_spp: bool = (photo == TIFF_PHOTO_MIN_BLACK && spp == 1)
-        || (photo == TIFF_PHOTO_RGB && [3, 4].contains(&spp));
+        || (photo == TIFF_PHOTO_RGB && [3, 4].contains(&spp))
+        || (is_cmyk && spp == 4);
     if !valid_photo_spp {
         return None;
     }
@@ -1113,7 +1404,7 @@ fn try_decode_classic_ifd_fast(
     let sample_fmt: u16 = read_tiff_tag_u32(bytes, tags, TIFF_TAG_SAMPLE_FORMAT, little)
         .unwrap_or(u32::from(TIFF_SAMPLE_UINT)) as u16;
     let valid_fmt: bool = (sample_fmt == TIFF_SAMPLE_UINT && (bits == 8 || bits == 16))
-        || (sample_fmt == TIFF_SAMPLE_IEEE_FLOAT && bits == 32);
+        || (!is_cmyk && sample_fmt == TIFF_SAMPLE_IEEE_FLOAT && bits == 32);
     if !valid_fmt {
         return None;
     }
@@ -1177,6 +1468,7 @@ fn try_decode_classic_ifd_fast(
                 (comp, pred, bits, spp, sample_fmt),
                 little,
                 apply_srgb_lut,
+                is_cmyk,
             )
         });
     if let Err(err) = decode_res {

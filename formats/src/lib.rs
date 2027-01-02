@@ -5,6 +5,7 @@
 mod astro;
 mod color;
 mod common;
+mod hdri;
 mod isobmff;
 mod metadata;
 mod preview;
@@ -15,8 +16,8 @@ pub use {
     astro::{DngEncodeOptions, SerWindow},
     color::IccProfileInfo,
     common::{
-        AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, PngSpeed,
-        RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
+        AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, ExrCompression, Formats,
+        PngSpeed, RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
     },
     isobmff::IsobmffInfo,
     metadata::{MediaMetadata, XmpSidecar},
@@ -30,6 +31,7 @@ pub(crate) use astro::*;
 pub(crate) use color::*;
 pub(crate) use common::*;
 pub(crate) use darkroom_core::{BlendMode, ColorMath};
+pub(crate) use hdri::*;
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 pub(crate) use image::ImageBuffer;
 pub(crate) use image::{
@@ -51,12 +53,18 @@ pub(crate) use metadata::*;
 pub(crate) use psd::*;
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 pub(crate) use rawler::{
-    RawImage, RawImageData, RawlerError, decoders,
+    RawImage, RawImageData, RawlerError,
+    camera_profile::CalibrationSlot,
+    cfa::CFALayout,
+    decoders,
+    dng::opcodes::OpcodeStage,
     imgop::{
-        self,
+        self, Dim2, Point, Rect,
+        color::{OutputSpace, camera_to_output, d65_white_balance},
         highlights::HighlightMode,
         render::{BayerDemosaic, DemosaicQuality, RenderOptions, RenderedImage, XTransDemosaic},
     },
+    rawimage::{CFAConfig, RawPhotometricInterpretation},
     rawsource,
 };
 pub(crate) use rayon::prelude::*;
@@ -65,7 +73,6 @@ pub(crate) use serde::{Deserialize, Serialize};
 pub(crate) use std::{
     any::Any,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::{AtomicBool, Ordering},
 };
 pub(crate) use tiff::*;
 pub(crate) use {
@@ -76,6 +83,9 @@ pub(crate) use {
         io::{self, Cursor, Read, Write},
         slice::from_ref,
         str,
-        sync::OnceLock,
+        sync::{
+            OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
     },
 };

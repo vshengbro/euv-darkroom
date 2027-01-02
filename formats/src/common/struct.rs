@@ -20,6 +20,10 @@ pub struct ExportOptions {
     #[get(type(copy))]
     #[serde(default)]
     pub(crate) png_speed: PngSpeed,
+    /// Lossless compression method used for OpenEXR export (`None`, `Rle`, or `Zip`).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) exr_compression: ExrCompression,
     /// Whether to flatten transparent pixels over `matte_rgb` when exporting RGB-only formats.
     #[get(type(copy))]
     pub(crate) flatten_alpha: bool,
@@ -63,6 +67,10 @@ pub struct RawDevelopOptions {
     #[get(type(copy))]
     #[serde(default)]
     pub(crate) half_size: bool,
+    /// Whether to run a Bayer same-color 4-neighbor hot/dead pixel impulse filter before demosaic.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) hot_pixel_suppression: bool,
 }
 
 /// One timed frame of a multi-frame animation (Animated GIF or APNG).

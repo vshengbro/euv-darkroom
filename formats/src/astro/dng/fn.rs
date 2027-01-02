@@ -192,6 +192,9 @@ pub(crate) fn decode_dng_pure(
                 full_x
             }
         } else {
+            if options.get_hot_pixel_suppression() {
+                suppress_bayer_hot_pixels_in_place(&mut mono, width as usize, height as usize);
+            }
             let tile: [usize; 4] =
                 parse_cfa_bayer_tile(bytes, &img_tags, crop_left, crop_top).unwrap_or([0, 1, 1, 2]);
             let alg: DemosaicAlgorithm = if options.get_half_size() {

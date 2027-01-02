@@ -12,6 +12,7 @@ impl Default for ExportOptions {
             webp_quality: WEBP_QUALITY_DEFAULT,
             bit_depth: ExportBitDepth::Bits16,
             png_speed: PngSpeed::Default,
+            exr_compression: ExrCompression::Zip,
             flatten_alpha: true,
             matte_rgb: [0.0, 0.0, 0.0],
             color_space: WorkingColorSpace::LinearSrgb,
@@ -51,6 +52,7 @@ impl Default for RawDevelopOptions {
             use_camera_orientation: true,
             demosaic: DemosaicAlgorithm::Auto,
             half_size: false,
+            hot_pixel_suppression: false,
         }
     }
 }
@@ -110,6 +112,8 @@ impl Formats {
             EXT_SER => decode_ser(bytes),
             EXT_FITS | EXT_FIT => decode_fits(bytes),
             EXT_EXR => decode_raster(bytes, ImageFormat::OpenExr),
+            EXT_HDR => decode_hdr_parallel(bytes).map(|img: Rgba32FImage| vec![img]),
+            EXT_PFM => decode_pfm_parallel(bytes).map(|img: Rgba32FImage| vec![img]),
             EXT_APNG => decode_apng_animation(bytes).map(|frames: Vec<AnimationFrame>| {
                 frames
                     .into_iter()
@@ -319,7 +323,29 @@ impl Formats {
                     )
                     .map_err(map_image_error)?;
             }
-            EXT_EXR => return encode_exr_parallel(image, false),
+            EXT_EXR => return encode_exr_parallel(image, false, ExrCompression::Zip),
+            EXT_HDR => return encode_hdr_parallel(image),
+            EXT_PFM => return encode_pfm_parallel(image),
+            EXT_PSD => {
+                let layer: PsdLayer = PsdLayer::new(
+                    PSD_BACKGROUND_NAME.to_string(),
+                    true,
+                    1.0,
+                    PsdBlend::Normal,
+                    image.clone(),
+                )?;
+                return encode_document(from_ref(&layer), PSD_VERSION, ExportBitDepth::Float32);
+            }
+            EXT_PSB => {
+                let layer: PsdLayer = PsdLayer::new(
+                    PSD_BACKGROUND_NAME.to_string(),
+                    true,
+                    1.0,
+                    PsdBlend::Normal,
+                    image.clone(),
+                )?;
+                return encode_document(from_ref(&layer), PSB_VERSION, ExportBitDepth::Float32);
+            }
             EXT_FITS | EXT_FIT => return encode_fits(image),
             EXT_PDF => return encode_pdf_document(image),
             EXT_SVG => return encode_svg_document(image),
@@ -440,6 +466,39 @@ impl Formats {
                 return encode_exr_parallel(
                     src,
                     options.get_bit_depth() == ExportBitDepth::Float16,
+                    options.get_exr_compression(),
+                );
+            }
+            EXT_HDR => return encode_hdr_parallel(src),
+            EXT_PFM => return encode_pfm_parallel(src),
+            EXT_PSD => {
+                let layer: PsdLayer = PsdLayer::new(
+                    PSD_BACKGROUND_NAME.to_string(),
+                    true,
+                    1.0,
+                    PsdBlend::Normal,
+                    src.clone(),
+                )?;
+                return encode_document_with_icc(
+                    from_ref(&layer),
+                    PSD_VERSION,
+                    options.get_bit_depth(),
+                    Some(&icc),
+                );
+            }
+            EXT_PSB => {
+                let layer: PsdLayer = PsdLayer::new(
+                    PSD_BACKGROUND_NAME.to_string(),
+                    true,
+                    1.0,
+                    PsdBlend::Normal,
+                    src.clone(),
+                )?;
+                return encode_document_with_icc(
+                    from_ref(&layer),
+                    PSB_VERSION,
+                    options.get_bit_depth(),
+                    Some(&icc),
                 );
             }
             EXT_FITS | EXT_FIT => {
@@ -554,6 +613,9 @@ impl Formats {
         if ext == EXT_TIF || ext == EXT_TIFF {
             return extract_tiff_icc_profile(bytes);
         }
+        if ext == EXT_PSD || ext == EXT_PSB || bytes.starts_with(PSD_SIGNATURE) {
+            return extract_psd_icc_profile(bytes);
+        }
         if [EXT_AVIF, EXT_HEIC, EXT_HEIF].contains(&ext.as_str()) || is_isobmff_image(bytes) {
             return inspect_isobmff_detailed(bytes)
                 .ok()
@@ -640,6 +702,23 @@ impl Formats {
         compression: TiffCompression,
     ) -> Result<Vec<u8>, String> {
         encode_tiff_pages_fast(pages, bit_depth, compression, None, None)
+    }
+
+    /// Encode a linear RGBA32F image as a print-ready GCR CMYK 8-bit or 16-bit TIFF 6.0 file.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Validated linear RGBA32F image.
+    /// - `ExportBitDepth` - Target CMYK precision (`Bits8` or `Bits16`).
+    /// - `TiffCompression` - Strip compression (`Uncompressed`, `PackBits`, or `Deflate`).
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Complete CMYK TIFF 6.0 bytes or a descriptive error.
+    pub fn encode_cmyk_tiff(
+        image: &Rgba32FImage,
+        bit_depth: ExportBitDepth,
+        compression: TiffCompression,
+    ) -> Result<Vec<u8>, String> {
+        encode_cmyk_tiff_fast(image, bit_depth, compression)
     }
 
     /// Decode all pages of a classic multi-page TIFF file into ordered linear RGBA32F images.
