@@ -125,11 +125,18 @@ pub(crate) fn mount(d: Desk) -> NodeId {
         Space::Gap(Length::Number(6.0))
         Layout::Overflow(Overflow::Hidden)
     };
-    let root: NodeId =
-        view! { column{style:frame focusable:true {bar} {doc_tabs} {content} {info}} };
+    let overlay_layer_style: Style = style! {
+        Layout::Position(Position::Absolute)
+        Space::Inset(Inset::new(Some(0.0), None, None, Some(0.0)))
+        Width::Size(Length::Number(0.0))
+        Height::Size(Length::Number(0.0))
+        Layout::Overflow(Overflow::Visible)
+    };
+    let overlay_layer: NodeId = view! { column{style:overlay_layer_style} };
     let mut overlays: Vec<NodeId> = studio_modals::mount_studio_overlays(d);
     overlays.push(progress_strip);
-    Context::current().append_many(root, &overlays);
+    Context::current().append_many(overlay_layer, &overlays);
+    let root: NodeId = view! { column{style:frame focusable:true {bar} {doc_tabs} {content} {info} {overlay_layer}} };
     Context::current().bind_style(root, move || {
         let preset: StudioTheme = d.extras.studio_theme.get();
         let tok: ThemeTokens = live_theme();
@@ -442,9 +449,16 @@ fn job_progress_bar(d: Desk) -> NodeId {
         Layout::Position(Position::Fixed)
         Space::Inset(Inset::new(None, None, Some(34.0), Some(60.0)))
         Layout::ZIndex(ZIndex::Layer(40))
-        Interact::PointerEvents(PointerEvents::None)
+        Layout::Display(Display::None)
     };
     let host: NodeId = view! { column{style:host_style} };
+    Context::current().bind_style(host, move || {
+        let active: bool = d.extras.job_progress.get().is_some();
+        style! {
+            host_style
+            Layout::Display(if active { Display::Flex } else { Display::None })
+        }
+    });
     Context::current().bind_children(host, move || {
         let Some((caption, frac)) = d.extras.job_progress.get() else {
             return Vec::new();

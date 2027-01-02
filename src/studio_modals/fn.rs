@@ -638,7 +638,7 @@ fn toast_overlay(d: Desk) -> NodeId {
         vec![
             EuvToast::new(d.extras.toast_open, msg, tone, theme())
                 .on_click(move |_: &Event| {
-                    let _: bool = d.extras.toast_open.set_if_changed(false);
+                    dismiss_toast(d);
                 })
                 .mount(),
         ]
