@@ -828,6 +828,29 @@ impl ColorMath {
         ciede2000_distance(lab1, lab2)
     }
 
+    /// Compute Sharma et al. (2005) CIEDE2000 perceptual color differences across parallel slices of CIE Lab pairs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 3]]` - First slice of CIE Lab colors `[L*, a*, b*]`.
+    /// - `&[[f32; 3]]` - Second slice of CIE Lab colors `[L*, a*, b*]`.
+    /// - `&mut [f32]` - Output slice receiving non-negative CIEDE2000 distances.
+    pub fn delta_e_2000_slice(lab_a: &[[f32; 3]], lab_b: &[[f32; 3]], out: &mut [f32]) {
+        let len: usize = lab_a.len().min(lab_b.len()).min(out.len());
+        if len >= COLOR_PAR_THRESHOLD {
+            out[..len]
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk): (usize, &mut [f32])| {
+                    let start: usize = chunk_idx * COLOR_PAR_CHUNK;
+                    let end: usize = start + out_chunk.len();
+                    ciede2000_chunk(&lab_a[start..end], &lab_b[start..end], out_chunk);
+                });
+        } else {
+            ciede2000_chunk(&lab_a[..len], &lab_b[..len], &mut out[..len]);
+        }
+    }
+
     /// Build the 3x3 Bradford chromatic adaptation matrix from `src_white_xyz` to `dst_white_xyz`.
     ///
     /// # Arguments
@@ -1126,6 +1149,30 @@ impl ColorMath {
     /// - `[f32; 3]` - Tetrahedrally interpolated RGB color.
     pub fn sample_lut_3d_tetrahedral(lut: &[[f32; 3]], size: usize, rgb: [f32; 3]) -> [f32; 3] {
         sample_lut_3d_tetrahedral_inner(lut, size, rgb)
+    }
+
+    /// Apply a `.cube`-ordered 3D LUT (`R` fastest) across RGBA pixels in parallel using tetrahedral interpolation, preserving alpha.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 3]]` - Flattened 3D LUT lattice (`size^3` entries).
+    /// - `usize` - Lattice dimension along each edge (`>= 2`).
+    /// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice (RGB transformed in place, alpha preserved).
+    pub fn sample_lut_3d_tetrahedral_slice(lut: &[[f32; 3]], size: usize, pixels: &mut [[f32; 4]]) {
+        let needed: usize = size.saturating_mul(size).saturating_mul(size);
+        if size < 2 || lut.len() < needed {
+            return;
+        }
+        let lut_exact: &[[f32; 3]] = &lut[..needed];
+        if pixels.len() >= COLOR_PAR_THRESHOLD {
+            pixels
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .for_each(|chunk: &mut [[f32; 4]]| {
+                    sample_lut_3d_tetrahedral_chunk(lut_exact, size, chunk);
+                });
+        } else {
+            sample_lut_3d_tetrahedral_chunk(lut_exact, size, pixels);
+        }
     }
 }
 

@@ -864,7 +864,333 @@ pub(crate) fn apply_matrix3_chunk(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]
     }
 }
 
-/// Apply a transfer function across a contiguous `f32` chunk with hoisted mode dispatch.
+/// Build an IEEE-754 float-bit log-spaced 1D lookup table over `[min_bits, max_bits]`.
+///
+/// # Arguments
+///
+/// - `u32` - Minimum positive IEEE-754 bit pattern (aligned to `1 << FLOAT_LUT_SHIFT`).
+/// - `u32` - Maximum positive IEEE-754 bit pattern (aligned to `1 << FLOAT_LUT_SHIFT`).
+/// - `F` - Exact reference scalar curve evaluated at each lattice knot.
+///
+/// # Returns
+///
+/// - `FloatBitLut` - Populated lookup table.
+fn build_float_bit_lut<F>(min_bits: u32, max_bits: u32, eval: F) -> FloatBitLut
+where
+    F: Fn(f32) -> f32,
+{
+    let count: usize = ((max_bits - min_bits) >> FLOAT_LUT_SHIFT) as usize + 1;
+    let mut table: Vec<f32> = Vec::with_capacity(count);
+    for i in 0..count {
+        let bits: u32 = min_bits + ((i as u32) << FLOAT_LUT_SHIFT);
+        table.push(eval(f32::from_bits(bits)));
+    }
+    FloatBitLut {
+        min_bits,
+        max_bits,
+        table: table.into_boxed_slice(),
+    }
+}
+
+/// Build a uniformly spaced 1D lookup table over `[min, max]`.
+///
+/// # Arguments
+///
+/// - `f32` - Lower interval endpoint.
+/// - `f32` - Upper interval endpoint.
+/// - `usize` - Number of uniform intervals (`table.len() == buckets + 1`).
+/// - `F` - Exact reference scalar curve evaluated at each lattice knot.
+///
+/// # Returns
+///
+/// - `UniformLut` - Populated uniform lookup table.
+fn build_uniform_lut<F>(min: f32, max: f32, buckets: usize, eval: F) -> UniformLut
+where
+    F: Fn(f32) -> f32,
+{
+    let mut table: Vec<f32> = Vec::with_capacity(buckets + 1);
+    let span: f64 = f64::from(max) - f64::from(min);
+    let inv_n: f64 = 1.0 / buckets as f64;
+    for i in 0..=buckets {
+        let x: f32 = (f64::from(min) + span * (i as f64 * inv_n)) as f32;
+        table.push(eval(x));
+    }
+    UniformLut {
+        min,
+        scale: buckets as f32 / (max - min),
+        max_idx: buckets - 1,
+        table: table.into_boxed_slice(),
+    }
+}
+
+/// Sample a [`FloatBitLut`] when `x` lies strictly inside `[min_bits, max_bits)`.
+///
+/// # Arguments
+///
+/// - `&FloatBitLut` - Precomputed float-bit lookup table.
+/// - `f32` - Positive input value.
+///
+/// # Returns
+///
+/// - `Option<f32>` - Linearly interpolated value when inside table bounds, or `None` for fallback.
+fn sample_float_bit_lut(lut: &FloatBitLut, x: f32) -> Option<f32> {
+    let bits: u32 = x.to_bits();
+    if bits >= lut.min_bits && bits < lut.max_bits {
+        let offset: u32 = bits - lut.min_bits;
+        let idx: usize = (offset >> FLOAT_LUT_SHIFT) as usize;
+        let frac: f32 = (offset & FLOAT_LUT_MASK) as f32 * FLOAT_LUT_INV_FRAC;
+        let lo: f32 = lut.table[idx];
+        Some(lo + (lut.table[idx + 1] - lo) * frac)
+    } else if bits == lut.max_bits {
+        Some(lut.table[lut.table.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Sample a [`UniformLut`] for an input guaranteed to lie in `[lut.min, lut.max]`.
+///
+/// # Arguments
+///
+/// - `&UniformLut` - Precomputed uniform lookup table.
+/// - `f32` - Input value in `[lut.min, lut.max]`.
+///
+/// # Returns
+///
+/// - `f32` - Linearly interpolated curve output.
+fn sample_uniform_lut(lut: &UniformLut, x: f32) -> f32 {
+    let scaled: f32 = (x - lut.min) * lut.scale;
+    let idx: usize = (scaled as usize).min(lut.max_idx);
+    let frac: f32 = scaled - idx as f32;
+    let lo: f32 = lut.table[idx];
+    lo + (lut.table[idx + 1] - lo) * frac
+}
+
+/// Return the cached hue-dependent `(T, -sin(2 * d_theta))` LUT for batch CIEDE2000.
+///
+/// # Returns
+///
+/// - `&'static [(f32, f32); CIEDE2000_HUE_LEN]` - Cached 2049-entry CIEDE2000 hue table.
+fn ciede2000_hue_lut() -> &'static [(f32, f32); CIEDE2000_HUE_LEN] {
+    CIEDE2000_HUE_LUT
+        .get_or_init(|| {
+            let mut entries: Box<[(f32, f32); CIEDE2000_HUE_LEN]> =
+                Box::new([(0.0, 0.0); CIEDE2000_HUE_LEN]);
+            for i in 0..CIEDE2000_HUE_LEN {
+                let h: f64 = i as f64 * (360.0 / CIEDE2000_HUE_BUCKETS as f64);
+                let t: f64 = 1.0 - 0.17 * (h - 30.0).to_radians().cos()
+                    + 0.24 * (2.0 * h).to_radians().cos()
+                    + 0.32 * (3.0 * h + 6.0).to_radians().cos()
+                    - 0.20 * (4.0 * h - 63.0).to_radians().cos();
+                let d_theta_term: f64 = (h - 275.0) / 25.0;
+                let d_theta: f64 = 30.0 * (-d_theta_term * d_theta_term).exp();
+                let rot_sin: f64 = -(2.0 * d_theta).to_radians().sin();
+                entries[i] = (t as f32, rot_sin as f32);
+            }
+            entries
+        })
+        .as_ref()
+}
+
+/// Evaluate range-reduced polynomial approximation of `atan(z)` for `z in [0, 1]` accurate to `< 2e-8` rad.
+///
+/// # Arguments
+///
+/// - `f64` - Ratio in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `f64` - Approximated `atan(z)` in radians.
+fn fast_atan_unit(z: f64) -> f64 {
+    let high: bool = z > 0.414_213_562_373_095_05;
+    let t: f64 = if high { (z - 1.0) / (z + 1.0) } else { z };
+    let t2: f64 = t * t;
+    let poly: f64 =
+        ((((((1.0 / 15.0) * t2 - (1.0 / 13.0)) * t2 + (1.0 / 11.0)) * t2 - (1.0 / 9.0)) * t2
+            + (1.0 / 7.0))
+            * t2
+            - 0.2)
+            * t2
+            + (1.0 / 3.0);
+    let base: f64 = if high { consts::FRAC_PI_4 } else { 0.0 };
+    base + t - t * t2 * poly
+}
+
+/// Evaluate branchless `atan2(y, x)` wrapped to `[0, 360)` degrees for CIEDE2000 hue angles.
+///
+/// # Arguments
+///
+/// - `f64` - Vertical coordinate (`b*`).
+/// - `f64` - Horizontal coordinate (`a'`).
+///
+/// # Returns
+///
+/// - `f64` - Hue angle in `[0, 360)` degrees.
+fn fast_atan2_deg_pos(y: f64, x: f64) -> f64 {
+    let ax: f64 = x.abs();
+    let ay: f64 = y.abs();
+    let swap: bool = ay > ax;
+    let hi: f64 = ax.max(ay);
+    let lo: f64 = ax.min(ay);
+    let safe_hi: f64 = if hi > 0.0 { hi } else { 1.0 };
+    let a: f64 = fast_atan_unit(lo / safe_hi);
+    let mut rad: f64 = if swap { consts::FRAC_PI_2 - a } else { a };
+    if x < 0.0 {
+        rad = consts::PI - rad;
+    }
+    let signed_rad: f64 = if y < 0.0 { -rad } else { rad };
+    let deg: f64 = signed_rad * (180.0 / consts::PI);
+    if deg < 0.0 { deg + 360.0 } else { deg }
+}
+
+/// Evaluate `sin((0.5 * dh_deg).to_radians())` for `dh_deg in [-180, 180]` via 13th-order polynomial.
+///
+/// # Arguments
+///
+/// - `f64` - Signed hue difference in degrees within `[-180, 180]`.
+///
+/// # Returns
+///
+/// - `f64` - Sine of half the hue difference accurate to `< 1e-9`.
+fn fast_sin_half_deg(dh_deg: f64) -> f64 {
+    let x: f64 = dh_deg * (0.5 * consts::PI / 180.0);
+    let x2: f64 = x * x;
+    let poly: f64 = (((((1.605_904_383_682_161_3e-10 * x2 - 2.505_210_838_544_172e-8) * x2
+        + 2.755_731_922_398_589_3e-6)
+        * x2
+        - 1.984_126_984_126_984e-4)
+        * x2
+        + 8.333_333_333_333_333e-3)
+        * x2
+        - (1.0 / 6.0))
+        * x2
+        + 1.0;
+    x * poly
+}
+
+/// Compute fast L1 hue-LUT CIEDE2000 for one CIE Lab pair with exact fallback on extreme/non-finite inputs.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - First CIE Lab color `[L*, a*, b*]`.
+/// - `[f32; 3]` - Second CIE Lab color `[L*, a*, b*]`.
+/// - `&[(f32, f32); CIEDE2000_HUE_LEN]` - Precomputed hue-dependent `(T, rot_sin)` table.
+///
+/// # Returns
+///
+/// - `f32` - Non-negative CIEDE2000 color difference.
+fn ciede2000_fast_pair(
+    lab1: [f32; 3],
+    lab2: [f32; 3],
+    hue_lut: &[(f32, f32); CIEDE2000_HUE_LEN],
+) -> f32 {
+    let l1: f64 = f64::from(lab1[0]);
+    let a1: f64 = f64::from(lab1[1]);
+    let b1: f64 = f64::from(lab1[2]);
+    let l2: f64 = f64::from(lab2[0]);
+    let a2: f64 = f64::from(lab2[1]);
+    let b2: f64 = f64::from(lab2[2]);
+    let max_ab: f64 = a1.abs().max(b1.abs()).max(a2.abs()).max(b2.abs());
+    let finite_ok: bool = l1.is_finite() && l2.is_finite() && max_ab.is_finite() && max_ab < 1.0e5;
+    if !finite_ok {
+        return ciede2000_distance(lab1, lab2);
+    }
+    let c1: f64 = (a1 * a1 + b1 * b1).sqrt();
+    let c2: f64 = (a2 * a2 + b2 * b2).sqrt();
+    let c_bar: f64 = 0.5 * (c1 + c2);
+    let u: f64 = c_bar * 0.04;
+    let u2: f64 = u * u;
+    let u7: f64 = u2 * u2 * u2 * u;
+    let g: f64 = 0.5 * (1.0 - (u7 / (u7 + 1.0)).sqrt());
+    let a1p: f64 = (1.0 + g) * a1;
+    let a2p: f64 = (1.0 + g) * a2;
+    let c1p: f64 = (a1p * a1p + b1 * b1).sqrt();
+    let c2p: f64 = (a2p * a2p + b2 * b2).sqrt();
+    let h1p: f64 = if c1p <= 1.0e-12 {
+        0.0
+    } else {
+        fast_atan2_deg_pos(b1, a1p)
+    };
+    let h2p: f64 = if c2p <= 1.0e-12 {
+        0.0
+    } else {
+        fast_atan2_deg_pos(b2, a2p)
+    };
+    let dl_p: f64 = l2 - l1;
+    let dc_p: f64 = c2p - c1p;
+    let c_prod: f64 = c1p * c2p;
+    let h_diff: f64 = (h1p - h2p).abs();
+    if (h_diff - 180.0).abs() < 1.0e-4 {
+        return ciede2000_distance(lab1, lab2);
+    }
+    let dh_raw: f64 = h2p - h1p;
+    let dh_p: f64 = if c_prod <= 1.0e-12 {
+        0.0
+    } else if dh_raw > 180.0 {
+        dh_raw - 360.0
+    } else if dh_raw < -180.0 {
+        dh_raw + 360.0
+    } else {
+        dh_raw
+    };
+    let d_big_h_p: f64 = 2.0 * c_prod.sqrt() * fast_sin_half_deg(dh_p);
+    let l_bar_p: f64 = 0.5 * (l1 + l2);
+    let c_bar_p: f64 = 0.5 * (c1p + c2p);
+    let h_sum: f64 = h1p + h2p;
+    let h_bar_p: f64 = if c_prod <= 1.0e-12 {
+        h_sum
+    } else if h_diff <= 180.0 {
+        0.5 * h_sum
+    } else if h_sum < 360.0 {
+        0.5 * (h_sum + 360.0)
+    } else {
+        0.5 * (h_sum - 360.0)
+    };
+    let h_wrapped: f64 = if h_bar_p >= 360.0 {
+        h_bar_p - 360.0
+    } else {
+        h_bar_p
+    };
+    let scaled: f64 = h_wrapped.clamp(0.0, 360.0) * f64::from(CIEDE2000_HUE_SCALE);
+    let idx: usize = (scaled as usize).min(CIEDE2000_HUE_BUCKETS - 1);
+    let frac: f64 = scaled - idx as f64;
+    let (t0, r0): (f32, f32) = hue_lut[idx];
+    let (t1, r1): (f32, f32) = hue_lut[idx + 1];
+    let t: f64 = f64::from(t0) + (f64::from(t1) - f64::from(t0)) * frac;
+    let rot_sin: f64 = f64::from(r0) + (f64::from(r1) - f64::from(r0)) * frac;
+    let up: f64 = c_bar_p * 0.04;
+    let up2: f64 = up * up;
+    let up7: f64 = up2 * up2 * up2 * up;
+    let r_c: f64 = 2.0 * (up7 / (up7 + 1.0)).sqrt();
+    let r_t: f64 = rot_sin * r_c;
+    let l_m50: f64 = l_bar_p - 50.0;
+    let l_m50_sq: f64 = l_m50 * l_m50;
+    let s_l: f64 = 1.0 + (0.015 * l_m50_sq) / (20.0 + l_m50_sq).sqrt();
+    let s_c: f64 = 1.0 + 0.045 * c_bar_p;
+    let s_h: f64 = 1.0 + 0.015 * c_bar_p * t;
+    let term_l: f64 = dl_p / s_l;
+    let term_c: f64 = dc_p / s_c;
+    let term_h: f64 = d_big_h_p / s_h;
+    (term_l * term_l + term_c * term_c + term_h * term_h + r_t * term_c * term_h)
+        .max(0.0)
+        .sqrt() as f32
+}
+
+/// Evaluate fast CIEDE2000 across a contiguous slice chunk of Lab pairs.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - First Lab chunk.
+/// - `&[[f32; 3]]` - Second Lab chunk.
+/// - `&mut [f32]` - Output distance chunk.
+pub(crate) fn ciede2000_chunk(lab_a: &[[f32; 3]], lab_b: &[[f32; 3]], out: &mut [f32]) {
+    let hue_lut: &'static [(f32, f32); CIEDE2000_HUE_LEN] = ciede2000_hue_lut();
+    for ((a, b), dst) in lab_a.iter().zip(lab_b.iter()).zip(out.iter_mut()) {
+        *dst = ciede2000_fast_pair(*a, *b, hue_lut);
+    }
+}
+
+/// Apply a transfer function across a contiguous `f32` chunk with LUT acceleration for all 10 curves.
 ///
 /// # Arguments
 ///
@@ -886,23 +1212,360 @@ pub(crate) fn apply_transfer_chunk(values: &mut [f32], tf: TransferFunction, to_
             }
         }
         (TransferFunction::SrgbExtended, true) => {
+            let lut: &'static FloatBitLut = SRGB_EXT_DEC_LUT.get_or_init(|| {
+                build_float_bit_lut(SRGB_EXT_DEC_MIN_BITS, SRGB_EXT_DEC_MAX_BITS, |x: f32| {
+                    ColorMath::srgb_to_linear_extended(x)
+                })
+            });
             for v in values.iter_mut() {
-                *v = ColorMath::srgb_to_linear_extended(*v);
+                let x: f32 = *v;
+                let ax: f32 = x.abs();
+                *v = if ax <= 0.040_45 {
+                    x / 12.92
+                } else if let Some(y) = sample_float_bit_lut(lut, ax) {
+                    if x < 0.0 { -y } else { y }
+                } else {
+                    ColorMath::srgb_to_linear_extended(x)
+                };
             }
         }
         (TransferFunction::SrgbExtended, false) => {
+            let lut: &'static FloatBitLut = SRGB_EXT_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(SRGB_EXT_ENC_MIN_BITS, SRGB_EXT_ENC_MAX_BITS, |x: f32| {
+                    ColorMath::linear_to_srgb_extended(x)
+                })
+            });
             for v in values.iter_mut() {
-                *v = ColorMath::linear_to_srgb_extended(*v);
+                let x: f32 = *v;
+                let ax: f32 = x.abs();
+                *v = if ax <= 0.003_130_8 {
+                    x * 12.92
+                } else if let Some(y) = sample_float_bit_lut(lut, ax) {
+                    if x < 0.0 { -y } else { y }
+                } else {
+                    ColorMath::linear_to_srgb_extended(x)
+                };
             }
         }
-        (_, true) => {
+        (TransferFunction::PqSt2084, true) => {
+            let lut: &'static UniformLut = PQ_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(0.0, 1.0, PQ_DEC_BUCKETS, |x: f32| {
+                    transfer_to_linear(TransferFunction::PqSt2084, x)
+                })
+            });
             for v in values.iter_mut() {
-                *v = transfer_to_linear(tf, *v);
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x >= 1.0 {
+                    1.0
+                } else if x.is_finite() {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::PqSt2084, x)
+                };
             }
         }
-        (_, false) => {
+        (TransferFunction::PqSt2084, false) => {
+            let lut: &'static FloatBitLut = PQ_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(PQ_ENC_MIN_BITS, PQ_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::PqSt2084, x)
+                })
+            });
             for v in values.iter_mut() {
-                *v = transfer_from_linear(tf, *v);
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x >= 1.0 {
+                    1.0
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::PqSt2084, x)
+                };
+            }
+        }
+        (TransferFunction::Hlg, true) => {
+            let lut: &'static UniformLut = HLG_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(0.5, 1.0, TRANSFER_UNIFORM_BUCKETS, |x: f32| {
+                    transfer_to_linear(TransferFunction::Hlg, x)
+                })
+            });
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x <= 0.5 {
+                    x * x * (1.0 / 3.0)
+                } else if x >= 1.0 {
+                    1.0
+                } else if x.is_finite() {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::Hlg, x)
+                };
+            }
+        }
+        (TransferFunction::Hlg, false) => {
+            let lut: &'static UniformLut = HLG_ENC_LUT.get_or_init(|| {
+                build_uniform_lut(HLG_ENC_CUT, 1.0, TRANSFER_UNIFORM_BUCKETS, |x: f32| {
+                    transfer_from_linear(TransferFunction::Hlg, x)
+                })
+            });
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x <= HLG_ENC_CUT {
+                    (3.0 * x).sqrt()
+                } else if x >= 1.0 {
+                    1.0
+                } else if x.is_finite() {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_from_linear(TransferFunction::Hlg, x)
+                };
+            }
+        }
+        (TransferFunction::AdobeRgb22, true) => {
+            let lut: &'static FloatBitLut = ADOBE_DEC_LUT.get_or_init(|| {
+                build_float_bit_lut(ADOBE_DEC_MIN_BITS, ADOBE_DEC_MAX_BITS, |x: f32| {
+                    transfer_to_linear(TransferFunction::AdobeRgb22, x)
+                })
+            });
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_to_linear(TransferFunction::AdobeRgb22, x)
+                };
+            }
+        }
+        (TransferFunction::AdobeRgb22, false) => {
+            let lut: &'static FloatBitLut = ADOBE_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(ADOBE_ENC_MIN_BITS, ADOBE_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::AdobeRgb22, x)
+                })
+            });
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::AdobeRgb22, x)
+                };
+            }
+        }
+        (TransferFunction::Rec709, true) => {
+            let lut: &'static FloatBitLut = REC709_DEC_LUT.get_or_init(|| {
+                build_float_bit_lut(REC709_DEC_MIN_BITS, REC709_DEC_MAX_BITS, |x: f32| {
+                    transfer_to_linear(TransferFunction::Rec709, x)
+                })
+            });
+            let cut: f32 = (4.5 * REC709_BETA) as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x < cut {
+                    x * (1.0 / 4.5)
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_to_linear(TransferFunction::Rec709, x)
+                };
+            }
+        }
+        (TransferFunction::Rec709, false) => {
+            let lut: &'static FloatBitLut = REC709_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(REC709_ENC_MIN_BITS, REC709_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::Rec709, x)
+                })
+            });
+            let cut: f32 = REC709_BETA as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= 0.0 {
+                    0.0
+                } else if x < cut {
+                    4.5 * x
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::Rec709, x)
+                };
+            }
+        }
+        (TransferFunction::AcesCct, true) => {
+            let lut: &'static UniformLut = ACESCCT_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(
+                    ACESCCT_CUT_LOG as f32,
+                    ACESCCT_DEC_MAX,
+                    TRANSFER_UNIFORM_BUCKETS,
+                    |x: f32| transfer_to_linear(TransferFunction::AcesCct, x),
+                )
+            });
+            let cut: f32 = ACESCCT_CUT_LOG as f32;
+            let inv_slope: f32 = (1.0 / ACESCCT_SLOPE) as f32;
+            let offset: f32 = ACESCCT_OFFSET as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= cut {
+                    (x - offset) * inv_slope
+                } else if x <= ACESCCT_DEC_MAX {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::AcesCct, x)
+                };
+            }
+        }
+        (TransferFunction::AcesCct, false) => {
+            let lut: &'static FloatBitLut = ACESCCT_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(ACESCCT_ENC_MIN_BITS, ACESCCT_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::AcesCct, x)
+                })
+            });
+            let cut: f32 = ACESCCT_CUT_LIN as f32;
+            let slope: f32 = ACESCCT_SLOPE as f32;
+            let offset: f32 = ACESCCT_OFFSET as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= cut {
+                    slope * x + offset
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::AcesCct, x)
+                };
+            }
+        }
+        (TransferFunction::SonySLog3, true) => {
+            let lut: &'static UniformLut = SLOG3_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(
+                    SLOG3_CUT_LOG,
+                    SLOG3_DEC_MAX,
+                    TRANSFER_UNIFORM_BUCKETS,
+                    |x: f32| transfer_to_linear(TransferFunction::SonySLog3, x),
+                )
+            });
+            let lin_scale: f32 = (0.011_25 / (171.210_294_692_9 - 95.0)) as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x < SLOG3_CUT_LOG {
+                    (x * 1023.0 - 95.0) * lin_scale
+                } else if x <= SLOG3_DEC_MAX {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::SonySLog3, x)
+                };
+            }
+        }
+        (TransferFunction::SonySLog3, false) => {
+            let lut: &'static FloatBitLut = SLOG3_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(SLOG3_ENC_MIN_BITS, SLOG3_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::SonySLog3, x)
+                })
+            });
+            let lin_slope: f32 = ((171.210_294_692_9 - 95.0) / 0.011_25 / 1023.0) as f32;
+            let lin_off: f32 = (95.0 / 1023.0) as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x < 0.011_25 {
+                    x * lin_slope + lin_off
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::SonySLog3, x)
+                };
+            }
+        }
+        (TransferFunction::ArriLogC3, true) => {
+            let lut: &'static UniformLut = LOGC3_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(
+                    LOGC3_CUT_LOG,
+                    LOGC3_DEC_MAX,
+                    TRANSFER_UNIFORM_BUCKETS,
+                    |x: f32| transfer_to_linear(TransferFunction::ArriLogC3, x),
+                )
+            });
+            let f_off: f32 = LOGC3_F as f32;
+            let inv_e: f32 = (1.0 / LOGC3_E) as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= LOGC3_CUT_LOG {
+                    (x - f_off) * inv_e
+                } else if x <= LOGC3_DEC_MAX {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::ArriLogC3, x)
+                };
+            }
+        }
+        (TransferFunction::ArriLogC3, false) => {
+            let lut: &'static FloatBitLut = LOGC3_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(LOGC3_ENC_MIN_BITS, LOGC3_ENC_MAX_BITS, |x: f32| {
+                    transfer_from_linear(TransferFunction::ArriLogC3, x)
+                })
+            });
+            let cut: f32 = LOGC3_CUT as f32;
+            let e_slope: f32 = LOGC3_E as f32;
+            let f_off: f32 = LOGC3_F as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x <= cut {
+                    e_slope * x + f_off
+                } else if let Some(y) = sample_float_bit_lut(lut, x) {
+                    y
+                } else {
+                    transfer_from_linear(TransferFunction::ArriLogC3, x)
+                };
+            }
+        }
+        (TransferFunction::ArriLogC4, true) => {
+            let lut: &'static UniformLut = LOGC4_DEC_LUT.get_or_init(|| {
+                build_uniform_lut(0.0, LOGC4_DEC_MAX, TRANSFER_UNIFORM_BUCKETS, |x: f32| {
+                    transfer_to_linear(TransferFunction::ArriLogC4, x)
+                })
+            });
+            let s_mul: f32 = LOGC4_S as f32;
+            let t_off: f32 = LOGC4_T as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x < 0.0 {
+                    x * s_mul + t_off
+                } else if x <= LOGC4_DEC_MAX {
+                    sample_uniform_lut(lut, x)
+                } else {
+                    transfer_to_linear(TransferFunction::ArriLogC4, x)
+                };
+            }
+        }
+        (TransferFunction::ArriLogC4, false) => {
+            let lut: &'static FloatBitLut = LOGC4_ENC_LUT.get_or_init(|| {
+                build_float_bit_lut(LOGC4_U_MIN_BITS, LOGC4_U_MAX_BITS, |u: f32| {
+                    (((f64::from(u).log2() - 6.0) / 14.0) * LOGC4_B + LOGC4_C) as f32
+                })
+            });
+            let cut: f32 = LOGC4_T as f32;
+            let inv_s: f32 = (1.0 / LOGC4_S) as f32;
+            let a_mul: f32 = LOGC4_A as f32;
+            for v in values.iter_mut() {
+                let x: f32 = *v;
+                *v = if x < cut {
+                    (x - cut) * inv_s
+                } else {
+                    let u: f32 = a_mul * x + 64.0;
+                    if let Some(y) = sample_float_bit_lut(lut, u) {
+                        y
+                    } else {
+                        transfer_from_linear(TransferFunction::ArriLogC4, x)
+                    }
+                };
             }
         }
     }
@@ -1112,4 +1775,60 @@ pub(crate) fn sample_lut_3d_tetrahedral_inner(
         c000[1] + w1 * (v1[1] - c000[1]) + w2 * (v2[1] - v1[1]) + w3 * (c111[1] - v2[1]),
         c000[2] + w1 * (v1[2] - c000[2]) + w2 * (v2[2] - v1[2]) + w3 * (c111[2] - v2[2]),
     ]
+}
+
+/// Apply a `.cube`-ordered 3D LUT across an RGBA pixel chunk using single-bounds-check tetrahedral lookup.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Pre-validated 3D LUT lattice (`len == size^3`).
+/// - `usize` - Lattice edge dimension (`>= 2`).
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk (alpha preserved).
+pub(crate) fn sample_lut_3d_tetrahedral_chunk(
+    lut: &[[f32; 3]],
+    size: usize,
+    pixels: &mut [[f32; 4]],
+) {
+    let max_cell: usize = size - 2;
+    let scale: f32 = (size - 1) as f32;
+    let stride_g: usize = size;
+    let stride_b: usize = size * size;
+    let diag: usize = stride_b + stride_g + 1;
+    let span: usize = diag + 1;
+    for px in pixels.iter_mut() {
+        let r_in: f32 = if px[0] > 0.0 { px[0].min(1.0) } else { 0.0 };
+        let g_in: f32 = if px[1] > 0.0 { px[1].min(1.0) } else { 0.0 };
+        let b_in: f32 = if px[2] > 0.0 { px[2].min(1.0) } else { 0.0 };
+        let rf: f32 = r_in * scale;
+        let gf: f32 = g_in * scale;
+        let bf: f32 = b_in * scale;
+        let r0: usize = (rf as usize).min(max_cell);
+        let g0: usize = (gf as usize).min(max_cell);
+        let b0: usize = (bf as usize).min(max_cell);
+        let dr: f32 = rf - r0 as f32;
+        let dg: f32 = gf - g0 as f32;
+        let db: f32 = bf - b0 as f32;
+        let base: usize = b0 * stride_b + g0 * stride_g + r0;
+        let cell: &[[f32; 3]] = &lut[base..base + span];
+        let c000: [f32; 3] = cell[0];
+        let c111: [f32; 3] = cell[diag];
+        let (v1, v2, w1, w2, w3): ([f32; 3], [f32; 3], f32, f32, f32) = if dr >= dg {
+            if dg >= db {
+                (cell[1], cell[stride_g + 1], dr, dg, db)
+            } else if dr >= db {
+                (cell[1], cell[stride_b + 1], dr, db, dg)
+            } else {
+                (cell[stride_b], cell[stride_b + 1], db, dr, dg)
+            }
+        } else if db > dg {
+            (cell[stride_b], cell[stride_b + stride_g], db, dg, dr)
+        } else if db > dr {
+            (cell[stride_g], cell[stride_b + stride_g], dg, db, dr)
+        } else {
+            (cell[stride_g], cell[stride_g + 1], dg, dr, db)
+        };
+        px[0] = c000[0] + w1 * (v1[0] - c000[0]) + w2 * (v2[0] - v1[0]) + w3 * (c111[0] - v2[0]);
+        px[1] = c000[1] + w1 * (v1[1] - c000[1]) + w2 * (v2[1] - v1[1]) + w3 * (c111[1] - v2[1]);
+        px[2] = c000[2] + w1 * (v1[2] - c000[2]) + w2 * (v2[2] - v1[2]) + w3 * (c111[2] - v2[2]);
+    }
 }

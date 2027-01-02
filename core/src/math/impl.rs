@@ -143,4 +143,86 @@ impl ImageMath {
         let t: f32 = ((x - edge0) / span).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
+
+    /// Compute the exact squared 2D Euclidean distance transform in `O(width * height)` time via Felzenszwalb-Huttenlocher lower envelopes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[bool]` - Row-major foreground feature mask (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Row-major squared Euclidean distances (`f32::INFINITY` if mask has no `true` entries) or error.
+    pub fn distance_transform_2d(
+        mask: &[bool],
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<f32>, String> {
+        distance_transform_2d_inner(mask, width, height)
+    }
+
+    /// Compute the padded `(width + 1) x (height + 1)` 2D summed-area table (integral image) in `f64` precision.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f64>, String>` - Row-major padded summed-area table of length `(width + 1) * (height + 1)` or error.
+    pub fn integral_image_f64(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<f64>, String> {
+        integral_image_inner(plane, width, height)
+    }
+
+    /// Blur a scalar plane using a 3-pass O(1) sliding-window box approximation with L1-tiled transpose and exact small-Gaussian handling for `radius <= 2.0`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    /// - `f32` - Blur radius in pixels (`sigma = radius * 0.5`; non-positive or non-finite values return an unmodified clone).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Blurred row-major scalar plane or dimension mismatch error.
+    pub fn box_blur_3pass_plane(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+        radius: f32,
+    ) -> Result<Vec<f32>, String> {
+        box_blur_3pass_inner(plane, width, height, radius)
+    }
+
+    /// Convolve a scalar plane separably with horizontal `kernel_x` and vertical `kernel_y` using cache-tiled 8-wide SIMD kernels.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    /// - `&[f32]` - Horizontal 1D convolution kernel (empty returns unmodified clone).
+    /// - `&[f32]` - Vertical 1D convolution kernel (empty returns unmodified clone).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Convolved row-major scalar plane or dimension mismatch error.
+    pub fn convolve_separable_plane(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+        kernel_x: &[f32],
+        kernel_y: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        convolve_separable_inner(plane, width, height, kernel_x, kernel_y)
+    }
 }
