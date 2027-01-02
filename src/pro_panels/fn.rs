@@ -626,7 +626,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
         ]));
         for (fi, sf) in smart.get_filters().iter().enumerate() {
             let sf_copy: SmartFilter = sf.clone();
-            let tag: &str = smart_filter_label(sf.get_kind());
+            let tag: &str = i18n::tr(loc, smart_filter_label(sf.get_kind()));
             let chip: String = format!("{} {tag}", if sf.get_enabled() { "●" } else { "○" });
             nodes.push(equal_row(vec![
                 button(&chip, sf.get_enabled(), move || {
@@ -960,7 +960,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
     nodes
 }
 
-/// Short readable label for a [`SmartFilterKind`] chip in the Layers inspector.
+/// Short readable bilingual label for a [`SmartFilterKind`] chip in the Layers inspector.
 ///
 /// # Arguments
 ///
@@ -968,18 +968,21 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
 ///
 /// # Returns
 ///
-/// - `&'static str`: Concise filter display tag.
-fn smart_filter_label(kind: &SmartFilterKind) -> &'static str {
+/// - `(&'static str, &'static str)`: Bilingual `(zh, en)` filter display tag.
+fn smart_filter_label(kind: &SmartFilterKind) -> (&'static str, &'static str) {
     match kind {
-        SmartFilterKind::GaussianBlur { .. } => PRO_SF_GAUSS,
-        SmartFilterKind::UnsharpMask { .. } => PRO_SF_USM,
-        SmartFilterKind::HighPass { .. } => PRO_SF_HP,
-        SmartFilterKind::MotionBlur { .. } => PRO_SF_MOTION,
-        SmartFilterKind::RadialBlur { .. } => PRO_SF_RADIAL,
-        SmartFilterKind::AddNoise { .. } => PRO_SF_NOISE,
-        SmartFilterKind::Median { .. } => PRO_SF_MEDIAN,
-        SmartFilterKind::Emboss { .. } => PRO_SF_EMBOSS,
-        SmartFilterKind::DisplacementMap { .. } => PRO_SF_DISPLACE,
+        SmartFilterKind::GaussianBlur { .. } => (PRO_SF_GAUSS, PRO_SF_GAUSS),
+        SmartFilterKind::UnsharpMask { .. } => (PRO_SF_USM, PRO_SF_USM),
+        SmartFilterKind::HighPass { .. } => (PRO_SF_HP, PRO_SF_HP),
+        SmartFilterKind::MotionBlur { .. } => (PRO_SF_MOTION, PRO_SF_MOTION),
+        SmartFilterKind::RadialBlur { .. } => (PRO_SF_RADIAL, PRO_SF_RADIAL),
+        SmartFilterKind::AddNoise { .. } => (PRO_SF_NOISE, PRO_SF_NOISE),
+        SmartFilterKind::Median { .. } => (PRO_SF_MEDIAN, PRO_SF_MEDIAN),
+        SmartFilterKind::Emboss { .. } => (PRO_SF_EMBOSS, PRO_SF_EMBOSS),
+        SmartFilterKind::DisplacementMap { .. } => (PRO_SF_DISPLACE, PRO_SF_DISPLACE),
+        SmartFilterKind::LensBlur { .. } => PRO_SF_LENS_BLUR,
+        SmartFilterKind::Minimum { .. } => PRO_SF_MINIMUM,
+        SmartFilterKind::Maximum { .. } => PRO_SF_MAXIMUM,
     }
 }
 
