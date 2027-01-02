@@ -1317,13 +1317,24 @@ fn compute_image_qa_metrics(
             de_max: 0.0,
         });
     }
-    if count <= LARGE_QA_PIXEL_THRESHOLD {
+    if count <= LARGE_QA_PIXEL_THRESHOLD || w.min(h) < 8 {
         return compute_small_image_qa_metrics(img_a, mask_a, img_b, mask_b, include_alpha);
     }
     compute_large_image_qa_metrics_parallel(img_a, mask_a, img_b, mask_b, include_alpha)
 }
 
-/// Computes bit-exact small-image QA metrics (`<= 65536` px) with O(N) `select_nth_unstable_by` P95.
+/// Sanitizes a linear RGB channel value for visual QA comparison, clamping non-finite and negative values to zero.
+///
+/// # Arguments
+/// - `f32` - Raw linear RGB channel sample.
+///
+/// # Returns
+/// `f32` - Finite non-negative linear channel sample.
+fn sanitize_qa_channel(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+/// Computes bit-exact small-image or thin-strip QA metrics (`<= 65536` px or `w < 8 || h < 8`) with O(N) `select_nth_unstable_by` P95.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Reference linear RGBA32F image.
@@ -1371,12 +1382,20 @@ fn compute_small_image_qa_metrics(
         let (ar, ag, ab): (f32, f32, f32) = if mask_a && aa <= 0.0 {
             (0.0, 0.0, 0.0)
         } else {
-            (raw_a[base], raw_a[base + 1], raw_a[base + 2])
+            (
+                sanitize_qa_channel(raw_a[base]),
+                sanitize_qa_channel(raw_a[base + 1]),
+                sanitize_qa_channel(raw_a[base + 2]),
+            )
         };
         let (br, bg, bb): (f32, f32, f32) = if mask_b && ba <= 0.0 {
             (0.0, 0.0, 0.0)
         } else {
-            (raw_b[base], raw_b[base + 1], raw_b[base + 2])
+            (
+                sanitize_qa_channel(raw_b[base]),
+                sanitize_qa_channel(raw_b[base + 1]),
+                sanitize_qa_channel(raw_b[base + 2]),
+            )
         };
         let sa: [f64; 4] = [
             f64::from(fast_linear_to_srgb_f32(ar, srgb_lut)),
@@ -1440,7 +1459,7 @@ fn compute_small_image_qa_metrics(
     })
 }
 
-/// Computes Rayon-parallel register-tiled 8x8 QA metrics (`> 65536` px, sub-20ms on 4K with zero per-strip allocs).
+/// Computes Rayon-parallel register-tiled 8x8 QA metrics (`> 65536` px with `w >= 8 && h >= 8`, sub-20ms on 4K with zero per-strip allocs).
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Reference linear RGBA32F image.
@@ -1505,11 +1524,11 @@ fn compute_large_image_qa_metrics_parallel(
                     let inv_n: f64 = 1.0 / 64.0;
                     for bx in 0..block_cols {
                         let x0: usize = bx * 8;
-                        let mut b_sa: f32 = 0.0;
-                        let mut b_sb: f32 = 0.0;
-                        let mut b_sa2: f32 = 0.0;
-                        let mut b_sb2: f32 = 0.0;
-                        let mut b_sab: f32 = 0.0;
+                        let mut b_sa: f64 = 0.0;
+                        let mut b_sb: f64 = 0.0;
+                        let mut b_sa2: f64 = 0.0;
+                        let mut b_sb2: f64 = 0.0;
+                        let mut b_sab: f64 = 0.0;
                         let mut t_sq: f32 = 0.0;
                         let mut t_abs: f32 = 0.0;
                         let mut t_max: f32 = 0.0;
@@ -1527,8 +1546,8 @@ fn compute_large_image_qa_metrics_parallel(
                                     [f32; 4],
                                 ) = eval_qa_quad_f32(&ctx, row_off + qx * 4, &mut acc);
                                 for lane in 0..4_usize {
-                                    let la_v: f32 = la_q[lane];
-                                    let lb_v: f32 = lb_q[lane];
+                                    let la_v: f64 = f64::from(la_q[lane]);
+                                    let lb_v: f64 = f64::from(lb_q[lane]);
                                     b_sa += la_v;
                                     b_sb += lb_v;
                                     b_sa2 += la_v * la_v;
@@ -1556,11 +1575,12 @@ fn compute_large_image_qa_metrics_parallel(
                         if f64::from(t_de_max) > acc.de_max {
                             acc.de_max = f64::from(t_de_max);
                         }
-                        let mu_a: f64 = f64::from(b_sa) * inv_n;
-                        let mu_b: f64 = f64::from(b_sb) * inv_n;
-                        let var_a: f64 = (f64::from(b_sa2) * inv_n - mu_a * mu_a).max(0.0);
-                        let var_b: f64 = (f64::from(b_sb2) * inv_n - mu_b * mu_b).max(0.0);
-                        let cov_ab: f64 = f64::from(b_sab) * inv_n - mu_a * mu_b;
+                        let mu_a: f64 = b_sa * inv_n;
+                        let mu_b: f64 = b_sb * inv_n;
+                        let var_a: f64 = (b_sa2 * inv_n - mu_a * mu_a).max(0.0);
+                        let var_b: f64 = (b_sb2 * inv_n - mu_b * mu_b).max(0.0);
+                        let max_cov: f64 = (var_a * var_b).sqrt();
+                        let cov_ab: f64 = (b_sab * inv_n - mu_a * mu_b).clamp(-max_cov, max_cov);
                         let num: f64 = (2.0 * mu_a * mu_b + SSIM_C1) * (2.0 * cov_ab + SSIM_C2);
                         let den: f64 =
                             (mu_a * mu_a + mu_b * mu_b + SSIM_C1) * (var_a + var_b + SSIM_C2);
@@ -1763,22 +1783,22 @@ fn eval_qa_quad_f32(
             ag[i] = 0.0;
             ab[i] = 0.0;
         } else {
-            ar[i] = raw_a[p];
-            ag[i] = raw_a[p + 1];
-            ab[i] = raw_a[p + 2];
+            ar[i] = sanitize_qa_channel(raw_a[p]);
+            ag[i] = sanitize_qa_channel(raw_a[p + 1]);
+            ab[i] = sanitize_qa_channel(raw_a[p + 2]);
         }
         if mask_b && ba[i] <= 0.0 {
             br[i] = 0.0;
             bg[i] = 0.0;
             bb[i] = 0.0;
         } else {
-            br[i] = raw_b[p];
-            bg[i] = raw_b[p + 1];
-            bb[i] = raw_b[p + 2];
+            br[i] = sanitize_qa_channel(raw_b[p]);
+            bg[i] = sanitize_qa_channel(raw_b[p + 1]);
+            bb[i] = sanitize_qa_channel(raw_b[p + 2]);
         }
-        if (ar[i] - br[i]).abs() > 1.0e-7
-            || (ag[i] - bg[i]).abs() > 1.0e-7
-            || (ab[i] - bb[i]).abs() > 1.0e-7
+        if !((ar[i] - br[i]).abs() <= 1.0e-7
+            && (ag[i] - bg[i]).abs() <= 1.0e-7
+            && (ab[i] - bb[i]).abs() <= 1.0e-7)
         {
             all_rgb_same = false;
         }
@@ -1877,13 +1897,21 @@ fn eval_qa_pixel_f32(
         if ctx.get_mask_a() && (!aa_raw.is_finite() || aa_raw <= 0.0) {
             (0.0, 0.0, 0.0)
         } else {
-            (raw_a[base], raw_a[base + 1], raw_a[base + 2])
+            (
+                sanitize_qa_channel(raw_a[base]),
+                sanitize_qa_channel(raw_a[base + 1]),
+                sanitize_qa_channel(raw_a[base + 2]),
+            )
         };
     let (br, bg, bb): (f32, f32, f32) =
         if ctx.get_mask_b() && (!ba_raw.is_finite() || ba_raw <= 0.0) {
             (0.0, 0.0, 0.0)
         } else {
-            (raw_b[base], raw_b[base + 1], raw_b[base + 2])
+            (
+                sanitize_qa_channel(raw_b[base]),
+                sanitize_qa_channel(raw_b[base + 1]),
+                sanitize_qa_channel(raw_b[base + 2]),
+            )
         };
     let srgb_lut: &[f32; 16385] = ctx.get_srgb_lut();
     let sar: f32 = fast_linear_to_srgb_f32_direct(ar, srgb_lut);
@@ -2042,7 +2070,8 @@ fn compute_windowed_ssim(a: &[f64], b: &[f64], width: usize, height: usize) -> f
             let mu_b: f64 = sum_b / n;
             let var_a: f64 = (sum_a2 / n - mu_a * mu_a).max(0.0);
             let var_b: f64 = (sum_b2 / n - mu_b * mu_b).max(0.0);
-            let cov_ab: f64 = sum_ab / n - mu_a * mu_b;
+            let max_cov: f64 = (var_a * var_b).sqrt();
+            let cov_ab: f64 = (sum_ab / n - mu_a * mu_b).clamp(-max_cov, max_cov);
             let num: f64 = (2.0 * mu_a * mu_b + SSIM_C1) * (2.0 * cov_ab + SSIM_C2);
             let den: f64 = (mu_a * mu_a + mu_b * mu_b + SSIM_C1) * (var_a + var_b + SSIM_C2);
             sum_ssim += if den.abs() > 1.0e-12 { num / den } else { 1.0 };

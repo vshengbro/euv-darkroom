@@ -1217,3 +1217,198 @@ fn wave2_4k_compare_preview_and_scopes_cache_correctness_and_metrics() {
         "[bench:agent-4k] compare_diff={cmp_diff_ms:.2}ms compare_same={cmp_same_ms:.2}ms preview_png={prev_png_ms:.2}ms preview_jpg={prev_jpg_ms:.2}ms scopes_cold={sc_cold_ms:.2}ms scopes_hot={sc_hot_ms:.3}ms"
     );
 }
+
+fn attach_solid_video_frame(
+    engine: &mut AgentEngine,
+    session_id: &str,
+    width: u32,
+    height: u32,
+    pixel: [f32; 4],
+) {
+    let mut vs: VideoSession = VideoSession::new(TimelineProject::new(
+        session_id.to_string(),
+        width,
+        height,
+        10.0,
+    ));
+    vs.register_memory_source(
+        "seq".to_string(),
+        vec![Rgba32FImage::from_pixel(width, height, Rgba(pixel))],
+    );
+    let track_id: u64 = vs.get_project().get_video_tracks()[0].get_id();
+    let clip_id: u64 = vs
+        .add_video_clip(
+            track_id,
+            VideoClip::with_kind(
+                0,
+                "Clip".to_string(),
+                ClipKind::MemoryFrames {
+                    source_id: "seq".to_string(),
+                    fps: 10.0,
+                },
+                0.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .expect("add solid video clip");
+    assert!(clip_id > 0);
+    engine.attach_video(session_id.to_string(), vs);
+}
+
+#[test]
+fn wave2_compare_snapshots_large_nan_and_inf_match_small_path() {
+    let mut engine: AgentEngine = AgentEngine::new();
+    attach_solid_video_frame(&mut engine, "nan_64", 64, 64, [f32::NAN, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(&mut engine, "ref_64", 64, 64, [0.85, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(&mut engine, "nan_264", 264, 264, [f32::NAN, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(
+        &mut engine,
+        "nan_264_b",
+        264,
+        264,
+        [f32::NAN, 0.5, 0.5, 1.0],
+    );
+    attach_solid_video_frame(&mut engine, "ref_264", 264, 264, [0.85, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(&mut engine, "nan_265", 265, 265, [f32::NAN, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(&mut engine, "ref_265", 265, 265, [0.85, 0.5, 0.5, 1.0]);
+    attach_solid_video_frame(
+        &mut engine,
+        "pinf_264",
+        264,
+        264,
+        [f32::INFINITY, 0.5, 0.5, 1.0],
+    );
+    attach_solid_video_frame(
+        &mut engine,
+        "ninf_264",
+        264,
+        264,
+        [f32::NEG_INFINITY, 0.5, 0.5, 1.0],
+    );
+    let r64: AgentResponse = engine.call(AgentRequest::new(
+        "inspect.compare_snapshots".to_string(),
+        None,
+        json!({"source_session_id": "nan_64", "target_session_id": "ref_64"}),
+    ));
+    assert!(r64.get_ok());
+    let mse64: f64 = r64.get_result()["mse"].as_f64().expect("mse64");
+    let psnr64: f64 = r64.get_result()["psnr_db"].as_f64().expect("psnr64");
+    let de64: f64 = r64.get_result()["ciede2000_mean"].as_f64().expect("de64");
+    let de_max64: f64 = r64.get_result()["ciede2000_max"]
+        .as_f64()
+        .expect("de_max64");
+    assert_eq!(r64.get_result()["is_identical"].as_bool(), Some(false));
+    assert!(mse64 > 0.25 && de64 > 40.0);
+    for (src, dst) in [
+        ("nan_264", "ref_264"),
+        ("nan_265", "ref_265"),
+        ("pinf_264", "ref_264"),
+        ("ninf_264", "ref_264"),
+    ] {
+        let resp: AgentResponse = engine.call(AgentRequest::new(
+            "inspect.compare_snapshots".to_string(),
+            None,
+            json!({"source_session_id": src, "target_session_id": dst}),
+        ));
+        assert!(resp.get_ok(), "compare failed for {src} vs {dst}");
+        let res: &Value = resp.get_result();
+        assert_eq!(
+            res["is_identical"].as_bool(),
+            Some(false),
+            "{src} vs {dst} must not report identical"
+        );
+        let mse: f64 = res["mse"].as_f64().expect("mse");
+        let psnr: f64 = res["psnr_db"].as_f64().expect("psnr");
+        let de_mean: f64 = res["ciede2000_mean"].as_f64().expect("de_mean");
+        let de_p95: f64 = res["ciede2000_p95"].as_f64().expect("de_p95");
+        let de_max: f64 = res["ciede2000_max"].as_f64().expect("de_max");
+        assert!(mse.is_finite() && (mse - mse64).abs() < 1.0e-3);
+        assert!(psnr.is_finite() && (psnr - psnr64).abs() < 0.05);
+        assert!(de_mean.is_finite() && (de_mean - de64).abs() < 0.05);
+        assert!(de_p95.is_finite() && (de_p95 - de64).abs() < 0.1);
+        assert!(de_max.is_finite() && (de_max - de_max64).abs() < 0.05);
+    }
+    let r_both_nan: AgentResponse = engine.call(AgentRequest::new(
+        "inspect.compare_snapshots".to_string(),
+        None,
+        json!({"source_session_id": "nan_264", "target_session_id": "nan_264_b"}),
+    ));
+    assert!(r_both_nan.get_ok());
+    assert_eq!(
+        r_both_nan.get_result()["is_identical"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(r_both_nan.get_result()["mse"].as_f64(), Some(0.0));
+    assert_eq!(r_both_nan.get_result()["ssim"].as_f64(), Some(1.0));
+    assert_eq!(
+        r_both_nan.get_result()["ciede2000_mean"].as_f64(),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn wave2_compare_snapshots_thin_large_strips_compute_non_trivial_ssim() {
+    let mut engine: AgentEngine = AgentEngine::new();
+    let black_h: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let white_h: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([1.0, 1.0, 1.0, 1.0]));
+    let gray_h1: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([0.4, 0.4, 0.4, 1.0]));
+    let gray_h2: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([0.4, 0.4, 0.4, 1.0]));
+    let black_v: Rgba32FImage = Rgba32FImage::from_pixel(1, 70_000, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let white_v: Rgba32FImage = Rgba32FImage::from_pixel(1, 70_000, Rgba([1.0, 1.0, 1.0, 1.0]));
+    let mut grad_a: Rgba32FImage = Rgba32FImage::new(20_000, 4);
+    let mut grad_b: Rgba32FImage = Rgba32FImage::new(20_000, 4);
+    for y in 0..4_u32 {
+        for x in 0..20_000_u32 {
+            let v: f32 = ((x % 16) as f32) / 15.0;
+            grad_a.put_pixel(x, y, Rgba([v, v, v, 1.0]));
+            grad_b.put_pixel(x, y, Rgba([1.0 - v, 1.0 - v, 1.0 - v, 1.0]));
+        }
+    }
+    engine.attach_photo("bh".to_string(), Document::new(black_h).expect("bh"));
+    engine.attach_photo("wh".to_string(), Document::new(white_h).expect("wh"));
+    engine.attach_photo("gh1".to_string(), Document::new(gray_h1).expect("gh1"));
+    engine.attach_photo("gh2".to_string(), Document::new(gray_h2).expect("gh2"));
+    engine.attach_photo("bv".to_string(), Document::new(black_v).expect("bv"));
+    engine.attach_photo("wv".to_string(), Document::new(white_v).expect("wv"));
+    engine.attach_photo("ga".to_string(), Document::new(grad_a).expect("ga"));
+    engine.attach_photo("gb".to_string(), Document::new(grad_b).expect("gb"));
+    for (src, dst) in [("bh", "wh"), ("bv", "wv")] {
+        let resp: AgentResponse = engine.call(AgentRequest::new(
+            "inspect.compare_snapshots".to_string(),
+            None,
+            json!({"source_session_id": src, "target_session_id": dst}),
+        ));
+        assert!(resp.get_ok());
+        let res: &Value = resp.get_result();
+        let mse: f64 = res["mse"].as_f64().expect("strip mse");
+        let ssim: f64 = res["ssim"].as_f64().expect("strip ssim");
+        let de_mean: f64 = res["ciede2000_mean"].as_f64().expect("strip de");
+        assert_eq!(res["is_identical"].as_bool(), Some(false));
+        assert!((mse - 1.0).abs() < 1.0e-5);
+        assert!(de_mean > 99.0);
+        assert!(
+            ssim.is_finite() && ssim < 0.01,
+            "{src} vs {dst} expected ssim < 0.01, got {ssim}"
+        );
+    }
+    let r_grad: AgentResponse = engine.call(AgentRequest::new(
+        "inspect.compare_snapshots".to_string(),
+        None,
+        json!({"source_session_id": "ga", "target_session_id": "gb"}),
+    ));
+    assert!(r_grad.get_ok());
+    let grad_ssim: f64 = r_grad.get_result()["ssim"].as_f64().expect("grad ssim");
+    assert!(
+        grad_ssim.is_finite() && grad_ssim < 0.2,
+        "20000x4 inverted gradient expected ssim < 0.2, got {grad_ssim}"
+    );
+    let r_same: AgentResponse = engine.call(AgentRequest::new(
+        "inspect.compare_snapshots".to_string(),
+        None,
+        json!({"source_session_id": "gh1", "target_session_id": "gh2"}),
+    ));
+    assert!(r_same.get_ok());
+    assert_eq!(r_same.get_result()["is_identical"].as_bool(), Some(true));
+    assert_eq!(r_same.get_result()["ssim"].as_f64(), Some(1.0));
+}
