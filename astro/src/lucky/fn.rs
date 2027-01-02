@@ -85,12 +85,22 @@ pub(crate) fn drizzle_bayer(
                     ch_drops[2].clear();
                     let rx_c: f64 = (ox as f64 + 0.5) / scale_f;
                     let ux: f64 = rx_c - cx;
+                    let mut in_frame: bool = false;
                     for (idx, frame) in frames.iter().enumerate() {
                         let [dx, dy, sin, cos]: [f64; 4] = transforms[idx];
                         let (slope, bias): ([f32; 3], [f32; 3]) = sky_adj[idx];
                         let raw: &[f32] = frame.as_raw().as_slice();
                         let sx_c: f64 = cx + dx + cos * ux - sin * uy;
                         let sy_c: f64 = cy + dy + sin * ux + cos * uy;
+                        let in_x: bool = sx_c >= 0.0 && sx_c < f64::from(width);
+                        let in_y: bool = sy_c >= 0.0 && sy_c < f64::from(height);
+                        if in_x && in_y {
+                            let cx_u: usize = sx_c.floor() as usize;
+                            let cy_u: usize = sy_c.floor() as usize;
+                            if raw[(cy_u * w_usize + cx_u) * 4 + 3] > 0.0 {
+                                in_frame = true;
+                            }
+                        }
                         let rot_half: f64 = half_out * (cos.abs() + sin.abs());
                         let search: f64 = half_drop + rot_half;
                         let ix0: i64 = (sx_c - search - 0.5).floor().max(0.0) as i64;
@@ -142,6 +152,9 @@ pub(crate) fn drizzle_bayer(
                             alpha_cnt += 1;
                         }
                     }
+                    if in_frame {
+                        mask |= 8_u8;
+                    }
                     *cov_slot = mask;
                     let alpha: f32 = if alpha_cnt > 0 {
                         (alpha_sum / alpha_cnt as f64).clamp(0.0, 1.0) as f32
@@ -152,7 +165,12 @@ pub(crate) fn drizzle_bayer(
                 }
             },
         );
-    fill_bayer_holes(&mut output, &coverage, out_w_usize, out_h_usize);
+    fill_bayer_holes(
+        &mut output,
+        &coverage,
+        (out_w_usize, out_h_usize),
+        scale as usize,
+    );
     Ok(output)
 }
 
@@ -727,19 +745,31 @@ fn combine_channel_drops(drops: &[[f64; 3]], scratch: &mut Vec<f64>) -> Option<(
     }
 }
 
-/// Fills sparse uncovered single-channel holes in a Bayer-drizzled image from covered neighbors.
+/// Fills uncovered interior CFA channels and alpha gaps from covered neighbors within the Bayer pitch.
 ///
 /// # Arguments
 ///
 /// - `&mut Rgba32FImage` - Bayer-drizzled output image modified in place.
-/// - `&[u8]` - Per-pixel 3-bit RGB coverage mask.
-/// - `usize` - Output width.
-/// - `usize` - Output height.
-fn fill_bayer_holes(output: &mut Rgba32FImage, coverage: &[u8], w: usize, h: usize) {
-    let needs_fill: bool = coverage.iter().any(|&c: &u8| c != 7 && c != 0);
+/// - `&[u8]` - Per-pixel 3-bit RGB coverage plus bit-3 opaque frame-support mask.
+/// - `(usize, usize)` - Output `(width, height)`.
+/// - `usize` - Drizzle linear magnification factor in `1..=3`.
+fn fill_bayer_holes(
+    output: &mut Rgba32FImage,
+    coverage: &[u8],
+    dims: (usize, usize),
+    scale: usize,
+) {
+    let (w, h): (usize, usize) = dims;
+    let needs_fill: bool = coverage.iter().any(|&c: &u8| {
+        let rgb_cov: u8 = c & 7;
+        let in_frame: bool = (c & 8) != 0;
+        let has_partial: bool = rgb_cov != 0;
+        rgb_cov != 7 && (has_partial || in_frame)
+    });
     if !needs_fill {
         return;
     }
+    let max_rad: usize = (scale * 2).max(2);
     let snapshot: Vec<[f32; 4]> = output.as_raw().as_chunks::<4>().0[..w * h].to_vec();
     let dst: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..w * h];
     dst.par_chunks_exact_mut(w)
@@ -747,38 +777,70 @@ fn fill_bayer_holes(output: &mut Rgba32FImage, coverage: &[u8], w: usize, h: usi
         .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
             for (x, pixel) in row.iter_mut().enumerate() {
                 let cov: u8 = coverage[y * w + x];
-                if cov == 7 || cov == 0 {
+                let rgb_cov: u8 = cov & 7;
+                let in_frame: bool = (cov & 8) != 0;
+                if rgb_cov == 7 || (rgb_cov == 0 && !in_frame) {
                     continue;
                 }
                 for ch in 0..3 {
-                    if (cov & (1_u8 << ch)) != 0 {
+                    if (rgb_cov & (1_u8 << ch)) != 0 {
                         continue;
                     }
-                    let mut filled: bool = false;
-                    for rad in [1_usize, 2_usize] {
+                    let bit: u8 = 1_u8 << ch;
+                    for rad in 1..=max_rad {
                         let y0: usize = y.saturating_sub(rad);
                         let y1: usize = (y + rad).min(h - 1);
                         let x0: usize = x.saturating_sub(rad);
                         let x1: usize = (x + rad).min(w - 1);
-                        let mut sum: f32 = 0.0;
-                        let mut cnt: usize = 0;
+                        let mut sum_v: f32 = 0.0;
+                        let mut sum_w: f32 = 0.0;
                         for ny in y0..=y1 {
+                            let dy: f32 = ny as f32 - y as f32;
+                            let dy2: f32 = dy * dy;
                             let row_off: usize = ny * w;
                             for nx in x0..=x1 {
                                 let nidx: usize = row_off + nx;
-                                if (coverage[nidx] & (1_u8 << ch)) != 0 {
-                                    sum += snapshot[nidx][ch];
-                                    cnt += 1;
+                                if (coverage[nidx] & bit) != 0 {
+                                    let dx: f32 = nx as f32 - x as f32;
+                                    let inv_d2: f32 = 1.0 / (dx * dx + dy2).max(1.0);
+                                    sum_v += snapshot[nidx][ch] * inv_d2;
+                                    sum_w += inv_d2;
                                 }
                             }
                         }
-                        if cnt > 0 {
-                            pixel[ch] = sum / cnt as f32;
-                            filled = true;
+                        if sum_w > 0.0 {
+                            pixel[ch] = sum_v / sum_w;
                             break;
                         }
                     }
-                    let _done: bool = filled;
+                }
+                if rgb_cov == 0 {
+                    for rad in 1..=max_rad {
+                        let y0: usize = y.saturating_sub(rad);
+                        let y1: usize = (y + rad).min(h - 1);
+                        let x0: usize = x.saturating_sub(rad);
+                        let x1: usize = (x + rad).min(w - 1);
+                        let mut sum_a: f32 = 0.0;
+                        let mut sum_w: f32 = 0.0;
+                        for ny in y0..=y1 {
+                            let dy: f32 = ny as f32 - y as f32;
+                            let dy2: f32 = dy * dy;
+                            let row_off: usize = ny * w;
+                            for nx in x0..=x1 {
+                                let nidx: usize = row_off + nx;
+                                if (coverage[nidx] & 7) != 0 {
+                                    let dx: f32 = nx as f32 - x as f32;
+                                    let inv_d2: f32 = 1.0 / (dx * dx + dy2).max(1.0);
+                                    sum_a += snapshot[nidx][3] * inv_d2;
+                                    sum_w += inv_d2;
+                                }
+                            }
+                        }
+                        if sum_w > 0.0 {
+                            pixel[3] = (sum_a / sum_w).clamp(0.0, 1.0);
+                            break;
+                        }
+                    }
                 }
             }
         });

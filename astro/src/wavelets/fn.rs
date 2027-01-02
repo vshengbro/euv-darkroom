@@ -190,7 +190,7 @@ fn median9_reg(n: [f32; 9]) -> f32 {
     a6 = t0;
     a4 = t1;
     let _unused: (f32, f32, f32, f32, f32, f32, f32) = (a0, a1, a3, a5, a6, a7, a8);
-    a4.max(a2)
+    a4.min(a2)
 }
 
 /// Replaces isolated impulses from source planes into destination planes in one parallel dispatch.

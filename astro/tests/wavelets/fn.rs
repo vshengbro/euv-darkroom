@@ -70,3 +70,18 @@ fn wavelet_denoising_reduces_impulse_noise() {
         output.get_pixel(12, 12).0[0]
     );
 }
+
+#[test]
+fn wavelet_impulse_next_to_step_edge_replaces_with_exact_median() {
+    let mut image: Rgba32FImage = Rgba32FImage::from_fn(16, 16, |_: u32, y: u32| {
+        let v: f32 = if y < 8 { 1.0 } else { 0.0 };
+        image::Rgba([v, v, v, 1.0])
+    });
+    image.put_pixel(8, 8, image::Rgba([10.0, 10.0, 10.0, 1.0]));
+    let output: Rgba32FImage = Astro::wavelets(&image, [0.0; 6], 1.0e-4);
+    let actual: f32 = output.get_pixel(8, 8).0[0];
+    assert!(
+        actual < 0.1,
+        "impulse next to step edge replaced with {actual} instead of exact median 0.0"
+    );
+}

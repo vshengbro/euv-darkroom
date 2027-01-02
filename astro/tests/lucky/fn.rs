@@ -247,3 +247,47 @@ fn stabilize_roi_centers_drifting_planet_across_frames() {
     assert!(sparse_out.get_pixel(32, 32).0[0] > 0.6);
     assert!(sparse_out.as_raw().iter().all(|v: &f32| v.is_finite()));
 }
+
+#[test]
+fn drizzle_bayer_scale_3_small_drop_has_no_interior_holes_and_preserves_transparent_border() {
+    let flat: Rgba32FImage = Rgba32FImage::from_pixel(16, 16, Rgba([0.5, 0.5, 0.5, 1.0]));
+    for drop_frac in [0.5_f32, 0.1_f32] {
+        let mut opts: BayerDrizzleOptions = BayerDrizzleOptions::default();
+        opts.set_scale(3)
+            .set_drop_fraction(drop_frac)
+            .set_pattern(BayerPattern::Rggb)
+            .set_registration(Registration::None);
+        let out: Rgba32FImage = Astro::drizzle_bayer(&[&flat], &opts).unwrap();
+        assert_eq!(out.dimensions(), (48, 48));
+        for y in 0..48 {
+            for x in 0..48 {
+                let p: [f32; 4] = out.get_pixel(x, y).0;
+                assert!(
+                    (p[0] - 0.5).abs() < 1.0e-3
+                        && (p[1] - 0.5).abs() < 1.0e-3
+                        && (p[2] - 0.5).abs() < 1.0e-3
+                        && p[3] > 0.99,
+                    "hole at ({x}, {y}) for scale=3 drop={drop_frac}: {p:?}"
+                );
+            }
+        }
+    }
+    let bordered: Rgba32FImage = Rgba32FImage::from_fn(16, 16, |x: u32, y: u32| {
+        if (4..12).contains(&x) && (4..12).contains(&y) {
+            Rgba([0.5, 0.5, 0.5, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let mut border_opts: BayerDrizzleOptions = BayerDrizzleOptions::default();
+    border_opts
+        .set_scale(3)
+        .set_drop_fraction(0.1)
+        .set_pattern(BayerPattern::Rggb)
+        .set_registration(Registration::None);
+    let border_out: Rgba32FImage = Astro::drizzle_bayer(&[&bordered], &border_opts).unwrap();
+    assert_eq!(border_out.get_pixel(0, 0).0[3], 0.0);
+    assert_eq!(border_out.get_pixel(47, 47).0[3], 0.0);
+    let center: [f32; 4] = border_out.get_pixel(24, 24).0;
+    assert!((center[0] - 0.5).abs() < 1.0e-3 && center[3] > 0.99);
+}

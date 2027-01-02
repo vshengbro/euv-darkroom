@@ -194,3 +194,78 @@ fn deconvolve_rl_regularized_sharpens_stars_suppresses_noise_and_prevents_dark_r
             .all(|v: &f32| v.is_finite())
     );
 }
+
+#[test]
+fn deconvolve_rl_regularized_handles_large_kernels_without_truncation() {
+    let img: Rgba32FImage = Rgba32FImage::from_fn(96, 96, |x: u32, y: u32| {
+        let dx: f32 = x as f32 + 0.5 - 48.0;
+        let dy: f32 = y as f32 + 0.5 - 48.0;
+        let v: f32 = 0.02 + 0.95 * (-(dx * dx + dy * dy) / (2.0 * 4.5 * 4.5)).exp();
+        Rgba([v, v, v, 1.0])
+    });
+    let ksize: usize = 25;
+    let rad: i32 = 12;
+    let mut kernel: Vec<f32> = vec![0.0; ksize * ksize];
+    let mut ksum: f32 = 0.0;
+    for ky in 0..ksize {
+        for kx in 0..ksize {
+            let dx: f32 = (kx as i32 - rad) as f32;
+            let dy: f32 = (ky as i32 - rad) as f32;
+            let val: f32 = (-(dx * dx + dy * dy) / (2.0 * 3.5 * 3.5)).exp();
+            kernel[ky * ksize + kx] = val;
+            ksum += val;
+        }
+    }
+    for v in &mut kernel {
+        *v /= ksum;
+    }
+    let mut star_img: Rgba32FImage =
+        Rgba32FImage::from_pixel(64, 64, Rgba([0.02, 0.02, 0.02, 1.0]));
+    draw_moffat_star(
+        &mut star_img,
+        (32.5, 32.5),
+        2.0,
+        3.0,
+        1.0,
+        0.0,
+        [0.9, 0.9, 0.9],
+    );
+    let mut psf: MoffatPsf = Astro::estimate_moffat_psf(&star_img, 4.0).unwrap();
+    psf.set_kernel_size(ksize).set_kernel(kernel);
+    let centroid = |im: &Rgba32FImage| -> (f32, f32) {
+        let mut mx: f64 = 0.0;
+        let mut my: f64 = 0.0;
+        let mut sum: f64 = 0.0;
+        for y in 24..72 {
+            for x in 24..72 {
+                let w: f64 = f64::from((im.get_pixel(x, y).0[0] - 0.02).max(0.0));
+                mx += w * (f64::from(x) + 0.5);
+                my += w * (f64::from(y) + 0.5);
+                sum += w;
+            }
+        }
+        ((mx / sum) as f32, (my / sum) as f32)
+    };
+    let mut custom_opts: DeconvolveRegularizedOptions = DeconvolveRegularizedOptions::default();
+    custom_opts
+        .set_psf(Some(psf))
+        .set_iterations(8)
+        .set_regularization_weight(0.0)
+        .set_deringing_dark(0.0)
+        .set_deringing_bright(0.0)
+        .set_luma_only(true);
+    let out_25: Rgba32FImage = Astro::deconvolve_rl_regularized(&img, &custom_opts).unwrap();
+    let (cx25, cy25): (f32, f32) = centroid(&out_25);
+    assert!(
+        (cx25 - 48.0).abs() < 0.05 && (cy25 - 48.0).abs() < 0.05,
+        "25x25 PSF truncated: ({cx25}, {cy25})"
+    );
+    let mut fallback_opts: DeconvolveRegularizedOptions = custom_opts.clone();
+    fallback_opts.set_psf(None).set_psf_sigma(4.5);
+    let out_29: Rgba32FImage = Astro::deconvolve_rl_regularized(&img, &fallback_opts).unwrap();
+    let (cx29, cy29): (f32, f32) = centroid(&out_29);
+    assert!(
+        (cx29 - 48.0).abs() < 0.05 && (cy29 - 48.0).abs() < 0.05,
+        "sigma=4.5 Gaussian fallback truncated: ({cx29}, {cy29})"
+    );
+}

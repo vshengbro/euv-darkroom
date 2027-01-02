@@ -748,15 +748,14 @@ fn convolve_2d(src: &[f32], dst: &mut [f32], dims: (usize, usize), kernel: &[f32
     let strip: usize = (h / 16).clamp(8, 64);
     let inner_start: usize = rad.min(w);
     let inner_end: usize = w.saturating_sub(rad).max(inner_start);
-    dst.par_chunks_mut(w * strip)
-        .enumerate()
-        .for_each(|(si, block): (usize, &mut [f32])| {
+    dst.par_chunks_mut(w * strip).enumerate().for_each_init(
+        || vec![0_usize; ksize],
+        |src_rows: &mut Vec<usize>, (si, block): (usize, &mut [f32])| {
             let y_base: usize = si * strip;
             let rows_in_blk: usize = block.len() / w;
             for ry in 0..rows_in_blk {
                 let y: usize = y_base + ry;
                 let out_row: &mut [f32] = &mut block[ry * w..(ry + 1) * w];
-                let mut src_rows: [usize; 19] = [0; 19];
                 for (ky, slot) in src_rows.iter_mut().enumerate().take(ksize) {
                     let sy: usize = (y as i32 + ky as i32 - rad_i32).clamp(0, h_i32 - 1) as usize;
                     *slot = sy * w;
@@ -803,7 +802,8 @@ fn convolve_2d(src: &[f32], dst: &mut [f32], dims: (usize, usize), kernel: &[f32
                     *slot = acc;
                 }
             }
-        });
+        },
+    );
 }
 
 /// Computes normalized Total Variation divergence `div(grad u / |grad u|_eps)` in parallel.
