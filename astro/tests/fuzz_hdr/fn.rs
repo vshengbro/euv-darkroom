@@ -220,3 +220,126 @@ fn all_public_astro_apis_survive_tiny_nonsquare_zero_hdr_and_nonfinite_fuzz() {
         }
     }
 }
+
+#[test]
+fn extreme_hdr_narrowband_ghs_arcsinh_and_scnr_saturate_finitely() {
+    let hdr_1e38: Rgba32FImage =
+        Rgba32FImage::from_pixel(16, 16, Rgba([1.0e38, 1.0e38, 1.0e38, 1.0]));
+    for palette in [
+        NarrowbandPalette::ShoHubble,
+        NarrowbandPalette::HooBicolor,
+        NarrowbandPalette::Foraxx,
+    ] {
+        for scnr_amt in [0.0_f32, 0.8_f32] {
+            let mut opts: NarrowbandOptions = NarrowbandOptions::default();
+            opts.set_palette(palette);
+            opts.set_ha_weight(5.0);
+            opts.set_oiii_weight(5.0);
+            opts.set_sii_weight(5.0);
+            opts.set_scnr_amount(scnr_amt);
+            let out: Rgba32FImage =
+                Astro::blend_narrowband(&hdr_1e38, Some(&hdr_1e38), Some(&hdr_1e38), None, &opts)
+                    .unwrap();
+            assert_all_finite(&out, "hdr_1e38", "blend_narrowband");
+            let px: [f32; 4] = out.get_pixel(8, 8).0;
+            assert!(
+                px[0] > 1.0e37 && px[1] > 1.0e37 && px[2] > 1.0e37,
+                "palette={palette:?} scnr={scnr_amt}: expected saturated HDR RGB, got {px:?}"
+            );
+        }
+    }
+    let sky_rgb: Rgba32FImage = Rgba32FImage::from_pixel(16, 16, Rgba([0.02, 0.02, 0.02, 1.0]));
+    let mut ha_spike: Rgba32FImage =
+        Rgba32FImage::from_pixel(16, 16, Rgba([0.02, 0.02, 0.02, 1.0]));
+    ha_spike.put_pixel(8, 8, Rgba([1.0e38, 1.0e38, 1.0e38, 1.0]));
+    let mut cont_opts: NarrowbandOptions = NarrowbandOptions::default();
+    cont_opts.set_palette(NarrowbandPalette::HaRgbContinuum);
+    cont_opts.set_ha_weight(5.0);
+    let cont_out: Rgba32FImage =
+        Astro::blend_narrowband(&ha_spike, None, None, Some(&sky_rgb), &cont_opts).unwrap();
+    assert_all_finite(&cont_out, "hdr_1e38", "HaRgbContinuum");
+    let spike_px: [f32; 4] = cont_out.get_pixel(8, 8).0;
+    assert!(
+        spike_px[0] > 1.0e37,
+        "expected saturated red, got {spike_px:?}"
+    );
+    assert!((spike_px[1] - 0.02).abs() < 1.0e-6);
+    assert!((spike_px[2] - 0.02).abs() < 1.0e-6);
+    let mut star_rgb: Rgba32FImage =
+        Rgba32FImage::from_pixel(32, 32, Rgba([0.01, 0.01, 0.01, 1.0]));
+    for dy in -1_i32..=1 {
+        for dx in -1_i32..=1 {
+            star_rgb.put_pixel(
+                (16 + dx) as u32,
+                (16 + dy) as u32,
+                Rgba([f32::MAX, f32::MAX, f32::MAX, 1.0]),
+            );
+        }
+    }
+    let mut star_opts: NarrowbandOptions = NarrowbandOptions::default();
+    star_opts.set_palette(NarrowbandPalette::ShoHubble);
+    star_opts.set_ha_weight(5.0);
+    star_opts.set_oiii_weight(5.0);
+    star_opts.set_sii_weight(5.0);
+    star_opts.set_preserve_star_color(true);
+    let star_out: Rgba32FImage = Astro::blend_narrowband(
+        &star_rgb,
+        Some(&star_rgb),
+        Some(&star_rgb),
+        Some(&star_rgb),
+        &star_opts,
+    )
+    .unwrap();
+    assert_all_finite(&star_out, "hdr_star", "blend_narrowband_preserve_stars");
+    let hdr_3e38: Rgba32FImage =
+        Rgba32FImage::from_pixel(16, 16, Rgba([3.0e38, 3.0e38, 3.0e38, 1.0]));
+    for color_stretch in [false, true] {
+        for local_b in [1.0_f32, 2.0_f32, -2.0_f32] {
+            let mut ghs_opts: GhsOptions = GhsOptions::default();
+            ghs_opts.set_stretch_factor(20.0);
+            ghs_opts.set_local_intensity(local_b);
+            ghs_opts.set_shadow_protect(0.0);
+            ghs_opts.set_symmetry_point(0.5);
+            ghs_opts.set_highlight_protect(0.5);
+            ghs_opts.set_color_stretch(color_stretch);
+            let ghs_out: Rgba32FImage = Astro::stretch_ghs(&hdr_3e38, &ghs_opts).unwrap();
+            assert_all_finite(&ghs_out, "hdr_3e38", "stretch_ghs");
+            let gpx: [f32; 4] = ghs_out.get_pixel(8, 8).0;
+            assert!(
+                gpx[0] > 1.0e37 && gpx[1] > 1.0e37 && gpx[2] > 1.0e37,
+                "ghs color={color_stretch} b={local_b}: expected saturated HDR, got {gpx:?}"
+            );
+        }
+    }
+    let arcsinh_lin: Rgba32FImage = Astro::stretch_arcsinh(&hdr_1e38, 0.0, 0.99).unwrap();
+    assert_all_finite(&arcsinh_lin, "hdr_1e38", "stretch_arcsinh_linear");
+    assert!(arcsinh_lin.get_pixel(8, 8).0[0] > 1.0e37);
+    let arcsinh_nl: Rgba32FImage = Astro::stretch_arcsinh(&hdr_1e38, 10.0, 0.99).unwrap();
+    assert_all_finite(&arcsinh_nl, "hdr_1e38", "stretch_arcsinh_nonlinear");
+    let scnr_in: Rgba32FImage =
+        Rgba32FImage::from_pixel(16, 16, Rgba([3.0e38, 3.3e38, 3.0e38, 1.0]));
+    let scnr_out: Rgba32FImage = Astro::scnr(
+        &scnr_in,
+        ScnrChannel::Green,
+        ScnrMethod::AverageNeutral,
+        1.0,
+    )
+    .unwrap();
+    assert_all_finite(&scnr_out, "hdr_3e38", "scnr_avg");
+    let spx: [f32; 4] = scnr_out.get_pixel(8, 8).0;
+    assert!(
+        (spx[1] - 3.0e38).abs() <= 1.0e33,
+        "scnr AverageNeutral failed to suppress 3.3e38 green to 3.0e38: got {spx:?}"
+    );
+    let max_hdr: Rgba32FImage =
+        Rgba32FImage::from_pixel(16, 16, Rgba([f32::MAX, f32::MAX, f32::MAX, 1.0]));
+    for method in [
+        ScnrMethod::AverageNeutral,
+        ScnrMethod::MaximumNeutral,
+        ScnrMethod::MinimumNeutral,
+    ] {
+        let out: Rgba32FImage = Astro::scnr(&max_hdr, ScnrChannel::Green, method, 1.0e-8).unwrap();
+        assert_all_finite(&out, "f32_max", "scnr_tiny_amount");
+        assert!(out.get_pixel(8, 8).0[1] > 3.0e38);
+    }
+}

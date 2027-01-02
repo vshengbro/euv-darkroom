@@ -48,9 +48,10 @@ pub(crate) fn scnr(
                         let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
                         let mut out: [f32; 4] = s;
                         if s[3] > 0.0 && amount > 0.0 {
-                            let bound: f32 = 0.5 * (s[other_a] + s[other_b]);
+                            let bound: f32 = 0.5 * s[other_a] + 0.5 * s[other_b];
                             let cur: f32 = s[target];
-                            out[target] = cur * inv_amt + cur.min(bound) * amount;
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
                         }
                         dst_blk[i] = out;
                     }
@@ -62,7 +63,8 @@ pub(crate) fn scnr(
                         if s[3] > 0.0 && amount > 0.0 {
                             let bound: f32 = s[other_a].max(s[other_b]);
                             let cur: f32 = s[target];
-                            out[target] = cur * inv_amt + cur.min(bound) * amount;
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
                         }
                         dst_blk[i] = out;
                     }
@@ -74,7 +76,8 @@ pub(crate) fn scnr(
                         if s[3] > 0.0 && amount > 0.0 {
                             let bound: f32 = s[other_a].min(s[other_b]);
                             let cur: f32 = s[target];
-                            out[target] = cur * inv_amt + cur.min(bound) * amount;
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
                         }
                         dst_blk[i] = out;
                     }
@@ -214,6 +217,7 @@ pub(crate) fn stretch_arcsinh(
         1.0
     };
     let linear_only: bool = beta <= 1.0e-6;
+    let max_f32: f64 = f64::from(f32::MAX);
     dst_px
         .par_chunks_mut(chunk)
         .enumerate()
@@ -230,7 +234,12 @@ pub(crate) fn stretch_arcsinh(
                 let g0: f64 = ((f64::from(s[1]) - bp) * inv_span).max(0.0);
                 let b0: f64 = ((f64::from(s[2]) - bp) * inv_span).max(0.0);
                 if linear_only {
-                    dst_blk[i] = [r0 as f32, g0 as f32, b0 as f32, s[3]];
+                    dst_blk[i] = [
+                        r0.min(max_f32) as f32,
+                        g0.min(max_f32) as f32,
+                        b0.min(max_f32) as f32,
+                        s[3],
+                    ];
                     continue;
                 }
                 let y: f64 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
@@ -250,7 +259,12 @@ pub(crate) fn stretch_arcsinh(
                     g *= s_clamp;
                     b *= s_clamp;
                 }
-                dst_blk[i] = [r as f32, g as f32, b as f32, s[3]];
+                dst_blk[i] = [
+                    r.clamp(0.0, max_f32) as f32,
+                    g.clamp(0.0, max_f32) as f32,
+                    b.clamp(0.0, max_f32) as f32,
+                    s[3],
+                ];
             }
         });
     Ok(output)
@@ -315,6 +329,7 @@ pub(crate) fn stretch_ghs(
     let inv_span: f64 = 1.0 / (q1 - q0).max(EPSILON);
     let color_mode: bool = options.get_color_stretch();
     let unit_b: bool = (b - 1.0).abs() < 1.0e-6;
+    let max_f32: f64 = f64::from(f32::MAX);
     dst_px
         .par_chunks_mut(chunk)
         .enumerate()
@@ -354,7 +369,12 @@ pub(crate) fn stretch_ghs(
                         g *= s_clamp;
                         b_v *= s_clamp;
                     }
-                    dst_blk[i] = [r as f32, g as f32, b_v as f32, s[3]];
+                    dst_blk[i] = [
+                        r.clamp(0.0, max_f32) as f32,
+                        g.clamp(0.0, max_f32) as f32,
+                        b_v.clamp(0.0, max_f32) as f32,
+                        s[3],
+                    ];
                 }
             } else if unit_b {
                 for i in 0..dst_blk.len() {
@@ -365,13 +385,13 @@ pub(crate) fn stretch_ghs(
                     }
                     let r: f32 = ((ghs_eval_unit_b(f64::from(s[0]).max(0.0), d, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     let g: f32 = ((ghs_eval_unit_b(f64::from(s[1]).max(0.0), d, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     let bv: f32 = ((ghs_eval_unit_b(f64::from(s[2]).max(0.0), d, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     dst_blk[i] = [r, g, bv, s[3]];
                 }
             } else {
@@ -383,13 +403,13 @@ pub(crate) fn stretch_ghs(
                     }
                     let r: f32 = ((ghs_eval_fast(f64::from(s[0]).max(0.0), d, b, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     let g: f32 = ((ghs_eval_fast(f64::from(s[1]).max(0.0), d, b, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     let bv: f32 = ((ghs_eval_fast(f64::from(s[2]).max(0.0), d, b, &bounds) - q0)
                         * inv_span)
-                        .max(0.0) as f32;
+                        .clamp(0.0, max_f32) as f32;
                     dst_blk[i] = [r, g, bv, s[3]];
                 }
             }

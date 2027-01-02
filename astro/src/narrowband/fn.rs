@@ -48,6 +48,10 @@ pub(crate) fn blend_narrowband(
         }
     }
     let palette: NarrowbandPalette = options.get_palette();
+    let ha_w_f64: f64 = f64::from(ha_w);
+    let oiii_w_f64: f64 = f64::from(oiii_w);
+    let sii_w_f64: f64 = f64::from(sii_w);
+    let cont_scale_f64: f64 = f64::from(cont_scale);
     let count: usize = width as usize * height as usize;
     let ha_px: &[[f32; 4]] = &ha.as_raw().as_chunks::<4>().0[..count];
     let chunk: usize = (count / 32).clamp(1024, 16_384);
@@ -65,9 +69,9 @@ pub(crate) fn blend_narrowband(
                     for (i, slot) in dst_blk.iter_mut().enumerate() {
                         let idx: usize = start + i;
                         let alpha: f32 = finite_alpha(ha_px[idx][3]);
-                        let r: f32 = (channel_luma(s_px[idx]) * sii_w).max(0.0);
-                        let g: f32 = (channel_luma(ha_px[idx]) * ha_w).max(0.0);
-                        let b: f32 = (channel_luma(o_px[idx]) * oiii_w).max(0.0);
+                        let r: f32 = saturate_nonneg_f32(channel_luma(s_px[idx]) * sii_w_f64);
+                        let g: f32 = saturate_nonneg_f32(channel_luma(ha_px[idx]) * ha_w_f64);
+                        let b: f32 = saturate_nonneg_f32(channel_luma(o_px[idx]) * oiii_w_f64);
                         *slot = [r, g, b, alpha];
                     }
                 },
@@ -82,8 +86,8 @@ pub(crate) fn blend_narrowband(
                     for (i, slot) in dst_blk.iter_mut().enumerate() {
                         let idx: usize = start + i;
                         let alpha: f32 = finite_alpha(ha_px[idx][3]);
-                        let r: f32 = (channel_luma(ha_px[idx]) * ha_w).max(0.0);
-                        let o: f32 = (channel_luma(o_px[idx]) * oiii_w).max(0.0);
+                        let r: f32 = saturate_nonneg_f32(channel_luma(ha_px[idx]) * ha_w_f64);
+                        let o: f32 = saturate_nonneg_f32(channel_luma(o_px[idx]) * oiii_w_f64);
                         *slot = [r, o, o, alpha];
                     }
                 },
@@ -100,25 +104,26 @@ pub(crate) fn blend_narrowband(
                     for (i, slot) in dst_blk.iter_mut().enumerate() {
                         let idx: usize = start + i;
                         let alpha: f32 = finite_alpha(ha_px[idx][3]);
-                        let h: f32 = (channel_luma(ha_px[idx]) * ha_w).max(0.0);
-                        let o: f32 = (channel_luma(o_px[idx]) * oiii_w).max(0.0);
-                        let s: f32 = (channel_luma(s_px[idx]) * sii_w).max(0.0);
-                        let h_n: f32 = h / (1.0 + h);
-                        let o_n: f32 = o / (1.0 + o);
-                        let w_r: f32 = if o_n <= 0.0 {
+                        let h: f64 = channel_luma(ha_px[idx]) * ha_w_f64;
+                        let o: f64 = channel_luma(o_px[idx]) * oiii_w_f64;
+                        let s: f64 = channel_luma(s_px[idx]) * sii_w_f64;
+                        let h_n: f64 = h / (1.0 + h);
+                        let o_n: f64 = o / (1.0 + o);
+                        let w_r: f64 = if o_n <= 0.0 {
                             0.0
                         } else {
                             o_n.powf((1.0 - o_n).clamp(0.0, 1.0))
                         };
-                        let ho: f32 = (h_n * o_n).clamp(0.0, 1.0);
-                        let w_g: f32 = if ho <= 0.0 {
+                        let ho: f64 = (h_n * o_n).clamp(0.0, 1.0);
+                        let w_g: f64 = if ho <= 0.0 {
                             0.0
                         } else {
                             ho.powf((1.0 - ho).clamp(0.0, 1.0))
                         };
-                        let r: f32 = w_r * s + (1.0 - w_r) * h;
-                        let g: f32 = w_g * h + (1.0 - w_g) * o;
-                        *slot = [r, g, o, alpha];
+                        let r: f32 = saturate_nonneg_f32(w_r * s + (1.0 - w_r) * h);
+                        let g: f32 = saturate_nonneg_f32(w_g * h + (1.0 - w_g) * o);
+                        let b: f32 = saturate_nonneg_f32(o);
+                        *slot = [r, g, b, alpha];
                     }
                 },
             );
@@ -126,8 +131,8 @@ pub(crate) fn blend_narrowband(
         NarrowbandPalette::HaRgbContinuum => {
             let rgb_img: &Rgba32FImage = rgb.ok_or_else(|| String::from(NB_RGB_REQ_ERROR))?;
             let rgb_px: &[[f32; 4]] = &rgb_img.as_raw().as_chunks::<4>().0[..count];
-            let ha_sky: f32 = median_plane_luma(ha_px);
-            let r_sky: f32 = median_red_channel(rgb_px);
+            let ha_sky: f64 = median_plane_luma(ha_px);
+            let r_sky: f64 = median_red_channel(rgb_px);
             dst_px.par_chunks_mut(chunk).enumerate().for_each(
                 |(ci, dst_blk): (usize, &mut [[f32; 4]])| {
                     let start: usize = ci * chunk;
@@ -135,12 +140,13 @@ pub(crate) fn blend_narrowband(
                         let idx: usize = start + i;
                         let p: [f32; 4] = rgb_px[idx];
                         let alpha: f32 = finite_alpha(p[3]);
-                        let r0: f32 = finite_nonneg(p[0]);
+                        let r0: f64 = f64::from(finite_nonneg(p[0]));
                         let g0: f32 = finite_nonneg(p[1]);
                         let b0: f32 = finite_nonneg(p[2]);
-                        let ha_val: f32 = channel_luma(ha_px[idx]);
-                        let ha_net: f32 = ((ha_val - ha_sky) - cont_scale * (r0 - r_sky)).max(0.0);
-                        *slot = [r0 + ha_w * ha_net, g0, b0, alpha];
+                        let ha_val: f64 = channel_luma(ha_px[idx]);
+                        let ha_net: f64 =
+                            ((ha_val - ha_sky) - cont_scale_f64 * (r0 - r_sky)).max(0.0);
+                        *slot = [saturate_nonneg_f32(r0 + ha_w_f64 * ha_net), g0, b0, alpha];
                     }
                 },
             );
@@ -169,17 +175,17 @@ pub(crate) fn blend_narrowband(
                 let start: usize = ci * chunk;
                 for (i, slot) in blk.iter_mut().enumerate() {
                     let idx: usize = start + i;
-                    let w_s: f32 = mask[idx].clamp(0.0, 1.0);
+                    let w_s: f64 = f64::from(mask[idx].clamp(0.0, 1.0));
                     if w_s <= 0.0 {
                         continue;
                     }
-                    let inv: f32 = 1.0 - w_s;
-                    let sr: f32 = finite_nonneg(rgb_px[idx][0]);
-                    let sg: f32 = finite_nonneg(rgb_px[idx][1]);
-                    let sb: f32 = finite_nonneg(rgb_px[idx][2]);
-                    slot[0] = slot[0] * inv + sr * w_s;
-                    slot[1] = slot[1] * inv + sg * w_s;
-                    slot[2] = slot[2] * inv + sb * w_s;
+                    let inv: f64 = 1.0 - w_s;
+                    let sr: f64 = f64::from(finite_nonneg(rgb_px[idx][0]));
+                    let sg: f64 = f64::from(finite_nonneg(rgb_px[idx][1]));
+                    let sb: f64 = f64::from(finite_nonneg(rgb_px[idx][2]));
+                    slot[0] = saturate_nonneg_f32(f64::from(slot[0]) * inv + sr * w_s);
+                    slot[1] = saturate_nonneg_f32(f64::from(slot[1]) * inv + sg * w_s);
+                    slot[2] = saturate_nonneg_f32(f64::from(slot[2]) * inv + sb * w_s);
                 }
             });
     }
@@ -216,6 +222,25 @@ fn finite_alpha(a: f32) -> f32 {
     }
 }
 
+/// Clamps a non-negative `f64` intensity into finite `[0.0, f32::MAX]` range.
+///
+/// # Arguments
+///
+/// - `f64` - Computed scalar channel intensity.
+///
+/// # Returns
+///
+/// - `f32` - Finite non-negative intensity saturated at `f32::MAX`.
+fn saturate_nonneg_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else if v.is_sign_positive() && v.is_infinite() {
+        f32::MAX
+    } else {
+        0.0
+    }
+}
+
 /// Extracts sanitized Rec.709 linear luminance from an RGBA narrowband pixel.
 ///
 /// # Arguments
@@ -224,11 +249,11 @@ fn finite_alpha(a: f32) -> f32 {
 ///
 /// # Returns
 ///
-/// - `f32` - Non-negative finite luminance.
-fn channel_luma(p: [f32; 4]) -> f32 {
-    let r: f32 = finite_nonneg(p[0]);
-    let g: f32 = finite_nonneg(p[1]);
-    let b: f32 = finite_nonneg(p[2]);
+/// - `f64` - Non-negative finite luminance in double precision.
+fn channel_luma(p: [f32; 4]) -> f64 {
+    let r: f64 = f64::from(finite_nonneg(p[0]));
+    let g: f64 = f64::from(finite_nonneg(p[1]));
+    let b: f64 = f64::from(finite_nonneg(p[2]));
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
@@ -240,22 +265,22 @@ fn channel_luma(p: [f32; 4]) -> f32 {
 ///
 /// # Returns
 ///
-/// - `f32` - Median luminance across visible pixels.
-fn median_plane_luma(pixels: &[[f32; 4]]) -> f32 {
+/// - `f64` - Median luminance across visible pixels.
+fn median_plane_luma(pixels: &[[f32; 4]]) -> f64 {
     let step: usize = (pixels.len() / NB_SKY_SAMPLES).max(1);
     let mut vals: Vec<f64> = Vec::with_capacity((pixels.len() / step) + 1);
     let mut idx: usize = 0;
     while idx < pixels.len() {
         let p: [f32; 4] = pixels[idx];
         if finite_alpha(p[3]) > 0.0 {
-            vals.push(f64::from(channel_luma(p)));
+            vals.push(channel_luma(p));
         }
         idx += step;
     }
     if vals.is_empty() {
         0.0
     } else {
-        combine::median(&mut vals) as f32
+        combine::median(&mut vals)
     }
 }
 
@@ -267,8 +292,8 @@ fn median_plane_luma(pixels: &[[f32; 4]]) -> f32 {
 ///
 /// # Returns
 ///
-/// - `f32` - Median Red intensity across visible pixels.
-fn median_red_channel(pixels: &[[f32; 4]]) -> f32 {
+/// - `f64` - Median Red intensity across visible pixels.
+fn median_red_channel(pixels: &[[f32; 4]]) -> f64 {
     let step: usize = (pixels.len() / NB_SKY_SAMPLES).max(1);
     let mut vals: Vec<f64> = Vec::with_capacity((pixels.len() / step) + 1);
     let mut idx: usize = 0;
@@ -282,6 +307,6 @@ fn median_red_channel(pixels: &[[f32; 4]]) -> f32 {
     if vals.is_empty() {
         0.0
     } else {
-        combine::median(&mut vals) as f32
+        combine::median(&mut vals)
     }
 }
