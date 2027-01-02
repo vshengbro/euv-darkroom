@@ -56,12 +56,14 @@ pub(crate) use std::{
     cmp::Reverse,
     collections::VecDeque,
     f32::consts::{LN_2, LOG2_E, PI},
+    fmt::Write,
     mem::swap,
     str::SplitWhitespace,
     sync::OnceLock,
 };
 pub(crate) use {
     camera_calibration::{SHADOW_TINT_CUTOFF, SHADOW_TINT_GAIN},
+    creative::apply_film_stock_pointwise,
     denoise::{guided_filter_plane, guided_filter_with_guide},
     develop::{
         GlobalDevelopParams, build_global_params, develop_global_pixel_into, fast_exp2_clamped,
@@ -70,8 +72,11 @@ pub(crate) use {
     grading::{HSL_BAND_CENTERS, apply_tone_map_pixel, organic_film_grain},
     levels::*,
     lut::{
-        fast_lin_to_srgb, fast_srgb_to_lin, lin_to_srgb_lut, sample_1d_table,
-        sample_tetrahedral_norm, sanitize_lut_coord, srgb_to_lin_lut,
+        FAST_LUT_N33_LEN, MAX_LUT_SIZE, MIN_LUT_SIZE, SRGB_LUT_SEGMENTS,
+        branchless_lin_to_srgb_unit, branchless_lut_4k_arr, build_baked_3d_lut, fast_lin_to_srgb,
+        fast_srgb_to_lin, lin_to_srgb_32_arr, lin_to_srgb_lut, sample_1d_table,
+        sample_tet_aligned_33, sample_tet_aligned_33_arr, sample_tetrahedral_norm,
+        sanitize_lut_coord, srgb_to_lin_lut,
     },
     optics::solve_linear,
     spatial::*,

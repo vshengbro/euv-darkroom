@@ -42,3 +42,21 @@ pub(crate) const HALATION_COLOR: [f32; 3] = [1.0, 0.24, 0.05];
 pub(crate) const FILM_GRAIN_SEED: u64 = 0x4649_4c4d_5354_4f4b;
 /// Maximum spatial blur radius for Orton glow and tilt-shift depth-of-field filters.
 pub(crate) const MAX_OPTICAL_RADIUS: u32 = 64;
+/// Minimum aperture blade count for polygonal optical lens blur bokeh.
+pub(crate) const MIN_BOKEH_BLADES: u32 = 5;
+/// Maximum aperture blade count for polygonal optical lens blur bokeh.
+pub(crate) const MAX_BOKEH_BLADES: u32 = 12;
+/// Maximum polygonal optical lens blur radius in pixels.
+pub(crate) const MAX_BOKEH_RADIUS: u32 = 32;
+/// Linear luminance threshold above which specular highlights bloom during lens blur.
+pub(crate) const BOKEH_SPECULAR_THRESHOLD: f32 = 0.85;
+/// Specular highlight bloom weight gain multiplier per linear unit above threshold.
+pub(crate) const BOKEH_SPECULAR_GAIN: f32 = 3.0;
+/// Upper cap on specular luminance excess to keep highlight weights strictly bounded.
+pub(crate) const BOKEH_SPECULAR_MAX_EXCESS: f32 = 8.0;
+/// Edge-preserving guided-filter regularization for high-frequency skin pore separation.
+pub(crate) const FREQ_SEP_HF_EPS: f32 = 0.008;
+/// Edge-preserving guided-filter regularization for low-frequency skin blotch smoothing.
+pub(crate) const FREQ_SEP_LF_EPS: f32 = 0.009;
+/// Maximum low-frequency guided-filter radius for portrait frequency separation.
+pub(crate) const MAX_FREQ_SEP_RADIUS: u32 = 24;

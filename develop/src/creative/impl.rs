@@ -154,64 +154,13 @@ impl Develop {
                         f32,
                         f32,
                         bool,
-                    ) = match stock {
-                        FilmStock::Portra400 => {
-                            let m: [f32; 3] = film_mat3(MAT_PORTRA_400, orig);
-                            let c: [f32; 3] = [
-                                film_channel_curve(m[0], 0.008, 0.94, 0.45),
-                                film_channel_curve(m[1], 0.006, 0.96, 0.45),
-                                film_channel_curve(m[2], 0.004, 0.98, 0.42),
-                            ];
-                            (c, 0.06, 1.6, 0.25, false)
-                        }
-                        FilmStock::Velvia50 => {
-                            let m: [f32; 3] = film_mat3(MAT_VELVIA_50, orig);
-                            let lum: f32 = luminance(m);
-                            let sat: [f32; 3] = [
-                                finite_nonnegative(lum + (m[0] - lum) * 1.24),
-                                finite_nonnegative(lum + (m[1] - lum) * 1.24),
-                                finite_nonnegative(lum + (m[2] - lum) * 1.24),
-                            ];
-                            let c: [f32; 3] = [
-                                film_channel_curve(sat[0], 0.0, 1.12, 0.28),
-                                film_channel_curve(sat[1], 0.0, 1.12, 0.28),
-                                film_channel_curve(sat[2], 0.0, 1.14, 0.28),
-                            ];
-                            (c, 0.03, 1.2, 0.15, false)
-                        }
-                        FilmStock::Kodachrome64 => {
-                            let m: [f32; 3] = film_mat3(MAT_KODACHROME_64, orig);
-                            let c: [f32; 3] = [
-                                film_channel_curve(m[0], 0.002, 1.08, 0.36),
-                                film_channel_curve(m[1], 0.002, 1.09, 0.38),
-                                film_channel_curve(m[2], 0.005, 1.06, 0.40),
-                            ];
-                            (c, 0.05, 1.4, 0.20, false)
-                        }
-                        FilmStock::Cinestill800T => {
-                            let m: [f32; 3] = film_mat3(MAT_CINESTILL_800T, orig);
-                            let h_val: f32 = halation[row_off + x] * 0.45;
-                            let c: [f32; 3] = [
-                                film_channel_curve(m[0], 0.004, 1.02, 0.38)
-                                    + HALATION_COLOR[0] * h_val,
-                                film_channel_curve(m[1], 0.007, 1.02, 0.38)
-                                    + HALATION_COLOR[1] * h_val,
-                                film_channel_curve(m[2], 0.011, 1.00, 0.38)
-                                    + HALATION_COLOR[2] * h_val,
-                            ];
-                            (c, 0.11, 2.1, 0.45, false)
-                        }
-                        FilmStock::TriX400 => {
-                            let mono: f32 = 0.32 * orig[0] + 0.56 * orig[1] + 0.12 * orig[2];
-                            let v: f32 = film_channel_curve(mono, 0.0, 1.24, 0.32);
-                            ([v, v, v], 0.16, 2.4, 0.60, true)
-                        }
-                        FilmStock::IlfordHp5 => {
-                            let mono: f32 = 0.24 * orig[0] + 0.62 * orig[1] + 0.14 * orig[2];
-                            let v: f32 = film_channel_curve(mono, 0.012, 0.94, 0.42);
-                            ([v, v, v], 0.12, 1.9, 0.40, true)
-                        }
-                    };
+                    ) = film_stock_pointwise_core(orig, stock);
+                    if stock == FilmStock::Cinestill800T {
+                        let h_val: f32 = halation[row_off + x] * 0.45;
+                        graded[0] += HALATION_COLOR[0] * h_val;
+                        graded[1] += HALATION_COLOR[1] * h_val;
+                        graded[2] += HALATION_COLOR[2] * h_val;
+                    }
                     let grain_s: f32 =
                         organic_film_grain(x as f32, fy, g_size, g_rough, FILM_GRAIN_SEED);
                     let g_lum: f32 = luminance(graded).max(0.0);
@@ -554,6 +503,366 @@ impl Develop {
                     }
                 }
             });
+        Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
+    }
+
+    /// Apply depth-aware polygonal aperture optical lens blur with specular highlight bokeh blooming.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `Option<&[f32]>` - Optional normalized per-pixel depth map (`0..=1`, length `w * h`).
+    /// - `f32` - In-focus depth plane in `0..=1`.
+    /// - `u32` - Maximum bokeh blur radius in pixels (`0` returns sanitized identity).
+    /// - `u32` - Aperture blade count clamped to `5..=12` (e.g. `6` for hexagonal bokeh).
+    /// - `f32` - Specular highlight bloom strength in `0..=2`.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Depth-blurred linear RGBA32F image with strictly finite pixels.
+    pub fn lens_blur_bokeh(
+        image: &Rgba32FImage,
+        depth_map: Option<&[f32]>,
+        focus_depth: f32,
+        max_radius: u32,
+        blades: u32,
+        specular_boost: f32,
+    ) -> Rgba32FImage {
+        let (w, h): (u32, u32) = image.dimensions();
+        if w == 0 || h == 0 {
+            return image.clone();
+        }
+        if max_radius == 0 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_all_nonfinite(&mut clean);
+            return clean;
+        }
+        let wu: usize = w as usize;
+        let hu: usize = h as usize;
+        let n: usize = wu * hu;
+        let wi: i32 = w as i32;
+        let hi: i32 = h as i32;
+        let r_max: u32 = max_radius.min(MAX_BOKEH_RADIUS);
+        let blade_count: u32 = blades.clamp(MIN_BOKEH_BLADES, MAX_BOKEH_BLADES);
+        let focus: f32 = if focus_depth.is_finite() {
+            focus_depth.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let boost: f32 = if specular_boost.is_finite() {
+            specular_boost.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..n];
+        let mut src_rgb: Vec<[f32; 3]> = vec![[0.0; 3]; n];
+        let mut spec_w: Vec<f32> = vec![1.0; n];
+        src_rgb
+            .par_iter_mut()
+            .zip(spec_w.par_iter_mut())
+            .zip(pixels.par_iter())
+            .for_each(
+                |((rgb_dst, sw_dst), px): ((&mut [f32; 3], &mut f32), &[f32; 4])| {
+                    if !px[3].is_finite() || px[3] <= 0.0 {
+                        *rgb_dst = [0.0; 3];
+                        *sw_dst = 0.0;
+                        return;
+                    }
+                    let r: f32 = finite_nonnegative(px[0]);
+                    let g: f32 = finite_nonnegative(px[1]);
+                    let b: f32 = finite_nonnegative(px[2]);
+                    *rgb_dst = [r, g, b];
+                    if boost > 1.0e-5 {
+                        let lum: f32 = luminance([r.min(1.0e4), g.min(1.0e4), b.min(1.0e4)]);
+                        let excess: f32 =
+                            (lum - BOKEH_SPECULAR_THRESHOLD).clamp(0.0, BOKEH_SPECULAR_MAX_EXCESS);
+                        *sw_dst = 1.0 + boost * BOKEH_SPECULAR_GAIN * excess;
+                    }
+                },
+            );
+        let valid_depth: Option<&[f32]> = depth_map.filter(|d: &&[f32]| d.len() == n);
+        let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
+        if let Some(depth_slice) = valid_depth {
+            let max_dist: f32 = focus.max(1.0 - focus).max(1.0e-3);
+            let clean_depth: Vec<f32> = depth_slice
+                .iter()
+                .map(|&d: &f32| {
+                    if d.is_finite() {
+                        d.clamp(0.0, 1.0)
+                    } else {
+                        focus
+                    }
+                })
+                .collect();
+            let kernels: Vec<Vec<(i32, i32, f32)>> = (1..=r_max)
+                .map(|r: u32| build_polygonal_bokeh_kernel(r, blade_count))
+                .collect();
+            dst_raw.par_chunks_exact_mut(wu * 4).enumerate().for_each(
+                |(y, dst_row): (usize, &mut [f32])| {
+                    let dst_px: &mut [[f32; 4]] = dst_row.as_chunks_mut::<4>().0;
+                    let yi: i32 = y as i32;
+                    for (x, dst) in dst_px.iter_mut().enumerate() {
+                        let idx: usize = y * wu + x;
+                        let alpha: f32 = sanitize_finite(pixels[idx][3]);
+                        dst[3] = alpha;
+                        let d_c: f32 = clean_depth[idx];
+                        let coc_c: f32 = ((d_c - focus).abs() / max_dist).clamp(0.0, 1.0);
+                        if alpha <= 0.0 || coc_c <= 1.0e-4 {
+                            dst[0] = sanitize_finite(pixels[idx][0]);
+                            dst[1] = sanitize_finite(pixels[idx][1]);
+                            dst[2] = sanitize_finite(pixels[idx][2]);
+                            continue;
+                        }
+                        let r_px: usize =
+                            ((coc_c * r_max as f32).round() as usize).clamp(1, r_max as usize);
+                        let xi: i32 = x as i32;
+                        let mut acc: [f64; 3] = [0.0; 3];
+                        let mut w_sum: f64 = 0.0;
+                        for &(dx, dy, kw) in &kernels[r_px - 1] {
+                            let nx: usize = (xi + dx).clamp(0, wi - 1) as usize;
+                            let ny: usize = (yi + dy).clamp(0, hi - 1) as usize;
+                            let ni: usize = ny * wu + nx;
+                            let d_n: f32 = clean_depth[ni];
+                            let coc_n: f32 = ((d_n - focus).abs() / max_dist).clamp(0.0, 1.0);
+                            if (dx != 0 || dy != 0) && coc_n < 0.05 && d_n + 0.05 < d_c {
+                                continue;
+                            }
+                            let w_eff: f64 = f64::from(kw) * f64::from(spec_w[ni]);
+                            let c: [f32; 3] = src_rgb[ni];
+                            acc[0] += f64::from(c[0]) * w_eff;
+                            acc[1] += f64::from(c[1]) * w_eff;
+                            acc[2] += f64::from(c[2]) * w_eff;
+                            w_sum += w_eff;
+                        }
+                        if w_sum > 0.0 {
+                            let inv: f64 = 1.0 / w_sum;
+                            dst[0] = finite_nonnegative((acc[0] * inv) as f32);
+                            dst[1] = finite_nonnegative((acc[1] * inv) as f32);
+                            dst[2] = finite_nonnegative((acc[2] * inv) as f32);
+                        } else {
+                            dst[0] = src_rgb[idx][0];
+                            dst[1] = src_rgb[idx][1];
+                            dst[2] = src_rgb[idx][2];
+                        }
+                    }
+                },
+            );
+        } else {
+            let kernel: Vec<(i32, i32, f32)> = build_polygonal_bokeh_kernel(r_max, blade_count);
+            dst_raw.par_chunks_exact_mut(wu * 4).enumerate().for_each(
+                |(y, dst_row): (usize, &mut [f32])| {
+                    let dst_px: &mut [[f32; 4]] = dst_row.as_chunks_mut::<4>().0;
+                    let yi: i32 = y as i32;
+                    for (x, dst) in dst_px.iter_mut().enumerate() {
+                        let idx: usize = y * wu + x;
+                        let alpha: f32 = sanitize_finite(pixels[idx][3]);
+                        dst[3] = alpha;
+                        if alpha <= 0.0 {
+                            dst[0] = sanitize_finite(pixels[idx][0]);
+                            dst[1] = sanitize_finite(pixels[idx][1]);
+                            dst[2] = sanitize_finite(pixels[idx][2]);
+                            continue;
+                        }
+                        let xi: i32 = x as i32;
+                        let mut acc: [f64; 3] = [0.0; 3];
+                        let mut w_sum: f64 = 0.0;
+                        for &(dx, dy, kw) in &kernel {
+                            let nx: usize = (xi + dx).clamp(0, wi - 1) as usize;
+                            let ny: usize = (yi + dy).clamp(0, hi - 1) as usize;
+                            let ni: usize = ny * wu + nx;
+                            let w_eff: f64 = f64::from(kw) * f64::from(spec_w[ni]);
+                            let c: [f32; 3] = src_rgb[ni];
+                            acc[0] += f64::from(c[0]) * w_eff;
+                            acc[1] += f64::from(c[1]) * w_eff;
+                            acc[2] += f64::from(c[2]) * w_eff;
+                            w_sum += w_eff;
+                        }
+                        let inv: f64 = 1.0 / w_sum.max(1.0e-12);
+                        dst[0] = finite_nonnegative((acc[0] * inv) as f32);
+                        dst[1] = finite_nonnegative((acc[1] * inv) as f32);
+                        dst[2] = finite_nonnegative((acc[2] * inv) as f32);
+                    }
+                },
+            );
+        }
+        Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
+    }
+
+    /// Apply automated edge-preserving frequency-separation portrait retouch smoothing low-frequency blotches while retaining fine skin texture and protecting non-skin regions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `u32` - Separation scale radius in pixels (`0` returns sanitized identity).
+    /// - `f32` - Low-frequency retouch smoothing strength in `0..=1`.
+    /// - `f32` - High-frequency pore/texture retention in `0..=1` (`1.0` keeps fine texture intact).
+    /// - `f32` - Skin-tone selectivity in `0..=1` (`1.0` restricts retouching to skin hues, shielding garments/eyes).
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Retouched linear RGBA32F image with strictly finite pixels.
+    pub fn frequency_separation_retouch(
+        image: &Rgba32FImage,
+        radius: u32,
+        smoothing: f32,
+        texture_preserve: f32,
+        skin_protect: f32,
+    ) -> Rgba32FImage {
+        let (w, h): (u32, u32) = image.dimensions();
+        if w == 0 || h == 0 {
+            return image.clone();
+        }
+        let sm: f32 = if smoothing.is_finite() {
+            smoothing.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if radius == 0 || sm <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_all_nonfinite(&mut clean);
+            return clean;
+        }
+        let tex: f32 = if texture_preserve.is_finite() {
+            texture_preserve.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let skin_p: f32 = if skin_protect.is_finite() {
+            skin_protect.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let n: usize = w as usize * h as usize;
+        let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..n];
+        let mut r_src: Vec<f32> = vec![0.0; n];
+        let mut g_src: Vec<f32> = vec![0.0; n];
+        let mut b_src: Vec<f32> = vec![0.0; n];
+        let mut guide: Vec<f32> = vec![0.0; n];
+        join(
+            || {
+                r_src
+                    .par_chunks_mut(4096)
+                    .zip(g_src.par_chunks_mut(4096))
+                    .zip(src_px.par_chunks(4096))
+                    .for_each(|((rc, gc), pc): VisiblePlanePair<'_>| {
+                        for i in 0..pc.len() {
+                            let px: [f32; 4] = pc[i];
+                            if !px[3].is_finite() || px[3] <= 0.0 {
+                                continue;
+                            }
+                            rc[i] = if px[0].is_finite() {
+                                px[0].clamp(0.0, 1.0e6)
+                            } else {
+                                0.0
+                            };
+                            gc[i] = if px[1].is_finite() {
+                                px[1].clamp(0.0, 1.0e6)
+                            } else {
+                                0.0
+                            };
+                        }
+                    });
+            },
+            || {
+                b_src
+                    .par_chunks_mut(4096)
+                    .zip(guide.par_chunks_mut(4096))
+                    .zip(src_px.par_chunks(4096))
+                    .for_each(|((bc, yc), pc): VisiblePlanePair<'_>| {
+                        for i in 0..pc.len() {
+                            let px: [f32; 4] = pc[i];
+                            if !px[3].is_finite() || px[3] <= 0.0 {
+                                continue;
+                            }
+                            let r: f32 = if px[0].is_finite() {
+                                px[0].clamp(0.0, 1.0e6)
+                            } else {
+                                0.0
+                            };
+                            let g: f32 = if px[1].is_finite() {
+                                px[1].clamp(0.0, 1.0e6)
+                            } else {
+                                0.0
+                            };
+                            let b: f32 = if px[2].is_finite() {
+                                px[2].clamp(0.0, 1.0e6)
+                            } else {
+                                0.0
+                            };
+                            bc[i] = b;
+                            yc[i] = luminance([r, g, b]);
+                        }
+                    });
+            },
+        );
+        let r_hf: u32 = (radius / 2).clamp(1, 4);
+        let r_lf: u32 = (radius + radius.div_ceil(2)).clamp(2, MAX_FREQ_SEP_RADIUS);
+        let (lf_r, (lf_g, lf_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
+            || guided_filter_with_guide(&r_src, &guide, w, h, r_hf, FREQ_SEP_HF_EPS),
+            || {
+                join(
+                    || guided_filter_with_guide(&g_src, &guide, w, h, r_hf, FREQ_SEP_HF_EPS),
+                    || guided_filter_with_guide(&b_src, &guide, w, h, r_hf, FREQ_SEP_HF_EPS),
+                )
+            },
+        );
+        let (sm_r, (sm_g, sm_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
+            || {
+                let p1: Vec<f32> =
+                    guided_filter_with_guide(&lf_r, &guide, w, h, r_lf, FREQ_SEP_LF_EPS);
+                guided_filter_with_guide(&p1, &guide, w, h, r_lf, FREQ_SEP_LF_EPS)
+            },
+            || {
+                join(
+                    || {
+                        let p1: Vec<f32> =
+                            guided_filter_with_guide(&lf_g, &guide, w, h, r_lf, FREQ_SEP_LF_EPS);
+                        guided_filter_with_guide(&p1, &guide, w, h, r_lf, FREQ_SEP_LF_EPS)
+                    },
+                    || {
+                        let p1: Vec<f32> =
+                            guided_filter_with_guide(&lf_b, &guide, w, h, r_lf, FREQ_SEP_LF_EPS);
+                        guided_filter_with_guide(&p1, &guide, w, h, r_lf, FREQ_SEP_LF_EPS)
+                    },
+                )
+            },
+        );
+        let l2s: &[f32] = lin_to_srgb_lut();
+        let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
+        dst_raw.par_chunks_mut(4096 * 4).enumerate().for_each(
+            |(chunk_idx, dst_chunk): (usize, &mut [f32])| {
+                let base: usize = chunk_idx * 4096;
+                let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+                for (offset, dst) in dst_px.iter_mut().enumerate() {
+                    let i: usize = base + offset;
+                    let alpha: f32 = sanitize_finite(src_px[i][3]);
+                    dst[3] = alpha;
+                    if alpha <= 0.0 {
+                        dst[0] = sanitize_finite(src_px[i][0]);
+                        dst[1] = sanitize_finite(src_px[i][1]);
+                        dst[2] = sanitize_finite(src_px[i][2]);
+                        continue;
+                    }
+                    let orig: [f32; 3] = [r_src[i], g_src[i], b_src[i]];
+                    let mask: f32 = if skin_p > 1.0e-5 {
+                        (1.0 - skin_p) + skin_p * skin_tone_weight(orig, l2s)
+                    } else {
+                        1.0
+                    };
+                    let eff_w: f32 = sm * mask;
+                    let hf_gain: f32 = 1.0 - (1.0 - tex) * eff_w;
+                    let out_r: f32 =
+                        lf_r[i] + (sm_r[i] - lf_r[i]) * eff_w + (orig[0] - lf_r[i]) * hf_gain;
+                    let out_g: f32 =
+                        lf_g[i] + (sm_g[i] - lf_g[i]) * eff_w + (orig[1] - lf_g[i]) * hf_gain;
+                    let out_b: f32 =
+                        lf_b[i] + (sm_b[i] - lf_b[i]) * eff_w + (orig[2] - lf_b[i]) * hf_gain;
+                    dst[0] = finite_nonnegative(out_r);
+                    dst[1] = finite_nonnegative(out_g);
+                    dst[2] = finite_nonnegative(out_b);
+                }
+            },
+        );
         Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
     }
 }

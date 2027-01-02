@@ -14,6 +14,7 @@ mod masking;
 mod operations;
 mod panorama;
 mod perf;
+mod wave4;
 
 use darkroom_develop::*;
 use image::{Rgba, Rgba32FImage};

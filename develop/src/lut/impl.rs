@@ -443,8 +443,22 @@ impl CubeLut {
     }
 }
 
-/// Accelerated 1D/3D/HDR LUT application on [`Develop`].
+/// Accelerated 1D/3D/HDR LUT application and `.cube` export on [`Develop`].
 impl Develop {
+    /// Export any 1D, 3D, shaper+3D, or HDR-domain [`CubeLut`] to valid Adobe/DaVinci `.cube` text.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CubeLut` - Lookup table to serialize.
+    /// - `&str` - Human title sanitized into a single-line quoted `TITLE` header.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Standard `.cube` text that round-trips cleanly through [`CubeLut::parse_cube`].
+    pub fn export_cube_lut(lut: &CubeLut, title: &str) -> String {
+        format_cube_lut(lut, title)
+    }
+
     /// Apply a 1D, 3D, `.3dl`, HaldCLUT, or HDR-shaper [`CubeLut`] to a linear RGBA32F image.
     ///
     /// # Arguments
@@ -486,11 +500,12 @@ impl Develop {
         let n: usize = lut.get_size();
         let full_strength: bool = (amount - 1.0).abs() <= 1.0e-6;
         let src_raw: &[f32] = image.as_raw();
+        let pixel_count: usize = w as usize * h as usize;
         let mut dst_raw: Vec<f32> = vec![0.0; src_raw.len()];
         if hdr_mode {
             dst_raw
-                .par_chunks_mut(4096 * 4)
-                .zip(src_raw.par_chunks(4096 * 4))
+                .par_chunks_mut(16_384 * 4)
+                .zip(src_raw.par_chunks(16_384 * 4))
                 .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
                     let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
                     let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
@@ -527,7 +542,238 @@ impl Develop {
         }
         let l2s: &[f32] = lin_to_srgb_lut();
         let s2l: &[f32] = srgb_to_lin_lut();
+        let l2s_max_f: f32 = (l2s.len().saturating_sub(1)) as f32;
+        let l2s_last: usize = l2s.len().saturating_sub(2);
         let unit_domain: bool = dmin == [0.0; 3] && dmax == [1.0; 3] && !has_shaper && !is_1d;
+        if unit_domain && pixel_count >= FAST_LUT_PACK_MIN_PIXELS && n >= FAST_LUT_PRELIN_MIN_SIZE {
+            let aligned_lin: Vec<[f32; 4]> = pack_lut_aligned_linear(table, s2l);
+            let aligned_slice: &[[f32; 4]] = aligned_lin.as_slice();
+            let l2s_32: &[f32; SRGB_LUT_SEGMENTS + 1] = lin_to_srgb_32_arr();
+            let arr33: Option<&[[f32; 4]; FAST_LUT_N33_LEN]> = if n == FAST_LUT_N33 {
+                aligned_slice.try_into().ok()
+            } else {
+                None
+            };
+            dst_raw
+                .par_chunks_mut(16_384 * 4)
+                .zip(src_raw.par_chunks(16_384 * 4))
+                .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
+                    let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+                    let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
+                    if let Some(arr) = arr33 {
+                        if full_strength {
+                            let quad_count: usize = dst_px.len() / 4;
+                            let main_len: usize = quad_count * 4;
+                            for q in 0..quad_count {
+                                let base: usize = q * 4;
+                                let sq: &[[f32; 4]] = &src_px[base..base + 4];
+                                let dq: &mut [[f32; 4]] = &mut dst_px[base..base + 4];
+                                let s_sum: f32 = (sq[0][0] + sq[0][1] + sq[0][2])
+                                    + (sq[1][0] + sq[1][1] + sq[1][2])
+                                    + (sq[2][0] + sq[2][1] + sq[2][2])
+                                    + (sq[3][0] + sq[3][1] + sq[3][2]);
+                                let s_min: f32 = sq[0][0]
+                                    .min(sq[0][1])
+                                    .min(sq[0][2])
+                                    .min(sq[1][0])
+                                    .min(sq[1][1])
+                                    .min(sq[1][2])
+                                    .min(sq[2][0])
+                                    .min(sq[2][1])
+                                    .min(sq[2][2])
+                                    .min(sq[3][0])
+                                    .min(sq[3][1])
+                                    .min(sq[3][2]);
+                                let s_max: f32 = sq[0][0]
+                                    .max(sq[0][1])
+                                    .max(sq[0][2])
+                                    .max(sq[1][0])
+                                    .max(sq[1][1])
+                                    .max(sq[1][2])
+                                    .max(sq[2][0])
+                                    .max(sq[2][1])
+                                    .max(sq[2][2])
+                                    .max(sq[3][0])
+                                    .max(sq[3][1])
+                                    .max(sq[3][2]);
+                                if s_sum.is_finite() && s_min >= 0.0 && s_max <= 1.0 {
+                                    for i in 0..4 {
+                                        let coord: [f32; 3] = [
+                                            branchless_lut_4k_arr(sq[i][0], l2s_32),
+                                            branchless_lut_4k_arr(sq[i][1], l2s_32),
+                                            branchless_lut_4k_arr(sq[i][2], l2s_32),
+                                        ];
+                                        let mapped: [f32; 3] =
+                                            sample_tet_aligned_33_arr(arr, coord);
+                                        dq[i] = [mapped[0], mapped[1], mapped[2], sq[i][3]];
+                                    }
+                                } else {
+                                    for i in 0..4 {
+                                        let coord: [f32; 3] = [
+                                            fast_lin_to_srgb(sq[i][0], l2s) * FAST_LUT_N33_LAST_F,
+                                            fast_lin_to_srgb(sq[i][1], l2s) * FAST_LUT_N33_LAST_F,
+                                            fast_lin_to_srgb(sq[i][2], l2s) * FAST_LUT_N33_LAST_F,
+                                        ];
+                                        let mapped: [f32; 3] =
+                                            sample_tet_aligned_33_arr(arr, coord);
+                                        dq[i] = [mapped[0], mapped[1], mapped[2], sq[i][3]];
+                                    }
+                                }
+                            }
+                            for (dst, src) in
+                                dst_px[main_len..].iter_mut().zip(src_px[main_len..].iter())
+                            {
+                                let coord: [f32; 3] = [
+                                    fast_lin_to_srgb(src[0], l2s) * FAST_LUT_N33_LAST_F,
+                                    fast_lin_to_srgb(src[1], l2s) * FAST_LUT_N33_LAST_F,
+                                    fast_lin_to_srgb(src[2], l2s) * FAST_LUT_N33_LAST_F,
+                                ];
+                                let mapped: [f32; 3] = sample_tet_aligned_33_arr(arr, coord);
+                                *dst = [mapped[0], mapped[1], mapped[2], src[3]];
+                            }
+                        } else {
+                            for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                                let r: f32 = src[0];
+                                let g: f32 = src[1];
+                                let b: f32 = src[2];
+                                let (coord, b0, b1, b2): ([f32; 3], f32, f32, f32) = if (0.0..=1.0)
+                                    .contains(&r)
+                                    && (0.0..=1.0).contains(&g)
+                                    && (0.0..=1.0).contains(&b)
+                                {
+                                    (
+                                        [
+                                            branchless_lut_4k_arr(r, l2s_32),
+                                            branchless_lut_4k_arr(g, l2s_32),
+                                            branchless_lut_4k_arr(b, l2s_32),
+                                        ],
+                                        r,
+                                        g,
+                                        b,
+                                    )
+                                } else {
+                                    (
+                                        [
+                                            fast_lin_to_srgb(r, l2s) * FAST_LUT_N33_LAST_F,
+                                            fast_lin_to_srgb(g, l2s) * FAST_LUT_N33_LAST_F,
+                                            fast_lin_to_srgb(b, l2s) * FAST_LUT_N33_LAST_F,
+                                        ],
+                                        sanitize_finite(r),
+                                        sanitize_finite(g),
+                                        sanitize_finite(b),
+                                    )
+                                };
+                                let mapped: [f32; 3] = sample_tet_aligned_33_arr(arr, coord);
+                                let inv_amt: f32 = 1.0 - amount;
+                                dst[0] = b0 * inv_amt + mapped[0] * amount;
+                                dst[1] = b1 * inv_amt + mapped[1] * amount;
+                                dst[2] = b2 * inv_amt + mapped[2] * amount;
+                                dst[3] = src[3];
+                            }
+                        }
+                    } else if full_strength {
+                        for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                            let r: f32 = src[0];
+                            let g: f32 = src[1];
+                            let b: f32 = src[2];
+                            let norm: [f32; 3] = if (0.0..=1.0).contains(&r)
+                                && (0.0..=1.0).contains(&g)
+                                && (0.0..=1.0).contains(&b)
+                            {
+                                [
+                                    branchless_lin_to_srgb_unit(r, l2s, l2s_max_f, l2s_last),
+                                    branchless_lin_to_srgb_unit(g, l2s, l2s_max_f, l2s_last),
+                                    branchless_lin_to_srgb_unit(b, l2s, l2s_max_f, l2s_last),
+                                ]
+                            } else {
+                                [
+                                    fast_lin_to_srgb(r, l2s),
+                                    fast_lin_to_srgb(g, l2s),
+                                    fast_lin_to_srgb(b, l2s),
+                                ]
+                            };
+                            let mapped: [f32; 3] = sample_tet_aligned_n(aligned_slice, n, norm);
+                            dst[0] = mapped[0];
+                            dst[1] = mapped[1];
+                            dst[2] = mapped[2];
+                            dst[3] = src[3];
+                        }
+                    } else {
+                        for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                            let r: f32 = src[0];
+                            let g: f32 = src[1];
+                            let b: f32 = src[2];
+                            let norm: [f32; 3] = [
+                                fast_lin_to_srgb(r, l2s),
+                                fast_lin_to_srgb(g, l2s),
+                                fast_lin_to_srgb(b, l2s),
+                            ];
+                            let mapped: [f32; 3] = sample_tet_aligned_n(aligned_slice, n, norm);
+                            let b0: f32 = sanitize_finite(r);
+                            let b1: f32 = sanitize_finite(g);
+                            let b2: f32 = sanitize_finite(b);
+                            let inv_amt: f32 = 1.0 - amount;
+                            dst[0] = b0 * inv_amt + mapped[0] * amount;
+                            dst[1] = b1 * inv_amt + mapped[1] * amount;
+                            dst[2] = b2 * inv_amt + mapped[2] * amount;
+                            dst[3] = src[3];
+                        }
+                    }
+                });
+            return Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone());
+        }
+        if unit_domain && pixel_count >= FAST_LUT_PACK_MIN_PIXELS {
+            let aligned_srgb: Vec<[f32; 4]> = pack_lut_aligned_srgb(table);
+            let aligned_slice: &[[f32; 4]] = aligned_srgb.as_slice();
+            dst_raw
+                .par_chunks_mut(16_384 * 4)
+                .zip(src_raw.par_chunks(16_384 * 4))
+                .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
+                    let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+                    let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
+                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                        let norm: [f32; 3] = [
+                            fast_lin_to_srgb(src[0], l2s),
+                            fast_lin_to_srgb(src[1], l2s),
+                            fast_lin_to_srgb(src[2], l2s),
+                        ];
+                        let mapped: [f32; 3] = sample_tet_aligned_n(aligned_slice, n, norm);
+                        let l0: f32 = branchless_srgb_to_lin_unit(
+                            mapped[0].clamp(0.0, 1.0),
+                            s2l,
+                            l2s_max_f,
+                            l2s_last,
+                        );
+                        let l1: f32 = branchless_srgb_to_lin_unit(
+                            mapped[1].clamp(0.0, 1.0),
+                            s2l,
+                            l2s_max_f,
+                            l2s_last,
+                        );
+                        let l2: f32 = branchless_srgb_to_lin_unit(
+                            mapped[2].clamp(0.0, 1.0),
+                            s2l,
+                            l2s_max_f,
+                            l2s_last,
+                        );
+                        if full_strength {
+                            dst[0] = l0;
+                            dst[1] = l1;
+                            dst[2] = l2;
+                        } else {
+                            let b0: f32 = sanitize_finite(src[0]);
+                            let b1: f32 = sanitize_finite(src[1]);
+                            let b2: f32 = sanitize_finite(src[2]);
+                            let inv_amt: f32 = 1.0 - amount;
+                            dst[0] = b0 * inv_amt + l0 * amount;
+                            dst[1] = b1 * inv_amt + l1 * amount;
+                            dst[2] = b2 * inv_amt + l2 * amount;
+                        }
+                        dst[3] = src[3];
+                    }
+                });
+            return Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone());
+        }
         dst_raw
             .par_chunks_mut(4096 * 4)
             .zip(src_raw.par_chunks(4096 * 4))

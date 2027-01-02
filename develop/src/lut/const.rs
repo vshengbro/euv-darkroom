@@ -30,3 +30,17 @@ pub(crate) const ERROR_INVALID_3DL: &str = "invalid .3dl LUT file";
 pub(crate) const ERROR_INVALID_HALD: &str = "invalid HaldCLUT image dimensions or level";
 /// Error reported when a 1D shaper table has invalid length or non-finite entries.
 pub(crate) const ERROR_INVALID_SHAPER: &str = "invalid 1D LUT shaper table";
+/// Minimum pixel count required to amortize pre-linearizing and 16-byte-aligning a 3D LUT table.
+pub(crate) const FAST_LUT_PACK_MIN_PIXELS: usize = 16_384;
+/// Minimum 3D LUT lattice size eligible for pre-linearized aligned table interpolation.
+pub(crate) const FAST_LUT_PRELIN_MIN_SIZE: usize = 33;
+/// Compile-time specialized 33^3 3D LUT edge dimension.
+pub(crate) const FAST_LUT_N33: usize = 33;
+/// Compile-time specialized 33^2 plane stride.
+pub(crate) const FAST_LUT_N33_SQ: usize = FAST_LUT_N33 * FAST_LUT_N33;
+/// Total entry count of a 33^3 3D LUT (`35,937`).
+pub(crate) const FAST_LUT_N33_LEN: usize = FAST_LUT_N33 * FAST_LUT_N33_SQ;
+/// Highest valid lattice index for a 33^3 LUT (`32`).
+pub(crate) const FAST_LUT_N33_LAST: usize = FAST_LUT_N33 - 1;
+/// Highest valid lattice index for a 33^3 LUT as `f32` (`32.0`).
+pub(crate) const FAST_LUT_N33_LAST_F: f32 = FAST_LUT_N33_LAST as f32;

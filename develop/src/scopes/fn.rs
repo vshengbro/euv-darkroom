@@ -1,22 +1,186 @@
 use super::*;
 
-/// Creates an empty thread-local scope accumulator sized for power-of-two padded grids.
+/// Creates an empty compact `u16` horizontal-stripe accumulator for `sh_pad == 128, vs == 128` scopes.
 ///
 /// # Arguments
 ///
-/// - `usize` - Horizontal scope width.
-/// - `usize` - Power-of-two padded vertical scope stride (`>= sh`).
+/// - `usize` - Horizontal scope width `sw`.
+///
+/// # Returns
+///
+/// - `Fast128Accum` - Zero-initialized compact accumulator.
+pub(crate) fn new_fast128_accum(sw: usize) -> Fast128Accum {
+    Fast128Accum {
+        histograms: [[0; 256]; 4],
+        grid: vec![[[0; 128]; 4]; sw],
+        vec_raw: vec![0; 16_384],
+        luma_samples: Vec::new(),
+        visible_count: 0,
+        below: [0; 3],
+        above: [0; 3],
+        shadows: 0,
+        highlights: 0,
+    }
+}
+
+/// Merges two compact `Fast128Accum` horizontal-stripe accumulators with auto-vectorizable `u16` lane sums.
+///
+/// # Arguments
+///
+/// - `Fast128Accum` - Left-hand accumulator.
+/// - `Fast128Accum` - Right-hand accumulator to fold into the left-hand accumulator.
+///
+/// # Returns
+///
+/// - `Fast128Accum` - Combined accumulator.
+pub(crate) fn merge_fast128_accum(mut acc: Fast128Accum, other: Fast128Accum) -> Fast128Accum {
+    for ch in 0..4 {
+        for bin in 0..256 {
+            acc.histograms[ch][bin] += other.histograms[ch][bin];
+        }
+    }
+    for (dst_col, src_col) in acc.grid.iter_mut().zip(other.grid.iter()) {
+        for (dst_arr, src_arr) in dst_col.iter_mut().zip(src_col.iter()) {
+            for (d, s) in dst_arr.iter_mut().zip(src_arr.iter()) {
+                *d += *s;
+            }
+        }
+    }
+    for (dst, src) in acc.vec_raw.iter_mut().zip(other.vec_raw.iter()) {
+        *dst += *src;
+    }
+    for ch in 0..3 {
+        acc.below[ch] += other.below[ch];
+        acc.above[ch] += other.above[ch];
+    }
+    acc.luma_samples.extend_from_slice(&other.luma_samples);
+    acc.visible_count += other.visible_count;
+    acc.shadows += other.shadows;
+    acc.highlights += other.highlights;
+    acc
+}
+
+/// Derive `mean_chroma` and `dominant_hue_deg` directly from the accumulated `vs x vs` vectorscope grid.
+///
+/// # Arguments
+///
+/// - `&[u32]` - Row-major `vs * vs` raw vectorscope density counts.
+/// - `usize` - Vectorscope side length `vs`.
+/// - `u64` - Total visible pixel count.
+/// - `usize` - Neutral center X bin index.
+/// - `usize` - Neutral center Y bin index.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - `(mean_chroma, dominant_hue_deg)`.
+pub(crate) fn chroma_and_hue_from_vectorscope(
+    vec_raw: &[u32],
+    vs: usize,
+    visible_count: u64,
+    mid_vx: usize,
+    mid_vy: usize,
+) -> (f32, f32) {
+    if visible_count == 0 || vs < 2 {
+        return (0.0, 0.0);
+    }
+    let inv_span: f64 = 1.0 / (vs - 1) as f64;
+    let mid_x: f64 = mid_vx as f64;
+    let mid_y: f64 = mid_vy as f64;
+    let mut chroma_sum: f64 = 0.0;
+    let mut hue_cos: f64 = 0.0;
+    let mut hue_sin: f64 = 0.0;
+    let min_mag2: f64 = 6.0 / (255.0 * 255.0);
+    for vy in 0..vs {
+        let cr: f64 = (mid_y - vy as f64) * inv_span;
+        let row_off: usize = vy * vs;
+        for vx in 0..vs {
+            let cnt: u32 = vec_raw[row_off + vx];
+            if cnt == 0 || (vx == mid_vx && vy == mid_vy) {
+                continue;
+            }
+            let cb: f64 = (vx as f64 - mid_x) * inv_span;
+            let mag2: f64 = cb * cb + cr * cr;
+            let w: f64 = f64::from(cnt);
+            chroma_sum += (mag2.sqrt() * 2.0).min(1.0) * w;
+            if mag2 > min_mag2 {
+                let u: f64 = 0.187_129 * cb + 2.042_89 * cr;
+                let v: f64 = 2.042_89 * cb + 0.468_230 * cr;
+                hue_cos += (2.0 * u - v) * 0.5 * w;
+                hue_sin += -v * 0.866_025_4 * w;
+            }
+        }
+    }
+    let mean_chroma: f32 = (chroma_sum / visible_count as f64) as f32;
+    let dominant_hue_deg: f32 = if hue_cos.hypot(hue_sin) > 1.0e-6 {
+        hue_sin.atan2(hue_cos).to_degrees().rem_euclid(360.0) as f32
+    } else {
+        0.0
+    };
+    (mean_chroma, dominant_hue_deg)
+}
+
+/// Normalize and transpose one plane (`0 = wave`, `1 = R`, `2 = G`, `3 = B`) from an interleaved `u16` `[sx][plane][wy]` grid into row-major `[wy * sw + sx]` `[0, 1]` intensities.
+///
+/// # Arguments
+///
+/// - `&[[[u16; 128]; 4]]` - Interleaved column-major 16-bit raw hit counts of length `sw`.
+/// - `usize` - Horizontal scope width `sw`.
+/// - `usize` - Vertical scope height `sh` (`<= 128`).
+/// - `usize` - Plane index (`0` waveform, `1` red, `2` green, `3` blue).
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Row-major normalized scope intensities in `[0, 1]`.
+pub(crate) fn normalize_interleaved_u16_128(
+    counts: &[[[u16; 128]; 4]],
+    sw: usize,
+    sh: usize,
+    plane_idx: usize,
+) -> Vec<f32> {
+    let mut peak: u16 = 0;
+    for col_planes in counts.iter().take(sw) {
+        let col: &[u16] = &col_planes[plane_idx][..sh];
+        for &c in col {
+            if c > peak {
+                peak = c;
+            }
+        }
+    }
+    let mut out: Vec<f32> = vec![0.0; sw * sh];
+    if peak == 0 {
+        return out;
+    }
+    let inv_denom: f32 = 1.0 / (peak as f32).ln_1p();
+    let log_lut: &[f32; LOG1P_LUT_LEN] = log1p_lut();
+    for (sx, col_planes) in counts.iter().take(sw).enumerate() {
+        let col: &[u16] = &col_planes[plane_idx][..sh];
+        for (wy, &c) in col.iter().enumerate() {
+            if c != 0 {
+                let cu: usize = c as usize;
+                let lv: f32 = if cu < LOG1P_LUT_LEN {
+                    log_lut[cu]
+                } else {
+                    (cu as f32).ln_1p()
+                };
+                out[wy * sw + sx] = (lv * inv_denom).clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Creates an empty thread-local scope accumulator sized for the vectorscope grid.
+///
+/// # Arguments
+///
 /// - `usize` - Power-of-two padded vectorscope cell count (`>= vs * vs`).
 ///
 /// # Returns
 ///
 /// - `ScopeAccum` - Zero-initialized accumulator.
-pub(crate) fn new_scope_accum(sw: usize, sh_pad: usize, vec_pad: usize) -> ScopeAccum {
-    let grid_len: usize = sw * sh_pad;
+pub(crate) fn new_scope_accum(vec_pad: usize) -> ScopeAccum {
     ScopeAccum {
         histograms: [[0; 256]; 4],
-        wave_raw: vec![0; grid_len],
-        parade_raw: [vec![0; grid_len], vec![0; grid_len], vec![0; grid_len]],
         vec_raw: vec![0; vec_pad],
         luma_samples: Vec::new(),
         visible_count: 0,
@@ -30,7 +194,7 @@ pub(crate) fn new_scope_accum(sw: usize, sh_pad: usize, vec_pad: usize) -> Scope
     }
 }
 
-/// Merges two thread-local scope accumulators together.
+/// Merges two thread-local column-band scope accumulators together.
 ///
 /// # Arguments
 ///
@@ -46,16 +210,7 @@ pub(crate) fn merge_scope_accum(mut acc: ScopeAccum, other: ScopeAccum) -> Scope
             acc.histograms[ch][bin] += other.histograms[ch][bin];
         }
     }
-    for (dst, src) in acc.wave_raw.iter_mut().zip(other.wave_raw.iter()) {
-        *dst += *src;
-    }
     for ch in 0..3 {
-        for (dst, src) in acc.parade_raw[ch]
-            .iter_mut()
-            .zip(other.parade_raw[ch].iter())
-        {
-            *dst += *src;
-        }
         acc.below[ch] += other.below[ch];
         acc.above[ch] += other.above[ch];
     }
@@ -70,6 +225,28 @@ pub(crate) fn merge_scope_accum(mut acc: ScopeAccum, other: ScopeAccum) -> Scope
     acc.shadows += other.shadows;
     acc.highlights += other.highlights;
     acc
+}
+
+/// Build an 8 KB fixed-size linear-to-sRGB-byte and vertical-row-bin lookup array packing `sr` in the low byte and `y_lut[sr]` in the high byte.
+///
+/// # Arguments
+///
+/// - `&[u8; SRGB_LUT_LEN]` - Precomputed linear-to-sRGB 8-bit table.
+/// - `&[u16; 256]` - Precomputed sRGB byte to scope vertical bin table (`0..sh`).
+///
+/// # Returns
+///
+/// - `[u16; SRGB_LUT_LEN]` - Combined fixed-size 4096-entry lookup array eliminating slice bounds checks and parade indirections.
+pub(crate) fn build_srgb_wy_arr(
+    srgb_lut: &[u8; SRGB_LUT_LEN],
+    y_lut: &[u16; 256],
+) -> [u16; SRGB_LUT_LEN] {
+    let mut combined: [u16; SRGB_LUT_LEN] = [0; SRGB_LUT_LEN];
+    for (dst, &sr) in combined.iter_mut().zip(srgb_lut.iter()) {
+        let wy: u16 = y_lut[sr as usize];
+        *dst = (wy << 8) | u16::from(sr);
+    }
+    combined
 }
 
 /// Return the cached 4096-entry linear-to-sRGB 8-bit lookup table.
@@ -166,27 +343,32 @@ pub(crate) fn normalize_scope_grid(counts: &[u32]) -> Vec<f32> {
         .collect()
 }
 
-/// Normalize and transpose a column-major `[sx * sh_pad + wy]` scope grid into row-major `[wy * sw + sx]` `[0, 1]` intensities.
+/// Normalize and transpose one plane (`0 = wave`, `1 = R`, `2 = G`, `3 = B`) from an interleaved column-major `[sx * 4 * sh_pad + plane * sh_pad + wy]` scope grid into row-major `[wy * sw + sx]` `[0, 1]` intensities.
 ///
 /// # Arguments
 ///
-/// - `&[u32]` - Column-major raw hit counts of length `sw * sh_pad`.
+/// - `&[u32]` - Interleaved column-major raw hit counts of length `sw * 4 * sh_pad`.
 /// - `usize` - Horizontal scope width `sw`.
 /// - `usize` - Vertical scope height `sh`.
-/// - `usize` - Power-of-two padded column stride `sh_pad`.
+/// - `usize` - Power-of-two padded vertical stride `sh_pad`.
+/// - `usize` - Plane index (`0` waveform, `1` red, `2` green, `3` blue).
 ///
 /// # Returns
 ///
 /// - `Vec<f32>` - Row-major normalized scope intensities in `[0, 1]`.
-pub(crate) fn normalize_column_major_grid(
+pub(crate) fn normalize_interleaved_column_grid(
     counts: &[u32],
     sw: usize,
     sh: usize,
     sh_pad: usize,
+    plane_idx: usize,
 ) -> Vec<f32> {
+    let col_stride: usize = 4 * sh_pad;
+    let plane_off: usize = plane_idx * sh_pad;
     let mut peak: u32 = 0;
     for sx in 0..sw {
-        let col: &[u32] = &counts[sx * sh_pad..sx * sh_pad + sh];
+        let start: usize = sx * col_stride + plane_off;
+        let col: &[u32] = &counts[start..start + sh];
         for &c in col {
             if c > peak {
                 peak = c;
@@ -200,7 +382,8 @@ pub(crate) fn normalize_column_major_grid(
     let inv_denom: f32 = 1.0 / (peak as f32).ln_1p();
     let log_lut: &[f32; LOG1P_LUT_LEN] = log1p_lut();
     for sx in 0..sw {
-        let col: &[u32] = &counts[sx * sh_pad..sx * sh_pad + sh];
+        let start: usize = sx * col_stride + plane_off;
+        let col: &[u32] = &counts[start..start + sh];
         for (wy, &c) in col.iter().enumerate() {
             if c != 0 {
                 let lv: f32 = if (c as usize) < LOG1P_LUT_LEN {

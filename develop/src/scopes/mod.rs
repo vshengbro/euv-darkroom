@@ -6,6 +6,11 @@ mod r#struct;
 
 pub use r#struct::ImageScopes;
 
-pub(crate) use {r#const::*, r#fn::*, r#static::*, r#struct::ScopeAccum};
+pub(crate) use {
+    r#const::*,
+    r#fn::*,
+    r#static::*,
+    r#struct::{Fast128Accum, ScopeAccum},
+};
 
 use super::*;

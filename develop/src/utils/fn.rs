@@ -42,6 +42,24 @@ pub(crate) fn sanitize_image_rgb_nonfinite(image: &mut Rgba32FImage) {
         });
 }
 
+/// Sanitize any non-finite RGBA channels across an image in place while leaving all finite channels bit-identical.
+///
+/// # Arguments
+///
+/// - `&mut Rgba32FImage` - Linear RGBA32F image to sanitize in place.
+pub(crate) fn sanitize_image_all_nonfinite(image: &mut Rgba32FImage) {
+    image
+        .as_mut()
+        .par_chunks_mut(4096 * 4)
+        .for_each(|chunk: &mut [f32]| {
+            for value in chunk.iter_mut() {
+                if !value.is_finite() {
+                    *value = 0.0;
+                }
+            }
+        });
+}
+
 /// Body of the `finite_nonnegative` free function.
 ///
 /// # Arguments

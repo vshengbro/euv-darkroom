@@ -134,4 +134,91 @@ impl Develop {
             });
         Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
     }
+
+    /// Bake global adjustments, camera calibration, tone curves, commercial color grading, and optional pointwise analog film emulation into a reusable 3D [`CubeLut`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&Adjustments` - Global development settings (spatial operators and film grain are excluded from 3D LUTs).
+    /// - `&CameraCalibration` - Shadow tint and primary hue/saturation calibration.
+    /// - `&ParametricCurve` - Parametric and per-channel Fritsch-Carlson tone curves.
+    /// - `&ColorGrade` - Channel mixer, 8-band HSL, 3-way wheels, and filmic tone mapping.
+    /// - `Option<(FilmStock, f32)>` - Optional analog film stock color profile and blend strength in `0..=1`.
+    /// - `usize` - 3D LUT lattice edge size (`2..=65`, typically `17`, `33`, or `65`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<CubeLut, String>` - Baked unit-domain sRGB 3D lookup table or size validation error.
+    pub fn bake_lut_3d(
+        adjustments: &Adjustments,
+        calibration: &CameraCalibration,
+        curve: &ParametricCurve,
+        grade: &ColorGrade,
+        film_stock: Option<(FilmStock, f32)>,
+        size: usize,
+    ) -> Result<CubeLut, String> {
+        if !(MIN_LUT_SIZE..=MAX_LUT_SIZE).contains(&size) {
+            return build_baked_3d_lut(size, Vec::new());
+        }
+        let plan: FusedPipelinePlan =
+            build_fused_plan(adjustments, true, calibration, curve, grade);
+        let no_lut: FusedLutCtx<'_> = build_fused_lut_ctx(None);
+        let l2s: &[f32] = lin_to_srgb_lut();
+        let s2l: &[f32] = srgb_to_lin_lut();
+        let film_opt: Option<(FilmStock, f32)> = match film_stock {
+            Some((stock, strength)) => {
+                let amt: f32 = if strength.is_finite() {
+                    strength.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if amt > 1.0e-5 {
+                    Some((stock, amt))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let inv_last: f32 = 1.0 / (size - 1) as f32;
+        let lin_axis: Vec<f32> = (0..size)
+            .map(|i: usize| ColorMath::srgb_to_linear(i as f32 * inv_last))
+            .collect();
+        let n2: usize = size * size;
+        let mut table: Vec<[f32; 3]> = vec![[0.0; 3]; size * n2];
+        table.par_chunks_exact_mut(n2).enumerate().for_each(
+            |(bi, plane): (usize, &mut [[f32; 3]])| {
+                let b_lin: f32 = lin_axis[bi];
+                for gi in 0..size {
+                    let g_lin: f32 = lin_axis[gi];
+                    let row: &mut [[f32; 3]] = &mut plane[gi * size..(gi + 1) * size];
+                    for (ri, slot) in row.iter_mut().enumerate() {
+                        let mut lin_out: [f32; 3] = eval_fused_pixel_exact(
+                            [lin_axis[ri], g_lin, b_lin],
+                            1.0,
+                            &plan,
+                            &no_lut,
+                            l2s,
+                            s2l,
+                        );
+                        if let Some((stock, amt)) = film_opt {
+                            lin_out = apply_film_stock_pointwise(lin_out, stock, amt);
+                        }
+                        *slot = [
+                            ColorMath::linear_to_srgb(
+                                finite_nonnegative(lin_out[0]).clamp(0.0, 1.0),
+                            ),
+                            ColorMath::linear_to_srgb(
+                                finite_nonnegative(lin_out[1]).clamp(0.0, 1.0),
+                            ),
+                            ColorMath::linear_to_srgb(
+                                finite_nonnegative(lin_out[2]).clamp(0.0, 1.0),
+                            ),
+                        ];
+                    }
+                }
+            },
+        );
+        build_baked_3d_lut(size, table)
+    }
 }
