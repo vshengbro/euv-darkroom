@@ -6,7 +6,11 @@ use super::*;
 ///
 /// - `Desk` - Editor signals.
 pub(crate) fn output(d: Desk) {
-    save_as(d, FORMATS[d.output.get_untracked()].0);
+    let idx: usize = d
+        .output
+        .get_untracked()
+        .min(FORMATS.len().saturating_sub(1));
+    save_as(d, FORMATS[idx].0);
 }
 
 /// Keep tool and export choices wide enough for their full captions.
@@ -44,7 +48,20 @@ where
 ///
 /// - `NodeId`: Inspector container.
 pub(crate) fn inspector(d: Desk) -> NodeId {
-    let tabs_bar: NodeId = tabs(&[DEVELOP, TOOLS, LAYERS, ASTRO, DETAIL, FILE], d.tab);
+    let tabs_bar: NodeId = dynamic(move || {
+        let loc: StudioLocale = d.extras.locale.get();
+        vec![tabs(
+            &[
+                i18n::tr(loc, i18n::L_TAB_DEVELOP),
+                i18n::tr(loc, i18n::L_TAB_TOOLS),
+                i18n::tr(loc, i18n::L_TAB_LAYERS),
+                i18n::tr(loc, i18n::L_TAB_ASTRO),
+                i18n::tr(loc, i18n::L_TAB_DETAIL),
+                i18n::tr(loc, i18n::L_TAB_FILE),
+            ],
+            d.tab,
+        )]
+    });
     let last: Cell<Option<(usize, WaveProfile, [f32; TRACKS.len()])>> = Cell::new(None);
     canvas::watch(tabs_bar, move || {
         let tab: usize = d.tab.get();
@@ -68,7 +85,17 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
     let stellar: Signal<bool> = Signal::new(false);
     let channels: Signal<bool> = Signal::new(false);
     let body: NodeId = dynamic(move || {
-        match d.extras.workspace.get() {
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        if ws != WorkspaceMode::VideoStudio && d.extras.video_playing.get_untracked() {
+            let _: bool = d.extras.video_playing.set_if_changed(false);
+        }
+        if ws != WorkspaceMode::Photo {
+            d.discard_preview();
+            d.close_gray();
+            d.trail.set(Vec::new());
+            let _: bool = d.stamp_origin.set_if_changed(None);
+        }
+        match ws {
             WorkspaceMode::VideoStudio => return video_studio::video_inspector_panel(d),
             WorkspaceMode::Scopes => return scopes_ui::scopes_workspace_panel(d),
             WorkspaceMode::Agent => return agent_ui::agent_workspace_panel(d),
@@ -174,7 +201,7 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
         Space::Padding(Edges::symmetric(6.0,8.0))
     };
     let scroll: NodeId = view! { scroll{ style:style {body} } };
-    let scene: SceneHandle = Context::current().get_scene().clone();
+    let scene: WeakSceneHandle = Context::current().get_scene().downgrade();
     canvas::watch(scroll, move || {
         let _: (usize, usize, Option<usize>) = (d.tab.get(), d.library.get(), d.stack_page.get());
         let _: WorkspaceMode = d.extras.workspace.get();
@@ -183,7 +210,6 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
             d.extras.pro_tools.get(),
             d.extras.pro_astro.get(),
         );
-        // A subpanel must not inherit the shelf offset and hide its first row.
         let _: ToolPanel = page.get();
         let _: bool = channels.get();
         if d.tab.get_untracked() != FILE_TAB
@@ -205,41 +231,30 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
     let layout: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::AlignItems(AlignItems::Stretch)
-        Flex::Shrink(FlexFactor::Number(0.0))
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Size(Length::Percent(100.0))
+        Height::Size(Length::Percent(100.0))
+        Width::Min(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
         Space::Gap(Length::Number(6.0))
-        Paint::Background(Color::hex(0x1a1c21))
+        Paint::Background(panel_bg(d.extras.studio_theme.get_untracked(), theme()))
+        Paint::Radius(Length::Number(6.0))
+        Layout::Overflow(Overflow::Hidden)
     };
     let panel: NodeId = view! { column{style:layout {tabs_bar} {scroll} } };
-    let size: Signal<Size> = Context::current().get_viewport_size();
     Context::current().bind_style(panel, move || {
-        let viewport: Size = size.get();
-        let bg: Color = if d.extras.light_theme.get() {
-            Color::hex(0xf4f6f9)
-        } else {
-            Color::hex(0x1a1c21)
-        };
-        if viewport.get_width() < 780.0 {
-            // Leave one complete action row below both levels of inspector navigation.
-            let minimum: f32 = if d.library.get() == DATA_PAGE {
-                188.0
-            } else {
-                130.0
-            };
-            style! {
-                layout
-                Paint::Background(bg)
-                Width::Size(Length::Percent(100.0))
-                Height::Size(Length::Number((viewport.get_height()*0.44).max(minimum)))
-            }
-        } else {
-            style! {
-                layout
-                Paint::Background(bg)
-                Width::Size(Length::Number(346.0))
-                Height::Size(Length::Percent(100.0))
-            }
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
+        style! {
+            layout
+            Paint::Background(panel_bg(preset, tok))
         }
     });
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[panel]),
+        (),
+    );
     panel
 }
 
@@ -1616,10 +1631,22 @@ fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
         label(TRIM_NOTE),
         title(SELECTION_SETTINGS),
         control(KEEP, d.keep, 0.01, 1.0),
-        tabs(
-            &INTEGRATORS.map(|entry: (&str, &str, Combine)| entry.0),
-            d.combine,
-        ),
+        dynamic(move || {
+            let active: usize = d.combine.get();
+            let btns: Vec<NodeId> = INTEGRATORS
+                .into_iter()
+                .enumerate()
+                .map(|(i, (lbl, _, _)): (usize, (&str, &str, Combine))| {
+                    button(lbl, active == i, move || {
+                        let _: bool = d.combine.set_if_changed(i);
+                    })
+                })
+                .collect();
+            vec![
+                equal_row(btns[0..3].to_vec()),
+                equal_row(btns[3..5].to_vec()),
+            ]
+        }),
         label(TRAIL_HINT),
         EuvCheckbox::new(d.local, LOCAL.to_string(), theme()).mount(),
         dynamic(move || {
@@ -1803,7 +1830,7 @@ fn file_settings(d: Desk) -> Vec<NodeId> {
             button(SAVE_FILE, false, move || save_as(d, PROJECT)),
         ]),
         dynamic(move || {
-            let active: usize = d.output.get();
+            let active: usize = d.output.get().min(FORMATS.len().saturating_sub(1));
             let (ext, detail): (&str, &str) = FORMATS[active];
             let action: String = format!("{EXPORT_FILE} {}", ext.to_ascii_uppercase());
             let mut rows: Vec<NodeId> =
@@ -1840,7 +1867,11 @@ fn file_settings(d: Desk) -> Vec<NodeId> {
         label(filmstrip::ORDER),
         tabs(&filmstrip::RATES, rate),
         button(filmstrip::EXPORT_GIF, false, move || {
-            save_media(d, filmstrip::GIF, [200, 100, 50][rate.get_untracked()]);
+            save_media(
+                d,
+                filmstrip::GIF,
+                [200, 100, 50][rate.get_untracked().min(2)],
+            );
         }),
         title(PRO_WORKSPACE_TITLE),
         equal_row(vec![
@@ -1859,9 +1890,17 @@ fn file_settings(d: Desk) -> Vec<NodeId> {
             }),
             button(TOGGLE_THEME_BTN, false, move || {
                 let cur: bool = d.extras.light_theme.get_untracked();
-                d.extras.light_theme.set(!cur);
+                apply_studio_theme(
+                    d,
+                    if cur {
+                        StudioTheme::Dark
+                    } else {
+                        StudioTheme::Light
+                    },
+                );
             }),
         ]),
+        studio_modals::context_menu_widget(d),
     ]
 }
 /// Crop across the complete document only if the active layer needs it.

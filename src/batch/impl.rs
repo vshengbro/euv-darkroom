@@ -167,6 +167,9 @@ impl Darkroom {
                     [flag, path] if flag == OPEN_INPUT => {
                         Darkroom::session_with_file(1380, 888, headless, Path::new(path))?
                     }
+                    [path] if Path::new(path).is_file() => {
+                        Darkroom::session_with_file(1380, 888, headless, Path::new(path))?
+                    }
                     _ => return Err(INVALID.into()),
                 };
                 loop {

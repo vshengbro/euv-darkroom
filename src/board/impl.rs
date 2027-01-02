@@ -9,10 +9,23 @@ impl Desk {
     /// - `Arc<Snapshot>` - First snapshot.
     pub(crate) fn create(initial: Arc<Snapshot>) -> Self {
         let (w, h): (u32, u32) = initial.doc.active_image().dimensions();
+        let before_img: ImageBuffer = initial.mapped.as_ref().unwrap_or(&initial.buffer).clone();
+        let initial_tab: DocumentTab = DocumentTab {
+            title: format!("{} 1", i18n::L_TAB_PREFIX.0),
+            snapshot: initial.clone(),
+            before: before_img.clone(),
+            stretch: initial.mapped.clone(),
+            camera: Vec::new(),
+            dirty: false,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+        };
         Self {
             extras: StudioExtras {
                 workspace: Signal::new(WorkspaceMode::Photo),
                 light_theme: Signal::new(false),
+                studio_theme: Signal::new(StudioTheme::Dark),
+                locale: Signal::new(StudioLocale::Zh),
                 video: Signal::new(video_studio::initial_session()),
                 video_frame: Signal::new(None),
                 video_playing: Signal::new(false),
@@ -27,15 +40,42 @@ impl Desk {
                 pro_astro: Signal::new(false),
                 more_blends: Signal::new(false),
                 scopes: Signal::new(None),
+                scope_textures: Signal::new(None),
                 stars_report: Signal::new(None),
                 sky_norm: Signal::new(0),
                 resample: Signal::new(0),
                 liquify_mode: Signal::new(0),
+                scopes_dock: Signal::new(false),
+                tool_dock: Signal::new(true),
+                auto_scopes: Signal::new(true),
+                split_ratio: Signal::new(72.5),
+                tabs: Signal::new(vec![initial_tab]),
+                active_tab: Signal::new(0),
+                next_tab_id: Signal::new(2),
+                cmd_open: Signal::new(false),
+                shortcuts_open: Signal::new(false),
+                new_doc_open: Signal::new(false),
+                resize_open: Signal::new(false),
+                canvas_size_open: Signal::new(false),
+                export_open: Signal::new(false),
+                prefs_open: Signal::new(false),
+                toast_open: Signal::new(false),
+                toast_msg: Signal::new(String::new()),
+                toast_tone: Signal::new(EuvTone::Neutral),
+                toast_epoch: Signal::new(0),
+                job_progress: Signal::new(None),
+                job_cancel: Signal::new(None),
+                scopes_epoch: Signal::new(0),
+                video_frame_epoch: Signal::new(0),
+                boundary_reset: Signal::new(0),
+                ctx_menu_open: Signal::new(false),
+                ctx_menu_sel: Signal::new(None),
+                shell_root: Signal::new(None),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
             cut: cut::state(),
-            before: Signal::new(initial.mapped.as_ref().unwrap_or(&initial.buffer).clone()),
+            before: Signal::new(before_img),
             stretch: Signal::new(initial.mapped.clone()),
             automatic: Signal::new(true),
             shot: Signal::new(initial),
@@ -208,6 +248,221 @@ impl Desk {
         self.get_trail().set(Vec::new());
         self.get_dirty().set(!replace);
         self.publish(next);
+        self.sync_active_tab();
+        if self.get_extras().get_auto_scopes().get_untracked()
+            && (self.get_extras().get_scopes_dock().get_untracked()
+                || self.get_extras().get_workspace().get_untracked() == WorkspaceMode::Scopes)
+        {
+            scopes_ui::refresh_scopes(self);
+        }
+    }
+    /// Persist the active document signals into its multi-document tab slot.
+    pub(crate) fn sync_active_tab(self) {
+        let Some(snap) = self.get_shot().try_get_untracked() else {
+            return;
+        };
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let before: ImageBuffer = self.get_before().get_untracked();
+        let stretch: Option<ImageBuffer> = self.get_stretch().get_untracked();
+        let camera: CameraInfo = self.get_camera().get_untracked();
+        let dirty: bool = self.get_dirty().get_untracked();
+        let zoom: f32 = self.get_zoom().get_untracked();
+        let pan: (f32, f32) = self.get_pan().get_untracked();
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if let Some(tab) = tabs.get_mut(active) {
+                    tab.snapshot = snap;
+                    tab.before = before;
+                    tab.stretch = stretch;
+                    tab.camera = camera;
+                    tab.dirty = dirty;
+                    tab.zoom = zoom;
+                    tab.pan = pan;
+                    return true;
+                }
+                false
+            });
+    }
+    /// Open a fresh blank document tab and switch focus to it without losing existing tabs.
+    pub(crate) fn add_doc_tab(self) {
+        if self.get_busy().get_untracked() {
+            self.message(WAIT_MSG);
+            return;
+        }
+        self.sync_active_tab();
+        let next_id: u64 = self.get_extras().get_next_tab_id().get_untracked();
+        let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
+        let prefix: &str = i18n::t_untracked(self, i18n::L_TAB_PREFIX);
+        let title: String = format!("{prefix} {next_id}");
+        let Ok(doc) = Document::new(Rgba32FImage::from_pixel(
+            512,
+            384,
+            Rgba([0.08, 0.10, 0.14, 1.0]),
+        )) else {
+            return;
+        };
+        let snap: Arc<Snapshot> = compose(doc);
+        let before_img: ImageBuffer = snap.mapped.as_ref().unwrap_or(&snap.buffer).clone();
+        let tab: DocumentTab = DocumentTab {
+            title,
+            snapshot: snap.clone(),
+            before: before_img.clone(),
+            stretch: snap.mapped.clone(),
+            camera: Vec::new(),
+            dirty: false,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+        };
+        let mut next_idx: usize = 0;
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                tabs.push(tab);
+                next_idx = tabs.len().saturating_sub(1);
+                true
+            });
+        let _: bool = self.get_extras().get_active_tab().set(next_idx);
+        self.load_tab_state(snap, before_img, Vec::new(), false, 1.0, (0.0, 0.0));
+        show_toast(
+            self,
+            i18n::t_untracked(self, i18n::L_TAB_CREATED),
+            EuvTone::Success,
+        );
+    }
+    /// Switch to an existing multi-document tab by index, preserving unsaved state per tab.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Target tab index.
+    pub(crate) fn switch_doc_tab(self, index: usize) {
+        if self.get_busy().get_untracked() {
+            self.message(WAIT_MSG);
+            return;
+        }
+        let current: usize = self.get_extras().get_active_tab().get_untracked();
+        if current == index {
+            return;
+        }
+        self.sync_active_tab();
+        let target: Option<DocumentTab> = self
+            .get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(index).cloned());
+        if let Some(tab) = target {
+            let _: bool = self.get_extras().get_active_tab().set(index);
+            self.load_tab_state(
+                tab.snapshot,
+                tab.before,
+                tab.camera,
+                tab.dirty,
+                tab.zoom,
+                tab.pan,
+            );
+            let _: bool = self.get_stretch().set(tab.stretch);
+        }
+    }
+    /// Close a non-last document tab cleanly after verifying dirty guard status.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Tab index to close.
+    /// - `bool` - Whether unsaved edits in that tab have already been confirmed for discard.
+    pub(crate) fn close_doc_tab(self, index: usize, force: bool) {
+        if self.get_busy().get_untracked() {
+            self.message(WAIT_MSG);
+            return;
+        }
+        self.sync_active_tab();
+        let (len, is_dirty): (usize, bool) =
+            self.get_extras()
+                .get_tabs()
+                .with_ref(|tabs: &Vec<DocumentTab>| {
+                    (
+                        tabs.len(),
+                        tabs.get(index).is_some_and(|t: &DocumentTab| t.dirty),
+                    )
+                });
+        if len <= 1 || index >= len {
+            return;
+        }
+        if is_dirty && !force {
+            let _: bool = self.get_replace_guard().set(Some(Pending::CloseTab(index)));
+            self.message(PROTECT);
+            return;
+        }
+        let mut next_active: usize = self.get_extras().get_active_tab().get_untracked();
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if index < tabs.len() && tabs.len() > 1 {
+                    let _: DocumentTab = tabs.remove(index);
+                    if next_active >= tabs.len() {
+                        next_active = tabs.len().saturating_sub(1);
+                    }
+                    return true;
+                }
+                false
+            });
+        let _: bool = self.get_extras().get_active_tab().set(next_active);
+        let restored: Option<DocumentTab> = self
+            .get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(next_active).cloned());
+        if let Some(tab) = restored {
+            self.load_tab_state(
+                tab.snapshot,
+                tab.before,
+                tab.camera,
+                tab.dirty,
+                tab.zoom,
+                tab.pan,
+            );
+            let _: bool = self.get_stretch().set(tab.stretch);
+        }
+    }
+    /// Hydrate active editor signals from a selected document tab without corrupting sibling state.
+    ///
+    /// # Arguments
+    ///
+    /// - `Arc<Snapshot>` - Snapshot to activate.
+    /// - `ImageBuffer` - Before-comparison buffer.
+    /// - `CameraInfo` - Capture metadata.
+    /// - `bool` - Dirty flag.
+    /// - `f32` - Saved zoom factor.
+    /// - `(f32, f32)` - Saved pan offset.
+    fn load_tab_state(
+        self,
+        snapshot: Arc<Snapshot>,
+        before: ImageBuffer,
+        camera: CameraInfo,
+        dirty: bool,
+        zoom: f32,
+        pan: (f32, f32),
+    ) {
+        let (w, h): (u32, u32) = snapshot.doc.active_image().dimensions();
+        self.clear_draft();
+        let _: bool = self.get_width().set(w.to_string());
+        let _: bool = self.get_height().set(h.to_string());
+        let _: bool = self.get_camera().set(camera);
+        let _: bool = self.get_before().set(before);
+        let _: bool = self.get_dirty().set(dirty);
+        let _: bool = self.get_zoom().set(zoom);
+        let _: bool = self.get_pan().set(pan);
+        let _: bool = self.get_trail().set(Vec::new());
+        let _: bool = self.get_stamp_origin().set_if_changed(None);
+        let _: bool = self.get_probe().set_if_changed(None);
+        let _: bool = self.get_replace_guard().set_if_changed(None);
+        self.publish(snapshot);
+        if self.get_extras().get_auto_scopes().get_untracked()
+            && (self.get_extras().get_scopes_dock().get_untracked()
+                || self.get_extras().get_workspace().get_untracked() == WorkspaceMode::Scopes)
+        {
+            scopes_ui::refresh_scopes(self);
+        }
     }
     /// Install a snapshot and its report without changing the save guard.
     ///
@@ -735,12 +990,18 @@ impl Desk {
     /// - `Self` - Current edit session.
     /// - `Integration` - Alignment, full-frame quality, or selection quality operation.
     pub(crate) fn integrate(self, operation: Integration) {
-        let mode: Registration = ALIGNMENTS[self.get_reg().get_untracked()].2;
+        let reg_idx: usize = self
+            .get_reg()
+            .get_untracked()
+            .min(ALIGNMENTS.len().saturating_sub(1));
+        let mode: Registration = ALIGNMENTS[reg_idx].2;
         let idx: usize = self.get_combine().get_untracked();
         let combine: Combine = if idx < INTEGRATORS.len() {
             INTEGRATORS[idx].2
         } else {
-            pro_panels::PRO_EXTRA_COMBINERS[(idx - INTEGRATORS.len()).min(3)].1
+            let extra_idx: usize = (idx - INTEGRATORS.len())
+                .min(pro_panels::PRO_EXTRA_COMBINERS.len().saturating_sub(1));
+            pro_panels::PRO_EXTRA_COMBINERS[extra_idx].1
         };
         let sky_norm: SkyNormalization = [
             SkyNormalization::None,

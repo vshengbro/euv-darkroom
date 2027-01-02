@@ -198,11 +198,75 @@ impl WebStudio {
             .get_mut_app()
             .dispatch_window_event(WindowEvent::KeyUp(id, event));
     }
+    /// Return the exact millisecond delay until the next scheduled animation frame or timer (`0` = immediate, `>0` = setTimeout delay, `-1` = idle).
+    ///
+    /// # Returns
+    ///
+    /// - `i32`: Milliseconds until the next required repaint or timer wake, or `-1` when idle.
+    pub fn next_wake_ms(&self) -> i32 {
+        if self.get_studio().get_app().has_pending_work() {
+            return 0;
+        }
+        match self
+            .get_studio()
+            .get_app()
+            .get_context()
+            .next_timeout_delay_ms()
+        {
+            Some(delay) => delay.min(i32::MAX as u64) as i32,
+            None => -1,
+        }
+    }
+
+    /// Open a dropped browser file (Photo, RAW, PSD, `.darkroom`, or `.dvid`) directly in the active session.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Dropped filename with extension.
+    /// - `&[u8]` - Raw file bytes from the browser `File` API.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, String>`: Loaded confirmation text or decode error.
+    pub fn open_dropped_file(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let desk: Desk = self.get_studio().get_desk();
+        let path: PathBuf = PathBuf::from(name);
+        let ext: String = suffix(&path);
+        if ext == video_studio::VS_EXT_DVID {
+            let text: String = String::from_utf8(bytes.to_vec())
+                .map_err(|_: FromUtf8Error| WEB_ERROR.to_owned())?;
+            let proj: TimelineProject = TimelineProject::from_json(&text)?;
+            let first_clip: u64 = proj
+                .get_video_tracks()
+                .iter()
+                .flat_map(|t: &VideoTrack| t.get_clips().iter())
+                .next()
+                .map_or(0, |c: &VideoClip| c.get_id());
+            let mut vs: VideoSession = VideoSession::new(proj);
+            vs.mark_saved();
+            let _: bool = desk.extras.video_clip.set(first_clip);
+            let _: bool = desk.extras.video.set(vs);
+            let _: bool = desk.extras.workspace.set(WorkspaceMode::VideoStudio);
+            video_studio::refresh_video_frame_sync(desk);
+            desk.message(video_studio::VS_STATUS_READY);
+            show_toast(desk, name, EuvTone::Success);
+            return Ok(video_studio::VS_STATUS_READY.to_owned());
+        }
+        let (doc, camera): (Document, CameraInfo) =
+            import_photos([Ok((path, bytes.to_vec()))].into_iter(), None)?;
+        let snap: Arc<Snapshot> = compose(doc);
+        desk.accept(snap, true);
+        let _: bool = desk.camera.set_if_changed(camera);
+        let _: bool = desk.extras.workspace.set(WorkspaceMode::Photo);
+        desk.message(DONE);
+        show_toast(desk, name, EuvTone::Success);
+        Ok(DONE.to_owned())
+    }
+
     /// Skip idle frames unless a forced repaint was requested.
     ///
     /// # Arguments
     ///
-    /// - `&Self` - Current browser app.
     /// - `bool` - Whether to repaint without pending work.
     ///
     /// # Returns

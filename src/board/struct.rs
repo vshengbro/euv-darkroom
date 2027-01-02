@@ -6,9 +6,23 @@ pub(crate) struct Snapshot {
     pub(crate) buffer: ImageBuffer,
     pub(crate) mapped: Option<ImageBuffer>,
     pub(crate) hist: [[u32; 256]; 3],
+    pub(crate) hist_texture: ImageBuffer,
     pub(crate) range: Option<LinearRange>,
     pub(crate) description: String,
     pub(crate) stack: Option<StackReport>,
+}
+
+/// Saved state for one open multi-document studio tab.
+#[derive(Clone)]
+pub(crate) struct DocumentTab {
+    pub(crate) title: String,
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) before: ImageBuffer,
+    pub(crate) stretch: Option<ImageBuffer>,
+    pub(crate) camera: CameraInfo,
+    pub(crate) dirty: bool,
+    pub(crate) zoom: f32,
+    pub(crate) pan: (f32, f32),
 }
 
 #[derive(Clone, Data)]
@@ -44,15 +58,21 @@ pub(crate) struct PendingJob {
     pub(crate) context: Option<Context>,
 }
 
-/// Modular state group for commercial 2-in-1 Video, Scopes, Agent, Theme and Pro Panels.
+/// Modular state group for commercial 2-in-1 Video, Scopes, Agent, Theme, Modals and Pro Panels.
 #[derive(Clone, Copy, Data)]
 pub(crate) struct StudioExtras {
     /// Active top-level workspace (`Photo`, `VideoStudio`, `Scopes`, `Agent`).
     #[get(type(copy))]
     pub(crate) workspace: Signal<WorkspaceMode>,
-    /// Light theme toggle (false = Dark studio theme, true = Light theme).
+    /// Light theme toggle (false = Dark/Obsidian/HighContrast, true = Light theme).
     #[get(type(copy))]
     pub(crate) light_theme: Signal<bool>,
+    /// Active studio theme preset (`Dark`, `Light`, `Obsidian`, `HighContrast`).
+    #[get(type(copy))]
+    pub(crate) studio_theme: Signal<StudioTheme>,
+    /// Active bilingual interface language (`Zh` or `En`).
+    #[get(type(copy))]
+    pub(crate) locale: Signal<StudioLocale>,
     /// Cross-platform multi-track video editing session.
     #[get(type(copy))]
     pub(crate) video: Signal<VideoSession>,
@@ -95,6 +115,9 @@ pub(crate) struct StudioExtras {
     /// Latest computed visual broadcast scopes.
     #[get(type(copy))]
     pub(crate) scopes: Signal<Option<Arc<ImageScopes>>>,
+    /// Pre-rasterized GPU textures for all five broadcast scopes.
+    #[get(type(copy))]
+    pub(crate) scope_textures: Signal<Option<Arc<ScopeTextures>>>,
     /// Latest measured star field FWHM/HFR diagnostics.
     #[get(type(copy))]
     pub(crate) stars_report: Signal<Option<Arc<StarFieldReport>>>,
@@ -107,6 +130,84 @@ pub(crate) struct StudioExtras {
     /// Active interactive Liquify mode (`0=Push, 1=Bloat, 2=Pucker, 3=TwirlCw, 4=TwirlCcw`).
     #[get(type(copy))]
     pub(crate) liquify_mode: Signal<usize>,
+    /// Whether the bottom dockable broadcast scopes drawer is visible.
+    #[get(type(copy))]
+    pub(crate) scopes_dock: Signal<bool>,
+    /// Whether the left compact tool dock is visible on desktop viewports.
+    #[get(type(copy))]
+    pub(crate) tool_dock: Signal<bool>,
+    /// Whether scopes auto-refresh when photo or video frames update.
+    #[get(type(copy))]
+    pub(crate) auto_scopes: Signal<bool>,
+    /// Horizontal splitter ratio percentage for the workspace primary pane (`55.0..=82.0`).
+    #[get(type(copy))]
+    pub(crate) split_ratio: Signal<f32>,
+    /// Open multi-document tabs.
+    #[get(type(copy))]
+    pub(crate) tabs: Signal<Vec<DocumentTab>>,
+    /// Index of the active document tab.
+    #[get(type(copy))]
+    pub(crate) active_tab: Signal<usize>,
+    /// Monotonic counter for naming newly created document tabs.
+    #[get(type(copy))]
+    pub(crate) next_tab_id: Signal<u64>,
+    /// Open flag for the `Cmd/Ctrl+K` Command Palette modal.
+    #[get(type(copy))]
+    pub(crate) cmd_open: Signal<bool>,
+    /// Open flag for the Keyboard Shortcuts modal.
+    #[get(type(copy))]
+    pub(crate) shortcuts_open: Signal<bool>,
+    /// Open flag for the New Document modal.
+    #[get(type(copy))]
+    pub(crate) new_doc_open: Signal<bool>,
+    /// Open flag for the Resize Image modal.
+    #[get(type(copy))]
+    pub(crate) resize_open: Signal<bool>,
+    /// Open flag for the Canvas Size modal.
+    #[get(type(copy))]
+    pub(crate) canvas_size_open: Signal<bool>,
+    /// Open flag for the Advanced Export modal.
+    #[get(type(copy))]
+    pub(crate) export_open: Signal<bool>,
+    /// Open flag for the Preferences modal.
+    #[get(type(copy))]
+    pub(crate) prefs_open: Signal<bool>,
+    /// Visibility signal for the floating `EuvToast` banner.
+    #[get(type(copy))]
+    pub(crate) toast_open: Signal<bool>,
+    /// Message displayed inside `EuvToast`.
+    #[get(type(copy))]
+    pub(crate) toast_msg: Signal<String>,
+    /// Semantic tone for `EuvToast`.
+    #[get(type(copy))]
+    pub(crate) toast_tone: Signal<EuvTone>,
+    /// Monotonic counter cancelling stale toast auto-dismiss timers.
+    #[get(type(copy))]
+    pub(crate) toast_epoch: Signal<u64>,
+    /// Active background task label and progress fraction (`0.0..=1.0`).
+    #[get(type(copy))]
+    pub(crate) job_progress: Signal<Option<(String, f32)>>,
+    /// Cooperative cancellation flag for the active cancellable worker job.
+    #[get(type(copy))]
+    pub(crate) job_cancel: Signal<Option<Arc<AtomicBool>>>,
+    /// Generation counter for non-blocking background scope computations.
+    #[get(type(copy))]
+    pub(crate) scopes_epoch: Signal<u64>,
+    /// Generation counter for non-blocking background video frame renders.
+    #[get(type(copy))]
+    pub(crate) video_frame_epoch: Signal<u64>,
+    /// External reset key shared by `EuvErrorBoundary` panel wrappers.
+    #[get(type(copy))]
+    pub(crate) boundary_reset: Signal<u64>,
+    /// Controlled open flag for the inspector `EuvContextMenu`.
+    #[get(type(copy))]
+    pub(crate) ctx_menu_open: Signal<bool>,
+    /// Controlled selected item index for the inspector `EuvContextMenu`.
+    #[get(type(copy))]
+    pub(crate) ctx_menu_sel: Signal<Option<usize>>,
+    /// Mounted focusable studio root node for restoring keyboard shortcut focus.
+    #[get(type(copy))]
+    pub(crate) shell_root: Signal<Option<NodeId>>,
 }
 
 #[derive(Clone, Copy, Data)]

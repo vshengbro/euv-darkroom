@@ -83,15 +83,13 @@ pub(crate) const VS_MASK_LUMA_NAME: &str = "Luma Key";
 pub(crate) const VS_DEFAULT_PROJECT_NAME: &str = "Darkroom Timeline";
 pub(crate) const VS_PLAYBACK_TICK_MS: u64 = 42;
 pub(crate) const VS_EXPORT_DONE: &str = "视频时间线已导出";
+pub(crate) const VS_EXT_DVID: &str = "dvid";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const VS_SAVE_TITLE_DVID: &str = "保存多轨视频工程";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const VS_SAVE_TITLE_OUT: &str = "导出视频文件";
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[cfg(not(target_env = "ohos"))]
-pub(crate) const VS_EXT_DVID: &str = "dvid";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const VS_OPEN_VIDEO_TITLE: &str = "导入视频文件";

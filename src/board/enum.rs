@@ -33,7 +33,9 @@ pub(crate) enum Pending {
     Ser(u32, u32, bool),
     Create(u32, u32),
     Close,
+    CloseTab(usize),
 }
+
 /// A session-only choice. Loading another document always resets detection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScreenMapping {
@@ -41,6 +43,7 @@ pub(crate) enum ScreenMapping {
     Linear,
     Stretch,
 }
+
 /// How the current document should use a newly measured point-source plane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StarScope {
@@ -49,6 +52,7 @@ pub(crate) enum StarScope {
     Intersect,
     Exclude,
 }
+
 /// Immutable settings passed from the inspector to a media worker.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum WaveProfile {
@@ -56,6 +60,7 @@ pub(crate) enum WaveProfile {
     Channels([f32; 6], f32),
     OkLab([f32; 6], [f32; 6], f32),
 }
+
 /// Top-level commercial editor workspace mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WorkspaceMode {
@@ -69,6 +74,21 @@ pub(crate) enum WorkspaceMode {
     /// Live AI Agent & MCP Console synced with active Photo and Video sessions.
     Agent,
 }
+
+/// Live theme preset for the Studio GUI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StudioTheme {
+    /// Default studio dark theme.
+    #[default]
+    Dark,
+    /// Daylight calibrated light theme.
+    Light,
+    /// Deep OLED obsidian theme.
+    Obsidian,
+    /// Ultra-high-contrast monochrome accessibility theme.
+    HighContrast,
+}
+
 /// User-requested astronomy operation with an explicit scoring scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Integration {
@@ -76,6 +96,7 @@ pub(crate) enum Integration {
     Quality,
     Selection,
 }
+
 /// Pixel scope used for quality measurements at stack submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StackScope {

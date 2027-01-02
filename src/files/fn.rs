@@ -874,7 +874,21 @@ fn confirm_discard(d: Desk, action: Pending) {
         Pending::Close => {
             d.clear_draft();
             d.dirty.set(false);
+            let _: bool = d.extras.tabs.update(|tabs: &mut Vec<DocumentTab>| {
+                for tab in tabs.iter_mut() {
+                    tab.dirty = false;
+                }
+                true
+            });
+            let mut vs: VideoSession = d.extras.video.get_untracked();
+            if vs.is_dirty() {
+                vs.mark_saved();
+                let _: bool = d.extras.video.set(vs);
+            }
             Context::current().request_exit();
+        }
+        Pending::CloseTab(idx) => {
+            d.close_doc_tab(idx, true);
         }
     }
 }
@@ -894,7 +908,7 @@ pub(crate) fn confirm_bar(d: Desk, action: Pending) -> NodeId {
         Pending::Open => DROP_OPEN,
         Pending::Ser(_, _, _) => DROP_SER,
         Pending::Create(_, _) => DROP_NEW,
-        Pending::Close => DROP_CLOSE,
+        Pending::Close | Pending::CloseTab(_) => DROP_CLOSE,
     };
     row(vec![
         title(UNSAVED),

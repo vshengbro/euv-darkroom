@@ -1,6 +1,6 @@
 use super::*;
 
-/// Build the adaptive application shell around the initial image.
+/// Build the adaptive multi-pane commercial studio shell around the initial image.
 ///
 /// # Arguments
 ///
@@ -11,107 +11,50 @@ use super::*;
 /// - `NodeId`: Root node.
 pub(crate) fn mount(d: Desk) -> NodeId {
     let size: Signal<Size> = Context::current().get_viewport_size();
-    let bar: NodeId = dynamic(move || {
-        let ws: WorkspaceMode = d.extras.workspace.get();
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        #[cfg(not(target_env = "ohos"))]
-        if ws == WorkspaceMode::Photo && d.library.get() == cut::PAGE {
-            return vec![cut::toolbar(d)];
+    let bar: NodeId = top_context_bar(d, size);
+    let doc_tabs: NodeId = multi_doc_tab_bar(d, size);
+    let progress_strip: NodeId = job_progress_bar(d);
+    let tool_dock: NodeId = left_tool_dock(d, size);
+    let viewport_host_style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Min(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
+        Flex::AlignItems(AlignItems::Stretch)
+        Layout::Overflow(Overflow::Hidden)
+    };
+    let canvas_node: NodeId = panel_boundary(
+        BOUNDARY_VIEWPORT,
+        d.extras.boundary_reset,
+        viewport_host_style,
+        move || viewport(d),
+    );
+    let stage_row_style: Style = style! {
+        Flex::Direction(FlexDirection::Row)
+        Flex::AlignItems(AlignItems::Stretch)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Min(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
+        Space::Gap(Length::Number(6.0))
+    };
+    let stage_row: NodeId = view! { row{style:stage_row_style {tool_dock} {canvas_node}} };
+    let scopes_drawer: NodeId = dynamic(move || {
+        if !d.extras.scopes_dock.get() {
+            return Vec::new();
         }
-        let w: f32 = size.get().get_width();
-        let wide: bool = w >= 780.0;
-        let tablet_wide: bool = w >= 760.0;
-        let desktop_wide: bool = w >= 1040.0;
-        let mut items: Vec<NodeId> = Vec::new();
-        if wide {
-            items.push(title(BRAND));
-            items.push(spacer());
-        }
-        if tablet_wide {
-            if ws != WorkspaceMode::Photo {
-                items.push(button(WS_PHOTO, false, move || {
-                    d.extras.video_playing.set(false);
-                    d.extras.workspace.set(WorkspaceMode::Photo);
-                }));
-            }
-            items.push(button(
-                if desktop_wide {
-                    WS_VIDEO
-                } else {
-                    WS_VIDEO_SHORT
-                },
-                ws == WorkspaceMode::VideoStudio,
-                move || {
-                    d.extras.workspace.set(WorkspaceMode::VideoStudio);
-                    video_studio::refresh_video_frame(d);
-                },
-            ));
-            items.push(button(
-                if desktop_wide {
-                    WS_SCOPES
-                } else {
-                    WS_SCOPES_SHORT
-                },
-                ws == WorkspaceMode::Scopes,
-                move || {
-                    d.extras.workspace.set(WorkspaceMode::Scopes);
-                    scopes_ui::refresh_scopes(d);
-                },
-            ));
-            items.push(button(
-                if desktop_wide {
-                    WS_AGENT
-                } else {
-                    WS_AGENT_SHORT
-                },
-                ws == WorkspaceMode::Agent,
-                move || {
-                    d.extras.workspace.set(WorkspaceMode::Agent);
-                },
-            ));
-            let light: bool = d.extras.light_theme.get();
-            items.push(button(
-                if light { THEME_DARK } else { THEME_LIGHT },
-                false,
-                move || {
-                    d.extras.light_theme.set(!light);
-                },
-            ));
-            items.push(spacer());
-        } else {
-            items.push(button(
-                if ws == WorkspaceMode::VideoStudio {
-                    WS_PHOTO
-                } else {
-                    WS_VIDEO_SHORT
-                },
-                ws == WorkspaceMode::VideoStudio,
-                move || {
-                    if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
-                        d.extras.video_playing.set(false);
-                        d.extras.workspace.set(WorkspaceMode::Photo);
-                    } else {
-                        d.extras.workspace.set(WorkspaceMode::VideoStudio);
-                        video_studio::refresh_video_frame(d);
-                    }
-                },
-            ));
-        }
-        items.push(button(OPEN_FILE, false, move || open_dialog(d, 0)));
-        if wide {
-            items.push(button(NEW_INPUT, false, move || open_dialog(d, 1)));
-            items.push(button(SAVE_FILE, false, move || save_as(d, PROJECT)));
-            items.push(spacer());
-        }
-        items.push(button(UNDO, false, move || d.history(false)));
-        items.push(button(REDO, false, move || d.history(true)));
-        if !wide {
-            items.push(spacer());
-        }
-        items.push(button(EXPORT_FILE, true, move || output(d)));
-        vec![row(items)]
+        let drawer_style: Style = style! {
+            Width::Size(Length::Percent(100.0))
+            Flex::Shrink(FlexFactor::Number(0.0))
+        };
+        vec![panel_boundary(
+            BOUNDARY_SCOPES,
+            d.extras.boundary_reset,
+            drawer_style,
+            move || scopes_ui::dockable_scopes_drawer(d),
+        )]
     });
-    let canvas: NodeId = viewport(d);
     let actions: NodeId = dynamic(move || {
         if let Some(action) = d.replace_guard.get() {
             return vec![confirm_bar(d, action)];
@@ -133,29 +76,720 @@ pub(crate) fn mount(d: Desk) -> NodeId {
         Flex::Basis(Length::Number(0.0))
         Height::Min(Length::Number(0.0))
         Width::Min(Length::Number(0.0))
-        Space::Gap(Length::Number(7.0))
+        Space::Gap(Length::Number(6.0))
     };
-    let image: NodeId = view! { column{style:image_style {canvas} {actions}} };
-    let tools: NodeId = inspector(d);
-    let content: NodeId = view! { row{{image} {tools}} };
-    Context::current().bind_style(content, move || {
-        let direction: FlexDirection = if size.get().get_width() < 780.0 {
-            FlexDirection::Column
-        } else {
-            FlexDirection::Row
-        };
+    let primary_pane: NodeId =
+        view! { column{style:image_style {stage_row} {scopes_drawer} {actions}} };
+    let inspector_host_style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::AlignItems(AlignItems::Stretch)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Size(Length::Percent(100.0))
+        Height::Size(Length::Percent(100.0))
+        Width::Min(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
+    };
+    let secondary_pane: NodeId = panel_boundary(
+        BOUNDARY_INSPECTOR,
+        d.extras.boundary_reset,
+        inspector_host_style,
+        move || inspector(d),
+    );
+    let content: NodeId = resizable_studio_splitter(d, size, primary_pane, secondary_pane);
+    let info: NodeId = status_bar_text(d, size);
+    let frame: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Width::Size(Length::Percent(100.0))
+        Height::Size(Length::Percent(100.0))
+        Paint::Background(shell_bg(d.extras.studio_theme.get_untracked(), theme()))
+        Flex::AlignItems(AlignItems::Stretch)
+        Space::Padding(Edges::all(8.0))
+        Space::Gap(Length::Number(6.0))
+        Layout::Overflow(Overflow::Hidden)
+    };
+    let root: NodeId =
+        view! { column{style:frame focusable:true {bar} {doc_tabs} {content} {info}} };
+    let mut overlays: Vec<NodeId> = studio_modals::mount_studio_overlays(d);
+    overlays.push(progress_strip);
+    Context::current().append_many(root, &overlays);
+    Context::current().bind_style(root, move || {
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
         style! {
-            Flex::Direction(direction)
-            Flex::AlignItems(AlignItems::Stretch)
-            Flex::Grow(FlexFactor::One)
-            Flex::Basis(Length::Number(0.0))
-            Height::Min(Length::Number(0.0))
-            Width::Min(Length::Number(0.0))
-            Space::Gap(Length::Number(10.0))
+            frame
+            Paint::Background(shell_bg(preset, tok))
         }
     });
+    let scene_remap: WeakSceneHandle = Context::current().get_scene().downgrade();
+    let scene_focus: WeakSceneHandle = Context::current().get_scene().downgrade();
+    let prev_tokens: Cell<ThemeTokens> = Cell::new(theme());
+    let prev_back: Cell<u64> = Cell::new(Context::current().system_back());
+    let _: bool = d.extras.shell_root.set(Some(root));
+    let (remap_scope, _): (Scope, Effect) = Scope::run(|_: Scope| {
+        let _: Effect = Effect::new(move || {
+            let back_count: u64 = Context::current().system_back();
+            if prev_back.replace(back_count) != back_count && studio_modals::any_modal_open(d) {
+                studio_modals::close_all_modals(d);
+            }
+        });
+        let _: Effect = Effect::new(move || {
+            let _: StudioTheme = d.extras.studio_theme.get();
+            let _: StudioLocale = d.extras.locale.get();
+            let _: WorkspaceMode = d.extras.workspace.get();
+            let _: usize = d.tab.get();
+            let _: bool = d.extras.cmd_open.get();
+            let _: bool = d.extras.shortcuts_open.get();
+            let _: bool = d.extras.new_doc_open.get();
+            let _: bool = d.extras.resize_open.get();
+            let _: bool = d.extras.canvas_size_open.get();
+            let _: bool = d.extras.export_open.get();
+            let _: bool = d.extras.prefs_open.get();
+            scene_focus.with_write(
+                |tree: &mut SceneTree| {
+                    let keep_input: bool = tree
+                        .get_focus()
+                        .focused_node()
+                        .and_then(|id: NodeId| tree.get_node(id))
+                        .is_some_and(|n: &SceneNode| {
+                            n.get_alive() && matches!(n.get_kind(), NodeKind::Input(_))
+                        });
+                    if !keep_input {
+                        let _: Vec<(EventHandler, Event)> = tree.update_focus(Some(root));
+                    }
+                },
+                (),
+            );
+        });
+        Effect::new(move || {
+            let next_tok: ThemeTokens = live_theme();
+            let old_tok: ThemeTokens = prev_tokens.replace(next_tok);
+            if old_tok.key() != next_tok.key() {
+                scene_remap.with_write(
+                    |tree: &mut SceneTree| {
+                        UiThemeState::remap_subtree_in_place(tree, root, old_tok, next_tok);
+                    },
+                    (),
+                );
+            }
+        })
+    });
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| {
+            UiThemeState::mark_owned(tree, &[root]);
+            tree.attach_scope(root, remap_scope);
+            let _: Vec<(EventHandler, Event)> = tree.update_focus(Some(root));
+        },
+        (),
+    );
+    attach_root_hotkeys(root, d);
+    root
+}
+
+/// Mount the context-aware bilingual top command bar.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Signal<Size>` - Live viewport size signal.
+///
+/// # Returns
+///
+/// - `NodeId`: Top command bar node.
+fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
+    dynamic(move || {
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        let loc: StudioLocale = d.extras.locale.get();
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if ws == WorkspaceMode::Photo && d.library.get() == cut::PAGE {
+            return vec![cut::toolbar(d)];
+        }
+        let w: f32 = size.get().get_width();
+        let wide: bool = w >= 780.0;
+        let tablet_wide: bool = w >= 760.0;
+        let desktop_wide: bool = w >= 1040.0;
+        let mut items: Vec<NodeId> = Vec::new();
+        if wide {
+            items.push(title(BRAND));
+            items.push(spacer());
+        }
+        if tablet_wide {
+            if ws != WorkspaceMode::Photo {
+                items.push(button(i18n::tr(loc, i18n::L_PHOTO), false, move || {
+                    d.extras.video_playing.set(false);
+                    d.extras.workspace.set(WorkspaceMode::Photo);
+                }));
+            }
+            items.push(button(
+                if desktop_wide {
+                    i18n::tr(loc, i18n::L_VIDEO)
+                } else {
+                    i18n::tr(loc, i18n::L_VIDEO_SHORT)
+                },
+                ws == WorkspaceMode::VideoStudio,
+                move || {
+                    d.extras.workspace.set(WorkspaceMode::VideoStudio);
+                    video_studio::refresh_video_frame(d);
+                },
+            ));
+            items.push(button(
+                if desktop_wide {
+                    i18n::tr(loc, i18n::L_SCOPES)
+                } else {
+                    i18n::tr(loc, i18n::L_SCOPES_SHORT)
+                },
+                ws == WorkspaceMode::Scopes,
+                move || {
+                    d.extras.workspace.set(WorkspaceMode::Scopes);
+                    scopes_ui::refresh_scopes(d);
+                },
+            ));
+            items.push(button(
+                if desktop_wide {
+                    i18n::tr(loc, i18n::L_AGENT)
+                } else {
+                    i18n::tr(loc, i18n::L_AGENT_SHORT)
+                },
+                ws == WorkspaceMode::Agent,
+                move || {
+                    d.extras.workspace.set(WorkspaceMode::Agent);
+                },
+            ));
+            if desktop_wide {
+                let dock_on: bool = d.extras.scopes_dock.get();
+                items.push(button(
+                    i18n::tr(loc, i18n::L_SCOPES_DOCK),
+                    dock_on,
+                    move || studio_modals::toggle_scopes_dock(d),
+                ));
+                items.push(button(i18n::tr(loc, i18n::L_CMD_BTN), false, move || {
+                    studio_modals::open_modal(d, d.extras.cmd_open);
+                }));
+            }
+            let light: bool = d.extras.light_theme.get();
+            items.push(button(
+                if light {
+                    i18n::tr(loc, i18n::L_THEME_DARK)
+                } else {
+                    i18n::tr(loc, i18n::L_THEME_LIGHT)
+                },
+                false,
+                move || {
+                    apply_studio_theme(
+                        d,
+                        if light {
+                            StudioTheme::Dark
+                        } else {
+                            StudioTheme::Light
+                        },
+                    );
+                },
+            ));
+            if desktop_wide {
+                items.push(button(i18n::tr(loc, i18n::L_LANG_BTN), false, move || {
+                    studio_modals::toggle_studio_locale(d);
+                }));
+            }
+            items.push(spacer());
+        } else {
+            items.push(button(
+                if ws == WorkspaceMode::VideoStudio {
+                    i18n::tr(loc, i18n::L_PHOTO)
+                } else {
+                    i18n::tr(loc, i18n::L_VIDEO_SHORT)
+                },
+                ws == WorkspaceMode::VideoStudio,
+                move || {
+                    if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
+                        d.extras.video_playing.set(false);
+                        d.extras.workspace.set(WorkspaceMode::Photo);
+                    } else {
+                        d.extras.workspace.set(WorkspaceMode::VideoStudio);
+                        video_studio::refresh_video_frame(d);
+                    }
+                },
+            ));
+        }
+        items.push(button(i18n::tr(loc, i18n::L_OPEN), false, move || {
+            open_dialog(d, 0);
+        }));
+        if wide {
+            items.push(button(i18n::tr(loc, i18n::L_ADD_LAYER), false, move || {
+                open_dialog(d, 1);
+            }));
+            items.push(button(i18n::tr(loc, i18n::L_SAVE), false, move || {
+                save_as(d, PROJECT);
+            }));
+            items.push(spacer());
+        }
+        items.push(button(i18n::tr(loc, i18n::L_UNDO), false, move || {
+            d.history(false);
+        }));
+        items.push(button(i18n::tr(loc, i18n::L_REDO), false, move || {
+            d.history(true);
+        }));
+        if !wide {
+            items.push(spacer());
+        }
+        items.push(button(i18n::tr(loc, i18n::L_EXPORT), true, move || {
+            output(d);
+        }));
+        vec![row(items)]
+    })
+}
+
+/// Mount the compact desktop multi-document tab strip.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Signal<Size>` - Live viewport size signal.
+///
+/// # Returns
+///
+/// - `NodeId`: Document tab strip host.
+fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
+    dynamic(move || {
+        let w: f32 = size.get().get_width();
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        let loc: StudioLocale = d.extras.locale.get();
+        let tab_list: Vec<(usize, String, bool)> =
+            d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+                tabs.iter()
+                    .enumerate()
+                    .map(|(i, tab): (usize, &DocumentTab)| (i, tab.title.clone(), tab.dirty))
+                    .collect()
+            });
+        if ws != WorkspaceMode::Photo || (w < 1040.0 && tab_list.len() <= 1) {
+            return Vec::new();
+        }
+        let active: usize = d.extras.active_tab.get();
+        let multiple: bool = tab_list.len() > 1;
+        let mut items: Vec<NodeId> = Vec::with_capacity(tab_list.len() * 2 + 2);
+        for (idx, title_text, is_dirty) in tab_list {
+            let caption: String = if is_dirty {
+                format!("{title_text} •")
+            } else {
+                title_text
+            };
+            items.push(button(&caption, idx == active, move || {
+                d.switch_doc_tab(idx);
+            }));
+            if multiple {
+                items.push(button(TAB_CLOSE_BTN, false, move || {
+                    d.close_doc_tab(idx, false);
+                }));
+            }
+        }
+        items.push(button(i18n::tr(loc, i18n::L_NEW_TAB), false, move || {
+            d.add_doc_tab();
+        }));
+        items.push(spacer());
+        vec![row(items)]
+    })
+}
+
+/// Mount the live `EuvProgress` + Cancel strip shown only during active background work.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+///
+/// # Returns
+///
+/// - `NodeId`: Conditional progress indicator host.
+fn job_progress_bar(d: Desk) -> NodeId {
+    let host_style: Style = style! {
+        Layout::Position(Position::Fixed)
+        Space::Inset(Inset::new(None, None, Some(34.0), Some(60.0)))
+        Layout::ZIndex(ZIndex::Layer(40))
+        Interact::PointerEvents(PointerEvents::None)
+    };
+    let host: NodeId = view! { column{style:host_style} };
+    Context::current().bind_children(host, move || {
+        let Some((caption, frac)) = d.extras.job_progress.get() else {
+            return Vec::new();
+        };
+        let loc: StudioLocale = d.extras.locale.get();
+        let tok: ThemeTokens = live_theme();
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let bar_style: Style = style! {
+            Width::Size(Length::Number(140.0))
+            Height::Size(Length::Number(8.0))
+        };
+        let prog: NodeId = EuvProgress::new(frac, tok).style(bar_style).mount();
+        let pill_style: Style = style! {
+            Flex::Direction(FlexDirection::Row)
+            Flex::AlignItems(AlignItems::Center)
+            Space::Gap(Length::Number(8.0))
+            Space::Padding(Edges::symmetric(6.0, 10.0))
+            Paint::Background(panel_bg(preset, tok))
+            Paint::Border(Border::new(1.0, tok.get_palette().get_border()))
+            Paint::Radius(Length::Number(8.0))
+            Interact::PointerEvents(PointerEvents::Auto)
+        };
+        let lbl: NodeId = label(&caption);
+        let cancel_btn: NodeId = button(i18n::tr(loc, i18n::L_CANCEL_JOB), false, move || {
+            cancel_active_job(d);
+        });
+        let pill: NodeId = view! { row{style:pill_style {lbl} {prog} {cancel_btn}} };
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[pill]),
+            (),
+        );
+        vec![pill]
+    });
+    host
+}
+
+/// Mount the compact vertical Left Tool Dock on desktop Photo workspaces.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Signal<Size>` - Live viewport size signal.
+///
+/// # Returns
+///
+/// - `NodeId`: Left tool dock container.
+fn left_tool_dock(d: Desk, size: Signal<Size>) -> NodeId {
+    let host_style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::Shrink(FlexFactor::Number(0.0))
+    };
+    let dock: NodeId = view! { column{style:host_style} };
+    Context::current().bind_children(dock, move || {
+        let w: f32 = size.get().get_width();
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        if w < 1040.0 || ws != WorkspaceMode::Photo || !d.extras.tool_dock.get() {
+            return Vec::new();
+        }
+        let loc: StudioLocale = d.extras.locale.get();
+        let active_tool: usize = d.tool.get();
+        let active_panel: ToolPanel = d.tool_panel.get();
+        let entries: [DockToolEntry; 9] = [
+            (
+                i18n::L_DOCK_SELECT,
+                i18n::L_DOCK_A11Y_SELECT,
+                active_panel == ToolPanel::Shelf && active_tool == 6,
+                6,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_BRUSH,
+                i18n::L_DOCK_A11Y_BRUSH,
+                active_panel == ToolPanel::Shelf && active_tool == 1,
+                1,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_HEAL,
+                i18n::L_DOCK_A11Y_HEAL,
+                active_panel == ToolPanel::Shelf && active_tool == 17,
+                17,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_CLONE,
+                i18n::L_DOCK_A11Y_CLONE,
+                active_panel == ToolPanel::Stamp,
+                0,
+                ToolPanel::Stamp,
+            ),
+            (
+                i18n::L_DOCK_GRAD,
+                i18n::L_DOCK_A11Y_GRAD,
+                active_panel == ToolPanel::Gradient,
+                0,
+                ToolPanel::Gradient,
+            ),
+            (
+                i18n::L_DOCK_CROP,
+                i18n::L_DOCK_A11Y_CROP,
+                active_panel == ToolPanel::Shelf && active_tool == 8,
+                8,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_MOVE,
+                i18n::L_DOCK_A11Y_MOVE,
+                active_panel == ToolPanel::Shelf && active_tool == 9,
+                9,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_DROPPER,
+                i18n::L_DOCK_A11Y_DROPPER,
+                active_panel == ToolPanel::Shelf && active_tool == 11,
+                11,
+                ToolPanel::Shelf,
+            ),
+            (
+                i18n::L_DOCK_HAND,
+                i18n::L_DOCK_A11Y_HAND,
+                active_panel == ToolPanel::Shelf && active_tool == 0,
+                0,
+                ToolPanel::Shelf,
+            ),
+        ];
+        let mut buttons: Vec<NodeId> = Vec::with_capacity(entries.len());
+        for (lbl_pair, a11y_pair, is_active, tool_idx, target_panel) in entries {
+            buttons.push(dock_button(
+                i18n::tr(loc, lbl_pair),
+                is_active,
+                i18n::tr(loc, a11y_pair),
+                move || {
+                    d.trail.set(Vec::new());
+                    if target_panel != ToolPanel::Stamp {
+                        let _: bool = d.stamp_origin.set_if_changed(None);
+                    }
+                    let _: bool = d.tool_panel.set(target_panel);
+                    if target_panel == ToolPanel::Shelf {
+                        let _: bool = d.tool.set(tool_idx);
+                    }
+                },
+            ));
+        }
+        let col_style: Style = style! {
+            Flex::Direction(FlexDirection::Column)
+            Flex::AlignItems(AlignItems::Stretch)
+            Width::Size(Length::Number(42.0))
+            Flex::Shrink(FlexFactor::Number(0.0))
+            Space::Gap(Length::Number(4.0))
+            Space::Padding(Edges::all(3.0))
+            Paint::Background(panel_bg(d.extras.studio_theme.get_untracked(), theme()))
+            Paint::Radius(Length::Number(6.0))
+        };
+        let rail: NodeId = panel_boundary(
+            BOUNDARY_DOCK,
+            d.extras.boundary_reset,
+            col_style,
+            move || {
+                let inner_style: Style = style! {
+                    Flex::Direction(FlexDirection::Column)
+                    Flex::AlignItems(AlignItems::Stretch)
+                    Width::Size(Length::Percent(100.0))
+                    Space::Gap(Length::Number(4.0))
+                };
+                let host: NodeId = view! { column{style:inner_style} };
+                Context::current().append_many(host, &buttons);
+                host
+            },
+        );
+        Context::current().bind_style(rail, move || {
+            let preset: StudioTheme = d.extras.studio_theme.get();
+            let tok: ThemeTokens = live_theme();
+            style! {
+                col_style
+                Paint::Background(panel_bg(preset, tok))
+            }
+        });
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[rail]),
+            (),
+        );
+        vec![rail]
+    });
+    dock
+}
+
+/// Mount a responsive `EuvSplitter` separating the main workspace and inspector with interactive drag resize.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Signal<Size>` - Live viewport size signal.
+/// - `NodeId` - Primary workspace pane.
+/// - `NodeId` - Secondary inspector pane.
+///
+/// # Returns
+///
+/// - `NodeId`: Mounted splitter root node.
+fn resizable_studio_splitter(
+    d: Desk,
+    size: Signal<Size>,
+    primary: NodeId,
+    secondary: NodeId,
+) -> NodeId {
+    let parts: EuvPartStyles = EuvPartStyles::new()
+        .with(
+            EuvUiPart::Leading,
+            style! {
+                Space::Padding(Edges::all(0.0))
+                Height::Size(Length::Percent(100.0))
+                Height::Min(Length::Number(0.0))
+                Width::Min(Length::Number(0.0))
+            },
+        )
+        .with(
+            EuvUiPart::Trailing,
+            style! {
+                Space::Padding(Edges::all(0.0))
+                Height::Size(Length::Percent(100.0))
+                Height::Min(Length::Number(0.0))
+                Width::Min(Length::Number(0.0))
+            },
+        )
+        .with(
+            EuvUiPart::Handle,
+            style! {
+                Width::Size(Length::Number(6.0))
+                Interact::Cursor(CursorIcon::ColResize)
+            },
+        );
+    let root_style: Style = style! {
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Height::Min(Length::Number(0.0))
+        Width::Min(Length::Number(0.0))
+        Flex::AlignItems(AlignItems::Stretch)
+        Space::Gap(Length::Number(6.0))
+    };
+    let splitter: NodeId = EuvSplitter::new(
+        d.extras.split_ratio.get_untracked(),
+        primary,
+        secondary,
+        theme(),
+    )
+    .style(root_style)
+    .parts(parts)
+    .mount();
+    let children: Vec<NodeId> = Context::current()
+        .get_scene()
+        .with_read(|tree: &SceneTree| tree.children_vec(splitter), Vec::new());
+    if children.len() == 3 {
+        let leading_node: NodeId = children[0];
+        let handle_node: NodeId = children[1];
+        let trailing_node: NodeId = children[2];
+        let dragging: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let drag_down: Rc<Cell<bool>> = dragging.clone();
+        Context::current().on_pointer_down(handle_node, move |_: &Event| {
+            drag_down.set(true);
+        });
+        let drag_up: Rc<Cell<bool>> = dragging.clone();
+        Context::current().on_pointer_up(handle_node, move |_: &Event| {
+            drag_up.set(false);
+        });
+        let drag_cancel: Rc<Cell<bool>> = dragging.clone();
+        Context::current().on_pointer_cancel(handle_node, move |_: &Event| {
+            drag_cancel.set(false);
+        });
+        let scene_drag: WeakSceneHandle = Context::current().get_scene().downgrade();
+        Context::current().on_pointer_move(handle_node, move |event: &Event| {
+            if dragging.get()
+                && let EventKind::PointerMove(p) = event.get_kind()
+            {
+                let bounds: Rect = scene_drag.with_read(
+                    |tree: &SceneTree| {
+                        tree.get_node(splitter)
+                            .map(|n: &SceneNode| n.get_layout_box().get_bounds())
+                            .unwrap_or_default()
+                    },
+                    Rect::default(),
+                );
+                if bounds.get_width() > 200.0 {
+                    let pct: f32 = ((p.get_x() - bounds.get_x()) / bounds.get_width() * 100.0)
+                        .clamp(55.0, 82.0);
+                    let _: bool = d.extras.split_ratio.set_if_changed(pct);
+                }
+            }
+        });
+        let scene_layout: WeakSceneHandle = Context::current().get_scene().downgrade();
+        let (scope, _): (Scope, Effect) = Scope::run(|_: Scope| {
+            Effect::new(move || {
+                let vp: Size = size.get();
+                let ratio: f32 = d.extras.split_ratio.get().clamp(55.0, 82.0);
+                let narrow: bool = vp.get_width() < 780.0;
+                let data_page: bool = d.library.get() == DATA_PAGE;
+                let tok: ThemeTokens = live_theme();
+                scene_layout.with_write(
+                    |tree: &mut SceneTree| {
+                        if let Some(root_n) = tree.get_node_mut(splitter) {
+                            let _: &mut LayoutStyle = root_n
+                                .get_mut_style()
+                                .get_mut_layout()
+                                .set_flex_direction(if narrow {
+                                    FlexDirection::Column
+                                } else {
+                                    FlexDirection::Row
+                                });
+                            tree.mark_dirty(splitter, DIRTY_LAYOUT | DIRTY_SUBTREE_LAYOUT);
+                        }
+                        if let Some(lead_n) = tree.get_node_mut(leading_node) {
+                            let layout: &mut LayoutStyle = lead_n.get_mut_style().get_mut_layout();
+                            if narrow {
+                                let _: &mut LayoutStyle = layout
+                                    .set_width(Length::Percent(100.0))
+                                    .set_height(Length::Auto)
+                                    .set_flex_grow(1.0)
+                                    .set_flex_basis(Length::Number(0.0));
+                            } else {
+                                let _: &mut LayoutStyle = layout
+                                    .set_width(Length::Percent(ratio))
+                                    .set_height(Length::Percent(100.0))
+                                    .set_flex_grow(0.0)
+                                    .set_flex_basis(Length::Auto);
+                            }
+                            tree.mark_dirty(leading_node, DIRTY_LAYOUT | DIRTY_SUBTREE_LAYOUT);
+                        }
+                        if let Some(handle_n) = tree.get_node_mut(handle_node) {
+                            let _: &mut LayoutStyle = handle_n
+                                .get_mut_style()
+                                .get_mut_layout()
+                                .set_display(if narrow { Display::None } else { Display::Flex });
+                            let _: &mut PaintStyle = handle_n
+                                .get_mut_style()
+                                .get_mut_paint()
+                                .set_background(Some(tok.get_palette().get_border()));
+                            tree.mark_dirty(handle_node, DIRTY_LAYOUT | DIRTY_PAINT);
+                        }
+                        if let Some(trail_n) = tree.get_node_mut(trailing_node) {
+                            let layout: &mut LayoutStyle = trail_n.get_mut_style().get_mut_layout();
+                            if narrow {
+                                let minimum: f32 = if data_page { 188.0 } else { 130.0 };
+                                let _: &mut LayoutStyle = layout
+                                    .set_width(Length::Percent(100.0))
+                                    .set_height(Length::Number(
+                                        (vp.get_height() * 0.44).max(minimum),
+                                    ))
+                                    .set_flex_grow(0.0)
+                                    .set_flex_shrink(0.0);
+                            } else {
+                                let _: &mut LayoutStyle = layout
+                                    .set_width(Length::Auto)
+                                    .set_height(Length::Percent(100.0))
+                                    .set_flex_grow(1.0)
+                                    .set_flex_shrink(1.0);
+                            }
+                            tree.mark_dirty(trailing_node, DIRTY_LAYOUT | DIRTY_SUBTREE_LAYOUT);
+                        }
+                    },
+                    (),
+                );
+            })
+        });
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| tree.attach_scope(splitter, scope),
+            (),
+        );
+    }
+    splitter
+}
+
+/// Mount the reactive status bar text with WCAG-safe live theme foreground.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Signal<Size>` - Live viewport size signal.
+///
+/// # Returns
+///
+/// - `NodeId`: Status bar text node.
+fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
     let info: NodeId =
-        Context::current().reactive_text(label_style(12.0, Color::hex(0xb2c1d0)), move || {
+        Context::current().reactive_text(label_style(12.0, status_fg(theme())), move || {
             let msg: String = d.status.get();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
@@ -187,130 +821,212 @@ pub(crate) fn mount(d: Desk) -> NodeId {
                 msg
             )
         });
-    Context::current().bind_style(info, move || {
-        let fg: Color = if d.extras.light_theme.get() {
-            Color::hex(0x2d3748)
-        } else {
-            Color::hex(0xb2c1d0)
-        };
-        label_style(12.0, fg)
-    });
-    let frame: Style = style! {
-        Flex::Direction(FlexDirection::Column)
-        Width::Size(Length::Percent(100.0))
-        Height::Size(Length::Percent(100.0))
-        Paint::Background(Color::hex(0x14161a))
-        Flex::AlignItems(AlignItems::Stretch)
-        Space::Padding(Edges::all(9.0))
-        Space::Gap(Length::Number(9.0))
-        Layout::Overflow(Overflow::Hidden)
+    Context::current().bind_style(info, move || label_style(12.0, status_fg(live_theme())));
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[info]),
+        (),
+    );
+    info
+}
+
+/// Restore focus to the studio shell root whenever no text input is actively focused.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+pub(crate) fn focus_shell_root(d: Desk) {
+    let Some(root) = d.extras.shell_root.get_untracked() else {
+        return;
     };
-    let root: NodeId = view! { column{style:frame {bar} {content} {info}} };
-    Context::current().bind_style(root, move || {
-        let bg: Color = if d.extras.light_theme.get() {
-            theme_for(true).get_palette().get_background()
-        } else {
-            Color::hex(0x14161a)
-        };
-        style! {
-            frame
-            Paint::Background(bg)
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| {
+            let keep_input: bool = tree
+                .get_focus()
+                .focused_node()
+                .and_then(|id: NodeId| tree.get_node(id))
+                .is_some_and(|n: &SceneNode| {
+                    n.get_alive() && matches!(n.get_kind(), NodeKind::Input(_))
+                });
+            if !keep_input {
+                let _: Vec<(EventHandler, Event)> = tree.update_focus(Some(root));
+            }
+        },
+        (),
+    );
+}
+
+/// Dispatch global studio hotkeys through one canonical handler shared by root and focused canvas.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `&Event` - Incoming keyboard event.
+///
+/// # Returns
+///
+/// - `bool`: True when the shortcut was consumed.
+pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
+    let EventKind::KeyDown(code, mods) = event.get_kind() else {
+        return false;
+    };
+    if *code == KeyCode::Escape {
+        if studio_modals::any_modal_open(d) {
+            studio_modals::close_all_modals(d);
+            return true;
         }
-    });
-    Context::current().on_key(root, move |event: &Event| {
-        if let EventKind::KeyDown(code, mods) = event.get_kind() {
-            let in_video: bool = d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio;
-            if *code == KeyCode::Space && in_video {
-                video_studio::toggle_play(d);
-                return;
-            }
-            if in_video && *code == KeyCode::ArrowLeft {
-                video_studio::step_playhead(d, -1.0);
-                return;
-            }
-            if in_video && *code == KeyCode::ArrowRight {
-                video_studio::step_playhead(d, 1.0);
-                return;
-            }
-            if let KeyCode::Character(ch) = code {
-                let lower: char = ch.to_ascii_lowercase();
-                if mods.get_ctrl() || mods.get_meta() {
-                    match lower {
-                        'z' => {
-                            if in_video {
-                                video_studio::video_undo_redo(d, !mods.get_shift());
-                            } else {
-                                d.history(mods.get_shift());
-                            }
-                        }
-                        'y' => {
-                            if in_video {
-                                video_studio::video_undo_redo(d, false);
-                            } else {
-                                d.history(true);
-                            }
-                        }
-                        's' => {
-                            if in_video {
-                                video_studio::save_dvid_project(d);
-                            } else {
-                                save_as(d, PROJECT);
-                            }
-                        }
-                        'o' => open_dialog(d, 0),
-                        'e' => output(d),
-                        '0' => {
-                            if in_video {
-                                d.extras.video_zoom.set(1.0);
-                                d.extras.video_pan.set((0.0, 0.0));
-                            } else {
-                                d.fit();
-                            }
-                        }
-                        '=' | '+' => {
-                            if in_video {
-                                let next: f32 =
-                                    (d.extras.video_zoom.get_untracked() * 1.25).clamp(0.25, 8.0);
-                                d.extras.video_zoom.set(next);
-                            } else {
-                                zoom_by(d, 1.25);
-                            }
-                        }
-                        '-' => {
-                            if in_video {
-                                let next: f32 =
-                                    (d.extras.video_zoom.get_untracked() * 0.8).clamp(0.25, 8.0);
-                                d.extras.video_zoom.set(next);
-                            } else {
-                                zoom_by(d, 0.8);
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if in_video {
-                    match lower {
-                        'j' => video_studio::step_playhead(d, -1.0),
-                        'k' => {
-                            let _: bool = d.extras.video_playing.set(false);
-                        }
-                        'l' => {
-                            if !d.extras.video_playing.get_untracked() {
-                                video_studio::toggle_play(d);
-                            }
-                        }
-                        's' => video_studio::split_selected_clip(d),
-                        _ => {}
-                    }
-                } else if lower == '\\' {
-                    let show: bool = !d.compare.get_untracked();
-                    d.clear_source();
-                    d.compare.set(show);
-                    d.message(if show { BEFORE_MSG } else { DONE });
+        d.trail.set(Vec::new());
+        return true;
+    }
+    let has_mod: bool = mods.get_ctrl() || mods.get_meta();
+    if has_mod && let KeyCode::Character(ch) = code {
+        match ch.to_ascii_lowercase() {
+            'k' => {
+                if d.extras.cmd_open.get_untracked() {
+                    let _: bool = d.extras.cmd_open.set(false);
+                } else {
+                    studio_modals::open_modal(d, d.extras.cmd_open);
                 }
+                return true;
             }
+            'n' => {
+                studio_modals::open_modal(d, d.extras.new_doc_open);
+                return true;
+            }
+            _ => {}
         }
+    }
+    if studio_modals::any_modal_open(d) {
+        return true;
+    }
+    let in_video: bool = d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio;
+    if *code == KeyCode::Space && in_video {
+        video_studio::toggle_play(d);
+        return true;
+    }
+    if in_video && *code == KeyCode::ArrowLeft {
+        video_studio::step_playhead(d, -1.0);
+        return true;
+    }
+    if in_video && *code == KeyCode::ArrowRight {
+        video_studio::step_playhead(d, 1.0);
+        return true;
+    }
+    if let KeyCode::Character(ch) = code {
+        let lower: char = ch.to_ascii_lowercase();
+        if has_mod {
+            match lower {
+                'z' => {
+                    if in_video {
+                        video_studio::video_undo_redo(d, !mods.get_shift());
+                    } else {
+                        d.history(mods.get_shift());
+                    }
+                    return true;
+                }
+                'y' => {
+                    if in_video {
+                        video_studio::video_undo_redo(d, false);
+                    } else {
+                        d.history(true);
+                    }
+                    return true;
+                }
+                's' => {
+                    if in_video {
+                        video_studio::save_dvid_project(d);
+                    } else {
+                        save_as(d, PROJECT);
+                    }
+                    return true;
+                }
+                'o' => {
+                    open_dialog(d, 0);
+                    return true;
+                }
+                'e' => {
+                    output(d);
+                    return true;
+                }
+                '0' => {
+                    if in_video {
+                        d.extras.video_zoom.set(1.0);
+                        d.extras.video_pan.set((0.0, 0.0));
+                    } else {
+                        d.fit();
+                    }
+                    return true;
+                }
+                '=' | '+' => {
+                    if in_video {
+                        let next: f32 =
+                            (d.extras.video_zoom.get_untracked() * 1.25).clamp(0.25, 8.0);
+                        d.extras.video_zoom.set(next);
+                    } else {
+                        zoom_by(d, 1.25);
+                    }
+                    return true;
+                }
+                '-' => {
+                    if in_video {
+                        let next: f32 =
+                            (d.extras.video_zoom.get_untracked() * 0.8).clamp(0.25, 8.0);
+                        d.extras.video_zoom.set(next);
+                    } else {
+                        zoom_by(d, 0.8);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        } else if *ch == '?' {
+            studio_modals::open_modal(d, d.extras.shortcuts_open);
+            return true;
+        } else if mods.get_shift() && lower == 's' && !in_video {
+            studio_modals::toggle_scopes_dock(d);
+            return true;
+        } else if in_video {
+            match lower {
+                'j' => {
+                    video_studio::step_playhead(d, -1.0);
+                    return true;
+                }
+                'k' => {
+                    let _: bool = d.extras.video_playing.set(false);
+                    return true;
+                }
+                'l' => {
+                    if !d.extras.video_playing.get_untracked() {
+                        video_studio::toggle_play(d);
+                    }
+                    return true;
+                }
+                's' => {
+                    video_studio::split_selected_clip(d);
+                    return true;
+                }
+                _ => {}
+            }
+        } else if lower == '\\' {
+            let show: bool = !d.compare.get_untracked();
+            d.clear_source();
+            d.compare.set(show);
+            d.message(if show { BEFORE_MSG } else { DONE });
+            return true;
+        }
+    }
+    false
+}
+
+/// Attach the single canonical root keyboard shortcut dispatcher.
+///
+/// # Arguments
+///
+/// - `NodeId` - Shell root node.
+/// - `Desk` - Active editor signals.
+fn attach_root_hotkeys(root: NodeId, d: Desk) {
+    Context::current().on_key(root, move |event: &Event| {
+        let _: bool = dispatch_studio_hotkey(d, event);
     });
-    root
 }
 
 /// Keep the canvas in place when switching between tools and discard controls.
@@ -324,9 +1040,14 @@ pub(crate) fn mount(d: Desk) -> NodeId {
 /// - `NodeId` - Zoom and comparison bar.
 fn image_tools(d: Desk) -> NodeId {
     let zoom: NodeId = Context::current()
-        .reactive_text(label_style(12.0, Color::hex(0x96ddcf)), move || {
+        .reactive_text(label_style(12.0, readout_fg(theme())), move || {
             format!("{:.0}%", d.zoom.get() * 100.0)
         });
+    Context::current().bind_style(zoom, move || label_style(12.0, readout_fg(live_theme())));
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[zoom]),
+        (),
+    );
     let compare: NodeId = button(COMPARE, false, move || {
         let show: bool = !d.compare.get_untracked();
         d.clear_source();

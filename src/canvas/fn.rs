@@ -752,20 +752,17 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
             }
             EventKind::Scroll(delta) => zoom_by(d, (-delta.get_y() * 0.008).clamp(-0.4, 0.4).exp()),
             EventKind::KeyDown(KeyCode::Character(ch), mods) => {
-                if mods.get_ctrl() || mods.get_meta() {
-                    match ch.to_ascii_lowercase() {
-                        'z' => d.history(mods.get_shift()),
-                        's' => save_as(d, PROJECT),
-                        'o' => open_dialog(d, 0),
-                        _ => {}
-                    }
-                } else {
-                    if matches!(ch.to_ascii_lowercase(), 'b' | 'e' | 'h') {
+                if dispatch_studio_hotkey(d, event) {
+                    return;
+                }
+                if !mods.get_ctrl() && !mods.get_meta() && !studio_modals::any_modal_open(d) {
+                    let lower: char = ch.to_ascii_lowercase();
+                    if matches!(lower, 'b' | 'e' | 'h' | 'v' | 'c' | 'i' | 'm') {
                         d.trail.set(Vec::new());
                         d.stamp_origin.set_if_changed(None);
                         d.tool_panel.set(ToolPanel::Shelf);
                     }
-                    match ch.to_ascii_lowercase() {
+                    match lower {
                         'b' => {
                             d.tool.set(1);
                         }
@@ -774,6 +771,18 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
                         }
                         'h' => {
                             d.tool.set(0);
+                        }
+                        'm' => {
+                            d.tool.set(6);
+                        }
+                        'c' => {
+                            d.tool.set(8);
+                        }
+                        'v' => {
+                            d.tool.set(9);
+                        }
+                        'i' => {
+                            d.tool.set(11);
                         }
                         '0' => d.fit(),
                         _ => {}
@@ -796,16 +805,18 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     let node: NodeId = view! { canvas{style:style focusable:true role:A11yRole::Image a11y_label:CANVAS_LABEL.to_string() painter:painter } };
     let mut ctx: Context = Context::current();
     ctx.bind_style(node, move || {
-        let bg: Color = if d.extras.light_theme.get() {
-            Color::hex(0xe4e8ef)
-        } else {
-            Color::hex(0x0b0d11)
-        };
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
+        let bg: Color = stage_bg(preset, tok);
         style! {
             style
             Paint::Background(bg)
         }
     });
+    ctx.get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[node]),
+        (),
+    );
     ctx.on_pointer_down(node, handle.clone());
     ctx.on_pointer_up(node, handle.clone());
     ctx.on_pointer_move(node, handle.clone());
@@ -867,7 +878,7 @@ pub(crate) fn watch<F>(node: NodeId, track: F)
 where
     F: Fn() + 'static,
 {
-    let scene: SceneHandle = Context::current().get_scene().clone();
+    let scene: WeakSceneHandle = Context::current().get_scene().downgrade();
     let (scope, _): (Scope, Effect) = Scope::run(|_: Scope| {
         Effect::new(move || {
             track();
@@ -879,7 +890,7 @@ where
         .with_write(|tree: &mut SceneTree| tree.attach_scope(node, scope), ());
 }
 
-/// Draw RGB histograms for the committed composite.
+/// Draw pre-rasterized RGB histograms for the committed composite using 1 GPU image command.
 ///
 /// # Arguments
 ///
@@ -890,36 +901,27 @@ where
 /// - `NodeId`: Histogram node.
 pub(crate) fn graph(d: Desk) -> NodeId {
     let painter = move |b: Rect, list: &mut DisplayList| {
+        if b.get_width() < 4.0 || b.get_height() < 4.0 {
+            return;
+        }
         let Some(snap) = d.shot.try_get_untracked() else {
             return;
         };
-        let peak: f32 = (*snap.hist.iter().flatten().max().unwrap_or(&1) as f32)
-            .max(1.0)
-            .ln_1p();
-        let colors: [Color; 3] = [
-            Color::rgba(255, 134, 124, 164),
-            Color::rgba(95, 232, 169, 164),
-            Color::rgba(104, 163, 253, 174),
-        ];
-        for (bins, color) in snap.hist.iter().zip(colors) {
-            for (i, n) in bins.iter().enumerate() {
-                let x: f32 = b.get_x() + i as f32 * b.get_width() / 256.0;
-                let y: f32 = b.get_y() + b.get_height();
-                let height: f32 = (*n as f32).ln_1p() / peak * b.get_height();
-                stroke(
-                    list,
-                    Point::new(x, y),
-                    Point::new(x, y - height),
-                    color,
-                    b.get_width() / 256.0,
-                );
-            }
-        }
+        list.push(DrawCommand::PushClip(b));
+        list.push(DrawCommand::Image {
+            rect: b,
+            buffer: snap.hist_texture.clone(),
+            radius: CornerRadius::all(3.0),
+            opacity: 1.0,
+        });
+        list.push(DrawCommand::PopClip);
     };
     let style: Style = style! {
         Width::Size(Length::Percent(100.0))
-        Height::Size(Length::Number(68.0))
-        Paint::Background(Color::hex(0x101217))
+        Height::Size(Length::Number(72.0))
+        Paint::Background(Color::hex(0x0f1217))
+        Paint::Radius(Length::Number(3.0))
+        Layout::Overflow(Overflow::Hidden)
     };
     let node: NodeId = Context::current().canvas(style, painter);
     watch(node, move || {

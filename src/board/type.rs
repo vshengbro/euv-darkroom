@@ -9,3 +9,11 @@ pub(crate) type StackLabel = (&'static str, &'static str);
 pub(crate) type RgbTrial = Option<([f32; 4], Option<ImageBuffer>)>;
 
 pub(crate) type Channel<T> = (SyncSender<Result<T, String>>, Receiver<Result<T, String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+/// One-shot background channel and UI completion callbacks.
+pub(crate) type BgTaskSlot<T, C, E> = Option<(Receiver<Result<T, String>>, C, E)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Shared mutable state for a non-blocking background task poll loop.
+pub(crate) type BgTaskState<T, C, E> = Rc<RefCell<BgTaskSlot<T, C, E>>>;

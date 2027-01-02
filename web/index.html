@@ -23,14 +23,33 @@
       inset: 45% 0;
       text-align: center;
     }
+    #drop-overlay {
+      position: fixed;
+      inset: 16px;
+      border: 2px dashed #6ee7d8;
+      border-radius: 12px;
+      background: rgba(14, 18, 24, 0.82);
+      color: #e2f5f2;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font: 600 18px system-ui;
+      pointer-events: none;
+      z-index: 20;
+    }
+    #drop-overlay.active {
+      display: flex;
+    }
   </style>
   <div id="wait">D A R K R O O M　·　正在载入影像引擎</div>
+  <div id="drop-overlay">松开以打开照片 / RAW / PSD / .darkroom / .dvid</div>
   <canvas tabindex="0" aria-label="摄影工作室"></canvas>
   <script type="module">
     import init, { WebStudio } from './euv_darkroom.js';
     const c = document.querySelector('canvas'),
       ctx = c.getContext('2d'),
-      wait = document.querySelector('#wait');
+      wait = document.querySelector('#wait'),
+      dropOverlay = document.querySelector('#drop-overlay');
     try {
       await init();
       const app = new WebStudio(c.clientWidth, c.clientHeight);
@@ -41,11 +60,26 @@
       });
       let force = true;
       let rafId = 0;
-      let idleFrames = 0;
+      let wakeTimerId = 0;
       function wake() {
         force = true;
-        idleFrames = 0;
+        if (wakeTimerId) {
+          clearTimeout(wakeTimerId);
+          wakeTimerId = 0;
+        }
         if (!rafId) rafId = requestAnimationFrame(paint);
+      }
+      function scheduleNextWake() {
+        const nextMs = app.next_wake_ms();
+        if (nextMs === 0) {
+          if (!rafId) rafId = requestAnimationFrame(paint);
+        } else if (nextMs > 0) {
+          if (wakeTimerId) clearTimeout(wakeTimerId);
+          wakeTimerId = setTimeout(() => {
+            wakeTimerId = 0;
+            wake();
+          }, nextMs);
+        }
       }
       window.darkroomAgent = {
         schema: () => JSON.parse(app.agent_schema()),
@@ -120,14 +154,35 @@
         app.key(e.key, e.shiftKey, e.ctrlKey, e.metaKey);
         wake();
       });
+      let dragDepth = 0;
+      c.addEventListener('dragenter', (e) => {
+        e.preventDefault();
+        dragDepth += 1;
+        dropOverlay.classList.add('active');
+      });
       c.addEventListener('dragover', (e) => {
         e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      });
+      c.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dropOverlay.classList.remove('active');
       });
       c.addEventListener('drop', async (e) => {
         e.preventDefault();
-        const file =
-          e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-        if (!file) return;
+        dragDepth = 0;
+        dropOverlay.classList.remove('active');
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (!files || !files.length) return;
+        for (const file of files) {
+          try {
+            const buf = await file.arrayBuffer();
+            app.open_dropped_file(file.name, new Uint8Array(buf));
+          } catch (err) {
+            console.error('Failed to open dropped file:', file.name, err);
+          }
+        }
         wake();
       });
       function paint() {
@@ -143,13 +198,8 @@
           ctx.putImageData(new ImageData(data, c.width, c.height), 0, 0);
           c.dataset.ready = 'yes';
           wait.hidden = true;
-          idleFrames = 0;
-        } else {
-          idleFrames += 1;
         }
-        if (idleFrames < 30) {
-          rafId = requestAnimationFrame(paint);
-        }
+        scheduleNextWake();
       }
       wake();
     } catch (e) {
