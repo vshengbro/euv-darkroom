@@ -375,11 +375,20 @@ fn collect_ui_bridge_delta(engine: &AgentEngine, prev_seq: u64) -> Option<UiBrid
 fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapshot {
     let prev_active: Option<String> = engine.active_session().map(str::to_owned);
     if let Some(snap) = d.shot.try_get_untracked() {
+        let same_snap: bool = d
+            .extras
+            .hydrated_photo_snap
+            .get_untracked()
+            .and_then(|w: Weak<Snapshot>| w.upgrade())
+            .is_some_and(|prev: Arc<Snapshot>| Arc::ptr_eq(&prev, &snap));
         let updated_in_place: bool = if let Some(entry) =
             engine.get_mut_sessions().get_mut(LIVE_PHOTO_SID)
             && let SessionPayload::Photo(slot) = entry.get_mut_payload()
         {
-            *slot = snap.doc.clone();
+            if !same_snap {
+                *slot = snap.doc.clone();
+                let _: u64 = entry.bump_revision();
+            }
             true
         } else {
             false
@@ -387,13 +396,25 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
         if !updated_in_place {
             engine.attach_photo(LIVE_PHOTO_SID.to_owned(), snap.doc.clone());
         }
+        if !same_snap || !updated_in_place {
+            let _: bool = d
+                .extras
+                .hydrated_photo_snap
+                .set(Some(Arc::downgrade(&snap)));
+        }
     }
     let vs: VideoSession = d.extras.video.get_untracked();
     let video_in_place: bool = if let Some(entry) =
         engine.get_mut_sessions().get_mut(LIVE_VIDEO_SID)
         && let SessionPayload::Video(slot) = entry.get_mut_payload()
     {
-        **slot = vs.clone();
+        let video_changed: bool = slot.get_revision() != vs.get_revision()
+            || slot.get_cache_epoch() != vs.get_cache_epoch()
+            || slot.get_project() != vs.get_project();
+        if video_changed {
+            **slot = vs.clone();
+            let _: u64 = entry.bump_revision();
+        }
         true
     } else {
         false
@@ -450,7 +471,9 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnaps
     if photo_changed && let Some(doc) = engine.photo_document(LIVE_PHOTO_SID).cloned() {
         let mode: ScreenMapping = d.screen_mapping();
         let next: Arc<Snapshot> = compose_result(doc, mode, None);
+        let next_weak: Weak<Snapshot> = Arc::downgrade(&next);
         d.accept(next, false);
+        let _: bool = d.extras.hydrated_photo_snap.set(Some(next_weak));
     }
     let video_changed: bool = engine
         .get_sessions()
@@ -574,7 +597,9 @@ fn extract_engine_updates(
 fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'static str)) {
     let (reply, next_snap, next_video, next_ui, recording): AgentRunOutcome = outcome;
     if let Some(snap) = next_snap {
+        let snap_weak: Weak<Snapshot> = Arc::downgrade(&snap);
         d.accept(snap, false);
+        let _: bool = d.extras.hydrated_photo_snap.set(Some(snap_weak));
     }
     if let Some((vs, buf)) = next_video {
         if let Some(frame_buf) = buf {

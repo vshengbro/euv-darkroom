@@ -48,6 +48,13 @@ fn wait_w4_text(ui: &mut UiAutomator<'_>, needle: &str) -> Result<(), String> {
 }
 
 fn assert_zero_w4_anomalies(ui: &mut UiAutomator<'_>, label: &str) {
+    for _ in 0..40 {
+        if !ui.app_ref().get_scene().has_active_transitions() {
+            break;
+        }
+        sleep(Duration::from_millis(16));
+        let _: Result<FrameStats, AutomationError> = ui.step();
+    }
     let rep: UiAnomalyReport = ui.audit_ui_anomalies_default();
     assert_eq!(
         rep.get_error_count(),
@@ -847,5 +854,170 @@ fn w4_bounce_260_checkpoints_selective_ui_bridge_and_surface_fixes() -> Result<(
             "Measure LUFS after Normalize -14 LUFS reverted instead of keeping normalized track gain"
         );
     }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w4_bounce_270_gui_edits_invalidate_agent_preview_and_scopes_cache() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w4_starfield(192, 128))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w4_err)?;
+        click_w4(&mut ui, "EN")?;
+    }
+    let _: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "checkpoint.save",
+            "session_id": "live-photo",
+            "args": {"name": "before_gui_trix"}
+        }),
+    )?;
+    let prev1: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-photo",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    let b64_before: String = prev1["result"]["data_base64"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(!b64_before.is_empty());
+    let prev2: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-photo",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    assert_eq!(
+        prev2["result"]["cache_hit"].as_bool(),
+        Some(true),
+        "consecutive preview without GUI edit should remain a cache hit"
+    );
+    let scopes_before: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.scopes",
+            "session_id": "live-photo",
+            "args": {}
+        }),
+    )?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w4(&mut ui, "Pro Develop")?;
+        click_w4(&mut ui, "Tri-X 400")?;
+        wait_w4_idle(&mut ui)?;
+    }
+    let prev_after: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-photo",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    assert_eq!(
+        prev_after["result"]["cache_hit"].as_bool(),
+        Some(false),
+        "GUI Tri-X 400 edit must invalidate inspect.preview_image cache"
+    );
+    let b64_after: String = prev_after["result"]["data_base64"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert_ne!(
+        b64_after, b64_before,
+        "inspect.preview_image returned stale pre-edit pixels after GUI Tri-X 400 edit"
+    );
+    let prev_after_hit: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-photo",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    assert_eq!(
+        prev_after_hit["result"]["cache_hit"].as_bool(),
+        Some(true),
+        "second preview after GUI edit without further edits should hit cache"
+    );
+    let scopes_after: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.scopes",
+            "session_id": "live-photo",
+            "args": {}
+        }),
+    )?;
+    assert_ne!(
+        scopes_after["result"], scopes_before["result"],
+        "inspect.scopes returned stale pre-edit scopes after GUI Tri-X 400 edit"
+    );
+    let cps: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "checkpoint.list",
+            "session_id": "live-photo",
+            "args": {}
+        }),
+    )?;
+    assert_eq!(
+        cps["result"]["checkpoints"].as_array().map_or(0, Vec::len),
+        1,
+        "GUI edit cache invalidation must still preserve branching checkpoints"
+    );
+    let vprev1: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-video",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    let vb64_before: String = vprev1["result"]["data_base64"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(!vb64_before.is_empty());
+    let vprev2: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-video",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    assert_eq!(
+        vprev2["result"]["cache_hit"].as_bool(),
+        Some(true),
+        "consecutive video preview without GUI edit should remain a cache hit"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w4(&mut ui, "Video")?;
+        click_w4(&mut ui, "+Solid Clip")?;
+        wait_w4_idle(&mut ui)?;
+    }
+    let vprev_after: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "inspect.preview_image",
+            "session_id": "live-video",
+            "args": {"max_dim": 64}
+        }),
+    )?;
+    assert_eq!(
+        vprev_after["result"]["cache_hit"].as_bool(),
+        Some(false),
+        "GUI video edit must invalidate live-video preview cache"
+    );
     Ok(())
 }

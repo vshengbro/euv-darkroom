@@ -334,6 +334,9 @@ pub(crate) struct StudioExtras {
     /// Preview snippet of the most recently exported Video EDL / FCPXML / Chapters text.
     #[get(type(copy))]
     pub(crate) video_interchange_preview: Signal<String>,
+    /// Weak identity of the last photo [`Snapshot`] hydrated into [`AgentEngine`] for cache invalidation.
+    #[get(type(copy))]
+    pub(crate) hydrated_photo_snap: Signal<Option<Weak<Snapshot>>>,
 }
 
 #[derive(Clone, Copy, Data)]

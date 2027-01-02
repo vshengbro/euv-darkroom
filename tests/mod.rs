@@ -29,7 +29,10 @@ use {
     tempfile::{TempDir, tempdir},
 };
 use {
-    euv::{App, DrawCommand, KeyCode, KeyEvent, Modifiers, SystemEvent, WindowEvent, WindowId},
+    euv::{
+        App, DrawCommand, FrameStats, KeyCode, KeyEvent, Modifiers, SystemEvent, WindowEvent,
+        WindowId,
+    },
     euv_automation::{
         AiRect, AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator,
         UiE2eFlowV1, UiE2eLocator, UiE2eRecorder, UiE2eReplayer, UiE2eResultV1, UiE2eTargetV1,

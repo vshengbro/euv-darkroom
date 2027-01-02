@@ -114,6 +114,7 @@ impl Desk {
                 film_stock: Signal::new(None),
                 cube_lut_preview: Signal::new(String::new()),
                 video_interchange_preview: Signal::new(String::new()),
+                hydrated_photo_snap: Signal::new(None),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]

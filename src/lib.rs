@@ -111,7 +111,7 @@ use {
         path::{Path, PathBuf},
         rc::Rc,
         sync::{
-            Arc, Mutex, MutexGuard,
+            Arc, Mutex, MutexGuard, Weak,
             atomic::{AtomicBool, Ordering},
             mpsc::{self, Receiver, SyncSender, TryRecvError},
         },
