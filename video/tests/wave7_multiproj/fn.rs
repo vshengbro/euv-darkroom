@@ -781,6 +781,18 @@ fn workspace_cache_evicts_over_256_small_frames_to_admit_valid_large_frame() {
     assert!(cache.used_bytes() <= cap);
     let fetched: Arc<Rgba32FImage> = cache.get(1, 0, 99_999).unwrap();
     assert!(Arc::ptr_eq(&fetched, &large));
+
+    let churn_cache: VideoWorkspaceCache = VideoWorkspaceCache::new(16 * 1024, 8 * 1024);
+    let tile: Arc<Rgba32FImage> = solid_rgba_frame(8, 8, [0.3, 0.6, 0.9, 1.0]);
+    for pid in 1..=2_000u64 {
+        assert!(churn_cache.insert(pid, 0, 0, Arc::clone(&tile)));
+    }
+    assert_eq!(churn_cache.entry_count(), 16);
+    assert_eq!(churn_cache.used_bytes(), 16 * 1024);
+    let live_sum: usize = (1..=2_000u64)
+        .map(|pid: u64| churn_cache.project_bytes(pid))
+        .sum();
+    assert_eq!(live_sum, 16 * 1024);
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

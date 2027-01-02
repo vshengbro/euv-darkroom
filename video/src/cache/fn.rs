@@ -352,14 +352,17 @@ fn prune_unused_project_counters(cache: &VideoWorkspaceCache, specific_pid: Opti
             |e: PoisonError<RwLockWriteGuard<'_, HashMap<u64, Arc<AtomicUsize>>>>| e.into_inner(),
         );
     if let Some(pid) = specific_pid {
-        if writer.get(&pid).is_some_and(|c: &Arc<AtomicUsize>| {
-            c.load(Ordering::Acquire) == 0 && Arc::strong_count(c) == 1
-        }) {
+        let should_remove: bool = writer
+            .get_mut(&pid)
+            .is_some_and(|c: &mut Arc<AtomicUsize>| {
+                Arc::get_mut(c).is_some() && c.load(Ordering::Acquire) == 0
+            });
+        if should_remove {
             writer.remove(&pid);
         }
     } else {
         writer.retain(|_: &u64, c: &mut Arc<AtomicUsize>| {
-            c.load(Ordering::Acquire) > 0 || Arc::strong_count(c) > 1
+            Arc::get_mut(c).is_none() || c.load(Ordering::Acquire) > 0
         });
     }
 }
@@ -392,19 +395,25 @@ where
     let (victim_shard, victim_key, _): (usize, WorkspaceCacheKey, u64) = best?;
     let proj_counter_opt: Option<Arc<AtomicUsize>> =
         find_project_counter(cache, victim_key.project_id);
-    let removed: Option<usize> = {
+    let (removed, emptied_project): (Option<usize>, bool) = {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[victim_shard]);
         let rem: Option<usize> = shard_remove(&mut guard, victim_key);
+        let mut became_zero: bool = false;
         if let Some(bytes) = rem {
             let _: usize = cache.entry_count.fetch_sub(1, Ordering::AcqRel);
             let _: usize = cache.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
             if let Some(counter) = proj_counter_opt.as_ref() {
-                let _: usize = counter.fetch_sub(bytes, Ordering::AcqRel);
+                let prev: usize = counter.fetch_sub(bytes, Ordering::AcqRel);
+                became_zero = prev == bytes;
             }
             let _: u64 = cache.evictions.fetch_add(1, Ordering::Relaxed);
         }
-        rem
+        (rem, became_zero)
     };
+    drop(proj_counter_opt);
+    if emptied_project {
+        prune_unused_project_counters(cache, Some(victim_key.project_id));
+    }
     if removed.is_some() {
         Some(true)
     } else {
