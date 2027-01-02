@@ -1,5 +1,116 @@
 use super::*;
 
+/// Inherent accessors for optional fields on [`MacroParameter`].
+impl MacroParameter {
+    /// Borrows the optional default JSON value of this parameter.
+    ///
+    /// # Returns
+    /// `Option<&Value>` - Default value when declared.
+    pub fn default_value(&self) -> Option<&Value> {
+        let Self { default, .. } = self;
+        default.as_ref()
+    }
+}
+
+/// Inherent accessors for optional fields on [`MacroQualityGuard`].
+impl MacroQualityGuard {
+    /// Returns the optional PSNR threshold in dB.
+    ///
+    /// # Returns
+    /// `Option<f64>` - PSNR lower bound when configured.
+    pub fn if_psnr_lt(&self) -> Option<f64> {
+        let Self { if_psnr_lt, .. } = self;
+        *if_psnr_lt
+    }
+
+    /// Returns the optional highlight/shadow clipping fraction threshold.
+    ///
+    /// # Returns
+    /// `Option<f64>` - Clipping upper bound when configured.
+    pub fn if_clipped_gt(&self) -> Option<f64> {
+        let Self { if_clipped_gt, .. } = self;
+        *if_clipped_gt
+    }
+
+    /// Borrows the optional reference session ID.
+    ///
+    /// # Returns
+    /// `Option<&str>` - Reference session ID when set.
+    pub fn reference_session_id(&self) -> Option<&str> {
+        let Self {
+            reference_session_id,
+            ..
+        } = self;
+        reference_session_id.as_deref()
+    }
+
+    /// Borrows the optional reference checkpoint name.
+    ///
+    /// # Returns
+    /// `Option<&str>` - Reference checkpoint name when set.
+    pub fn reference_checkpoint(&self) -> Option<&str> {
+        let Self {
+            reference_checkpoint,
+            ..
+        } = self;
+        reference_checkpoint.as_deref()
+    }
+
+    /// Borrows the optional trigger action mode.
+    ///
+    /// # Returns
+    /// `Option<&str>` - Trigger mode (`"run_step"`, `"stop"`, `"abort_rollback"`).
+    pub fn on_trigger(&self) -> Option<&str> {
+        let Self { on_trigger, .. } = self;
+        on_trigger.as_deref()
+    }
+
+    /// Borrows the optional predicate combination mode.
+    ///
+    /// # Returns
+    /// `Option<&str>` - Mode (`"any"` or `"all"`).
+    pub fn mode(&self) -> Option<&str> {
+        let Self { mode, .. } = self;
+        mode.as_deref()
+    }
+}
+
+/// Inherent accessors for optional fields on [`MacroStep`].
+impl MacroStep {
+    /// Borrows the optional conditional quality guard attached to this step.
+    ///
+    /// # Returns
+    /// `Option<&MacroQualityGuard>` - Quality guard when configured.
+    pub fn guard(&self) -> Option<&MacroQualityGuard> {
+        let Self { guard, .. } = self;
+        guard.as_ref()
+    }
+}
+
+/// Inherent accessors for optional fields on [`AgentMacro`].
+impl AgentMacro {
+    /// Borrows the optional post-macro quality guard.
+    ///
+    /// # Returns
+    /// `Option<&MacroQualityGuard>` - Post-macro quality guard when configured.
+    pub fn guard(&self) -> Option<&MacroQualityGuard> {
+        let Self { guard, .. } = self;
+        guard.as_ref()
+    }
+}
+
+/// Inherent accessors for optional fields on [`MacroRecording`].
+impl MacroRecording {
+    /// Borrows the optional session ID filter for this active recording.
+    ///
+    /// # Returns
+    /// `Option<&str>` - Target session filter when set.
+    pub fn session_id(&self) -> Option<&str> {
+        let Self { session_id, .. } = self;
+        session_id.as_deref()
+    }
+}
+
 /// Default implementation of [`AgentEngine`] with unrestricted sandbox and `info` log level.
 impl Default for AgentEngine {
     /// Builds an empty [`AgentEngine`] with default sandbox and logging configuration.
@@ -13,11 +124,18 @@ impl Default for AgentEngine {
             next_session_num: 0,
             sandbox: AgentSandboxConfig::default(),
             presets: BTreeMap::new(),
+            macros: BTreeMap::new(),
+            active_recording: None,
+            ui_bridge: Arc::new(Mutex::new(Box::new(InMemoryUiBridge::new()))),
             mcp_log_level: DEFAULT_LOG_LEVEL.to_string(),
             cancelled_requests: BTreeSet::new(),
             active_progress_token: None,
             pending_notifications: Vec::new(),
             scopes_cache: BTreeMap::new(),
+            preview_cache: BTreeMap::new(),
+            preview_cache_bytes: 0,
+            scopes_png_cache: BTreeMap::new(),
+            cache_lru_tick: 0,
             call_depth: 0,
         }
     }
@@ -294,18 +412,315 @@ impl AgentEngine {
         self.get_mut_scopes_cache().insert(key, scopes);
     }
 
-    /// Evicts all cached broadcast scopes associated with one session ID.
+    /// Replaces the engine's bidirectional Studio UI bridge implementation.
     ///
     /// # Arguments
-    /// - `&str` - Session identifier whose cached scopes should be invalidated.
+    /// - `Box<dyn AgentUiBridge>` - Custom UI bridge bound by Studio or Web frontend.
+    pub fn set_ui_bridge(&mut self, bridge: Box<dyn AgentUiBridge>) {
+        *self.get_mut_ui_bridge() = Arc::new(Mutex::new(bridge));
+    }
+
+    /// Returns a snapshot of the current Studio UI view state from the bound bridge.
+    ///
+    /// # Returns
+    /// `UiViewState` - Current UI state snapshot.
+    pub fn ui_bridge_state(&self) -> UiViewState {
+        match self.get_ui_bridge().lock() {
+            Ok(guard) => guard.get_state(),
+            Err(poisoned) => poisoned.into_inner().get_state(),
+        }
+    }
+
+    /// Pushes an authoritative external Studio UI state snapshot into the bound bridge.
+    ///
+    /// # Arguments
+    /// - `UiViewState` - External UI state snapshot.
+    pub fn sync_external_ui_state(&mut self, state: UiViewState) {
+        match self.get_ui_bridge().lock() {
+            Ok(mut guard) => guard.sync_external_state(state),
+            Err(poisoned) => poisoned.into_inner().sync_external_state(state),
+        }
+    }
+
+    /// Returns queued UI bridge events without removing them.
+    ///
+    /// # Returns
+    /// `Vec<UiBridgeEvent>` - Queued UI events in FIFO order.
+    pub fn peek_ui_events(&self) -> Vec<UiBridgeEvent> {
+        match self.get_ui_bridge().lock() {
+            Ok(guard) => guard.peek_events(),
+            Err(poisoned) => poisoned.into_inner().peek_events(),
+        }
+    }
+
+    /// Drains and returns all queued UI bridge events in FIFO order.
+    ///
+    /// # Returns
+    /// `Vec<UiBridgeEvent>` - Drained UI events in FIFO order.
+    pub fn drain_ui_events(&mut self) -> Vec<UiBridgeEvent> {
+        match self.get_ui_bridge().lock() {
+            Ok(mut guard) => guard.drain_events(),
+            Err(poisoned) => poisoned.into_inner().drain_events(),
+        }
+    }
+
+    /// Borrows the currently active macro recording session if one is running.
+    ///
+    /// # Returns
+    /// `Option<&MacroRecording>` - Active recording buffer when recording.
+    pub fn active_recording(&self) -> Option<&MacroRecording> {
+        let Self {
+            active_recording, ..
+        } = self;
+        active_recording.as_ref()
+    }
+
+    /// Takes ownership of the active macro recording buffer, stopping recording.
+    ///
+    /// # Returns
+    /// `Option<MacroRecording>` - Completed recording buffer when recording was active.
+    pub(crate) fn take_active_recording(&mut self) -> Option<MacroRecording> {
+        let Self {
+            active_recording, ..
+        } = self;
+        active_recording.take()
+    }
+
+    /// Replaces the active macro recording buffer state.
+    ///
+    /// # Arguments
+    /// - `Option<MacroRecording>` - New active recording buffer or `None`.
+    pub(crate) fn set_active_recording_state(&mut self, rec: Option<MacroRecording>) {
+        let Self {
+            active_recording, ..
+        } = self;
+        *active_recording = rec;
+    }
+
+    /// Returns a zero-copy `Arc<String>` Base64 preview for the target session, populating the LRU cache on miss.
+    ///
+    /// # Arguments
+    /// - `Option<&str>` - Optional session ID (defaults to active session).
+    /// - `u32` - Maximum preview dimension (`16..=2048`).
+    /// - `&str` - Format (`"png"` or `"jpeg"`).
+    /// - `u8` - JPEG quality (`1..=100`).
+    /// - `bool` - Whether to append a scopes footer overlay.
+    /// - `Option<f64>` - Optional video timestamp in seconds.
+    ///
+    /// # Returns
+    /// `Result<(u32, u32, String, Arc<String>, bool), String>` - `(width, height, mime_type, base64_arc, cache_hit)`.
+    pub fn preview_base64_arc(
+        &mut self,
+        sid: Option<&str>,
+        max_dim: u32,
+        format: &str,
+        jpeg_quality: u8,
+        include_scopes_overlay: bool,
+        time_sec: Option<f64>,
+    ) -> Result<(u32, u32, String, Arc<String>, bool), String> {
+        dispatch::get_or_render_preview_arc(
+            self,
+            sid,
+            max_dim,
+            format,
+            jpeg_quality,
+            include_scopes_overlay,
+            time_sec,
+        )
+    }
+
+    /// Streams cached Base64 preview bytes in fixed-size chunks with zero re-encoding.
+    ///
+    /// # Arguments
+    /// - `Option<&str>` - Optional session ID.
+    /// - `u32` - Maximum preview dimension (`16..=2048`).
+    /// - `&str` - Output format (`"png"` or `"jpeg"`).
+    /// - `usize` - Chunk size in bytes (clamped to `>= 1024`).
+    /// - `F` - Callback invoked for each sequential Base64 slice chunk.
+    ///
+    /// # Returns
+    /// `Result<(usize, bool), String>` - `(total_base64_bytes, cache_hit)`.
+    pub fn stream_preview_base64_chunks<F>(
+        &mut self,
+        sid: Option<&str>,
+        max_dim: u32,
+        format: &str,
+        chunk_size: usize,
+        mut on_chunk: F,
+    ) -> Result<(usize, bool), String>
+    where
+        F: FnMut(&str),
+    {
+        let (_, _, _, b64_arc, hit): (u32, u32, String, Arc<String>, bool) =
+            self.preview_base64_arc(sid, max_dim, format, 85, false, None)?;
+        let step: usize = chunk_size.max(1024);
+        let bytes: &[u8] = b64_arc.as_bytes();
+        let mut off: usize = 0;
+        while off < bytes.len() {
+            let end: usize = (off + step).min(bytes.len());
+            if let Ok(chunk) = from_utf8(&bytes[off..end]) {
+                on_chunk(chunk);
+            }
+            off = end;
+        }
+        Ok((bytes.len(), hit))
+    }
+
+    /// Advances the internal LRU logical clock and returns the new tick.
+    ///
+    /// # Returns
+    /// `u64` - Monotonic access tick.
+    fn next_lru_tick(&mut self) -> u64 {
+        let tick: u64 = self.get_cache_lru_tick().saturating_add(1);
+        self.set_cache_lru_tick(tick);
+        tick
+    }
+
+    /// Looks up a cached encoded preview entry and updates its LRU timestamp.
+    ///
+    /// # Arguments
+    /// - `&PreviewCacheKey` - Exact preview cache key.
+    ///
+    /// # Returns
+    /// `Option<CachedPreviewEntry>` - Cheaply cloned entry sharing `Arc<String>` bytes on hit.
+    pub(crate) fn get_cached_preview(
+        &mut self,
+        key: &PreviewCacheKey,
+    ) -> Option<CachedPreviewEntry> {
+        if !self.get_preview_cache().contains_key(key) {
+            return None;
+        }
+        let tick: u64 = self.next_lru_tick();
+        let entry: &mut CachedPreviewEntry = self.get_mut_preview_cache().get_mut(key)?;
+        entry.set_last_used_tick(tick);
+        Some(entry.clone())
+    }
+
+    /// Inserts an encoded preview into the bounded LRU cache, evicting oldest entries on count or byte limit.
+    ///
+    /// # Arguments
+    /// - `PreviewCacheKey` - Exact preview cache key.
+    /// - `CachedPreviewEntry` - Newly encoded preview entry.
+    pub(crate) fn insert_cached_preview(
+        &mut self,
+        key: PreviewCacheKey,
+        mut entry: CachedPreviewEntry,
+    ) {
+        let tick: u64 = self.next_lru_tick();
+        entry.set_last_used_tick(tick);
+        let new_bytes: usize = entry.get_data_base64().len();
+        if let Some(old) = self.get_mut_preview_cache().remove(&key) {
+            let sub: usize = self
+                .get_preview_cache_bytes()
+                .saturating_sub(old.get_data_base64().len());
+            self.set_preview_cache_bytes(sub);
+        }
+        while !self.get_preview_cache().is_empty()
+            && (self.get_preview_cache().len() >= MAX_PREVIEW_CACHE_ENTRIES
+                || self.get_preview_cache_bytes().saturating_add(new_bytes)
+                    > MAX_PREVIEW_CACHE_BYTES)
+        {
+            let oldest_key: Option<PreviewCacheKey> = self
+                .get_preview_cache()
+                .iter()
+                .min_by_key(|(_, v): &(&PreviewCacheKey, &CachedPreviewEntry)| {
+                    v.get_last_used_tick()
+                })
+                .map(|(k, _): (&PreviewCacheKey, &CachedPreviewEntry)| k.clone());
+            let Some(evict_k) = oldest_key else {
+                break;
+            };
+            if let Some(removed) = self.get_mut_preview_cache().remove(&evict_k) {
+                let sub: usize = self
+                    .get_preview_cache_bytes()
+                    .saturating_sub(removed.get_data_base64().len());
+                self.set_preview_cache_bytes(sub);
+            }
+        }
+        let next_bytes: usize = self.get_preview_cache_bytes().saturating_add(new_bytes);
+        self.set_preview_cache_bytes(next_bytes);
+        self.get_mut_preview_cache().insert(key, entry);
+    }
+
+    /// Looks up a cached rendered scopes PNG chart and refreshes its LRU timestamp.
+    ///
+    /// # Arguments
+    /// - `&ScopesPngCacheKey` - Scopes PNG cache key `(session_id, revision, time_bits)`.
+    ///
+    /// # Returns
+    /// `Option<Arc<String>>` - Shared Base64 scopes PNG string on hit.
+    pub(crate) fn get_cached_scopes_png(&mut self, key: &ScopesPngCacheKey) -> Option<Arc<String>> {
+        if !self.get_scopes_png_cache().contains_key(key) {
+            return None;
+        }
+        let tick: u64 = self.next_lru_tick();
+        let entry: &mut CachedScopesPng = self.get_mut_scopes_png_cache().get_mut(key)?;
+        entry.set_last_used_tick(tick);
+        Some(Arc::clone(entry.get_data_base64()))
+    }
+
+    /// Inserts a rendered scopes PNG chart into the bounded LRU cache.
+    ///
+    /// # Arguments
+    /// - `ScopesPngCacheKey` - Scopes PNG cache key.
+    /// - `Arc<String>` - Shared Base64 scopes PNG string.
+    pub(crate) fn insert_cached_scopes_png(
+        &mut self,
+        key: ScopesPngCacheKey,
+        data_base64: Arc<String>,
+    ) {
+        let tick: u64 = self.next_lru_tick();
+        if self.get_scopes_png_cache().len() >= MAX_SCOPES_PNG_CACHE_ENTRIES
+            && !self.get_scopes_png_cache().contains_key(&key)
+        {
+            let oldest: Option<ScopesPngCacheKey> = self
+                .get_scopes_png_cache()
+                .iter()
+                .min_by_key(|(_, v): &(&ScopesPngCacheKey, &CachedScopesPng)| {
+                    v.get_last_used_tick()
+                })
+                .map(|(k, _): (&ScopesPngCacheKey, &CachedScopesPng)| k.clone());
+            if let Some(evict_k) = oldest {
+                self.get_mut_scopes_png_cache().remove(&evict_k);
+            }
+        }
+        self.get_mut_scopes_png_cache().insert(
+            key,
+            CachedScopesPng {
+                data_base64,
+                last_used_tick: tick,
+            },
+        );
+    }
+
+    /// Evicts all cached broadcast scopes, encoded previews and scopes PNGs associated with one session ID.
+    ///
+    /// # Arguments
+    /// - `&str` - Session identifier whose cached artifacts should be invalidated.
     pub(crate) fn evict_scopes_for_session(&mut self, sid: &str) {
         self.get_mut_scopes_cache()
             .retain(|k: &ScopesCacheKey, _: &mut ImageScopes| k.0 != sid);
+        let mut freed: usize = 0;
+        self.get_mut_preview_cache()
+            .retain(|k: &PreviewCacheKey, v: &mut CachedPreviewEntry| {
+                let keep: bool = k.0 != sid;
+                if !keep {
+                    freed = freed.saturating_add(v.get_data_base64().len());
+                }
+                keep
+            });
+        let rem: usize = self.get_preview_cache_bytes().saturating_sub(freed);
+        self.set_preview_cache_bytes(rem);
+        self.get_mut_scopes_png_cache()
+            .retain(|k: &ScopesPngCacheKey, _: &mut CachedScopesPng| k.0 != sid);
     }
 
-    /// Clears all cached broadcast scopes across every session.
+    /// Clears all cached broadcast scopes, encoded previews and scopes PNGs across every session.
     pub(crate) fn clear_scopes_cache(&mut self) {
         self.get_mut_scopes_cache().clear();
+        self.get_mut_preview_cache().clear();
+        self.set_preview_cache_bytes(0);
+        self.get_mut_scopes_png_cache().clear();
     }
 
     /// Validates that opening or replacing a session fits within `max_sessions` and `max_memory_bytes`.
@@ -487,16 +902,36 @@ impl AgentEngine {
         }
         self.set_call_depth(depth + 1);
         let resp: AgentResponse = if tool == TOOL_PIPELINE_RUN {
-            self.run_pipeline(req_sid, &args)
+            self.run_pipeline(req_sid.clone(), &args)
         } else if tool == TOOL_PIPELINE_BENCHMARK {
-            self.benchmark_pipeline(req_sid, &args)
+            self.benchmark_pipeline(req_sid.clone(), &args)
+        } else if tool == TOOL_MACRO_PLAY {
+            dispatch::play_macro_response(self, req_sid.clone(), &args)
         } else {
             match dispatch::route_tool(self, &tool, req_sid.as_deref(), &args) {
-                Ok((sid, rev, result)) => AgentResponse::success(tool, sid, rev, result),
-                Err(err) => AgentResponse::failure(tool, req_sid, err),
+                Ok((sid, rev, result)) => AgentResponse::success(tool.clone(), sid, rev, result),
+                Err(err) => AgentResponse::failure(tool.clone(), req_sid.clone(), err),
             }
         };
         self.set_call_depth(depth);
+        if depth == 0 && resp.get_ok() && !tool.starts_with(PREFIX_MACRO_TOOL) {
+            let should_record: bool = match self.active_recording() {
+                Some(rec) => match rec.session_id() {
+                    Some(rec_sid) => {
+                        resp.session_id() == Some(rec_sid) || req_sid.as_deref() == Some(rec_sid)
+                    }
+                    None => true,
+                },
+                None => false,
+            };
+            if should_record && let Some(rec) = self.get_mut_active_recording().as_mut() {
+                rec.get_mut_steps().push(MacroStep {
+                    tool,
+                    args,
+                    guard: None,
+                });
+            }
+        }
         resp
     }
 
@@ -709,6 +1144,8 @@ impl AgentEngine {
         let backup_active: Option<String> = self.active_session().map(str::to_string);
         let backup_next: u64 = self.get_next_session_num();
         let backup_presets: BTreeMap<String, AgentPreset> = self.get_presets().clone();
+        let backup_macros: BTreeMap<String, AgentMacro> = self.get_macros().clone();
+        let backup_ui_state: UiViewState = self.ui_bridge_state();
         let total: usize = steps.len();
         let mut results: Vec<Value> = Vec::with_capacity(total);
         let mut current_sid: Option<String> = req_sid.clone();
@@ -719,6 +1156,8 @@ impl AgentEngine {
                 self.set_active_session(backup_active);
                 self.set_next_session_num(backup_next);
                 self.set_presets(backup_presets);
+                self.set_macros(backup_macros);
+                self.sync_external_ui_state(backup_ui_state);
                 self.clear_scopes_cache();
                 return AgentResponse::failure(
                     TOOL_PIPELINE_RUN.to_string(),
@@ -745,6 +1184,8 @@ impl AgentEngine {
                 self.set_active_session(backup_active);
                 self.set_next_session_num(backup_next);
                 self.set_presets(backup_presets);
+                self.set_macros(backup_macros);
+                self.sync_external_ui_state(backup_ui_state);
                 self.clear_scopes_cache();
                 let mut err_obj: Map<String, Value> = Map::new();
                 err_obj.insert(KEY_STEP_INDEX.to_string(), Value::from(idx));

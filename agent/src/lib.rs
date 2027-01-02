@@ -7,9 +7,10 @@ mod dispatch;
 mod engine;
 mod protocol;
 mod sandbox;
+mod ui_bridge;
 mod validation;
 
-pub use {catalog::*, engine::*, protocol::*, sandbox::*};
+pub use {catalog::*, engine::*, protocol::*, sandbox::*, ui_bridge::*};
 
 use darkroom_astro::{
     Astro, Combine, CometOptions, DeconvolveOptions, DerotationOptions, DrizzleOptions,
@@ -41,17 +42,21 @@ use image::{
     },
 };
 use lombok_macros::Data;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::ThreadPoolBuilder;
 use rayon::prelude::{
     IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, from_value, to_string, to_value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     f32::consts::{FRAC_PI_2, PI},
     ffi::OsStr,
+    fmt::Debug,
     path::{Component, Path, PathBuf},
-    sync::{Arc, OnceLock},
+    str::from_utf8,
+    sync::{Arc, Mutex, OnceLock},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{

@@ -471,4 +471,15 @@ pub(crate) const V_BITS8: &str = "Bits8";
 pub(crate) const V_FADE_BLACK: &str = "FadeBlack";
 pub(crate) const K_HSL: &str = "hsl";
 pub(crate) const K_SATURATION: &str = "saturation";
+pub(crate) const K_CONCURRENCY: &str = "concurrency";
+pub(crate) const K_TOTAL_ELAPSED_MS: &str = "total_elapsed_ms";
+pub(crate) const K_SUM_ITEM_MS: &str = "sum_item_ms";
+pub(crate) const K_PARALLEL_SPEEDUP: &str = "parallel_speedup";
+pub(crate) const K_ELAPSED_MS: &str = "elapsed_ms";
+pub(crate) const K_CACHE_HIT: &str = "cache_hit";
+pub(crate) const K_ANNOTATIONS: &str = "annotations";
+pub(crate) const RAW_FILE_EXTENSIONS: &[&str] = &[
+    "dng", "nef", "nrw", "cr2", "cr3", "crw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef",
+    "srw", "mrw", "iiq", "3fr", "erf", "kdc", "dcr", "raw",
+];
 pub(crate) const IDENTITY_CURVES: [[f32; 5]; 4] = [[0.0, 0.25, 0.5, 0.75, 1.0]; 4];

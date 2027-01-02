@@ -1,10 +1,11 @@
 mod agent;
 mod wave1;
 mod wave2;
+mod wave3;
 
 use darkroom_agent::{
-    AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, McpServer, ToolCatalog,
-    ToolDefinition,
+    AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, AgentUiBridge, InMemoryUiBridge,
+    McpServer, ToolAnnotations, ToolCatalog, ToolDefinition, UiBridgeEvent, UiViewState,
 };
 use darkroom_astro::{CometOptions, DeconvolveOptions, DrizzleOptions, StackOptions};
 use darkroom_core::ColorMath;
@@ -16,13 +17,14 @@ use darkroom_video::{
     VideoClip, VideoExportOptions, VideoPsGrade, VideoSession,
 };
 use image::{DynamicImage, GenericImageView, Rgba, Rgba32FImage, load_from_memory};
-use serde_json::{Value, from_str, json, to_value};
+use serde_json::{Map, Value, from_str, json, to_value};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 use tempfile::{TempDir, tempdir};

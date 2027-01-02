@@ -1,5 +1,26 @@
 use super::*;
 
+/// MCP 2025 behavioral annotations describing side-effect and external-world properties of a tool.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ToolAnnotations {
+    /// True when the tool does not modify session or external state.
+    #[serde(rename = "readOnlyHint")]
+    #[get(type(copy))]
+    pub(crate) read_only_hint: bool,
+    /// True when the tool may destructively alter, delete or overwrite state or files.
+    #[serde(rename = "destructiveHint")]
+    #[get(type(copy))]
+    pub(crate) destructive_hint: bool,
+    /// True when repeating the call with identical arguments produces the same resulting state.
+    #[serde(rename = "idempotentHint")]
+    #[get(type(copy))]
+    pub(crate) idempotent_hint: bool,
+    /// True when the tool interacts with external entities such as local files or external codecs.
+    #[serde(rename = "openWorldHint")]
+    #[get(type(copy))]
+    pub(crate) open_world_hint: bool,
+}
+
 /// Self-describing metadata and JSON Schema for one AI Agent tool.
 #[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolDefinition {
@@ -11,6 +32,9 @@ pub struct ToolDefinition {
     pub(crate) description: String,
     /// JSON Schema Draft-07 object describing accepted arguments.
     pub(crate) input_schema: Value,
+    /// MCP 2025 behavioral hints for safe tool planning and execution.
+    #[get(type(copy))]
+    pub(crate) annotations: ToolAnnotations,
 }
 
 /// Structured invocation request accepted by [`AgentEngine::call`].

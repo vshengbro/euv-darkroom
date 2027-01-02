@@ -1,5 +1,6 @@
 pub(crate) const TOOL_SYSTEM_CAPABILITIES: &str = "system.capabilities";
 pub(crate) const TOOL_CATALOG_SEARCH: &str = "catalog.search";
+pub(crate) const TOOL_CATALOG_EXPORT_OPENAPI: &str = "catalog.export_openapi";
 pub(crate) const TOOL_PIPELINE_RUN: &str = "pipeline.run";
 pub(crate) const TOOL_PIPELINE_BENCHMARK: &str = "pipeline.benchmark";
 pub(crate) const TOOL_AGENT_PLAN_RECIPE: &str = "agent.plan_recipe";
@@ -8,6 +9,17 @@ pub(crate) const TOOL_PRESET_SAVE: &str = "preset.save";
 pub(crate) const TOOL_PRESET_LIST: &str = "preset.list";
 pub(crate) const TOOL_PRESET_APPLY: &str = "preset.apply";
 pub(crate) const TOOL_PRESET_DELETE: &str = "preset.delete";
+pub(crate) const TOOL_MACRO_RECORD_START: &str = "macro.record_start";
+pub(crate) const TOOL_MACRO_RECORD_STOP: &str = "macro.record_stop";
+pub(crate) const TOOL_MACRO_LIST: &str = "macro.list";
+pub(crate) const TOOL_MACRO_PLAY: &str = "macro.play";
+pub(crate) const TOOL_MACRO_EXPORT_JSON: &str = "macro.export_json";
+pub(crate) const TOOL_MACRO_IMPORT_JSON: &str = "macro.import_json";
+pub(crate) const TOOL_UI_GET_STATE: &str = "ui.get_state";
+pub(crate) const TOOL_UI_SET_VIEW: &str = "ui.set_view";
+pub(crate) const TOOL_UI_FOCUS_PANEL: &str = "ui.focus_panel";
+pub(crate) const TOOL_UI_SELECT_TOOL: &str = "ui.select_tool";
+pub(crate) const TOOL_UI_SHOW_COMPARISON: &str = "ui.show_comparison";
 pub(crate) const TOOL_CHECKPOINT_SAVE: &str = "checkpoint.save";
 pub(crate) const TOOL_CHECKPOINT_LIST: &str = "checkpoint.list";
 pub(crate) const TOOL_CHECKPOINT_RESTORE: &str = "checkpoint.restore";
@@ -315,6 +327,22 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
         "GradientStop",
         r#"{"type":"object","properties":{"pos":{"type":"number","minimum":0,"maximum":1},"rgba":{"$ref_schema":"Rgba4"},"color":{"$ref_schema":"Rgba4"}}}"#,
     ),
+    (
+        "MacroParameter",
+        r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1},"default":{"type":["string","number","boolean","null","array","object"],"additionalProperties":true},"description":{"type":"string"}}}"#,
+    ),
+    (
+        "MacroQualityGuard",
+        r#"{"type":"object","properties":{"if_psnr_lt":{"type":"number","minimum":0},"if_clipped_gt":{"type":"number","minimum":0,"maximum":1},"reference_session_id":{"type":"string","minLength":1},"reference_checkpoint":{"type":"string","minLength":1},"on_trigger":{"type":"string","enum":["run_step","stop","abort_rollback"]},"mode":{"type":"string","enum":["any","all"]}}}"#,
+    ),
+    (
+        "MacroStep",
+        r#"{"type":"object","required":["tool"],"properties":{"tool":{"type":"string","minLength":1},"args":{"type":"object","additionalProperties":true},"guard":{"$ref_schema":"MacroQualityGuard"}}}"#,
+    ),
+    (
+        "AgentMacro",
+        r#"{"type":"object","required":["name","steps"],"properties":{"version":{"type":"integer","minimum":1,"maximum":1},"name":{"type":"string","minLength":1},"description":{"type":"string"},"parameters":{"type":"array","items":{"$ref_schema":"MacroParameter"}},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"MacroStep"}},"guard":{"$ref_schema":"MacroQualityGuard"}}}"#,
+    ),
 ];
 pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
     (
@@ -328,6 +356,12 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "system",
         "Search and filter registered Darkroom AI Agent tools by category and keyword with optional full JSON Schema inclusion.",
         r#"{"type":"object","properties":{"category":{"type":"string"},"keyword":{"type":"string"},"include_schema":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
+    ),
+    (
+        TOOL_CATALOG_EXPORT_OPENAPI,
+        "system",
+        "Export a complete OpenAPI 3.1.0 JSON specification covering registered Darkroom AI Agent tools, nested schemas and MCP annotations.",
+        r#"{"type":"object","properties":{"title":{"type":"string","minLength":1},"version":{"type":"string","minLength":1},"server_url":{"type":"string","minLength":1},"category":{"type":"string"},"include_mcp_annotations":{"type":"boolean"}}}"#,
     ),
     (
         TOOL_PIPELINE_RUN,
@@ -350,8 +384,8 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
     (
         TOOL_BATCH_RUN,
         "automation",
-        "Apply a multi-step tool pipeline across local input file paths and export each processed result into an output directory.",
-        r#"{"type":"object","required":["inputs","output_dir","steps"],"properties":{"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"PipelineStep"}},"export_format":{"type":"string","enum":["png","jpeg","jpg","tiff","webp","exr","fits","psd","psb"]},"export_options":{"$ref_schema":"ExportOptions"},"continue_on_error":{"type":"boolean"},"suffix":{"type":"string"}}}"#,
+        "Apply a multi-step tool pipeline across local input file paths with optional Rayon concurrency and export each processed result into an output directory.",
+        r#"{"type":"object","required":["inputs","output_dir","steps"],"properties":{"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"PipelineStep"}},"export_format":{"type":"string","enum":["png","jpeg","jpg","tiff","webp","exr","fits","psd","psb"]},"export_options":{"$ref_schema":"ExportOptions"},"continue_on_error":{"type":"boolean"},"suffix":{"type":"string"},"concurrency":{"type":"integer","minimum":1,"maximum":32}}}"#,
     ),
     (
         TOOL_PRESET_SAVE,
@@ -376,6 +410,72 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "automation",
         "Delete a named preset/macro from the agent library.",
         r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_MACRO_RECORD_START,
+        "macro",
+        "Start recording subsequent top-level agent actions into a named macro with optional session filter.",
+        r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1},"description":{"type":"string"},"session_id":{"type":"string"},"overwrite":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_MACRO_RECORD_STOP,
+        "macro",
+        "Stop active macro recording, optionally saving the recorded action sequence and parameter declarations.",
+        r#"{"type":"object","properties":{"save":{"type":"boolean"},"parameters":{"type":"array","items":{"$ref_schema":"MacroParameter"}},"guard":{"$ref_schema":"MacroQualityGuard"}}}"#,
+    ),
+    (
+        TOOL_MACRO_LIST,
+        "macro",
+        "List all saved macros and active recording status.",
+        r#"{"type":"object","properties":{"include_steps":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_MACRO_PLAY,
+        "macro",
+        "Replay a saved macro with {{var}} template substitution, conditional PSNR/clipping quality guards, dry_run validation, or parallel multi-file batch replay.",
+        r#"{"type":"object","required":["name"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"variables":{"type":"object","additionalProperties":true},"dry_run":{"type":"boolean"},"guard":{"$ref_schema":"MacroQualityGuard"},"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"export_format":{"type":"string","enum":["png","jpeg","jpg","tiff","webp","exr","fits","psd","psb"]},"export_options":{"$ref_schema":"ExportOptions"},"continue_on_error":{"type":"boolean"},"suffix":{"type":"string"},"concurrency":{"type":"integer","minimum":1,"maximum":32}}}"#,
+    ),
+    (
+        TOOL_MACRO_EXPORT_JSON,
+        "macro",
+        "Export a saved macro definition as portable versioned JSON.",
+        r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_MACRO_IMPORT_JSON,
+        "macro",
+        "Import and validate a portable macro definition from a JSON string or structured object.",
+        r#"{"type":"object","properties":{"macro_json":{"type":"string","minLength":2},"macro":{"$ref_schema":"AgentMacro"},"name_override":{"type":"string","minLength":1},"overwrite":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_UI_GET_STATE,
+        "ui",
+        "Read the current Studio UI viewport, focused panel, active tool, comparison state and pending bridge events.",
+        r#"{"type":"object","properties":{"drain_events":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_UI_SET_VIEW,
+        "ui",
+        "Update Studio viewport zoom, pan coordinates, fit_mode and optional bound session ID via the UI bridge.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"zoom":{"type":"number","minimum":0.05,"maximum":64},"pan_x":{"type":"number"},"pan_y":{"type":"number"},"fit_mode":{"type":"string","enum":["fit","fill","actual_pixels","custom"]}}}"#,
+    ),
+    (
+        TOOL_UI_FOCUS_PANEL,
+        "ui",
+        "Focus a Studio inspector or dock panel and toggle its expanded state via the UI bridge.",
+        r#"{"type":"object","required":["panel"],"properties":{"panel":{"type":"string","enum":["develop","layers","scopes","astro","video","export","info","agent","timeline","navigator"]},"expanded":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_UI_SELECT_TOOL,
+        "ui",
+        "Select an interactive Studio canvas tool and optional brush size/hardness via the UI bridge.",
+        r#"{"type":"object","required":["tool"],"properties":{"tool":{"type":"string","enum":["select","move","crop","brush","eraser","healing","clone","lasso","magic_wand","eyedropper","zoom","hand","text","shape"]},"brush_size":{"type":"number","minimum":0.5,"maximum":1024},"brush_hardness":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_UI_SHOW_COMPARISON,
+        "ui",
+        "Configure the Studio before/after visual comparison bar (off, split_wipe, side_by_side, toggle_before) via the UI bridge.",
+        r#"{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["off","split_wipe","side_by_side","toggle_before"]},"split_position":{"type":"number","minimum":0,"maximum":1},"reference_checkpoint":{"type":"string","minLength":1},"reference_session_id":{"type":"string","minLength":1}}}"#,
     ),
     (
         TOOL_CHECKPOINT_SAVE,

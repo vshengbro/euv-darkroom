@@ -206,6 +206,10 @@ fn open_photo_file(
             layers.push(layer);
         }
         Document::from_layers(layers)?
+    } else if RAW_FILE_EXTENSIONS.contains(&ext.as_str()) {
+        let img: Rgba32FImage =
+            Formats::decode_raw_with_options(&bytes, &RawDevelopOptions::default())?;
+        Document::new(img)?
     } else {
         let frames: Vec<Rgba32FImage> = Formats::decode(&bytes, &ext)?;
         if frames.is_empty() {

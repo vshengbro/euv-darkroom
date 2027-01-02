@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 exclude = ["AGENTS.md", "scripts/", "dist/", ".github/"]
 
+[features]
+raw = ["darkroom-formats/rawler"]
+
 [dev-dependencies]
 tempfile.workspace = true
 
