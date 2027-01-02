@@ -20,6 +20,8 @@ mod wave5;
 use darkroom_core::ColorMath;
 use darkroom_develop::*;
 use image::{Rgba, Rgba32FImage};
+#[cfg(not(debug_assertions))]
+use std::env;
 use std::{
     f32::consts::PI,
     hint::black_box,
