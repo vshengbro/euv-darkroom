@@ -2100,3 +2100,2130 @@ pub(crate) fn box_mean_var_inner(
     }
     Ok((mean, var))
 }
+
+/// Run one O(1) clamp-to-edge sliding horizontal mean box pass across a pair of `f64` rows.
+///
+/// # Arguments
+///
+/// - `&[f64]` - First input `f64` row.
+/// - `&[f64]` - Second input `f64` row.
+/// - `&mut [f64]` - First output `f64` row.
+/// - `&mut [f64]` - Second output `f64` row.
+/// - `usize` - Non-negative box half-width (safe up to `usize::MAX`).
+fn box_row_pair_f64(src0: &[f64], src1: &[f64], dst0: &mut [f64], dst1: &mut [f64], radius: usize) {
+    let n: usize = src0.len();
+    if radius == 0 || n <= 1 {
+        dst0.copy_from_slice(src0);
+        dst1.copy_from_slice(src1);
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let first0: f64 = src0[0];
+    let first1: f64 = src1[0];
+    let last0: f64 = src0[n - 1];
+    let last1: f64 = src1[n - 1];
+    let mut acc0: f64 = (radius as f64 + 1.0) * first0;
+    let mut acc1: f64 = (radius as f64 + 1.0) * first1;
+    let direct_end: usize = radius.min(n - 1);
+    for (&v0, &v1) in src0[1..=direct_end].iter().zip(src1[1..=direct_end].iter()) {
+        acc0 += v0;
+        acc1 += v1;
+    }
+    if radius > n - 1 {
+        let extra: f64 = (radius - (n - 1)) as f64;
+        acc0 += extra * last0;
+        acc1 += extra * last1;
+    }
+    if radius < n / 2 && n > 2 * radius + 1 {
+        for (x, (d0, d1)) in dst0[..radius]
+            .iter_mut()
+            .zip(dst1[..radius].iter_mut())
+            .enumerate()
+        {
+            *d0 = acc0 * inv_w;
+            *d1 = acc1 * inv_w;
+            let add_i: usize = x + radius + 1;
+            acc0 += src0[add_i] - first0;
+            acc1 += src1[add_i] - first1;
+        }
+        let mid_end: usize = n - 1 - radius;
+        for (offset, (d0, d1)) in dst0[radius..mid_end]
+            .iter_mut()
+            .zip(dst1[radius..mid_end].iter_mut())
+            .enumerate()
+        {
+            let x: usize = radius + offset;
+            *d0 = acc0 * inv_w;
+            *d1 = acc1 * inv_w;
+            let add_i: usize = x + radius + 1;
+            let sub_i: usize = x - radius;
+            acc0 += src0[add_i] - src0[sub_i];
+            acc1 += src1[add_i] - src1[sub_i];
+        }
+        for (offset, (d0, d1)) in dst0[mid_end..n]
+            .iter_mut()
+            .zip(dst1[mid_end..n].iter_mut())
+            .enumerate()
+        {
+            let x: usize = mid_end + offset;
+            *d0 = acc0 * inv_w;
+            *d1 = acc1 * inv_w;
+            if x + 1 < n {
+                let sub_i: usize = x - radius;
+                acc0 += last0 - src0[sub_i];
+                acc1 += last1 - src1[sub_i];
+            }
+        }
+    } else {
+        for (x, (d0, d1)) in dst0.iter_mut().zip(dst1.iter_mut()).enumerate().take(n) {
+            *d0 = acc0 * inv_w;
+            *d1 = acc1 * inv_w;
+            if x + 1 < n {
+                let drop_i: usize = x.saturating_sub(radius);
+                let add_i: usize = x.saturating_add(radius).saturating_add(1).min(n - 1);
+                acc0 += src0[add_i] - src0[drop_i];
+                acc1 += src1[add_i] - src1[drop_i];
+            }
+        }
+    }
+}
+
+/// Run one O(1) horizontal box pass computing local means of `(src, guide * src)` from sanitized `f32` rows.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Guide row slice.
+/// - `&[f32]` - Source row slice.
+/// - `&mut [f64]` - Output horizontal mean of `src`.
+/// - `&mut [f64]` - Output horizontal mean of `guide * src`.
+/// - `usize` - Non-negative box half-width.
+fn box_row_cross_f64(
+    guide: &[f32],
+    src: &[f32],
+    dst_p: &mut [f64],
+    dst_gp: &mut [f64],
+    radius: usize,
+) {
+    let n: usize = src.len();
+    if radius == 0 || n <= 1 {
+        for ((dp, dgp), (&gv, &sv)) in dst_p
+            .iter_mut()
+            .zip(dst_gp.iter_mut())
+            .zip(guide.iter().zip(src.iter()))
+        {
+            let g: f64 = sanitize_mean_var_val(gv);
+            let p: f64 = sanitize_mean_var_val(sv);
+            *dp = p;
+            *dgp = g * p;
+        }
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let first_g: f64 = sanitize_mean_var_val(guide[0]);
+    let first_p: f64 = sanitize_mean_var_val(src[0]);
+    let first_gp: f64 = first_g * first_p;
+    let last_g: f64 = sanitize_mean_var_val(guide[n - 1]);
+    let last_p: f64 = sanitize_mean_var_val(src[n - 1]);
+    let last_gp: f64 = last_g * last_p;
+    let mut acc_p: f64 = (radius as f64 + 1.0) * first_p;
+    let mut acc_gp: f64 = (radius as f64 + 1.0) * first_gp;
+    let direct_end: usize = radius.min(n - 1);
+    for (&gv, &sv) in guide[1..=direct_end].iter().zip(src[1..=direct_end].iter()) {
+        let g: f64 = sanitize_mean_var_val(gv);
+        let p: f64 = sanitize_mean_var_val(sv);
+        acc_p += p;
+        acc_gp += g * p;
+    }
+    if radius > n - 1 {
+        let extra: f64 = (radius - (n - 1)) as f64;
+        acc_p += extra * last_p;
+        acc_gp += extra * last_gp;
+    }
+    if radius < n / 2 && n > 2 * radius + 1 {
+        for (x, (dp, dgp)) in dst_p[..radius]
+            .iter_mut()
+            .zip(dst_gp[..radius].iter_mut())
+            .enumerate()
+        {
+            *dp = acc_p * inv_w;
+            *dgp = acc_gp * inv_w;
+            let add_i: usize = x + radius + 1;
+            let ag: f64 = sanitize_mean_var_val(guide[add_i]);
+            let ap: f64 = sanitize_mean_var_val(src[add_i]);
+            acc_p += ap - first_p;
+            acc_gp += ag * ap - first_gp;
+        }
+        let mid_end: usize = n - 1 - radius;
+        for (offset, (dp, dgp)) in dst_p[radius..mid_end]
+            .iter_mut()
+            .zip(dst_gp[radius..mid_end].iter_mut())
+            .enumerate()
+        {
+            let x: usize = radius + offset;
+            *dp = acc_p * inv_w;
+            *dgp = acc_gp * inv_w;
+            let add_i: usize = x + radius + 1;
+            let sub_i: usize = x - radius;
+            let ag: f64 = sanitize_mean_var_val(guide[add_i]);
+            let ap: f64 = sanitize_mean_var_val(src[add_i]);
+            let sg: f64 = sanitize_mean_var_val(guide[sub_i]);
+            let sp: f64 = sanitize_mean_var_val(src[sub_i]);
+            acc_p += ap - sp;
+            acc_gp += ag * ap - sg * sp;
+        }
+        for (offset, (dp, dgp)) in dst_p[mid_end..n]
+            .iter_mut()
+            .zip(dst_gp[mid_end..n].iter_mut())
+            .enumerate()
+        {
+            let x: usize = mid_end + offset;
+            *dp = acc_p * inv_w;
+            *dgp = acc_gp * inv_w;
+            if x + 1 < n {
+                let sub_i: usize = x - radius;
+                let sg: f64 = sanitize_mean_var_val(guide[sub_i]);
+                let sp: f64 = sanitize_mean_var_val(src[sub_i]);
+                acc_p += last_p - sp;
+                acc_gp += last_gp - sg * sp;
+            }
+        }
+    } else {
+        for (x, (dp, dgp)) in dst_p.iter_mut().zip(dst_gp.iter_mut()).enumerate().take(n) {
+            *dp = acc_p * inv_w;
+            *dgp = acc_gp * inv_w;
+            if x + 1 < n {
+                let drop_i: usize = x.saturating_sub(radius);
+                let add_i: usize = x.saturating_add(radius).saturating_add(1).min(n - 1);
+                let dg: f64 = sanitize_mean_var_val(guide[drop_i]);
+                let dp_v: f64 = sanitize_mean_var_val(src[drop_i]);
+                let ag: f64 = sanitize_mean_var_val(guide[add_i]);
+                let ap_v: f64 = sanitize_mean_var_val(src[add_i]);
+                acc_p += ap_v - dp_v;
+                acc_gp += ag * ap_v - dg * dp_v;
+            }
+        }
+    }
+}
+
+/// Initialize vertical band sliding accumulators for one `f64` plane at starting row `y0`.
+///
+/// # Arguments
+///
+/// - `&[f64]` - Horizontally filtered `f64` plane (`width * height`).
+/// - `&mut [f64]` - Accumulator buffer of length `width` (zero-initialized).
+/// - `(usize, usize, usize, usize)` - Tuple `(width, height, y0, radius)`.
+fn init_vertical_box_acc(plane: &[f64], acc: &mut [f64], meta: (usize, usize, usize, usize)) {
+    let (width, height, y0, radius): (usize, usize, usize, usize) = meta;
+    let y0_i: i128 = y0 as i128;
+    let r_i: i128 = radius as i128;
+    let h_last: i128 = (height - 1) as i128;
+    let left_pad: f64 = (r_i - y0_i).max(0) as f64;
+    let right_pad: f64 = (y0_i + r_i - h_last).max(0) as f64;
+    let lo: usize = (y0_i - r_i).clamp(0, h_last) as usize;
+    let hi: usize = (y0_i + r_i).clamp(0, h_last) as usize;
+    if left_pad > 0.0 {
+        for (a, &top) in acc.iter_mut().zip(plane[..width].iter()) {
+            *a += left_pad * top;
+        }
+    }
+    for ry in lo..=hi {
+        let off: usize = ry * width;
+        for (a, &val) in acc.iter_mut().zip(plane[off..off + width].iter()) {
+            *a += val;
+        }
+    }
+    if right_pad > 0.0 {
+        let bot_off: usize = (height - 1) * width;
+        for (a, &bot) in acc.iter_mut().zip(plane[bot_off..bot_off + width].iter()) {
+            *a += right_pad * bot;
+        }
+    }
+}
+
+/// Stream vertical self-guided coefficients `(a, b)` for one band of rows.
+///
+/// # Arguments
+///
+/// - `&[f64]` - Horizontal mean plane `h_i`.
+/// - `&[f64]` - Horizontal squared-mean plane `h_ii`.
+/// - `&mut [f64]` - Output `a` coefficient band.
+/// - `&mut [f64]` - Output `b` coefficient band.
+/// - `(usize, usize, usize, usize, f64)` - Tuple `(width, height, y0, radius, eps)`.
+fn guided_self_ab_band(
+    h_i: &[f64],
+    h_ii: &[f64],
+    out_a: &mut [f64],
+    out_b: &mut [f64],
+    meta: (usize, usize, usize, usize, f64),
+) {
+    let (width, height, y0, radius, eps_d): (usize, usize, usize, usize, f64) = meta;
+    let band_rows: usize = out_a.len() / width;
+    if band_rows == 0 {
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let mut acc_i: Vec<f64> = vec![0.0; width];
+    let mut acc_ii: Vec<f64> = vec![0.0; width];
+    init_vertical_box_acc(h_i, &mut acc_i, (width, height, y0, radius));
+    init_vertical_box_acc(h_ii, &mut acc_ii, (width, height, y0, radius));
+    for (local_y, (a_row, b_row)) in out_a
+        .chunks_exact_mut(width)
+        .zip(out_b.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let y: usize = y0 + local_y;
+        if local_y + 1 < band_rows {
+            let sub_off: usize = y.saturating_sub(radius) * width;
+            let add_off: usize = y.saturating_add(radius).saturating_add(1).min(height - 1) * width;
+            let sub_i: &[f64] = &h_i[sub_off..sub_off + width];
+            let sub_ii: &[f64] = &h_ii[sub_off..sub_off + width];
+            let add_i: &[f64] = &h_i[add_off..add_off + width];
+            let add_ii: &[f64] = &h_ii[add_off..add_off + width];
+            for (x, (da, db)) in a_row.iter_mut().zip(b_row.iter_mut()).enumerate() {
+                let mi: f64 = acc_i[x] * inv_w;
+                let mii: f64 = acc_ii[x] * inv_w;
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let a: f64 = var_i / (var_i + eps_d);
+                *da = a;
+                *db = mi * (1.0 - a);
+                acc_i[x] += add_i[x] - sub_i[x];
+                acc_ii[x] += add_ii[x] - sub_ii[x];
+            }
+        } else {
+            for (x, (da, db)) in a_row.iter_mut().zip(b_row.iter_mut()).enumerate() {
+                let mi: f64 = acc_i[x] * inv_w;
+                let mii: f64 = acc_ii[x] * inv_w;
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let a: f64 = var_i / (var_i + eps_d);
+                *da = a;
+                *db = mi * (1.0 - a);
+            }
+        }
+    }
+}
+
+/// Stream vertical cross-guided coefficients `(a, b)` for one band of rows.
+///
+/// # Arguments
+///
+/// - `(&[f64], &[f64], &[f64], &[f64])` - Tuple `(h_i, h_ii, h_p, h_ip)` horizontal mean planes.
+/// - `&mut [f64]` - Output `a` coefficient band.
+/// - `&mut [f64]` - Output `b` coefficient band.
+/// - `(usize, usize, usize, usize, f64)` - Tuple `(width, height, y0, radius, eps)`.
+fn guided_cross_ab_band(
+    horiz: (&[f64], &[f64], &[f64], &[f64]),
+    out_a: &mut [f64],
+    out_b: &mut [f64],
+    meta: (usize, usize, usize, usize, f64),
+) {
+    let (h_i, h_ii, h_p, h_ip): (&[f64], &[f64], &[f64], &[f64]) = horiz;
+    let (width, height, y0, radius, eps_d): (usize, usize, usize, usize, f64) = meta;
+    let band_rows: usize = out_a.len() / width;
+    if band_rows == 0 {
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let mut acc_i: Vec<f64> = vec![0.0; width];
+    let mut acc_ii: Vec<f64> = vec![0.0; width];
+    let mut acc_p: Vec<f64> = vec![0.0; width];
+    let mut acc_ip: Vec<f64> = vec![0.0; width];
+    let init_meta: (usize, usize, usize, usize) = (width, height, y0, radius);
+    init_vertical_box_acc(h_i, &mut acc_i, init_meta);
+    init_vertical_box_acc(h_ii, &mut acc_ii, init_meta);
+    init_vertical_box_acc(h_p, &mut acc_p, init_meta);
+    init_vertical_box_acc(h_ip, &mut acc_ip, init_meta);
+    for (local_y, (a_row, b_row)) in out_a
+        .chunks_exact_mut(width)
+        .zip(out_b.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let y: usize = y0 + local_y;
+        if local_y + 1 < band_rows {
+            let sub_off: usize = y.saturating_sub(radius) * width;
+            let add_off: usize = y.saturating_add(radius).saturating_add(1).min(height - 1) * width;
+            let sub_i: &[f64] = &h_i[sub_off..sub_off + width];
+            let sub_ii: &[f64] = &h_ii[sub_off..sub_off + width];
+            let sub_p: &[f64] = &h_p[sub_off..sub_off + width];
+            let sub_ip: &[f64] = &h_ip[sub_off..sub_off + width];
+            let add_i: &[f64] = &h_i[add_off..add_off + width];
+            let add_ii: &[f64] = &h_ii[add_off..add_off + width];
+            let add_p: &[f64] = &h_p[add_off..add_off + width];
+            let add_ip: &[f64] = &h_ip[add_off..add_off + width];
+            for (x, (da, db)) in a_row.iter_mut().zip(b_row.iter_mut()).enumerate() {
+                let mi: f64 = acc_i[x] * inv_w;
+                let mii: f64 = acc_ii[x] * inv_w;
+                let mp: f64 = acc_p[x] * inv_w;
+                let mip: f64 = acc_ip[x] * inv_w;
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let cov_ip: f64 = mip - mi * mp;
+                let a: f64 = cov_ip / (var_i + eps_d);
+                *da = a;
+                *db = mp - a * mi;
+                acc_i[x] += add_i[x] - sub_i[x];
+                acc_ii[x] += add_ii[x] - sub_ii[x];
+                acc_p[x] += add_p[x] - sub_p[x];
+                acc_ip[x] += add_ip[x] - sub_ip[x];
+            }
+        } else {
+            for (x, (da, db)) in a_row.iter_mut().zip(b_row.iter_mut()).enumerate() {
+                let mi: f64 = acc_i[x] * inv_w;
+                let mii: f64 = acc_ii[x] * inv_w;
+                let mp: f64 = acc_p[x] * inv_w;
+                let mip: f64 = acc_ip[x] * inv_w;
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let cov_ip: f64 = mip - mi * mp;
+                let a: f64 = cov_ip / (var_i + eps_d);
+                *da = a;
+                *db = mp - a * mi;
+            }
+        }
+    }
+}
+
+/// Stream final vertical `(mean_a, mean_b)` averages and evaluate `q = mean_a * guide + mean_b` for one row band.
+///
+/// # Arguments
+///
+/// - `&[f64]` - Horizontal mean of `a` coefficients.
+/// - `&[f64]` - Horizontal mean of `b` coefficients.
+/// - `&[f32]` - Guide slice for this output band (`band_rows * width`).
+/// - `&mut [f32]` - Output filtered slice for this band (`band_rows * width`).
+/// - `(usize, usize, usize, usize)` - Tuple `(width, height, y0, radius)`.
+fn guided_apply_ab_band(
+    h_a: &[f64],
+    h_b: &[f64],
+    guide_band: &[f32],
+    out_band: &mut [f32],
+    meta: (usize, usize, usize, usize),
+) {
+    let (width, height, y0, radius): (usize, usize, usize, usize) = meta;
+    let band_rows: usize = out_band.len() / width;
+    if band_rows == 0 {
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let mut acc_a: Vec<f64> = vec![0.0; width];
+    let mut acc_b: Vec<f64> = vec![0.0; width];
+    init_vertical_box_acc(h_a, &mut acc_a, (width, height, y0, radius));
+    init_vertical_box_acc(h_b, &mut acc_b, (width, height, y0, radius));
+    for (local_y, (dst_row, g_row)) in out_band
+        .chunks_exact_mut(width)
+        .zip(guide_band.chunks_exact(width))
+        .enumerate()
+    {
+        let y: usize = y0 + local_y;
+        if local_y + 1 < band_rows {
+            let sub_off: usize = y.saturating_sub(radius) * width;
+            let add_off: usize = y.saturating_add(radius).saturating_add(1).min(height - 1) * width;
+            let sub_a: &[f64] = &h_a[sub_off..sub_off + width];
+            let sub_b: &[f64] = &h_b[sub_off..sub_off + width];
+            let add_a: &[f64] = &h_a[add_off..add_off + width];
+            let add_b: &[f64] = &h_b[add_off..add_off + width];
+            for (x, (dst, &gv)) in dst_row.iter_mut().zip(g_row.iter()).enumerate() {
+                let ma: f64 = acc_a[x] * inv_w;
+                let mb: f64 = acc_b[x] * inv_w;
+                *dst = (ma * sanitize_mean_var_val(gv) + mb) as f32;
+                acc_a[x] += add_a[x] - sub_a[x];
+                acc_b[x] += add_b[x] - sub_b[x];
+            }
+        } else {
+            for (x, (dst, &gv)) in dst_row.iter_mut().zip(g_row.iter()).enumerate() {
+                let ma: f64 = acc_a[x] * inv_w;
+                let mb: f64 = acc_b[x] * inv_w;
+                *dst = (ma * sanitize_mean_var_val(gv) + mb) as f32;
+            }
+        }
+    }
+}
+
+/// Execute exact O(N) edge-preserving guided image filtering in `f64` precision with zero transpose.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Guidance plane (`width * height`).
+/// - `&[f32]` - Input filtering plane (`width * height`).
+/// - `usize` - Plane width in pixels.
+/// - `usize` - Plane height in pixels.
+/// - `usize` - Non-negative box radius.
+/// - `f32` - Regularization parameter `eps`.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Guided-filtered plane or dimension mismatch error.
+pub(crate) fn guided_filter_inner(
+    guide: &[f32],
+    src: &[f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    eps: f32,
+) -> Result<Vec<f32>, String> {
+    let mismatch: bool = width.checked_mul(height) != Some(guide.len()) || guide.len() != src.len();
+    if mismatch {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if radius == 0 {
+        return Ok(src
+            .iter()
+            .map(|&v: &f32| sanitize_mean_var_val(v) as f32)
+            .collect());
+    }
+    let eps_d: f64 = if eps.is_finite() {
+        f64::from(eps).max(1.0e-12)
+    } else {
+        1.0e-6
+    };
+    let n: usize = width * height;
+    let self_guided: bool = ptr::eq(guide.as_ptr(), src.as_ptr());
+    let mut h_i: Vec<f64> = vec![0.0; n];
+    let mut h_ii: Vec<f64> = vec![0.0; n];
+    let h_chunk_elems: usize = TRANSPOSE_TILE_WIDE * width;
+    if n >= MATH_PAR_THRESHOLD {
+        h_i.par_chunks_mut(h_chunk_elems)
+            .zip(h_ii.par_chunks_mut(h_chunk_elems))
+            .zip(guide.par_chunks(h_chunk_elems))
+            .for_each(|((di_c, dii_c), g_c): ((&mut [f64], &mut [f64]), &[f32])| {
+                for ((di_r, dii_r), g_r) in di_c
+                    .chunks_mut(width)
+                    .zip(dii_c.chunks_mut(width))
+                    .zip(g_c.chunks(width))
+                {
+                    box_row_mean_sq_f64(g_r, di_r, dii_r, radius);
+                }
+            });
+    } else {
+        for ((di_r, dii_r), g_r) in h_i
+            .chunks_mut(width)
+            .zip(h_ii.chunks_mut(width))
+            .zip(guide.chunks(width))
+        {
+            box_row_mean_sq_f64(g_r, di_r, dii_r, radius);
+        }
+    }
+    let band_rows: usize = height
+        .div_ceil(16)
+        .max(radius.saturating_mul(2))
+        .max(1)
+        .min(height);
+    let band_elems: usize = band_rows * width;
+    let mut a_plane: Vec<f64> = vec![0.0; n];
+    let mut b_plane: Vec<f64> = vec![0.0; n];
+    if self_guided {
+        if height == 1 {
+            for ((da, db), (&mi, &mii)) in a_plane
+                .iter_mut()
+                .zip(b_plane.iter_mut())
+                .zip(h_i.iter().zip(h_ii.iter()))
+            {
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let a: f64 = var_i / (var_i + eps_d);
+                *da = a;
+                *db = mi * (1.0 - a);
+            }
+        } else if n >= MATH_PAR_THRESHOLD && band_rows < height {
+            a_plane
+                .par_chunks_mut(band_elems)
+                .zip(b_plane.par_chunks_mut(band_elems))
+                .enumerate()
+                .for_each(|(band_idx, (oa, ob)): (usize, (&mut [f64], &mut [f64]))| {
+                    let y0: usize = band_idx * band_rows;
+                    guided_self_ab_band(&h_i, &h_ii, oa, ob, (width, height, y0, radius, eps_d));
+                });
+        } else {
+            guided_self_ab_band(
+                &h_i,
+                &h_ii,
+                &mut a_plane,
+                &mut b_plane,
+                (width, height, 0, radius, eps_d),
+            );
+        }
+    } else {
+        let mut h_p: Vec<f64> = vec![0.0; n];
+        let mut h_ip: Vec<f64> = vec![0.0; n];
+        if n >= MATH_PAR_THRESHOLD {
+            h_p.par_chunks_mut(h_chunk_elems)
+                .zip(h_ip.par_chunks_mut(h_chunk_elems))
+                .enumerate()
+                .for_each(
+                    |(chunk_idx, (dp_c, dip_c)): (usize, (&mut [f64], &mut [f64]))| {
+                        let start: usize = chunk_idx * h_chunk_elems;
+                        let end: usize = start + dp_c.len();
+                        let g_c: &[f32] = &guide[start..end];
+                        let s_c: &[f32] = &src[start..end];
+                        for (((dp_r, dip_r), g_r), s_r) in dp_c
+                            .chunks_mut(width)
+                            .zip(dip_c.chunks_mut(width))
+                            .zip(g_c.chunks(width))
+                            .zip(s_c.chunks(width))
+                        {
+                            box_row_cross_f64(g_r, s_r, dp_r, dip_r, radius);
+                        }
+                    },
+                );
+        } else {
+            for (((dp_r, dip_r), g_r), s_r) in h_p
+                .chunks_mut(width)
+                .zip(h_ip.chunks_mut(width))
+                .zip(guide.chunks(width))
+                .zip(src.chunks(width))
+            {
+                box_row_cross_f64(g_r, s_r, dp_r, dip_r, radius);
+            }
+        }
+        if height == 1 {
+            for (((da, db), (&mi, &mii)), (&mp, &mip)) in a_plane
+                .iter_mut()
+                .zip(b_plane.iter_mut())
+                .zip(h_i.iter().zip(h_ii.iter()))
+                .zip(h_p.iter().zip(h_ip.iter()))
+            {
+                let var_i: f64 = (mii - mi * mi).max(0.0);
+                let cov_ip: f64 = mip - mi * mp;
+                let a: f64 = cov_ip / (var_i + eps_d);
+                *da = a;
+                *db = mp - a * mi;
+            }
+        } else if n >= MATH_PAR_THRESHOLD && band_rows < height {
+            a_plane
+                .par_chunks_mut(band_elems)
+                .zip(b_plane.par_chunks_mut(band_elems))
+                .enumerate()
+                .for_each(|(band_idx, (oa, ob)): (usize, (&mut [f64], &mut [f64]))| {
+                    let y0: usize = band_idx * band_rows;
+                    guided_cross_ab_band(
+                        (&h_i, &h_ii, &h_p, &h_ip),
+                        oa,
+                        ob,
+                        (width, height, y0, radius, eps_d),
+                    );
+                });
+        } else {
+            guided_cross_ab_band(
+                (&h_i, &h_ii, &h_p, &h_ip),
+                &mut a_plane,
+                &mut b_plane,
+                (width, height, 0, radius, eps_d),
+            );
+        }
+    }
+    if n >= MATH_PAR_THRESHOLD {
+        h_i.par_chunks_mut(h_chunk_elems)
+            .zip(h_ii.par_chunks_mut(h_chunk_elems))
+            .enumerate()
+            .for_each(
+                |(chunk_idx, (da_c, db_c)): (usize, (&mut [f64], &mut [f64]))| {
+                    let start: usize = chunk_idx * h_chunk_elems;
+                    let end: usize = start + da_c.len();
+                    let a_c: &[f64] = &a_plane[start..end];
+                    let b_c: &[f64] = &b_plane[start..end];
+                    for (((da_r, db_r), a_r), b_r) in da_c
+                        .chunks_mut(width)
+                        .zip(db_c.chunks_mut(width))
+                        .zip(a_c.chunks(width))
+                        .zip(b_c.chunks(width))
+                    {
+                        box_row_pair_f64(a_r, b_r, da_r, db_r, radius);
+                    }
+                },
+            );
+    } else {
+        for (((da_r, db_r), a_r), b_r) in h_i
+            .chunks_mut(width)
+            .zip(h_ii.chunks_mut(width))
+            .zip(a_plane.chunks(width))
+            .zip(b_plane.chunks(width))
+        {
+            box_row_pair_f64(a_r, b_r, da_r, db_r, radius);
+        }
+    }
+    let mut out: Vec<f32> = vec![0.0; n];
+    if height == 1 {
+        for ((dst, &gv), (&ma, &mb)) in out
+            .iter_mut()
+            .zip(guide.iter())
+            .zip(h_i.iter().zip(h_ii.iter()))
+        {
+            *dst = (ma * sanitize_mean_var_val(gv) + mb) as f32;
+        }
+        return Ok(out);
+    }
+    if n >= MATH_PAR_THRESHOLD && band_rows < height {
+        out.par_chunks_mut(band_elems)
+            .zip(guide.par_chunks(band_elems))
+            .enumerate()
+            .for_each(|(band_idx, (out_b, g_b)): (usize, (&mut [f32], &[f32]))| {
+                let y0: usize = band_idx * band_rows;
+                guided_apply_ab_band(&h_i, &h_ii, g_b, out_b, (width, height, y0, radius));
+            });
+    } else {
+        guided_apply_ab_band(&h_i, &h_ii, guide, &mut out, (width, height, 0, radius));
+    }
+    Ok(out)
+}
+
+/// Build a normalized symmetric 1D `f64` Gaussian kernel for 3D bilateral grid blurring.
+///
+/// # Arguments
+///
+/// - `f64` - Effective grid-space standard deviation.
+///
+/// # Returns
+///
+/// - `Vec<f64>` - Normalized 1D odd-length kernel (`[1.0]` when `sigma < 0.25`).
+fn build_grid_gaussian_1d(sigma: f64) -> Vec<f64> {
+    if sigma < 0.25 {
+        return vec![1.0];
+    }
+    let radius: usize = (sigma * 3.0).ceil().clamp(1.0, 12.0) as usize;
+    let inv_2s2: f64 = 1.0 / (2.0 * sigma * sigma);
+    let mut k: Vec<f64> = Vec::with_capacity(2 * radius + 1);
+    let mut sum: f64 = 0.0;
+    for d in -(radius as isize)..=(radius as isize) {
+        let w: f64 = (-((d * d) as f64) * inv_2s2).exp();
+        k.push(w);
+        sum += w;
+    }
+    let inv_sum: f64 = 1.0 / sum;
+    for w in k.iter_mut() {
+        *w *= inv_sum;
+    }
+    k
+}
+
+/// Blur one `[value_sum, weight_sum]` 3D bilateral grid along Z (stride 1), X (stride `gz`), and Y (stride `gx * gz`).
+///
+/// # Arguments
+///
+/// - `&mut [[f64; 2]]` - Primary 3D homogeneous grid (`gy * gx * gz`).
+/// - `&mut [[f64; 2]]` - Scratch 3D grid of identical length.
+/// - `(usize, usize, usize)` - Grid dimensions `(gx, gy, gz)`.
+/// - `&[f64]` - Spatial 1D Gaussian kernel.
+/// - `&[f64]` - Range 1D Gaussian kernel.
+fn blur_bilateral_grid_3d(
+    grid: &mut [[f64; 2]],
+    tmp: &mut [[f64; 2]],
+    dims: (usize, usize, usize),
+    ks: &[f64],
+    kr: &[f64],
+) {
+    let (gx, gy, gz): (usize, usize, usize) = dims;
+    let plane_stride: usize = gx * gz;
+    if kr.len() > 1 {
+        let rz: isize = (kr.len() / 2) as isize;
+        let gz_i: isize = gz as isize;
+        tmp.par_chunks_mut(gz).zip(grid.par_chunks(gz)).for_each(
+            |(dst_z, src_z): (&mut [[f64; 2]], &[[f64; 2]])| {
+                for (z, out_c) in dst_z.iter_mut().enumerate() {
+                    let mut s0: f64 = 0.0;
+                    let mut s1: f64 = 0.0;
+                    for (ki, &w) in kr.iter().enumerate() {
+                        let nz: isize = z as isize + ki as isize - rz;
+                        if nz >= 0 && nz < gz_i {
+                            let c: [f64; 2] = src_z[nz as usize];
+                            s0 += c[0] * w;
+                            s1 += c[1] * w;
+                        }
+                    }
+                    *out_c = [s0, s1];
+                }
+            },
+        );
+    } else {
+        tmp.copy_from_slice(grid);
+    }
+    if ks.len() > 1 {
+        let rx: isize = (ks.len() / 2) as isize;
+        let gx_i: isize = gx as isize;
+        grid.par_chunks_mut(plane_stride)
+            .zip(tmp.par_chunks(plane_stride))
+            .for_each(|(dst_p, src_p): (&mut [[f64; 2]], &[[f64; 2]])| {
+                for x in 0..gx {
+                    let dst_col: &mut [[f64; 2]] = &mut dst_p[x * gz..(x + 1) * gz];
+                    dst_col.fill([0.0, 0.0]);
+                    for (ki, &w) in ks.iter().enumerate() {
+                        let nx: isize = x as isize + ki as isize - rx;
+                        if nx >= 0 && nx < gx_i {
+                            let src_col: &[[f64; 2]] =
+                                &src_p[nx as usize * gz..(nx as usize + 1) * gz];
+                            for (dc, sc) in dst_col.iter_mut().zip(src_col.iter()) {
+                                dc[0] += sc[0] * w;
+                                dc[1] += sc[1] * w;
+                            }
+                        }
+                    }
+                }
+            });
+        let gy_i: isize = gy as isize;
+        tmp.par_chunks_mut(plane_stride).enumerate().for_each(
+            |(y, dst_p): (usize, &mut [[f64; 2]])| {
+                dst_p.fill([0.0, 0.0]);
+                for (ki, &w) in ks.iter().enumerate() {
+                    let ny: isize = y as isize + ki as isize - rx;
+                    if ny >= 0 && ny < gy_i {
+                        let src_p: &[[f64; 2]] =
+                            &grid[ny as usize * plane_stride..(ny as usize + 1) * plane_stride];
+                        for (dc, sc) in dst_p.iter_mut().zip(src_p.iter()) {
+                            dc[0] += sc[0] * w;
+                            dc[1] += sc[1] * w;
+                        }
+                    }
+                }
+            },
+        );
+        grid.copy_from_slice(tmp);
+    } else {
+        grid.copy_from_slice(tmp);
+    }
+}
+
+/// Splat all input rows touching bilateral grid slice `gy_k` into `dst_plane` using trilinear hat weights.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `&mut [[f64; 2]]` - Disjoint `[value_sum, weight_sum]` slice for grid coordinate `gy_k`.
+/// - `(usize, usize, usize, usize, usize)` - Tuple `(width, height, gy_k, gx, gz)`.
+/// - `(f64, f64, f64, f64)` - Tuple `(min_v, ss, inv_ss, inv_sr)`.
+fn splat_bilateral_grid_y(
+    plane: &[f32],
+    dst_plane: &mut [[f64; 2]],
+    dims: (usize, usize, usize, usize, usize),
+    scale: (f64, f64, f64, f64),
+) {
+    let (width, height, gy_k, gx, gz): (usize, usize, usize, usize, usize) = dims;
+    let (min_v, ss, inv_ss, inv_sr): (f64, f64, f64, f64) = scale;
+    let pad_f: f64 = BILATERAL_GRID_PAD as f64;
+    let max_kx: usize = gx - 2;
+    let max_kz: usize = gz - 2;
+    let y_start: usize = ((gy_k as f64 - pad_f - 1.0) * ss).floor().max(0.0) as usize;
+    let y_end: usize = ((gy_k as f64 - pad_f + 1.0) * ss)
+        .ceil()
+        .clamp(0.0, height as f64) as usize;
+    for y in y_start..y_end {
+        let yf: f64 = y as f64 * inv_ss + pad_f;
+        let wy: f64 = 1.0 - (yf - gy_k as f64).abs();
+        if wy <= 0.0 {
+            continue;
+        }
+        let row: &[f32] = &plane[y * width..(y + 1) * width];
+        for (x, &raw_v) in row.iter().enumerate() {
+            if !raw_v.is_finite() {
+                continue;
+            }
+            let vd: f64 = f64::from(raw_v);
+            let xf: f64 = x as f64 * inv_ss + pad_f;
+            let zf: f64 = ((vd - min_v) * inv_sr + pad_f).clamp(pad_f, (gz - 2) as f64);
+            let kx: usize = (xf.floor() as usize).min(max_kx);
+            let kz: usize = (zf.floor() as usize).min(max_kz);
+            let fx: f64 = xf - kx as f64;
+            let fz: f64 = zf - kz as f64;
+            let wx0: f64 = wy * (1.0 - fx);
+            let wx1: f64 = wy * fx;
+            let w00: f64 = wx0 * (1.0 - fz);
+            let w01: f64 = wx0 * fz;
+            let w10: f64 = wx1 * (1.0 - fz);
+            let w11: f64 = wx1 * fz;
+            let idx0: usize = kx * gz + kz;
+            let idx1: usize = (kx + 1) * gz + kz;
+            dst_plane[idx0][0] += w00 * vd;
+            dst_plane[idx0][1] += w00;
+            dst_plane[idx0 + 1][0] += w01 * vd;
+            dst_plane[idx0 + 1][1] += w01;
+            dst_plane[idx1][0] += w10 * vd;
+            dst_plane[idx1][1] += w10;
+            dst_plane[idx1 + 1][0] += w11 * vd;
+            dst_plane[idx1 + 1][1] += w11;
+        }
+    }
+}
+
+/// Slice one output row from the blurred 3D bilateral grid via trilinear interpolation.
+///
+/// # Arguments
+///
+/// - `&[[f64; 2]]` - Blurred 3D homogeneous grid (`gy * gx * gz`).
+/// - `&[f32]` - Input source row of length `width`.
+/// - `&mut [f32]` - Output filtered row of length `width`.
+/// - `(usize, usize, usize, usize)` - Tuple `(y, gx, gy, gz)`.
+/// - `(f64, f64, f64)` - Tuple `(min_v, inv_ss, inv_sr)`.
+fn slice_bilateral_grid_row(
+    grid: &[[f64; 2]],
+    src_row: &[f32],
+    dst_row: &mut [f32],
+    dims: (usize, usize, usize, usize),
+    scale: (f64, f64, f64),
+) {
+    let (y, gx, gy, gz): (usize, usize, usize, usize) = dims;
+    let (min_v, inv_ss, inv_sr): (f64, f64, f64) = scale;
+    let pad_f: f64 = BILATERAL_GRID_PAD as f64;
+    let plane_stride: usize = gx * gz;
+    let max_kx: usize = gx - 2;
+    let max_ky: usize = gy - 2;
+    let max_kz: usize = gz - 2;
+    let yf: f64 = y as f64 * inv_ss + pad_f;
+    let ky: usize = (yf.floor() as usize).min(max_ky);
+    let fy: f64 = yf - ky as f64;
+    let wy0: f64 = 1.0 - fy;
+    let wy1: f64 = fy;
+    let plane0: &[[f64; 2]] = &grid[ky * plane_stride..(ky + 1) * plane_stride];
+    let plane1: &[[f64; 2]] = &grid[(ky + 1) * plane_stride..(ky + 2) * plane_stride];
+    for (x, (dst, &raw_v)) in dst_row.iter_mut().zip(src_row.iter()).enumerate() {
+        let vd: f64 = if raw_v.is_finite() {
+            f64::from(raw_v)
+        } else {
+            min_v
+        };
+        let xf: f64 = x as f64 * inv_ss + pad_f;
+        let zf: f64 = ((vd - min_v) * inv_sr + pad_f).clamp(pad_f, (gz - 2) as f64);
+        let kx: usize = (xf.floor() as usize).min(max_kx);
+        let kz: usize = (zf.floor() as usize).min(max_kz);
+        let fx: f64 = xf - kx as f64;
+        let fz: f64 = zf - kz as f64;
+        let wx0: f64 = 1.0 - fx;
+        let wx1: f64 = fx;
+        let wz0: f64 = 1.0 - fz;
+        let wz1: f64 = fz;
+        let idx0: usize = kx * gz + kz;
+        let idx1: usize = (kx + 1) * gz + kz;
+        let c000: [f64; 2] = plane0[idx0];
+        let c001: [f64; 2] = plane0[idx0 + 1];
+        let c010: [f64; 2] = plane0[idx1];
+        let c011: [f64; 2] = plane0[idx1 + 1];
+        let c100: [f64; 2] = plane1[idx0];
+        let c101: [f64; 2] = plane1[idx0 + 1];
+        let c110: [f64; 2] = plane1[idx1];
+        let c111: [f64; 2] = plane1[idx1 + 1];
+        let v00: f64 = c000[0] * wz0 + c001[0] * wz1;
+        let w00: f64 = c000[1] * wz0 + c001[1] * wz1;
+        let v01: f64 = c010[0] * wz0 + c011[0] * wz1;
+        let w01: f64 = c010[1] * wz0 + c011[1] * wz1;
+        let v10: f64 = c100[0] * wz0 + c101[0] * wz1;
+        let w10: f64 = c100[1] * wz0 + c101[1] * wz1;
+        let v11: f64 = c110[0] * wz0 + c111[0] * wz1;
+        let w11: f64 = c110[1] * wz0 + c111[1] * wz1;
+        let sv: f64 = (v00 * wx0 + v01 * wx1) * wy0 + (v10 * wx0 + v11 * wx1) * wy1;
+        let sw: f64 = (w00 * wx0 + w01 * wx1) * wy0 + (w10 * wx0 + w11 * wx1) * wy1;
+        *dst = if sw > 1.0e-12 {
+            (sv / sw) as f32
+        } else if raw_v.is_finite() {
+            raw_v
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Execute O(N) edge-aware bilateral filtering using a Paris-Durand 3D bilateral grid with zero-atomic parallel splatting.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input row-major scalar plane (`width * height`).
+/// - `usize` - Plane width in pixels.
+/// - `usize` - Plane height in pixels.
+/// - `f32` - Spatial Gaussian standard deviation in pixels.
+/// - `f32` - Intensity range Gaussian standard deviation.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Edge-preserving filtered plane or dimension mismatch error.
+pub(crate) fn bilateral_grid_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    sigma_spatial: f32,
+    sigma_range: f32,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let bad_s: bool = !sigma_spatial.is_finite() || sigma_spatial <= 0.0;
+    let bad_r: bool = !sigma_range.is_finite() || sigma_range <= 0.0;
+    let invalid_sigma: bool = bad_s || bad_r;
+    if invalid_sigma || (width == 1 && height == 1) {
+        return Ok(plane
+            .iter()
+            .map(|&v: &f32| if v.is_finite() { v } else { 0.0 })
+            .collect());
+    }
+    let mut min_v: f64 = f64::INFINITY;
+    let mut max_v: f64 = f64::NEG_INFINITY;
+    let mut has_finite: bool = false;
+    for &v in plane.iter() {
+        if v.is_finite() {
+            let vd: f64 = f64::from(v);
+            if vd < min_v {
+                min_v = vd;
+            }
+            if vd > max_v {
+                max_v = vd;
+            }
+            has_finite = true;
+        }
+    }
+    if !has_finite {
+        return Ok(vec![0.0; width * height]);
+    }
+    let span: f64 = max_v - min_v;
+    if !span.is_finite() || span <= 1.0e-12 {
+        return Ok(vec![min_v as f32; width * height]);
+    }
+    let mut ss: f64 = f64::from(sigma_spatial).max(1.0);
+    let mut sr: f64 = f64::from(sigma_range);
+    let max_rb: f64 = BILATERAL_MAX_RANGE_BINS as f64;
+    if span / sr > max_rb {
+        sr = span / max_rb;
+    }
+    let pad: usize = BILATERAL_GRID_PAD;
+    let pad_total: usize = 2 * pad + 1;
+    let mut raw_gx: usize = (width as f64 / ss).ceil().max(1.0) as usize;
+    let mut raw_gy: usize = (height as f64 / ss).ceil().max(1.0) as usize;
+    let mut raw_gz: usize = (span / sr).ceil().max(1.0) as usize;
+    while (raw_gx + pad_total)
+        .saturating_mul(raw_gy + pad_total)
+        .saturating_mul(raw_gz + pad_total)
+        > BILATERAL_MAX_GRID_CELLS
+    {
+        ss *= 1.5;
+        raw_gx = (width as f64 / ss).ceil().max(1.0) as usize;
+        raw_gy = (height as f64 / ss).ceil().max(1.0) as usize;
+        if raw_gx <= 16 && raw_gy <= 16 && raw_gz > 8 {
+            raw_gz = (raw_gz / 2).max(8);
+            sr = span / raw_gz as f64;
+        }
+    }
+    let gx: usize = raw_gx + pad_total;
+    let gy: usize = raw_gy + pad_total;
+    let gz: usize = raw_gz + pad_total;
+    let plane_stride: usize = gx * gz;
+    let total_cells: usize = gy * plane_stride;
+    let mut grid: Vec<[f64; 2]> = vec![[0.0; 2]; total_cells];
+    let inv_ss: f64 = 1.0 / ss;
+    let inv_sr: f64 = 1.0 / sr;
+    if width * height >= MATH_PAR_THRESHOLD {
+        grid.par_chunks_mut(plane_stride).enumerate().for_each(
+            |(gy_k, dst_plane): (usize, &mut [[f64; 2]])| {
+                splat_bilateral_grid_y(
+                    plane,
+                    dst_plane,
+                    (width, height, gy_k, gx, gz),
+                    (min_v, ss, inv_ss, inv_sr),
+                );
+            },
+        );
+    } else {
+        grid.chunks_mut(plane_stride).enumerate().for_each(
+            |(gy_k, dst_plane): (usize, &mut [[f64; 2]])| {
+                splat_bilateral_grid_y(
+                    plane,
+                    dst_plane,
+                    (width, height, gy_k, gx, gz),
+                    (min_v, ss, inv_ss, inv_sr),
+                );
+            },
+        );
+    }
+    let gs_ratio: f64 = f64::from(sigma_spatial) * inv_ss;
+    let gr_ratio: f64 = f64::from(sigma_range) * inv_sr;
+    let ks: Vec<f64> = build_grid_gaussian_1d((gs_ratio * gs_ratio - 0.16).max(0.0).sqrt());
+    let kr: Vec<f64> = build_grid_gaussian_1d((gr_ratio * gr_ratio - 0.16).max(0.0).sqrt());
+    let mut tmp: Vec<[f64; 2]> = vec![[0.0; 2]; total_cells];
+    blur_bilateral_grid_3d(&mut grid, &mut tmp, (gx, gy, gz), &ks, &kr);
+    let mut out: Vec<f32> = vec![0.0; width * height];
+    if width * height >= MATH_PAR_THRESHOLD {
+        out.par_chunks_mut(width)
+            .zip(plane.par_chunks(width))
+            .enumerate()
+            .for_each(|(y, (dst_row, src_row)): (usize, (&mut [f32], &[f32]))| {
+                slice_bilateral_grid_row(
+                    &grid,
+                    src_row,
+                    dst_row,
+                    (y, gx, gy, gz),
+                    (min_v, inv_ss, inv_sr),
+                );
+            });
+    } else {
+        out.chunks_mut(width)
+            .zip(plane.chunks(width))
+            .enumerate()
+            .for_each(|(y, (dst_row, src_row)): (usize, (&mut [f32], &[f32]))| {
+                slice_bilateral_grid_row(
+                    &grid,
+                    src_row,
+                    dst_row,
+                    (y, gx, gy, gz),
+                    (min_v, inv_ss, inv_sr),
+                );
+            });
+    }
+    Ok(out)
+}
+
+/// Place a 2D spatial kernel into a zero-filled `fft_w x fft_h` complex buffer with wrap-around centering at `(k_w / 2, k_h / 2)`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major 2D kernel (`k_w * k_h`).
+/// - `usize` - Kernel width.
+/// - `usize` - Kernel height.
+/// - `usize` - Power-of-two FFT width.
+/// - `usize` - Power-of-two FFT height.
+///
+/// # Returns
+///
+/// - `Vec<[f32; 2]>` - Complex spatial buffer ready for forward 2D FFT.
+fn embed_kernel_fft_buffer(
+    kernel: &[f32],
+    k_w: usize,
+    k_h: usize,
+    fft_w: usize,
+    fft_h: usize,
+) -> Vec<[f32; 2]> {
+    let rx: isize = (k_w / 2) as isize;
+    let ry: isize = (k_h / 2) as isize;
+    let mut ker_buf: Vec<[f32; 2]> = vec![[0.0; 2]; fft_w * fft_h];
+    for ky in 0..k_h {
+        let sy: usize = (ky as isize - ry).rem_euclid(fft_h as isize) as usize;
+        let dst_row: usize = sy * fft_w;
+        let src_row: usize = ky * k_w;
+        for kx in 0..k_w {
+            let sx: usize = (kx as isize - rx).rem_euclid(fft_w as isize) as usize;
+            ker_buf[dst_row + sx][0] += sanitize_fft_val(kernel[src_row + kx]);
+        }
+    }
+    ker_buf
+}
+
+/// Multiply two complex spectrum chunks elementwise in `f64` precision.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 2]]` - Target spectrum chunk multiplied in place.
+/// - `&[[f32; 2]]` - Kernel spectrum chunk.
+fn complex_mul_spectrum_chunk(dst: &mut [[f32; 2]], ker: &[[f32; 2]]) {
+    let lim: f64 = 1.0e30;
+    for (a, b) in dst.iter_mut().zip(ker.iter()) {
+        let ar: f64 = f64::from(a[0]);
+        let ai: f64 = f64::from(a[1]);
+        let br: f64 = f64::from(b[0]);
+        let bi: f64 = f64::from(b[1]);
+        let re: f64 = ar * br - ai * bi;
+        let im: f64 = ar * bi + ai * br;
+        *a = [
+            if re.is_finite() {
+                re.clamp(-lim, lim) as f32
+            } else {
+                0.0
+            },
+            if im.is_finite() {
+                im.clamp(-lim, lim) as f32
+            } else {
+                0.0
+            },
+        ];
+    }
+}
+
+/// Execute O(N log N) exact clamp-to-edge 2D linear convolution via radix-2 2D FFT.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `&[f32]` - Row-major 2D kernel (`k_w * k_h`).
+/// - `usize` - Kernel width.
+/// - `usize` - Kernel height.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Convolved plane or dimension mismatch error.
+pub(crate) fn fft_convolve_2d_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    kernel: &[f32],
+    k_w: usize,
+    k_h: usize,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if k_w.checked_mul(k_h) != Some(kernel.len()) {
+        return Err(ERROR_KERNEL_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if k_w == 0 || k_h == 0 {
+        return Ok(plane.iter().map(|&v: &f32| sanitize_fft_val(v)).collect());
+    }
+    if k_w == 1 && k_h == 1 {
+        let w0: f64 = f64::from(sanitize_fft_val(kernel[0]));
+        return Ok(plane
+            .iter()
+            .map(|&v: &f32| (f64::from(sanitize_fft_val(v)) * w0) as f32)
+            .collect());
+    }
+    let rx: usize = k_w / 2;
+    let ry: usize = k_h / 2;
+    let pad_l: usize = k_w - 1 - rx;
+    let pad_t: usize = k_h - 1 - ry;
+    let padded_w: usize = width
+        .checked_add(k_w - 1)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let padded_h: usize = height
+        .checked_add(k_h - 1)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let fft_w: usize = padded_w
+        .checked_next_power_of_two()
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let fft_h: usize = padded_h
+        .checked_next_power_of_two()
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let total: usize = fft_w
+        .checked_mul(fft_h)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let mut img_buf: Vec<[f32; 2]> = vec![[0.0; 2]; total];
+    let w_last: isize = (width - 1) as isize;
+    let h_last: isize = (height - 1) as isize;
+    for py in 0..padded_h {
+        let sy: usize = (py as isize - pad_t as isize).clamp(0, h_last) as usize;
+        let src_row: &[f32] = &plane[sy * width..(sy + 1) * width];
+        let dst_row: &mut [[f32; 2]] = &mut img_buf[py * fft_w..py * fft_w + padded_w];
+        for (px, slot) in dst_row.iter_mut().enumerate() {
+            let sx: usize = (px as isize - pad_l as isize).clamp(0, w_last) as usize;
+            *slot = [sanitize_fft_val(src_row[sx]), 0.0];
+        }
+    }
+    let mut ker_buf: Vec<[f32; 2]> = embed_kernel_fft_buffer(kernel, k_w, k_h, fft_w, fft_h);
+    fft_2d_complex_in_place(&mut img_buf, fft_w, fft_h, false);
+    fft_2d_complex_in_place(&mut ker_buf, fft_w, fft_h, false);
+    if total >= MATH_PAR_THRESHOLD {
+        img_buf
+            .par_chunks_mut(4096)
+            .zip(ker_buf.par_chunks(4096))
+            .for_each(|(ic, kc): (&mut [[f32; 2]], &[[f32; 2]])| {
+                complex_mul_spectrum_chunk(ic, kc);
+            });
+    } else {
+        complex_mul_spectrum_chunk(&mut img_buf, &ker_buf);
+    }
+    fft_2d_complex_in_place(&mut img_buf, fft_w, fft_h, true);
+    let inv_n: f64 = 1.0 / total as f64;
+    let mut out: Vec<f32> = vec![0.0; width * height];
+    for (y, dst_row) in out.chunks_exact_mut(width).enumerate() {
+        let src_off: usize = (y + pad_t) * fft_w + pad_l;
+        let src_row: &[[f32; 2]] = &img_buf[src_off..src_off + width];
+        for (d, c) in dst_row.iter_mut().zip(src_row.iter()) {
+            let val: f64 = f64::from(c[0]) * inv_n;
+            *d = if val.is_finite() { val as f32 } else { 0.0 };
+        }
+    }
+    Ok(out)
+}
+
+/// Apply regularized Wiener filter `Y * conj(H) / (|H|^2 + nsr)` across one spectrum chunk in `f64` precision.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 2]]` - Observed spectrum chunk updated in place.
+/// - `&[[f32; 2]]` - PSF spectrum chunk.
+/// - `f64` - Regularization floor `nsr`.
+fn wiener_filter_spectrum_chunk(obs: &mut [[f32; 2]], psf: &[[f32; 2]], nsr: f64) {
+    let lim: f64 = 1.0e30;
+    for (y_slot, h_slot) in obs.iter_mut().zip(psf.iter()) {
+        let yr: f64 = f64::from(y_slot[0]);
+        let yi: f64 = f64::from(y_slot[1]);
+        let hr: f64 = f64::from(h_slot[0]);
+        let hi: f64 = f64::from(h_slot[1]);
+        let denom: f64 = hr * hr + hi * hi + nsr;
+        if !denom.is_finite() || denom <= 1.0e-30 {
+            *y_slot = [0.0, 0.0];
+        } else {
+            let inv_d: f64 = 1.0 / denom;
+            let re: f64 = (yr * hr + yi * hi) * inv_d;
+            let im: f64 = (yi * hr - yr * hi) * inv_d;
+            *y_slot = [
+                if re.is_finite() {
+                    re.clamp(-lim, lim) as f32
+                } else {
+                    0.0
+                },
+                if im.is_finite() {
+                    im.clamp(-lim, lim) as f32
+                } else {
+                    0.0
+                },
+            ];
+        }
+    }
+}
+
+/// Execute regularized frequency-domain Wiener deconvolution with smooth periodic boundary tapering.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Observed blurred scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `&[f32]` - Row-major 2D point-spread function (`psf_w * psf_h`).
+/// - `usize` - PSF width.
+/// - `usize` - PSF height.
+/// - `f32` - Noise-to-signal regularization ratio (`>= 0`).
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Deconvolved plane or dimension mismatch error.
+pub(crate) fn fft_wiener_deconvolve_2d_inner(
+    observed: &[f32],
+    width: usize,
+    height: usize,
+    psf: &[f32],
+    psf_w: usize,
+    psf_h: usize,
+    noise_to_signal: f32,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(observed.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if psf_w.checked_mul(psf_h) != Some(psf.len()) {
+        return Err(ERROR_KERNEL_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    if psf_w == 0 || psf_h == 0 {
+        return Ok(observed
+            .iter()
+            .map(|&v: &f32| sanitize_fft_val(v))
+            .collect());
+    }
+    let psf_energy: f64 = psf
+        .iter()
+        .map(|&v: &f32| {
+            let s: f64 = f64::from(sanitize_fft_val(v));
+            s * s
+        })
+        .sum();
+    if !psf_energy.is_finite() || psf_energy <= 1.0e-30 {
+        return Ok(vec![0.0; width * height]);
+    }
+    let nsr: f64 = if noise_to_signal.is_finite() && noise_to_signal >= 0.0 {
+        f64::from(noise_to_signal).max(1.0e-12)
+    } else {
+        1.0e-6
+    };
+    let padded_w: usize = width
+        .checked_add(psf_w - 1)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let padded_h: usize = height
+        .checked_add(psf_h - 1)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let fft_w: usize = padded_w
+        .checked_next_power_of_two()
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let fft_h: usize = padded_h
+        .checked_next_power_of_two()
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let total: usize = fft_w
+        .checked_mul(fft_h)
+        .ok_or_else(|| ERROR_FFT_DIMS.to_owned())?;
+    let m_w: usize = fft_w - width;
+    let m_h: usize = fft_h - height;
+    let pad_l: usize = m_w / 2;
+    let pad_r: usize = m_w - pad_l;
+    let pad_t: usize = m_h / 2;
+    let pad_b: usize = m_h - pad_t;
+    let mut obs_buf: Vec<[f32; 2]> = vec![[0.0; 2]; total];
+    for y in 0..height {
+        let dst_row: &mut [[f32; 2]] = &mut obs_buf[(y + pad_t) * fft_w..(y + pad_t + 1) * fft_w];
+        let src_row: &[f32] = &observed[y * width..(y + 1) * width];
+        for (x, &v) in src_row.iter().enumerate() {
+            dst_row[pad_l + x] = [sanitize_fft_val(v), 0.0];
+        }
+        if m_w > 0 {
+            let l_val: f64 = f64::from(dst_row[pad_l][0]);
+            let r_val: f64 = f64::from(dst_row[pad_l + width - 1][0]);
+            let denom: f64 = (m_w + 1) as f64;
+            for k in 0..pad_r {
+                let t: f64 = 0.5 * (1.0 - (consts::PI * (k + 1) as f64 / denom).cos());
+                dst_row[pad_l + width + k] = [(r_val * (1.0 - t) + l_val * t) as f32, 0.0];
+            }
+            for (k, slot) in dst_row.iter_mut().enumerate().take(pad_l) {
+                let t: f64 = 0.5 * (1.0 - (consts::PI * (pad_r + k + 1) as f64 / denom).cos());
+                *slot = [(r_val * (1.0 - t) + l_val * t) as f32, 0.0];
+            }
+        }
+    }
+    if m_h > 0 {
+        let denom_y: f64 = (m_h + 1) as f64;
+        let top_row_off: usize = pad_t * fft_w;
+        let bot_row_off: usize = (pad_t + height - 1) * fft_w;
+        for k in 0..pad_b {
+            let t: f64 = 0.5 * (1.0 - (consts::PI * (k + 1) as f64 / denom_y).cos());
+            let dst_off: usize = (pad_t + height + k) * fft_w;
+            for x in 0..fft_w {
+                let t_val: f64 = f64::from(obs_buf[top_row_off + x][0]);
+                let b_val: f64 = f64::from(obs_buf[bot_row_off + x][0]);
+                obs_buf[dst_off + x] = [(b_val * (1.0 - t) + t_val * t) as f32, 0.0];
+            }
+        }
+        for k in 0..pad_t {
+            let t: f64 = 0.5 * (1.0 - (consts::PI * (pad_b + k + 1) as f64 / denom_y).cos());
+            let dst_off: usize = k * fft_w;
+            for x in 0..fft_w {
+                let t_val: f64 = f64::from(obs_buf[top_row_off + x][0]);
+                let b_val: f64 = f64::from(obs_buf[bot_row_off + x][0]);
+                obs_buf[dst_off + x] = [(b_val * (1.0 - t) + t_val * t) as f32, 0.0];
+            }
+        }
+    }
+    let mut psf_buf: Vec<[f32; 2]> = embed_kernel_fft_buffer(psf, psf_w, psf_h, fft_w, fft_h);
+    fft_2d_complex_in_place(&mut obs_buf, fft_w, fft_h, false);
+    fft_2d_complex_in_place(&mut psf_buf, fft_w, fft_h, false);
+    if total >= MATH_PAR_THRESHOLD {
+        obs_buf
+            .par_chunks_mut(4096)
+            .zip(psf_buf.par_chunks(4096))
+            .for_each(|(yc, hc): (&mut [[f32; 2]], &[[f32; 2]])| {
+                wiener_filter_spectrum_chunk(yc, hc, nsr);
+            });
+    } else {
+        wiener_filter_spectrum_chunk(&mut obs_buf, &psf_buf, nsr);
+    }
+    fft_2d_complex_in_place(&mut obs_buf, fft_w, fft_h, true);
+    let inv_n: f64 = 1.0 / total as f64;
+    let mut out: Vec<f32> = vec![0.0; width * height];
+    for (y, dst_row) in out.chunks_exact_mut(width).enumerate() {
+        let src_off: usize = (y + pad_t) * fft_w + pad_l;
+        let src_row: &[[f32; 2]] = &obs_buf[src_off..src_off + width];
+        for (d, c) in dst_row.iter_mut().zip(src_row.iter()) {
+            let val: f64 = f64::from(c[0]) * inv_n;
+            *d = if val.is_finite() { val as f32 } else { 0.0 };
+        }
+    }
+    Ok(out)
+}
+
+/// Find the disjoint-set root of provisional label `x` with path halving.
+///
+/// # Arguments
+///
+/// - `&mut [u32]` - Union-find parent table.
+/// - `u32` - Provisional label index.
+///
+/// # Returns
+///
+/// - `u32` - Canonical root label.
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let grand: u32 = parent[parent[x as usize] as usize];
+        parent[x as usize] = grand;
+        x = grand;
+    }
+    x
+}
+
+/// Merge two union-find equivalence classes under the smaller root label.
+///
+/// # Arguments
+///
+/// - `&mut [u32]` - Union-find parent table.
+/// - `u32` - First provisional label.
+/// - `u32` - Second provisional label.
+///
+/// # Returns
+///
+/// - `u32` - Shared canonical root label after union.
+fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
+    let ra: u32 = uf_find(parent, a);
+    let rb: u32 = uf_find(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    if ra < rb {
+        parent[rb as usize] = ra;
+        ra
+    } else {
+        parent[ra as usize] = rb;
+        rb
+    }
+}
+
+/// Label connected components in a binary mask using run-based two-pass union-find and branchless parallel relabeling.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Row-major binary foreground mask (`width * height`).
+/// - `usize` - Mask width.
+/// - `usize` - Mask height.
+/// - `bool` - Use 8-connectivity when `true`, 4-connectivity when `false`.
+///
+/// # Returns
+///
+/// - `Result<ConnectedComponentsResult, String>` - Per-pixel labels and component metadata or dimension error.
+pub(crate) fn connected_components_inner(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    eight_connected: bool,
+) -> Result<ConnectedComponentsResult, String> {
+    if width.checked_mul(height) != Some(mask.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(ConnectedComponentsResult {
+            labels: Vec::new(),
+            components: Vec::new(),
+        });
+    }
+    let n: usize = width * height;
+    let mut labels: Vec<u32> = vec![0; n];
+    let mut parent: Vec<u32> = Vec::with_capacity(256);
+    let mut stats: Vec<ProvComponentStat> = Vec::with_capacity(256);
+    parent.push(0);
+    stats.push(ProvComponentStat {
+        area: 0,
+        min_x: u32::MAX,
+        min_y: u32::MAX,
+        max_x: 0,
+        max_y: 0,
+        sum_x: 0.0,
+        sum_y: 0.0,
+    });
+    for y in 0..height {
+        let row_off: usize = y * width;
+        let row_mask: &[bool] = &mask[row_off..row_off + width];
+        let mut x: usize = 0;
+        while x < width {
+            if !row_mask[x] {
+                x += 1;
+                continue;
+            }
+            let x0: usize = x;
+            while x < width && row_mask[x] {
+                x += 1;
+            }
+            let x1: usize = x;
+            let mut lbl: u32 = 0;
+            if y > 0 {
+                let prev_off: usize = (y - 1) * width;
+                let lo: usize = if eight_connected {
+                    x0.saturating_sub(1)
+                } else {
+                    x0
+                };
+                let hi: usize = if eight_connected {
+                    (x1 + 1).min(width)
+                } else {
+                    x1
+                };
+                let mut prev_seen: u32 = 0;
+                for &pl in &labels[prev_off + lo..prev_off + hi] {
+                    if pl != 0 && pl != prev_seen {
+                        prev_seen = pl;
+                        lbl = if lbl == 0 {
+                            uf_find(&mut parent, pl)
+                        } else {
+                            uf_union(&mut parent, lbl, pl)
+                        };
+                    }
+                }
+            }
+            if lbl == 0 {
+                lbl = parent.len() as u32;
+                parent.push(lbl);
+                stats.push(ProvComponentStat {
+                    area: 0,
+                    min_x: u32::MAX,
+                    min_y: u32::MAX,
+                    max_x: 0,
+                    max_y: 0,
+                    sum_x: 0.0,
+                    sum_y: 0.0,
+                });
+            }
+            labels[row_off + x0..row_off + x1].fill(lbl);
+            let run_len: u64 = (x1 - x0) as u64;
+            let st: &mut ProvComponentStat = &mut stats[lbl as usize];
+            st.area += run_len;
+            st.min_x = st.min_x.min(x0 as u32);
+            st.min_y = st.min_y.min(y as u32);
+            st.max_x = st.max_x.max(x1 as u32);
+            st.max_y = st.max_y.max(y as u32 + 1);
+            st.sum_x += run_len as f64 * 0.5 * (x0 + x1 - 1) as f64;
+            st.sum_y += run_len as f64 * y as f64;
+        }
+    }
+    let prov_count: usize = parent.len();
+    let mut remap: Vec<u32> = vec![0; prov_count];
+    let mut merged: Vec<ProvComponentStat> = Vec::new();
+    for p in 1..prov_count {
+        let root: usize = uf_find(&mut parent, p as u32) as usize;
+        if remap[root] == 0 {
+            let cid: u32 = merged.len() as u32 + 1;
+            remap[root] = cid;
+            merged.push(ProvComponentStat {
+                area: 0,
+                min_x: u32::MAX,
+                min_y: u32::MAX,
+                max_x: 0,
+                max_y: 0,
+                sum_x: 0.0,
+                sum_y: 0.0,
+            });
+        }
+        let cid: u32 = remap[root];
+        remap[p] = cid;
+        let ps: ProvComponentStat = stats[p];
+        if ps.area > 0 {
+            let acc: &mut ProvComponentStat = &mut merged[(cid - 1) as usize];
+            acc.area += ps.area;
+            acc.min_x = acc.min_x.min(ps.min_x);
+            acc.min_y = acc.min_y.min(ps.min_y);
+            acc.max_x = acc.max_x.max(ps.max_x);
+            acc.max_y = acc.max_y.max(ps.max_y);
+            acc.sum_x += ps.sum_x;
+            acc.sum_y += ps.sum_y;
+        }
+    }
+    let components: Vec<ConnectedComponent> = merged
+        .into_iter()
+        .enumerate()
+        .map(|(idx, st): (usize, ProvComponentStat)| {
+            let inv_area: f64 = 1.0 / st.area.max(1) as f64;
+            ConnectedComponent {
+                label: idx as u32 + 1,
+                area: st.area,
+                min_x: st.min_x,
+                min_y: st.min_y,
+                max_x: st.max_x,
+                max_y: st.max_y,
+                centroid_x: (st.sum_x * inv_area) as f32,
+                centroid_y: (st.sum_y * inv_area) as f32,
+            }
+        })
+        .collect();
+    if !components.is_empty() {
+        if n >= MATH_PAR_THRESHOLD {
+            labels.par_chunks_mut(16_384).for_each(|chunk: &mut [u32]| {
+                for l in chunk.iter_mut() {
+                    *l = remap[*l as usize];
+                }
+            });
+        } else {
+            for l in labels.iter_mut() {
+                *l = remap[*l as usize];
+            }
+        }
+    }
+    Ok(ConnectedComponentsResult { labels, components })
+}
+
+/// Push all unvisited foreground span starts within `[scan_lo, scan_hi)` on row `ny` onto the flood-fill stack.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Input foreground mask.
+/// - `&[bool]` - Current visited/filled mask.
+/// - `usize` - Mask width.
+/// - `usize` - Adjacent row index `ny`.
+/// - `(usize, usize)` - Inclusive-exclusive horizontal span `[scan_lo, scan_hi)`.
+/// - `&mut Vec<(usize, usize)>` - Non-recursive scanline seed stack.
+fn push_flood_row_spans(
+    mask: &[bool],
+    filled: &[bool],
+    width: usize,
+    ny: usize,
+    span: (usize, usize),
+    stack: &mut Vec<(usize, usize)>,
+) {
+    let (scan_lo, scan_hi): (usize, usize) = span;
+    let row_off: usize = ny * width;
+    let mut x: usize = scan_lo;
+    while x < scan_hi {
+        while x < scan_hi && (!mask[row_off + x] || filled[row_off + x]) {
+            x += 1;
+        }
+        if x < scan_hi {
+            stack.push((x, ny));
+            while x < scan_hi && mask[row_off + x] && !filled[row_off + x] {
+                x += 1;
+            }
+        }
+    }
+}
+
+/// Flood-fill the contiguous foreground (`true`) component reachable from `(seed_x, seed_y)` using a non-recursive scanline stack.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Row-major input foreground mask (`width * height`).
+/// - `usize` - Mask width.
+/// - `usize` - Mask height.
+/// - `usize` - Seed X coordinate.
+/// - `usize` - Seed Y coordinate.
+/// - `bool` - Use 8-connectivity when `true`, 4-connectivity when `false`.
+///
+/// # Returns
+///
+/// - `Result<Vec<bool>, String>` - Filled binary mask or dimension mismatch error.
+pub(crate) fn flood_fill_mask_inner(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    seed_x: usize,
+    seed_y: usize,
+    eight_connected: bool,
+) -> Result<Vec<bool>, String> {
+    if width.checked_mul(height) != Some(mask.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let mut filled: Vec<bool> = vec![false; width * height];
+    if seed_x >= width || seed_y >= height || !mask[seed_y * width + seed_x] {
+        return Ok(filled);
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(256);
+    stack.push((seed_x, seed_y));
+    while let Some((sx, sy)) = stack.pop() {
+        let row_off: usize = sy * width;
+        if filled[row_off + sx] || !mask[row_off + sx] {
+            continue;
+        }
+        let mut x0: usize = sx;
+        while x0 > 0 && mask[row_off + x0 - 1] && !filled[row_off + x0 - 1] {
+            x0 -= 1;
+        }
+        let mut x1: usize = sx + 1;
+        while x1 < width && mask[row_off + x1] && !filled[row_off + x1] {
+            x1 += 1;
+        }
+        filled[row_off + x0..row_off + x1].fill(true);
+        let scan_lo: usize = if eight_connected {
+            x0.saturating_sub(1)
+        } else {
+            x0
+        };
+        let scan_hi: usize = if eight_connected {
+            (x1 + 1).min(width)
+        } else {
+            x1
+        };
+        if sy > 0 {
+            push_flood_row_spans(mask, &filled, width, sy - 1, (scan_lo, scan_hi), &mut stack);
+        }
+        if sy + 1 < height {
+            push_flood_row_spans(mask, &filled, width, sy + 1, (scan_lo, scan_hi), &mut stack);
+        }
+    }
+    Ok(filled)
+}
+
+/// Accumulate finite samples from one slice chunk into a histogram bin slice.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input sample chunk.
+/// - `&mut [u64]` - Mutable histogram bin array.
+/// - `f32` - Lower histogram range bound.
+/// - `f32` - Upper histogram range bound.
+/// - `f64` - Precomputed `bins / (max_val - min_val)` scale factor.
+fn accumulate_hist_chunk(chunk: &[f32], hist: &mut [u64], min_val: f32, max_val: f32, scale: f64) {
+    let min_d: f64 = f64::from(min_val);
+    let max_bin: usize = hist.len() - 1;
+    for &v in chunk.iter() {
+        if !v.is_finite() {
+            continue;
+        }
+        let bin: usize = if v <= min_val {
+            0
+        } else if v >= max_val {
+            max_bin
+        } else {
+            (((f64::from(v) - min_d) * scale) as usize).min(max_bin)
+        };
+        hist[bin] += 1;
+    }
+}
+
+/// Compute a parallel thread-local histogram of finite samples over `[min_val, max_val]`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `usize` - Number of histogram bins (`> 0`).
+/// - `f32` - Lower bound (finite samples below clamp to bin `0`).
+/// - `f32` - Upper bound (must exceed `min_val`; finite samples above clamp to `bins - 1`).
+///
+/// # Returns
+///
+/// - `Result<Vec<u64>, String>` - Histogram bin counts or parameter error.
+pub(crate) fn histogram_luma_inner(
+    plane: &[f32],
+    bins: usize,
+    min_val: f32,
+    max_val: f32,
+) -> Result<Vec<u64>, String> {
+    if bins == 0 {
+        return Err(ERROR_HISTOGRAM_BINS.to_owned());
+    }
+    let valid_range: bool = min_val.is_finite() && max_val.is_finite() && max_val > min_val;
+    if !valid_range {
+        return Err(ERROR_HISTOGRAM_RANGE.to_owned());
+    }
+    if plane.is_empty() {
+        return Ok(vec![0; bins]);
+    }
+    let scale: f64 = bins as f64 / (f64::from(max_val) - f64::from(min_val));
+    if plane.len() >= MATH_PAR_THRESHOLD && bins <= HIST_MAX_PAR_BINS {
+        let hist: Vec<u64> = plane
+            .par_chunks(HIST_PAR_CHUNK)
+            .fold(
+                || vec![0u64; bins],
+                |mut local: Vec<u64>, chunk: &[f32]| {
+                    accumulate_hist_chunk(chunk, &mut local, min_val, max_val, scale);
+                    local
+                },
+            )
+            .reduce(
+                || vec![0u64; bins],
+                |mut a: Vec<u64>, b: Vec<u64>| {
+                    for (da, &sb) in a.iter_mut().zip(b.iter()) {
+                        *da += sb;
+                    }
+                    a
+                },
+            );
+        Ok(hist)
+    } else {
+        let mut hist: Vec<u64> = vec![0; bins];
+        accumulate_hist_chunk(plane, &mut hist, min_val, max_val, scale);
+        Ok(hist)
+    }
+}
+
+/// Convert a finite `f32` into an order-preserving unsigned `u32` radix key without branches.
+///
+/// # Arguments
+///
+/// - `f32` - Finite IEEE-754 floating-point sample.
+///
+/// # Returns
+///
+/// - `u32` - Monotonically ordered unsigned key across all finite `f32` values.
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let bits: u32 = v.to_bits();
+    let mask: u32 = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Convert an order-preserving `u32` radix key back to its exact `f32` value.
+///
+/// # Arguments
+///
+/// - `u32` - Monotonic radix key created by `f32_to_ordered_u32`.
+///
+/// # Returns
+///
+/// - `f32` - Restored IEEE-754 floating-point value.
+fn ordered_u32_to_f32(key: u32) -> f32 {
+    let bits: u32 = if (key & 0x8000_0000) != 0 {
+        key ^ 0x8000_0000
+    } else {
+        !key
+    };
+    f32::from_bits(bits)
+}
+
+/// Compute exact sorted quantiles for small planes or large batch-slot fallback.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `&[f32]` - Requested quantiles in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Quantile values (`0.0` when no finite samples exist).
+fn quantile_plane_exact(plane: &[f32], quantiles: &[f32]) -> Vec<f32> {
+    let mut keys: Vec<u32> = Vec::with_capacity(plane.len());
+    for &v in plane.iter() {
+        if v.is_finite() {
+            keys.push(f32_to_ordered_u32(v));
+        }
+    }
+    if keys.is_empty() {
+        return vec![0.0; quantiles.len()];
+    }
+    keys.sort_unstable();
+    let last: usize = keys.len() - 1;
+    quantiles
+        .iter()
+        .map(|&q: &f32| {
+            let safe_q: f64 = if q.is_finite() {
+                f64::from(q).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rank: f64 = safe_q * last as f64;
+            let lo: usize = rank.floor() as usize;
+            let hi: usize = rank.ceil() as usize;
+            let frac: f64 = rank - lo as f64;
+            let vlo: f64 = f64::from(ordered_u32_to_f32(keys[lo]));
+            let vhi: f64 = f64::from(ordered_u32_to_f32(keys[hi]));
+            (vlo + (vhi - vlo) * frac) as f32
+        })
+        .collect()
+}
+
+/// Locate the 11-bit top radix bucket containing `rank_idx` using prefix sums.
+///
+/// # Arguments
+///
+/// - `&[u64]` - Prefix sums of length `QUANTILE_RADIX_BINS + 1`.
+/// - `&[u64]` - Per-bucket counts of length `QUANTILE_RADIX_BINS`.
+/// - `u64` - Zero-based order-statistic index (`< total_finite`).
+///
+/// # Returns
+///
+/// - `usize` - Matching non-empty top bucket index.
+fn find_top_radix_bucket(top_prefix: &[u64], top_counts: &[u64], rank_idx: u64) -> usize {
+    let mut lo_b: usize = 0;
+    let mut hi_b: usize = QUANTILE_RADIX_BINS;
+    while lo_b + 1 < hi_b {
+        let mid: usize = lo_b + (hi_b - lo_b) / 2;
+        if top_prefix[mid] <= rank_idx {
+            lo_b = mid;
+        } else {
+            hi_b = mid;
+        }
+    }
+    while lo_b < QUANTILE_RADIX_BINS && top_counts[lo_b] == 0 {
+        lo_b += 1;
+    }
+    lo_b
+}
+
+/// Refine up to `QUANTILE_MAX_BATCH_SLOTS` top-level radix buckets into flat 256-bin L1 sub-histograms in parallel.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `&[usize]` - Unique top-level 11-bit bucket indices to refine.
+///
+/// # Returns
+///
+/// - `Vec<RadixSubBin>` - Flattened `slots * QUANTILE_SUB_BINS` refined sub-bin array.
+fn refine_radix_sub_bins(plane: &[f32], unique_tops: &[usize]) -> Vec<RadixSubBin> {
+    let slots: usize = unique_tops.len();
+    let total_bins: usize = slots * QUANTILE_SUB_BINS;
+    let mut top_to_slot: [i16; QUANTILE_RADIX_BINS] = [-1; QUANTILE_RADIX_BINS];
+    for (slot_idx, &top_b) in unique_tops.iter().enumerate() {
+        top_to_slot[top_b] = slot_idx as i16;
+    }
+    let empty_bin: RadixSubBin = RadixSubBin {
+        count: 0,
+        min_key: u32::MAX,
+        max_key: 0,
+    };
+    plane
+        .par_chunks(HIST_PAR_CHUNK)
+        .fold(
+            || vec![empty_bin; total_bins],
+            |mut local: Vec<RadixSubBin>, chunk: &[f32]| {
+                for &v in chunk.iter() {
+                    let bits: u32 = v.to_bits();
+                    if (bits & 0x7F80_0000) == 0x7F80_0000 {
+                        continue;
+                    }
+                    let mask: u32 = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+                    let key: u32 = bits ^ mask;
+                    let slot: i16 = top_to_slot[(key >> 21) as usize];
+                    if slot >= 0 {
+                        let mid: usize = ((key >> 13) & 0xFF) as usize;
+                        let sb: &mut RadixSubBin =
+                            &mut local[slot as usize * QUANTILE_SUB_BINS + mid];
+                        sb.count += 1;
+                        if key < sb.min_key {
+                            sb.min_key = key;
+                        }
+                        if key > sb.max_key {
+                            sb.max_key = key;
+                        }
+                    }
+                }
+                local
+            },
+        )
+        .reduce(
+            || vec![empty_bin; total_bins],
+            |mut a: Vec<RadixSubBin>, b: Vec<RadixSubBin>| {
+                for (da, db) in a.iter_mut().zip(b.iter()) {
+                    if db.count > 0 {
+                        da.count += db.count;
+                        if db.min_key < da.min_key {
+                            da.min_key = db.min_key;
+                        }
+                        if db.max_key > da.max_key {
+                            da.max_key = db.max_key;
+                        }
+                    }
+                }
+                a
+            },
+        )
+}
+
+/// Evaluate one order statistic `rank_idx` inside a refined 256-entry sub-bin slice.
+///
+/// # Arguments
+///
+/// - `&[RadixSubBin]` - Refined 256-entry sub-bin slice for the target top bucket.
+/// - `u64` - Cumulative count preceding this top bucket.
+/// - `u64` - Exact integer order-statistic rank index to estimate.
+///
+/// # Returns
+///
+/// - `f64` - Estimated value at `rank_idx` (exact at sub-bin endpoints and on constants).
+fn eval_sub_bin_rank(bins: &[RadixSubBin], base_cum: u64, rank_idx: u64) -> f64 {
+    let mut cum: u64 = base_cum;
+    for sb in bins.iter() {
+        if sb.count == 0 {
+            continue;
+        }
+        let next_cum: u64 = cum + sb.count;
+        if next_cum > rank_idx {
+            let lo_f: f64 = f64::from(ordered_u32_to_f32(sb.min_key));
+            let hi_f: f64 = f64::from(ordered_u32_to_f32(sb.max_key));
+            let frac: f64 = if sb.count <= 1 {
+                0.0
+            } else {
+                ((rank_idx - cum) as f64 / (sb.count - 1) as f64).clamp(0.0, 1.0)
+            };
+            return lo_f + (hi_f - lo_f) * frac;
+        }
+        cum = next_cum;
+    }
+    0.0
+}
+
+/// Compute fast parallel quantiles over any finite `f32` dynamic range via 2-pass L1-resident IEEE-754 radix histograms.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (non-finite samples ignored).
+/// - `&[f32]` - Requested quantiles in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Quantile values (`0.0` when `plane` contains no finite samples).
+pub(crate) fn quantile_plane_fast_inner(plane: &[f32], quantiles: &[f32]) -> Vec<f32> {
+    if quantiles.is_empty() {
+        return Vec::new();
+    }
+    if plane.len() <= QUANTILE_EXACT_THRESHOLD {
+        return quantile_plane_exact(plane, quantiles);
+    }
+    let top_counts: Vec<u64> = plane
+        .par_chunks(HIST_PAR_CHUNK)
+        .fold(
+            || vec![0u64; QUANTILE_RADIX_BINS],
+            |mut local: Vec<u64>, chunk: &[f32]| {
+                for &v in chunk.iter() {
+                    let bits: u32 = v.to_bits();
+                    if (bits & 0x7F80_0000) != 0x7F80_0000 {
+                        let mask: u32 = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+                        let key: u32 = bits ^ mask;
+                        local[(key >> 21) as usize] += 1;
+                    }
+                }
+                local
+            },
+        )
+        .reduce(
+            || vec![0u64; QUANTILE_RADIX_BINS],
+            |mut a: Vec<u64>, b: Vec<u64>| {
+                for (da, &sb) in a.iter_mut().zip(b.iter()) {
+                    *da += sb;
+                }
+                a
+            },
+        );
+    let total_finite: u64 = top_counts.iter().sum();
+    if total_finite == 0 {
+        return vec![0.0; quantiles.len()];
+    }
+    let mut top_prefix: Vec<u64> = Vec::with_capacity(QUANTILE_RADIX_BINS + 1);
+    let mut running: u64 = 0;
+    top_prefix.push(0);
+    for &c in top_counts.iter() {
+        running += c;
+        top_prefix.push(running);
+    }
+    let mut targets: Vec<(f64, u64, u64, usize, usize)> = Vec::with_capacity(quantiles.len());
+    let mut unique_tops: Vec<usize> = Vec::new();
+    let last_rank: f64 = (total_finite - 1) as f64;
+    for &q in quantiles.iter() {
+        let safe_q: f64 = if q.is_finite() {
+            f64::from(q).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rank: f64 = safe_q * last_rank;
+        let r_lo: u64 = (rank.floor() as u64).min(total_finite - 1);
+        let r_hi: u64 = (rank.ceil() as u64).min(total_finite - 1);
+        let b_lo: usize = find_top_radix_bucket(&top_prefix, &top_counts, r_lo);
+        let b_hi: usize = if r_hi == r_lo {
+            b_lo
+        } else {
+            find_top_radix_bucket(&top_prefix, &top_counts, r_hi)
+        };
+        if !unique_tops.contains(&b_lo) {
+            unique_tops.push(b_lo);
+        }
+        if !unique_tops.contains(&b_hi) {
+            unique_tops.push(b_hi);
+        }
+        targets.push((rank, r_lo, r_hi, b_lo, b_hi));
+    }
+    if unique_tops.len() > QUANTILE_MAX_BATCH_SLOTS {
+        return quantile_plane_exact(plane, quantiles);
+    }
+    let sub_hists: Vec<RadixSubBin> = refine_radix_sub_bins(plane, &unique_tops);
+    let mut out: Vec<f32> = Vec::with_capacity(quantiles.len());
+    for (rank, r_lo, r_hi, b_lo, b_hi) in targets {
+        let slot_lo: usize = unique_tops
+            .iter()
+            .position(|&b: &usize| b == b_lo)
+            .unwrap_or(0);
+        let bins_lo: &[RadixSubBin] =
+            &sub_hists[slot_lo * QUANTILE_SUB_BINS..(slot_lo + 1) * QUANTILE_SUB_BINS];
+        let v_lo: f64 = eval_sub_bin_rank(bins_lo, top_prefix[b_lo], r_lo);
+        let chosen: f64 = if r_hi == r_lo {
+            v_lo
+        } else {
+            let slot_hi: usize = unique_tops
+                .iter()
+                .position(|&b: &usize| b == b_hi)
+                .unwrap_or(slot_lo);
+            let bins_hi: &[RadixSubBin] =
+                &sub_hists[slot_hi * QUANTILE_SUB_BINS..(slot_hi + 1) * QUANTILE_SUB_BINS];
+            let v_hi: f64 = eval_sub_bin_rank(bins_hi, top_prefix[b_hi], r_hi);
+            let frac: f64 = rank - r_lo as f64;
+            v_lo + (v_hi - v_lo) * frac
+        };
+        out.push(chosen as f32);
+    }
+    out
+}

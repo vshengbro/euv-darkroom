@@ -1262,6 +1262,59 @@ impl ColorMath {
             sample_lut_3d_tetrahedral_chunk(lut_exact, size, pixels);
         }
     }
+
+    /// Apply a row-major 3x3 linear color matrix across RGBA pixels in parallel, preserving alpha bit-for-bit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice transformed in place.
+    /// - `[[f32; 3]; 3]` - Row-major 3x3 color matrix applied to RGB channels.
+    pub fn apply_matrix_3x3_rgba_slice(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]) {
+        if pixels.len() >= COLOR_PAR_THRESHOLD {
+            pixels
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .for_each(|chunk: &mut [[f32; 4]]| {
+                    apply_matrix_3x3_rgba_chunk(chunk, matrix);
+                });
+        } else {
+            apply_matrix_3x3_rgba_chunk(pixels, matrix);
+        }
+    }
+
+    /// Apply per-channel linearly interpolated 1D shaper/tone LUTs across RGBA pixels in parallel, preserving alpha.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice transformed in place.
+    /// - `&[f32]` - Red channel 1D lookup table (empty leaves channel unchanged; 1 entry sets constant).
+    /// - `&[f32]` - Green channel 1D lookup table.
+    /// - `&[f32]` - Blue channel 1D lookup table.
+    /// - `f32` - Inclusive lower domain bound mapped to LUT index `0`.
+    /// - `f32` - Inclusive upper domain bound mapped to LUT last index (must exceed `domain_min`).
+    pub fn apply_tone_lut_1d_rgba_slice(
+        pixels: &mut [[f32; 4]],
+        lut_r: &[f32],
+        lut_g: &[f32],
+        lut_b: &[f32],
+        domain_min: f32,
+        domain_max: f32,
+    ) {
+        let valid_bounds: bool =
+            domain_min.is_finite() && domain_max.is_finite() && domain_max > domain_min;
+        if !valid_bounds || pixels.is_empty() {
+            return;
+        }
+        let domain: (f64, f64) = (f64::from(domain_min), f64::from(domain_max));
+        if pixels.len() >= COLOR_PAR_THRESHOLD {
+            pixels
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .for_each(|chunk: &mut [[f32; 4]]| {
+                    apply_tone_lut_1d_rgba_chunk(chunk, lut_r, lut_g, lut_b, domain);
+                });
+        } else {
+            apply_tone_lut_1d_rgba_chunk(pixels, lut_r, lut_g, lut_b, domain);
+        }
+    }
 }
 
 /// Inherent implementation of [`ColorSample`].

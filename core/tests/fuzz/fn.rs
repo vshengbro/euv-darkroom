@@ -97,6 +97,29 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
         let mut dec: Vec<f32> = vals.to_vec();
         ColorMath::apply_transfer_slice(&mut dec, tf, true);
     }
+    let mut rgba_slice: Vec<[f32; 4]> = vals.iter().map(|&v: &f32| [v, 0.25, -v, 0.5]).collect();
+    ColorMath::apply_matrix_3x3_rgba_slice(
+        &mut rgba_slice,
+        [[1.0, 0.1, -0.1], [0.0, 1.0, 0.0], [-0.1, 0.1, 1.0]],
+    );
+    assert!(rgba_slice.iter().all(|p: &[f32; 4]| p[3] == 0.5));
+    let mut rgba_lut: Vec<[f32; 4]> = vals.iter().map(|&v: &f32| [v, 0.25, -v, 0.75]).collect();
+    ColorMath::apply_tone_lut_1d_rgba_slice(
+        &mut rgba_lut,
+        &[0.0, 0.5, 1.0],
+        &[0.0, 0.5, 1.0],
+        &[0.0, 0.5, 1.0],
+        -1.0,
+        1.0,
+    );
+    assert!(rgba_lut.iter().all(|p: &[f32; 4]| p[0].is_finite()
+        && p[1].is_finite()
+        && p[2].is_finite()
+        && p[3] == 0.75));
+    let _hist_edge: Vec<u64> = ImageMath::histogram_luma(&vals, 16, -1.0, 1.0).unwrap();
+    let q_edge: Vec<f32> =
+        ImageMath::quantile_plane_fast(&vals, &[-0.5, 0.0, 0.5, 1.0, 2.0, f32::NAN]);
+    assert!(q_edge.iter().all(|v: &f32| v.is_finite()));
     let src_row: Vec<[f32; 4]> = vals.iter().map(|&v: &f32| [v, 0.5, -v, v]).collect();
     let mask_row: Vec<f32> = vals.to_vec();
     for &mode in BlendMode::all_group_modes() {
@@ -145,6 +168,37 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
             ImageMath::box_mean_var_plane(&plane, w, h, 2).unwrap();
         assert!(bm.iter().all(|v: &f32| v.is_finite()));
         assert!(bv.iter().all(|v: &f32| v.is_finite() && *v >= 0.0));
+        let gf: Vec<f32> = ImageMath::guided_filter_plane(&plane, &plane, w, h, 2, 1.0e-3).unwrap();
+        assert!(gf.iter().all(|v: &f32| v.is_finite()));
+        let bg: Vec<f32> = ImageMath::bilateral_grid_plane(&plane, w, h, 2.0, 0.2).unwrap();
+        assert!(bg.iter().all(|v: &f32| v.is_finite()));
+        let fc: Vec<f32> =
+            ImageMath::fft_convolve_2d(&plane, w, h, &[0.25, 0.5, 0.25], 3, 1).unwrap();
+        assert!(fc.iter().all(|v: &f32| v.is_finite()));
+        let fc_max: Vec<f32> =
+            ImageMath::fft_convolve_2d(&plane, w, h, &[f32::MAX, f32::NAN, -f32::MAX], 3, 1)
+                .unwrap();
+        assert!(fc_max.iter().all(|v: &f32| v.is_finite()));
+        let fw_dec: Vec<f32> =
+            ImageMath::fft_wiener_deconvolve_2d(&plane, w, h, &[0.25, 0.5, 0.25], 3, 1, 1.0e-3)
+                .unwrap();
+        assert!(fw_dec.iter().all(|v: &f32| v.is_finite()));
+        let fw_max: Vec<f32> = ImageMath::fft_wiener_deconvolve_2d(
+            &plane,
+            w,
+            h,
+            &[1.0e-18, f32::MAX, f32::INFINITY],
+            3,
+            1,
+            0.0,
+        )
+        .unwrap();
+        assert!(fw_max.iter().all(|v: &f32| v.is_finite()));
+        let ccl: ConnectedComponentsResult =
+            ImageMath::connected_components_mask(&mask, w, h, true).unwrap();
+        assert_eq!(ccl.get_labels().len(), n);
+        let ff: Vec<bool> = ImageMath::flood_fill_mask(&mask, w, h, 0, 0, true).unwrap();
+        assert_eq!(ff.len(), n);
         let img: Rgba32FImage = Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
             Rgba([
                 (x as f32 + 1.0) * subnormal,

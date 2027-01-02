@@ -2042,3 +2042,211 @@ pub(crate) fn oklch_to_linear_chunk(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
         *d = oklab_to_linear_fast([s[0], s[1] * cos_h, s[1] * sin_h]);
     }
 }
+
+/// Apply a row-major 3x3 linear color matrix across an RGBA chunk in 4-pixel planar quads, preserving alpha.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `[[f32; 3]; 3]` - Row-major 3x3 color transform matrix.
+pub(crate) fn apply_matrix_3x3_rgba_chunk(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]) {
+    let m00: f32 = matrix[0][0];
+    let m01: f32 = matrix[0][1];
+    let m02: f32 = matrix[0][2];
+    let m10: f32 = matrix[1][0];
+    let m11: f32 = matrix[1][1];
+    let m12: f32 = matrix[1][2];
+    let m20: f32 = matrix[2][0];
+    let m21: f32 = matrix[2][1];
+    let m22: f32 = matrix[2][2];
+    let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+    for q in quads.iter_mut() {
+        let r: [f32; 4] = [q[0][0], q[1][0], q[2][0], q[3][0]];
+        let g: [f32; 4] = [q[0][1], q[1][1], q[2][1], q[3][1]];
+        let b: [f32; 4] = [q[0][2], q[1][2], q[2][2], q[3][2]];
+        let mut nr: [f32; 4] = [0.0; 4];
+        let mut ng: [f32; 4] = [0.0; 4];
+        let mut nb: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            nr[i] = m00 * r[i] + m01 * g[i] + m02 * b[i];
+            ng[i] = m10 * r[i] + m11 * g[i] + m12 * b[i];
+            nb[i] = m20 * r[i] + m21 * g[i] + m22 * b[i];
+        }
+        q[0][0] = nr[0];
+        q[0][1] = ng[0];
+        q[0][2] = nb[0];
+        q[1][0] = nr[1];
+        q[1][1] = ng[1];
+        q[1][2] = nb[1];
+        q[2][0] = nr[2];
+        q[2][1] = ng[2];
+        q[2][2] = nb[2];
+        q[3][0] = nr[3];
+        q[3][1] = ng[3];
+        q[3][2] = nb[3];
+    }
+    for px in rem.iter_mut() {
+        let r: f32 = px[0];
+        let g: f32 = px[1];
+        let b: f32 = px[2];
+        px[0] = m00 * r + m01 * g + m02 * b;
+        px[1] = m10 * r + m11 * g + m12 * b;
+        px[2] = m20 * r + m21 * g + m22 * b;
+    }
+}
+
+/// Evaluate one linearly interpolated 1D shaper LUT sample over `[domain_min, domain_max]` with NaN/Inf clamping.
+///
+/// # Arguments
+///
+/// - `&[f32]` - 1D lookup table slice (`len >= 2`).
+/// - `f32` - Input scalar channel value.
+/// - `f64` - Finite lower domain bound.
+/// - `f64` - Finite upper domain bound (`domain_max > domain_min`).
+/// - `f64` - Precomputed `(lut.len() - 1) / (domain_max - domain_min)`.
+///
+/// # Returns
+///
+/// - `f32` - Linearly interpolated LUT output clamped to endpoint entries.
+fn sample_tone_lut_1d_val(lut: &[f32], v: f32, d_min: f64, d_max: f64, scale: f64) -> f32 {
+    let v_d: f64 = f64::from(v);
+    if v_d.is_nan() || v_d <= d_min {
+        return lut[0];
+    }
+    if v_d >= d_max {
+        return lut[lut.len() - 1];
+    }
+    let pos: f64 = (v_d - d_min) * scale;
+    let idx: usize = (pos as usize).min(lut.len() - 2);
+    let frac: f64 = pos - idx as f64;
+    let y0: f64 = f64::from(lut[idx]);
+    let y1: f64 = f64::from(lut[idx + 1]);
+    (y0 + (y1 - y0) * frac) as f32
+}
+
+/// Apply a single optional 1D shaper LUT channel across an RGBA chunk handling empty and 1-entry tables.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `usize` - Channel index (`0..3`).
+/// - `&[f32]` - Channel lookup table slice.
+/// - `f64` - Lower domain bound.
+/// - `f64` - Upper domain bound.
+fn apply_tone_lut_1d_channel(
+    pixels: &mut [[f32; 4]],
+    ch: usize,
+    lut: &[f32],
+    d_min: f64,
+    d_max: f64,
+) {
+    if lut.is_empty() {
+        return;
+    }
+    if lut.len() == 1 {
+        let constant: f32 = lut[0];
+        for px in pixels.iter_mut() {
+            px[ch] = constant;
+        }
+        return;
+    }
+    let scale: f64 = (lut.len() - 1) as f64 / (d_max - d_min);
+    for px in pixels.iter_mut() {
+        px[ch] = sample_tone_lut_1d_val(lut, px[ch], d_min, d_max, scale);
+    }
+}
+
+/// Apply per-channel 1D interpolated shaper LUTs across an RGBA chunk, preserving alpha bit-for-bit.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `&[f32]` - Red channel 1D LUT.
+/// - `&[f32]` - Green channel 1D LUT.
+/// - `&[f32]` - Blue channel 1D LUT.
+/// - `(f64, f64)` - Validated `(domain_min, domain_max)` bounds.
+pub(crate) fn apply_tone_lut_1d_rgba_chunk(
+    pixels: &mut [[f32; 4]],
+    lut_r: &[f32],
+    lut_g: &[f32],
+    lut_b: &[f32],
+    domain: (f64, f64),
+) {
+    let (d_min, d_max): (f64, f64) = domain;
+    if lut_r.len() >= 2 && lut_g.len() >= 2 && lut_b.len() >= 2 {
+        let inv_span: f64 = 1.0 / (d_max - d_min);
+        let scale_r: f64 = (lut_r.len() - 1) as f64 * inv_span;
+        let scale_g: f64 = (lut_g.len() - 1) as f64 * inv_span;
+        let scale_b: f64 = (lut_b.len() - 1) as f64 * inv_span;
+        let use_f32: bool = (d_max - d_min) <= 1.0e18 && d_min.abs() <= 1.0e18;
+        if use_f32 {
+            let dmin_f: f32 = d_min as f32;
+            let dmax_f: f32 = d_max as f32;
+            let sr: f32 = scale_r as f32;
+            let sg: f32 = scale_g as f32;
+            let sb: f32 = scale_b as f32;
+            let max_r: usize = lut_r.len() - 2;
+            let max_g: usize = lut_g.len() - 2;
+            let max_b: usize = lut_b.len() - 2;
+            let last_r: f32 = lut_r[lut_r.len() - 1];
+            let last_g: f32 = lut_g[lut_g.len() - 1];
+            let last_b: f32 = lut_b[lut_b.len() - 1];
+            let first_r: f32 = lut_r[0];
+            let first_g: f32 = lut_g[0];
+            let first_b: f32 = lut_b[0];
+            let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+            for q in quads.iter_mut() {
+                for px in q.iter_mut() {
+                    let vr: f32 = px[0];
+                    px[0] = if vr >= dmax_f {
+                        last_r
+                    } else if vr > dmin_f {
+                        let pos: f32 = (vr - dmin_f) * sr;
+                        let idx: usize = (pos as usize).min(max_r);
+                        let frac: f32 = pos - idx as f32;
+                        lut_r[idx] + (lut_r[idx + 1] - lut_r[idx]) * frac
+                    } else {
+                        first_r
+                    };
+                    let vg: f32 = px[1];
+                    px[1] = if vg >= dmax_f {
+                        last_g
+                    } else if vg > dmin_f {
+                        let pos: f32 = (vg - dmin_f) * sg;
+                        let idx: usize = (pos as usize).min(max_g);
+                        let frac: f32 = pos - idx as f32;
+                        lut_g[idx] + (lut_g[idx + 1] - lut_g[idx]) * frac
+                    } else {
+                        first_g
+                    };
+                    let vb: f32 = px[2];
+                    px[2] = if vb >= dmax_f {
+                        last_b
+                    } else if vb > dmin_f {
+                        let pos: f32 = (vb - dmin_f) * sb;
+                        let idx: usize = (pos as usize).min(max_b);
+                        let frac: f32 = pos - idx as f32;
+                        lut_b[idx] + (lut_b[idx + 1] - lut_b[idx]) * frac
+                    } else {
+                        first_b
+                    };
+                }
+            }
+            for px in rem.iter_mut() {
+                px[0] = sample_tone_lut_1d_val(lut_r, px[0], d_min, d_max, scale_r);
+                px[1] = sample_tone_lut_1d_val(lut_g, px[1], d_min, d_max, scale_g);
+                px[2] = sample_tone_lut_1d_val(lut_b, px[2], d_min, d_max, scale_b);
+            }
+        } else {
+            for px in pixels.iter_mut() {
+                px[0] = sample_tone_lut_1d_val(lut_r, px[0], d_min, d_max, scale_r);
+                px[1] = sample_tone_lut_1d_val(lut_g, px[1], d_min, d_max, scale_g);
+                px[2] = sample_tone_lut_1d_val(lut_b, px[2], d_min, d_max, scale_b);
+            }
+        }
+        return;
+    }
+    apply_tone_lut_1d_channel(pixels, 0, lut_r, d_min, d_max);
+    apply_tone_lut_1d_channel(pixels, 1, lut_g, d_min, d_max);
+    apply_tone_lut_1d_channel(pixels, 2, lut_b, d_min, d_max);
+}

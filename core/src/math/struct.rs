@@ -1,2 +1,72 @@
+use super::*;
+
 /// Stateless namespace for shared image validation, order statistics, and deterministic hashing.
 pub struct ImageMath;
+
+/// Geometric statistics for one foreground connected component (`label >= 1`).
+#[derive(Clone, Debug, Deserialize, Getter, PartialEq, Serialize)]
+pub struct ConnectedComponent {
+    /// Positive 1-based component identifier matching entries in the label map.
+    #[get(type(copy))]
+    pub(crate) label: u32,
+    /// Number of foreground pixels belonging to this component.
+    #[get(type(copy))]
+    pub(crate) area: u64,
+    /// Inclusive minimum X pixel coordinate of the bounding box.
+    #[get(type(copy))]
+    pub(crate) min_x: u32,
+    /// Inclusive minimum Y pixel coordinate of the bounding box.
+    #[get(type(copy))]
+    pub(crate) min_y: u32,
+    /// Exclusive maximum X pixel coordinate of the bounding box (`max_x > min_x`).
+    #[get(type(copy))]
+    pub(crate) max_x: u32,
+    /// Exclusive maximum Y pixel coordinate of the bounding box (`max_y > min_y`).
+    #[get(type(copy))]
+    pub(crate) max_y: u32,
+    /// Arithmetic X centroid across all pixels in the component.
+    #[get(type(copy))]
+    pub(crate) centroid_x: f32,
+    /// Arithmetic Y centroid across all pixels in the component.
+    #[get(type(copy))]
+    pub(crate) centroid_y: f32,
+}
+
+/// Result of two-pass union-find connected-components labeling over a binary mask.
+#[derive(Clone, Debug, Deserialize, Getter, PartialEq, Serialize)]
+pub struct ConnectedComponentsResult {
+    /// Row-major per-pixel label plane (`0` = background, `1..=components.len()` = component label).
+    pub(crate) labels: Vec<u32>,
+    /// Per-component metadata ordered by contiguous 1-based label (`components[label - 1]`).
+    pub(crate) components: Vec<ConnectedComponent>,
+}
+
+/// Provisional component accumulator merged across union-find equivalence classes.
+#[derive(Clone, Copy)]
+pub(crate) struct ProvComponentStat {
+    /// Pixel count accumulated for this provisional label.
+    pub(crate) area: u64,
+    /// Minimum X coordinate seen so far.
+    pub(crate) min_x: u32,
+    /// Minimum Y coordinate seen so far.
+    pub(crate) min_y: u32,
+    /// Exclusive maximum X coordinate seen so far.
+    pub(crate) max_x: u32,
+    /// Exclusive maximum Y coordinate seen so far.
+    pub(crate) max_y: u32,
+    /// Sum of X coordinates in `f64` precision.
+    pub(crate) sum_x: f64,
+    /// Sum of Y coordinates in `f64` precision.
+    pub(crate) sum_y: f64,
+}
+
+/// Sub-bin summary tracking exact `(count, min_key, max_key)` for 22-bit radix quantile refinement.
+#[derive(Clone, Copy)]
+pub(crate) struct RadixSubBin {
+    /// Number of finite samples landing in this 22-bit sub-bin.
+    pub(crate) count: u64,
+    /// Minimum ordered `u32` key seen in this sub-bin.
+    pub(crate) min_key: u32,
+    /// Maximum ordered `u32` key seen in this sub-bin.
+    pub(crate) max_key: u32,
+}
