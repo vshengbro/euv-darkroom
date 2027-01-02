@@ -421,6 +421,9 @@ pub(crate) struct StudioExtras {
     /// Weak identity of the last photo [`Snapshot`] hydrated into [`ConcurrentAgentHub`] for cache invalidation.
     #[get(type(copy))]
     pub(crate) hydrated_photo_snap: Signal<Option<Weak<Snapshot>>>,
+    /// Structural fingerprint of the last live [`VideoSession`] hydrated into [`ConcurrentAgentHub`].
+    #[get(type(copy))]
+    pub(crate) hydrated_video_fp: Signal<Option<VideoFingerprint>>,
     /// Whether Dual-Project Simultaneous Split View (`A | B`) is active in the canvas.
     #[get(type(copy))]
     pub(crate) dual_project: Signal<bool>,
@@ -433,6 +436,9 @@ pub(crate) struct StudioExtras {
     /// Per-tab weak [`Snapshot`] cache-invalidation anchors keyed by `DocumentTab::id`.
     #[get(type(copy))]
     pub(crate) hydrated_tab_snaps: Signal<BTreeMap<u64, Weak<Snapshot>>>,
+    /// Per-tab [`VideoFingerprint`] cache-invalidation anchors keyed by `DocumentTab::id`.
+    #[get(type(copy))]
+    pub(crate) hydrated_tab_video_fps: Signal<BTreeMap<u64, VideoFingerprint>>,
     /// Selected preset index for the Parallel Multi-Tab AI batch runner (`0..=2`).
     #[get(type(copy))]
     pub(crate) multi_ai_preset: Signal<usize>,

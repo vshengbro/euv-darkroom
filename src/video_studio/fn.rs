@@ -1659,7 +1659,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 send_frame_to_photo(d)
             }),
             button(i18n::tr(loc, i18n::L_VS_TO_SCOPES_PAIR), false, move || {
-                d.extras.workspace.set(WorkspaceMode::Scopes);
+                d.enter_scopes_workspace();
                 scopes_ui::refresh_video_scopes(d);
             }),
             button(i18n::tr(loc, i18n::L_VS_EXPORT_MODAL), true, move || {

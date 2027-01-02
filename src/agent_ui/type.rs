@@ -24,9 +24,6 @@ pub(crate) type PhotoFingerprint = (
     usize,
 );
 
-/// O(1) structural identity tuple for detecting [`VideoSession`] mutations without frame renders.
-pub(crate) type VideoFingerprint = (u64, u64, TimelineProject);
-
 /// Pre-dispatch state recorded for one open project tab (`kind`, `synced_rev`, optional fingerprints).
 pub(crate) type TabHydrateEntry = (
     ProjectKind,

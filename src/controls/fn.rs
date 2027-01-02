@@ -1984,7 +1984,7 @@ fn file_settings(d: Desk) -> Vec<NodeId> {
                 video_studio::refresh_video_frame(d);
             }),
             button(OPEN_SCOPES_WS, false, move || {
-                d.extras.workspace.set(WorkspaceMode::Scopes);
+                d.enter_scopes_workspace();
                 scopes_ui::refresh_scopes(d);
             }),
         ]),

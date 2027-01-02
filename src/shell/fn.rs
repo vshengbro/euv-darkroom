@@ -288,7 +288,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 ws == WorkspaceMode::Scopes,
                 move || {
                     dismiss_toast(d);
-                    d.extras.workspace.set(WorkspaceMode::Scopes);
+                    d.enter_scopes_workspace();
                     scopes_ui::refresh_scopes(d);
                 },
             ));
@@ -506,7 +506,10 @@ fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 })
                 .collect()
         });
-        let show_ws: bool = matches!(ws, WorkspaceMode::Photo | WorkspaceMode::VideoStudio);
+        let show_ws: bool = matches!(
+            ws,
+            WorkspaceMode::Photo | WorkspaceMode::VideoStudio | WorkspaceMode::Agent
+        );
         if !show_ws || (w < 1040.0 && tab_list.len() <= 1) {
             return Vec::new();
         }
@@ -608,7 +611,10 @@ fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();
         let count: usize = d.extras.tabs.with_ref(Vec::len);
-        let show_ws: bool = matches!(ws, WorkspaceMode::Photo | WorkspaceMode::VideoStudio);
+        let show_ws: bool = matches!(
+            ws,
+            WorkspaceMode::Photo | WorkspaceMode::VideoStudio | WorkspaceMode::Agent
+        );
         let visible: bool = show_ws && (w >= 1040.0 || count > 1);
         style! {
             Flex::Direction(FlexDirection::Column)
@@ -1094,7 +1100,13 @@ fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
         Context::current().reactive_text(label_style(12.0, status_fg(theme())), move || {
             let raw_msg: String = d.status.get();
             let loc: StudioLocale = d.extras.locale.get();
-            let msg: &str = localize_status_text(loc, &raw_msg);
+            let msg: &str = if d.extras.workspace.get() == WorkspaceMode::Scopes
+                && (raw_msg == i18n::L_DUAL_ON.0 || raw_msg == i18n::L_DUAL_ON.1)
+            {
+                localize_status_text(loc, READY)
+            } else {
+                localize_status_text(loc, &raw_msg)
+            };
             if d.extras.workspace.get() == WorkspaceMode::VideoStudio {
                 let vs: VideoSession = d.extras.video.get();
                 let proj: &TimelineProject = vs.get_project();

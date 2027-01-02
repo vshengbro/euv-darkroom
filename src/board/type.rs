@@ -6,6 +6,9 @@ pub(crate) type CoveragePlanes = [Option<CoverageStats>; 3];
 /// Stable display label and machine-readable command token from a single registry.
 pub(crate) type StackLabel = (&'static str, &'static str);
 
+/// O(1) structural identity tuple for detecting [`VideoSession`] mutations without frame renders.
+pub(crate) type VideoFingerprint = (u64, u64, TimelineProject);
+
 pub(crate) type RgbTrial = Option<([f32; 4], Option<ImageBuffer>)>;
 
 pub(crate) type Channel<T> = (SyncSender<Result<T, String>>, Receiver<Result<T, String>>);

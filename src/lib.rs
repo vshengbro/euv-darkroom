@@ -105,7 +105,7 @@ use {
     std::{
         array::from_fn,
         cell::Cell,
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         f32::consts::TAU,
         fmt::{self, Write},
         iter::Zip,

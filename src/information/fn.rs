@@ -1083,7 +1083,7 @@ fn distribution(d: Desk, shot: &Snapshot) -> Vec<NodeId> {
     }
     nodes.push(label(BIN_NOTE));
     nodes.push(button(OPEN_SCOPES_BTN, false, move || {
-        d.extras.workspace.set(WorkspaceMode::Scopes);
+        d.enter_scopes_workspace();
         scopes_ui::refresh_scopes(d);
     }));
     nodes

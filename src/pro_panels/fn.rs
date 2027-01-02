@@ -1417,7 +1417,7 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
             }),
             button(i18n::tr(loc, i18n::L_PRO_STAR_DIAG), false, move || {
                 scopes_ui::run_star_diagnostics(d);
-                d.extras.workspace.set(WorkspaceMode::Scopes);
+                d.enter_scopes_workspace();
             }),
         ]),
         tilt_card,

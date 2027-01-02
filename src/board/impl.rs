@@ -137,10 +137,12 @@ impl Desk {
                 cube_lut_preview: Signal::new(String::new()),
                 video_interchange_preview: Signal::new(String::new()),
                 hydrated_photo_snap: Signal::new(None),
+                hydrated_video_fp: Signal::new(None),
                 dual_project: Signal::new(false),
                 dual_secondary_tab: Signal::new(None),
                 project_jobs: Signal::new(BTreeMap::new()),
                 hydrated_tab_snaps: Signal::new(BTreeMap::new()),
+                hydrated_tab_video_fps: Signal::new(BTreeMap::new()),
                 multi_ai_preset: Signal::new(0),
                 multi_ai_report: Signal::new(None),
             },
@@ -353,17 +355,76 @@ impl Desk {
         vs.attach_shared_cache(self.get_extras().get_video_cache().get_untracked());
         vs.attach_stream_pool(self.get_extras().get_video_pool().get_untracked());
     }
+    /// Switch to the broadcast `Scopes` workspace while clearing any stale Dual-Project status footer.
+    pub(crate) fn enter_scopes_workspace(self) {
+        let _: bool = self
+            .get_extras()
+            .get_workspace()
+            .set_if_changed(WorkspaceMode::Scopes);
+        let cur_status: String = self.get_status().get_untracked();
+        if cur_status == i18n::L_DUAL_ON.0 || cur_status == i18n::L_DUAL_ON.1 {
+            self.message(READY);
+        }
+    }
     /// Return the total live single-process RAM usage across all open project tabs and shared video frame caches.
     ///
     /// # Returns
     ///
-    /// - `u64`: Summed live memory footprint in bytes.
+    /// - `u64`: Deduplicated live memory footprint in bytes.
     pub(crate) fn total_workspace_ram_bytes(self) -> u64 {
         let tabs_bytes: u64 = self
             .get_extras()
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| {
-                tabs.iter().map(|t: &DocumentTab| t.ram_bytes).sum()
+                let mut seen_px: BTreeSet<usize> = BTreeSet::new();
+                let mut seen_disp: BTreeSet<u64> = BTreeSet::new();
+                let mut total: u64 = 0;
+                for tab in tabs {
+                    let mut tab_bytes: u64 = tab.ram_bytes;
+                    if tab.kind == ProjectKind::Photo {
+                        let mut tab_seen_px: BTreeSet<usize> = BTreeSet::new();
+                        for layer in tab.snapshot.doc.layers() {
+                            let px_ptr: usize = layer.source_image().as_raw().as_ptr() as usize;
+                            if tab_seen_px.insert(px_ptr) && !seen_px.insert(px_ptr) {
+                                let px_bytes: u64 =
+                                    (layer.source_image().as_raw().len() * 4) as u64;
+                                tab_bytes = tab_bytes.saturating_sub(px_bytes);
+                            }
+                            if let Some(mask) = layer.mask() {
+                                let mask_ptr: usize = mask.as_ptr() as usize;
+                                if tab_seen_px.insert(mask_ptr) && !seen_px.insert(mask_ptr) {
+                                    let mask_bytes: u64 = (mask.len() * 4) as u64;
+                                    tab_bytes = tab_bytes.saturating_sub(mask_bytes);
+                                }
+                            }
+                        }
+                        if let Some(sel) = tab.snapshot.doc.selection() {
+                            let sel_ptr: usize = sel.as_ptr() as usize;
+                            if tab_seen_px.insert(sel_ptr) && !seen_px.insert(sel_ptr) {
+                                let sel_bytes: u64 = (sel.len() * 4) as u64;
+                                tab_bytes = tab_bytes.saturating_sub(sel_bytes);
+                            }
+                        }
+                        let buf_id: u64 = tab.snapshot.buffer.get_id();
+                        if !seen_disp.insert(buf_id) {
+                            let buf_bytes: u64 = u64::from(tab.snapshot.buffer.get_width())
+                                * u64::from(tab.snapshot.buffer.get_height())
+                                * 4;
+                            tab_bytes = tab_bytes.saturating_sub(buf_bytes);
+                        }
+                        if let Some(mapped) = tab.snapshot.mapped.as_ref() {
+                            let map_id: u64 = mapped.get_id();
+                            if !seen_disp.insert(map_id) {
+                                let map_bytes: u64 = u64::from(mapped.get_width())
+                                    * u64::from(mapped.get_height())
+                                    * 4;
+                                tab_bytes = tab_bytes.saturating_sub(map_bytes);
+                            }
+                        }
+                    }
+                    total = total.saturating_add(tab_bytes);
+                }
+                total
             });
         let video_cache_bytes: u64 = self
             .get_extras()
@@ -1093,6 +1154,10 @@ impl Desk {
                 .get_extras()
                 .get_hydrated_tab_snaps()
                 .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&tid).is_some());
+            let _: bool = self
+                .get_extras()
+                .get_hydrated_tab_video_fps()
+                .update(|fps: &mut BTreeMap<u64, VideoFingerprint>| fps.remove(&tid).is_some());
         }
         let mut next_active: usize = self.get_extras().get_active_tab().get_untracked();
         let mut remaining: usize = 0;
@@ -1120,6 +1185,15 @@ impl Desk {
                     false
                 }
                 ProjectKind::Video => {
+                    let next_ep: u64 = self
+                        .get_extras()
+                        .get_video_frame_epoch()
+                        .get_untracked()
+                        .wrapping_add(1);
+                    let _: bool = self.get_extras().get_video_frame_epoch().set(next_ep);
+                    if let Some(vs) = removed.video.as_ref() {
+                        let _: usize = vs.evict_shared_cache();
+                    }
                     drop(removed);
                     true
                 }

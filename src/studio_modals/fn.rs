@@ -103,7 +103,7 @@ fn run_palette_command(d: Desk, idx: usize) {
             video_studio::refresh_video_frame(d);
         }
         13 => {
-            d.extras.workspace.set(WorkspaceMode::Scopes);
+            d.enter_scopes_workspace();
             scopes_ui::refresh_scopes(d);
         }
         14 => {

@@ -323,6 +323,46 @@ fn rebuild_hub_preserving_checkpoints(
             }
         }
     }
+    let preset_list_resp: AgentResponse = hub.call(AgentRequest::new(
+        AGENT_TOOL_PRESET_LIST.to_owned(),
+        None,
+        Value::Object(Map::new()),
+    ));
+    if let Some(presets) = preset_list_resp
+        .get_result()
+        .get(AGENT_KEY_PRESETS)
+        .and_then(Value::as_array)
+    {
+        for p in presets {
+            let Some(pname) = p.get(AGENT_KEY_NAME).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(steps) = p.get(AGENT_KEY_STEPS).cloned() else {
+                continue;
+            };
+            let mut ps_args: Map<String, Value> = Map::new();
+            let _: Option<Value> =
+                ps_args.insert(AGENT_KEY_NAME.to_owned(), Value::String(pname.to_owned()));
+            if let Some(desc) = p.get(AGENT_KEY_DESCRIPTION).and_then(Value::as_str) {
+                let _: Option<Value> = ps_args.insert(
+                    AGENT_KEY_DESCRIPTION.to_owned(),
+                    Value::String(desc.to_owned()),
+                );
+            }
+            if let Some(cat) = p.get(AGENT_KEY_CATEGORY).and_then(Value::as_str) {
+                let _: Option<Value> =
+                    ps_args.insert(AGENT_KEY_CATEGORY.to_owned(), Value::String(cat.to_owned()));
+            }
+            let _: Option<Value> = ps_args.insert(AGENT_KEY_STEPS.to_owned(), steps);
+            let _: Option<Value> =
+                ps_args.insert(AGENT_KEY_OVERWRITE.to_owned(), Value::Bool(true));
+            let _: AgentResponse = eng.call(AgentRequest::new(
+                AGENT_TOOL_PRESET_SAVE.to_owned(),
+                None,
+                Value::Object(ps_args),
+            ));
+        }
+    }
     let mut repl_opt: Option<SessionPayload> = Some(replacement);
     for sid in hub.session_ids() {
         let Some((orig_payload, saved_cps)) = extract_hub_session_and_checkpoints(hub, &sid) else {
@@ -580,7 +620,7 @@ fn apply_ui_state_to_desk(d: Desk, state: &UiViewState, mask: [bool; 4]) {
                 let _: bool = d.library.set_if_changed(DATA_PAGE);
             }
             UI_PANEL_SCOPES => {
-                let _: bool = d.extras.workspace.set_if_changed(WorkspaceMode::Scopes);
+                d.enter_scopes_workspace();
                 scopes_ui::refresh_scopes(d);
             }
             UI_PANEL_VIDEO | UI_PANEL_TIMELINE => {
@@ -725,7 +765,10 @@ pub(crate) fn reset_live_video_session(d: Desk) {
         .iter()
         .any(|s: &String| s == LIVE_VIDEO_SID)
     {
-        hub.attach_video(LIVE_VIDEO_SID.to_owned(), d.extras.video.get_untracked());
+        let vs: VideoSession = d.extras.video.get_untracked();
+        let next_vfp: VideoFingerprint = video_session_fingerprint(&vs);
+        hub.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
+        let _: bool = d.extras.hydrated_video_fp.set(Some(next_vfp));
         let _: bool = d
             .extras
             .hub_synced_revs
@@ -733,6 +776,8 @@ pub(crate) fn reset_live_video_session(d: Desk) {
                 let _: Option<u64> = revs.insert(LIVE_VIDEO_SID.to_owned(), 0);
                 true
             });
+    } else {
+        let _: bool = d.extras.hydrated_video_fp.set(None);
     }
 }
 
@@ -794,22 +839,22 @@ fn hydrate_hub_from_desk(d: Desk) -> (Arc<ConcurrentAgentHub>, HydrateSnapshot) 
         }
     }
     let vs: VideoSession = d.extras.video.get_untracked();
+    let cur_live_vfp: VideoFingerprint = video_session_fingerprint(&vs);
+    let same_live_video: bool = d
+        .extras
+        .hydrated_video_fp
+        .get_untracked()
+        .as_ref()
+        .is_some_and(|prev: &VideoFingerprint| prev == &cur_live_vfp);
     let vid_exists: bool = hub
         .session_ids()
         .iter()
         .any(|s: &String| s == LIVE_VIDEO_SID);
-    let vid_changed: bool = hub
-        .with_video_session(LIVE_VIDEO_SID, |slot: &VideoSession| {
-            slot.get_revision() != vs.get_revision()
-                || slot.get_cache_epoch() != vs.get_cache_epoch()
-                || slot.get_project() != vs.get_project()
-        })
-        .unwrap_or(true);
     if !vid_exists {
         hub.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
         let _: Option<u64> = synced_revs.insert(LIVE_VIDEO_SID.to_owned(), 0);
         revs_dirty = true;
-    } else if vid_changed {
+    } else if !same_live_video {
         if !recording
             && hub.active_job_count() == 0
             && !hub_checkpoint_meta(&hub, LIVE_VIDEO_SID).is_empty()
@@ -829,12 +874,18 @@ fn hydrate_hub_from_desk(d: Desk) -> (Arc<ConcurrentAgentHub>, HydrateSnapshot) 
             revs_dirty = true;
         }
     }
+    if !same_live_video || !vid_exists {
+        let _: bool = d.extras.hydrated_video_fp.set(Some(cur_live_vfp));
+    }
     let open_tabs: Vec<DocumentTab> = d
         .extras
         .tabs
         .with_ref(|tabs: &Vec<DocumentTab>| tabs.clone());
     let mut tab_snaps: BTreeMap<u64, Weak<Snapshot>> = d.extras.hydrated_tab_snaps.get_untracked();
     let mut tab_snaps_dirty: bool = false;
+    let mut tab_video_fps: BTreeMap<u64, VideoFingerprint> =
+        d.extras.hydrated_tab_video_fps.get_untracked();
+    let mut tab_video_fps_dirty: bool = false;
     let cur_ids: Vec<String> = hub.session_ids();
     for tab in &open_tabs {
         let sid: String = format!("{PROJ_SID_PREFIX}{}", tab.id);
@@ -877,17 +928,37 @@ fn hydrate_hub_from_desk(d: Desk) -> (Arc<ConcurrentAgentHub>, HydrateSnapshot) 
             }
             ProjectKind::Video => {
                 if let Some(tvs) = tab.video.as_ref() {
-                    let changed: bool = hub
-                        .with_video_session(&sid, |slot: &VideoSession| {
-                            slot.get_revision() != tvs.get_revision()
-                                || slot.get_cache_epoch() != tvs.get_cache_epoch()
-                                || slot.get_project() != tvs.get_project()
-                        })
-                        .unwrap_or(true);
-                    if !tab_exists || changed {
+                    let cur_tab_vfp: VideoFingerprint = video_session_fingerprint(tvs);
+                    let same_tab_video: bool = tab_video_fps
+                        .get(&tab.id)
+                        .is_some_and(|prev: &VideoFingerprint| prev == &cur_tab_vfp);
+                    if !tab_exists {
                         hub.attach_video(sid.clone(), (**tvs).clone());
                         let _: Option<u64> = synced_revs.insert(sid, 0);
                         revs_dirty = true;
+                    } else if !same_tab_video {
+                        if !recording
+                            && hub.active_job_count() == 0
+                            && !hub_checkpoint_meta(&hub, &sid).is_empty()
+                        {
+                            hub = rebuild_hub_preserving_checkpoints(
+                                &hub,
+                                &bridge,
+                                &sid,
+                                SessionPayload::Video(Box::new((**tvs).clone())),
+                            );
+                            let _: bool = d.extras.agent_hub.set(Arc::clone(&hub));
+                            synced_revs = read_hub_revisions(&hub);
+                            revs_dirty = true;
+                        } else {
+                            hub.attach_video(sid.clone(), (**tvs).clone());
+                            let _: Option<u64> = synced_revs.insert(sid, 0);
+                            revs_dirty = true;
+                        }
+                    }
+                    if !same_tab_video || !tab_exists {
+                        let _: Option<VideoFingerprint> = tab_video_fps.insert(tab.id, cur_tab_vfp);
+                        tab_video_fps_dirty = true;
                     }
                 }
             }
@@ -895,6 +966,9 @@ fn hydrate_hub_from_desk(d: Desk) -> (Arc<ConcurrentAgentHub>, HydrateSnapshot) 
     }
     if tab_snaps_dirty {
         let _: bool = d.extras.hydrated_tab_snaps.set(tab_snaps);
+    }
+    if tab_video_fps_dirty {
+        let _: bool = d.extras.hydrated_tab_video_fps.set(tab_video_fps);
     }
     let final_ids: Vec<String> = hub.session_ids();
     let keep_custom: bool = prev_active.as_deref().is_some_and(|sid: &str| {
@@ -974,6 +1048,9 @@ fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool
     let active_id: u64 = d.active_tab_id();
     let mut snap_map: BTreeMap<u64, Weak<Snapshot>> = d.extras.hydrated_tab_snaps.get_untracked();
     let mut updated_snaps: bool = false;
+    let mut video_fp_map: BTreeMap<u64, VideoFingerprint> =
+        d.extras.hydrated_tab_video_fps.get_untracked();
+    let mut updated_video_fps: bool = false;
     for (tid, kind, snap_opt, vid_opt) in mutations {
         match kind {
             ProjectKind::Photo => {
@@ -991,13 +1068,24 @@ fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool
             }
             ProjectKind::Video => {
                 if let Some((vs, buf)) = vid_opt {
+                    let next_vfp: VideoFingerprint = video_session_fingerprint(&vs);
                     d.apply_tab_video(tid, vs, buf);
+                    if mark_hydrated {
+                        let _: Option<VideoFingerprint> = video_fp_map.insert(tid, next_vfp);
+                        updated_video_fps = true;
+                        if tid == active_id {
+                            let _: bool = d.extras.hydrated_video_fp.set(None);
+                        }
+                    }
                 }
             }
         }
     }
     if updated_snaps {
         let _: bool = d.extras.hydrated_tab_snaps.set(snap_map);
+    }
+    if updated_video_fps {
+        let _: bool = d.extras.hydrated_tab_video_fps.set(video_fp_map);
     }
 }
 
@@ -1048,12 +1136,19 @@ fn sync_back_from_hub(d: Desk, hub: &ConcurrentAgentHub, before: HydrateSnapshot
             .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
     if let Some((mut vs, buf)) = next_video {
+        let active_id: u64 = d.active_tab_id();
         d.attach_shared_video_pools(&mut vs);
+        let next_vfp: VideoFingerprint = video_session_fingerprint(&vs);
         if let Some(frame_buf) = buf {
             d.extras.video_frame.set(Some(frame_buf));
         }
         d.extras.video.set(vs);
         d.sync_active_tab();
+        let _: bool = d.extras.hydrated_video_fp.set(Some(next_vfp));
+        let _: bool = d
+            .extras
+            .hydrated_tab_video_fps
+            .update(|fps: &mut BTreeMap<u64, VideoFingerprint>| fps.remove(&active_id).is_some());
     }
     apply_tab_mutations(d, tab_muts, true);
     if let Some((after_ui, mask)) = next_ui {
@@ -1246,12 +1341,19 @@ fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'
             .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
     if let Some((mut vs, buf)) = next_video {
+        let active_id: u64 = d.active_tab_id();
         d.attach_shared_video_pools(&mut vs);
+        let next_vfp: VideoFingerprint = video_session_fingerprint(&vs);
         if let Some(frame_buf) = buf {
             d.extras.video_frame.set(Some(frame_buf));
         }
         d.extras.video.set(vs);
         d.sync_active_tab();
+        let _: bool = d.extras.hydrated_video_fp.set(Some(next_vfp));
+        let _: bool = d
+            .extras
+            .hydrated_tab_video_fps
+            .update(|fps: &mut BTreeMap<u64, VideoFingerprint>| fps.remove(&active_id).is_some());
     }
     apply_tab_mutations(d, tab_muts, true);
     if let Some((ui_state, mask)) = next_ui {
