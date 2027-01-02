@@ -30,6 +30,7 @@ pub(crate) const AGENT_KEY_VIBRANCE: &str = "vibrance";
 pub(crate) const AGENT_KEY_CLIP_ID: &str = "clip_id";
 pub(crate) const AGENT_KEY_GRADE: &str = "grade";
 pub(crate) const AGENT_SUMMARY_AUDITED: &str = "audited";
+pub(crate) const AGENT_SUMMARY_CANCELED: &str = "canceled";
 pub(crate) const AGENT_SUMMARY_ERR: &str = "error";
 pub(crate) const AGENT_KIND_PHOTO: &str = "Photo";
 pub(crate) const AGENT_KIND_VIDEO: &str = "Video";

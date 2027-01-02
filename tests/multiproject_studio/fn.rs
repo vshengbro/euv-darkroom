@@ -513,3 +513,252 @@ fn w5_multiproject_agent_hydration_and_parallel_all_tabs_ai_execution() -> Resul
     );
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w5_bounce_302_live_photo_and_proj_active_bidirectional_sync_and_cache() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(128, 96))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    let p1_init: [f64; 3] = probe_rgb(&mut studio, "proj-1", 64, 48)?;
+    let lp_init: [f64; 3] = probe_rgb(&mut studio, "live-photo", 64, 48)?;
+    assert!((p1_init[0] - lp_init[0]).abs() < 1.0e-4);
+    let lp_prev1: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "live-photo", "args": {"max_dim": 64}}),
+    )?;
+    let lp_b64_init: String = lp_prev1["result"]["data_base64"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let lp_prev_hit: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "live-photo", "args": {"max_dim": 64}}),
+    )?;
+    assert_eq!(lp_prev_hit["result"]["cache_hit"].as_bool(), Some(true));
+    let p1_prev1: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "proj-1", "args": {"max_dim": 64}}),
+    )?;
+    let p1_b64_init: String = p1_prev1["result"]["data_base64"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let p1_prev_hit: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "proj-1", "args": {"max_dim": 64}}),
+    )?;
+    assert_eq!(p1_prev_hit["result"]["cache_hit"].as_bool(), Some(true));
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "develop.adjust",
+            "session_id": "proj-1",
+            "args": {"adjustments": {"exposure": 1.5}}
+        }),
+    )?;
+    let p1_bright: [f64; 3] = probe_rgb(&mut studio, "proj-1", 64, 48)?;
+    let lp_bright: [f64; 3] = probe_rgb(&mut studio, "live-photo", 64, 48)?;
+    assert!(
+        (lp_bright[0] - p1_bright[0]).abs() < 1.0e-3 && lp_bright[0] > lp_init[0] + 0.1,
+        "editing proj-1 left live-photo desynced (proj-1={p1_bright:?}, live-photo={lp_bright:?})"
+    );
+    let lp_prev_after: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "live-photo", "args": {"max_dim": 64}}),
+    )?;
+    assert_eq!(
+        lp_prev_after["result"]["cache_hit"].as_bool(),
+        Some(false),
+        "editing proj-1 must invalidate live-photo preview cache"
+    );
+    assert_ne!(
+        lp_prev_after["result"]["data_base64"]
+            .as_str()
+            .unwrap_or(""),
+        lp_b64_init,
+        "live-photo preview remained stale after proj-1 edit"
+    );
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "proj-1", "args": {"max_dim": 64}}),
+    )?;
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "develop.adjust",
+            "session_id": "live-photo",
+            "args": {"adjustments": {"exposure": -1.5}}
+        }),
+    )?;
+    let lp_dark: [f64; 3] = probe_rgb(&mut studio, "live-photo", 64, 48)?;
+    let p1_dark: [f64; 3] = probe_rgb(&mut studio, "proj-1", 64, 48)?;
+    assert!(
+        (p1_dark[0] - lp_dark[0]).abs() < 1.0e-3 && p1_dark[0] < p1_bright[0] - 0.1,
+        "editing live-photo left proj-1 desynced (live-photo={lp_dark:?}, proj-1={p1_dark:?})"
+    );
+    let p1_prev_after: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "inspect.preview_image", "session_id": "proj-1", "args": {"max_dim": 64}}),
+    )?;
+    assert_eq!(
+        p1_prev_after["result"]["cache_hit"].as_bool(),
+        Some(false),
+        "editing live-photo must invalidate proj-1 preview cache"
+    );
+    assert!(
+        !p1_b64_init.is_empty()
+            && !p1_prev_after["result"]["data_base64"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w5_bounce_302_dual_project_guarded_outside_photo_and_video_workspaces() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(192, 128))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "EN")?;
+        click_w5(&mut ui, "+Photo")?;
+        click_w5(&mut ui, "Canvas 1")?;
+        click_w5(&mut ui, "Dual Project")?;
+        click_w5(&mut ui, "Agent")?;
+    }
+    let has_dual_in_agent: bool = studio
+        .get_app()
+        .get_renderer()
+        .get_display_list()
+        .get_commands()
+        .iter()
+        .any(|cmd: &DrawCommand| {
+            matches!(
+                cmd,
+                DrawCommand::TextRun { text, .. }
+                    if text.contains("A · ") || text.contains("B · ")
+            )
+        });
+    assert!(
+        !has_dual_in_agent,
+        "Dual-Project split badges leaked into Agent workspace canvas"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        let canvas_node: AiLayoutNode = ui
+            .query(&UiSelector::ByA11yLabel("影像画布".into()))
+            .map_err(map_w5_err)?;
+        let cb: AiRect = canvas_node.get_screen_bounds();
+        ui.click_at(
+            cb.get_x() + cb.get_width() * 0.75,
+            cb.get_y() + cb.get_height() * 0.5,
+        )
+        .map_err(map_w5_err)?;
+        ui.step_frames(4).map_err(map_w5_err)?;
+        click_w5(&mut ui, "Scopes")?;
+        let has_dual_in_scopes: bool = ui
+            .app_ref()
+            .get_renderer()
+            .get_display_list()
+            .get_commands()
+            .iter()
+            .any(|cmd: &DrawCommand| {
+                matches!(
+                    cmd,
+                    DrawCommand::TextRun { text, .. }
+                        if text.contains("A · ") || text.contains("B · ")
+                )
+            });
+        assert!(
+            !has_dual_in_scopes,
+            "Dual-Project split badges leaked into Scopes workspace"
+        );
+        click_w5(&mut ui, "Photo")?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains(
+                "Dual A: Canvas 1  |  B: Canvas 2".into()
+            )),
+            "right-half click in Agent workspace wrongly switched active tab away from Canvas 1"
+        );
+    }
+    let resumed_dual: bool = studio
+        .get_app()
+        .get_renderer()
+        .get_display_list()
+        .get_commands()
+        .iter()
+        .any(|cmd: &DrawCommand| {
+            matches!(cmd, DrawCommand::TextRun { text, .. } if text.contains("A · Canvas 1"))
+        });
+    assert!(
+        resumed_dual,
+        "Dual-Project split view did not resume when returning to Photo workspace"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w5_bounce_302_zh_closed_tab_label_and_parallel_ai_cancel() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(768, 512))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "+新标签")?;
+        click_w5(&mut ui, "+新标签")?;
+        let close_btns: Vec<AiLayoutNode> = ui.query_all(&UiSelector::ByText("×".into()));
+        assert_eq!(close_btns.len(), 3);
+        let first_close: &AiLayoutNode = close_btns
+            .first()
+            .ok_or_else(|| "missing first tab close button".to_owned())?;
+        ui.click(&UiSelector::ByNodeIndex(first_close.get_node_index()))
+            .map_err(map_w5_err)?;
+        ui.step_frames(4).map_err(map_w5_err)?;
+        click_w5(&mut ui, "AI 助手")?;
+        assert!(
+            !ui.exists(&UiSelector::ByTextContains("proj-1..proj-2".into())),
+            "ZH hydrated session label falsely claimed closed proj-1..proj-2 after closing Tab 1"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("已同步 2 个项目会话".into())),
+            "ZH hydrated session label must show accurate count of 2 open sessions"
+        );
+    }
+    let sessions: Value = dispatch_w5_ok(&mut studio, json!({"tool": "session.list", "args": {}}))?;
+    let sids: Vec<&str> = sessions["result"]["sessions"]
+        .as_array()
+        .map(|arr: &Vec<Value>| {
+            arr.iter()
+                .filter_map(|v: &Value| v["session_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(!sids.contains(&"proj-1"));
+    assert!(sids.contains(&"proj-2") && sids.contains(&"proj-3"));
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w5(&mut ui, "返回照片")?;
+        click_w5(&mut ui, "分支")?;
+        click_w5(&mut ui, "分支")?;
+        click_w5(&mut ui, "AI 助手")?;
+        ui.click(&UiSelector::ByText("并行AI全项目".into()))
+            .map_err(map_w5_err)?;
+        ui.step().map_err(map_w5_err)?;
+        if ui.exists(&UiSelector::ByText("取消任务".into())) {
+            ui.click(&UiSelector::ByText("取消任务".into()))
+                .map_err(map_w5_err)?;
+            wait_w5_idle(&mut ui)?;
+            assert!(
+                !ui.exists(&UiSelector::ByTextContains("4/4 ·".into())),
+                "canceled parallel AI run should not publish completed 4/4 report"
+            );
+        } else {
+            wait_w5_idle(&mut ui)?;
+        }
+    }
+    Ok(())
+}

@@ -1197,7 +1197,11 @@ fn ramp_guide(list: &mut DisplayList, rect: Rect, a: Point, b: Point, shape: Gra
 ///
 /// - `bool`: `true` if Dual-Project Split View painted both panes, `false` to fall back to single-pane drawing.
 fn draw_dual_project(d: Desk, bounds: Rect, list: &mut DisplayList) -> bool {
-    if !d.extras.dual_project.get_untracked() || bounds.get_width() <= 200.0 {
+    let ws: WorkspaceMode = d.extras.workspace.get_untracked();
+    if !matches!(ws, WorkspaceMode::Photo | WorkspaceMode::VideoStudio)
+        || !d.extras.dual_project.get_untracked()
+        || bounds.get_width() <= 200.0
+    {
         return false;
     }
     let active_idx: usize = d.extras.active_tab.get_untracked();
@@ -2055,7 +2059,9 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     };
     let handle = move |event: &Event| {
         let b: Rect = bounds.get();
+        let ws_now: WorkspaceMode = d.extras.workspace.get_untracked();
         if let EventKind::PointerDown(p) = event.get_kind()
+            && matches!(ws_now, WorkspaceMode::Photo | WorkspaceMode::VideoStudio)
             && d.extras.dual_project.get_untracked()
             && b.get_width() > 200.0
             && p.get_x() > b.get_x() + b.get_width() * 0.5

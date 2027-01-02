@@ -560,10 +560,10 @@ fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool
                     let weak: Weak<Snapshot> = Arc::downgrade(&next_snap);
                     d.apply_tab_snapshot(tid, next_snap);
                     if mark_hydrated {
-                        let _: Option<Weak<Snapshot>> = snap_map.insert(tid, weak.clone());
+                        let _: Option<Weak<Snapshot>> = snap_map.insert(tid, weak);
                         updated_snaps = true;
                         if tid == active_id {
-                            let _: bool = d.extras.hydrated_photo_snap.set(Some(weak));
+                            let _: bool = d.extras.hydrated_photo_snap.set(None);
                         }
                     }
                 }
@@ -595,14 +595,11 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnaps
         let active_id: u64 = d.active_tab_id();
         let next_weak: Weak<Snapshot> = Arc::downgrade(&next);
         d.accept(next, false);
-        let _: bool = d.extras.hydrated_photo_snap.set(Some(next_weak.clone()));
-        let _: bool =
-            d.extras
-                .hydrated_tab_snaps
-                .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| {
-                    let _: Option<Weak<Snapshot>> = snaps.insert(active_id, next_weak);
-                    true
-                });
+        let _: bool = d.extras.hydrated_photo_snap.set(Some(next_weak));
+        let _: bool = d
+            .extras
+            .hydrated_tab_snaps
+            .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
     if let Some((vs, buf)) = next_video {
         if let Some(frame_buf) = buf {
@@ -751,14 +748,11 @@ fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'
         let active_id: u64 = d.active_tab_id();
         let snap_weak: Weak<Snapshot> = Arc::downgrade(&snap);
         d.accept(snap, false);
-        let _: bool = d.extras.hydrated_photo_snap.set(Some(snap_weak.clone()));
-        let _: bool =
-            d.extras
-                .hydrated_tab_snaps
-                .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| {
-                    let _: Option<Weak<Snapshot>> = snaps.insert(active_id, snap_weak);
-                    true
-                });
+        let _: bool = d.extras.hydrated_photo_snap.set(Some(snap_weak));
+        let _: bool = d
+            .extras
+            .hydrated_tab_snaps
+            .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
     if let Some((vs, buf)) = next_video {
         if let Some(frame_buf) = buf {
@@ -930,6 +924,7 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
 /// - `ParallelTabWorkItem` - Detached tab payload `(tab_id, title, kind, photo_doc, video_session)`.
 /// - `&'static str` - Selected multi-tab preset token (`"auto_tone"`, `"cinema_look"`, `"qa_audit"`).
 /// - `ScreenMapping` - Active display mapping mode for recomposing photo snapshots.
+/// - `&AtomicBool` - Cooperative cancellation flag checked before dispatch and snapshot compose.
 ///
 /// # Returns
 ///
@@ -938,10 +933,22 @@ fn execute_parallel_tab_ai_item(
     item: ParallelTabWorkItem,
     preset_key: &'static str,
     mode: ScreenMapping,
+    cancel: &AtomicBool,
 ) -> ParallelTabWorkOut {
     #[cfg(not(target_arch = "wasm32"))]
     let started: Instant = Instant::now();
     let (tab_id, title_text, kind, doc, video_opt): ParallelTabWorkItem = item;
+    if cancel.load(Ordering::Relaxed) {
+        let entry: ParallelTabEntry = ParallelTabEntry {
+            tab_id,
+            title: title_text,
+            kind,
+            ok: false,
+            elapsed_ms: 0.0,
+            summary: AGENT_SUMMARY_CANCELED.to_owned(),
+        };
+        return (entry, (tab_id, kind, None, None));
+    }
     let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
     let mut engine: AgentEngine = AgentEngine::new();
     let (req, mutates): (String, bool) = match kind {
@@ -1028,7 +1035,7 @@ fn execute_parallel_tab_ai_item(
         .ok()
         .and_then(|v: Value| v.get(AGENT_KEY_OK).and_then(Value::as_bool))
         .unwrap_or(false);
-    let mutation: TabMutation = if ok && mutates {
+    let mutation: TabMutation = if ok && mutates && !cancel.load(Ordering::Relaxed) {
         match kind {
             ProjectKind::Photo => {
                 let snap: Option<Arc<Snapshot>> = engine
@@ -1117,23 +1124,26 @@ fn run_parallel_all_tabs_ai(d: Desk, preset_idx: usize) {
         d,
         active_id,
         i18n::t_untracked(d, AGENT_MULTI_AI_RUN),
-        move |_cancel: Arc<AtomicBool>| {
+        move |cancel: Arc<AtomicBool>| {
             #[cfg(not(target_arch = "wasm32"))]
             let wall_start: Instant = Instant::now();
             #[cfg(not(target_arch = "wasm32"))]
             let results: Vec<ParallelTabWorkOut> = items
                 .into_par_iter()
                 .map(|item: ParallelTabWorkItem| {
-                    execute_parallel_tab_ai_item(item, preset_key, mode)
+                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
                 })
                 .collect();
             #[cfg(target_arch = "wasm32")]
             let results: Vec<ParallelTabWorkOut> = items
                 .into_iter()
                 .map(|item: ParallelTabWorkItem| {
-                    execute_parallel_tab_ai_item(item, preset_key, mode)
+                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
                 })
                 .collect();
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let wall_ms: f64 = wall_start.elapsed().as_secs_f64() * 1000.0;
             #[cfg(target_arch = "wasm32")]
@@ -1326,9 +1336,7 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
                 run_parallel_all_tabs_ai(d, d.extras.multi_ai_preset.get_untracked());
             }),
             label(&match cur_loc {
-                StudioLocale::Zh => {
-                    format!("已同步 {tab_count} 个项目会话 (proj-1..proj-{tab_count})")
-                }
+                StudioLocale::Zh => format!("已同步 {tab_count} 个项目会话 (proj-*)"),
                 StudioLocale::En => format!("{tab_count} open project sessions hydrated (proj-*)"),
             }),
         ];
