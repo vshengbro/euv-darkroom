@@ -1,5 +1,7 @@
 pub(crate) const TOOL_SYSTEM_CAPABILITIES: &str = "system.capabilities";
+pub(crate) const TOOL_CATALOG_SEARCH: &str = "catalog.search";
 pub(crate) const TOOL_PIPELINE_RUN: &str = "pipeline.run";
+pub(crate) const TOOL_PIPELINE_BENCHMARK: &str = "pipeline.benchmark";
 pub(crate) const TOOL_AGENT_PLAN_RECIPE: &str = "agent.plan_recipe";
 pub(crate) const TOOL_BATCH_RUN: &str = "batch.run";
 pub(crate) const TOOL_PRESET_SAVE: &str = "preset.save";
@@ -16,6 +18,8 @@ pub(crate) const TOOL_SESSION_OPEN_FILE: &str = "session.open_file";
 pub(crate) const TOOL_SESSION_SAVE_PROJECT: &str = "session.save_project";
 pub(crate) const TOOL_SESSION_EXPORT_IMAGE: &str = "session.export_image";
 pub(crate) const TOOL_SESSION_CLOSE: &str = "session.close";
+pub(crate) const TOOL_SESSION_CLONE: &str = "session.clone";
+pub(crate) const TOOL_SESSION_DIFF_SUMMARY: &str = "session.diff_summary";
 pub(crate) const TOOL_SESSION_UNDO: &str = "session.undo";
 pub(crate) const TOOL_SESSION_REDO: &str = "session.redo";
 pub(crate) const TOOL_SESSION_HISTORY: &str = "session.history";
@@ -320,16 +324,28 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         r#"{"type":"object","properties":{}}"#,
     ),
     (
+        TOOL_CATALOG_SEARCH,
+        "system",
+        "Search and filter registered Darkroom AI Agent tools by category and keyword with optional full JSON Schema inclusion.",
+        r#"{"type":"object","properties":{"category":{"type":"string"},"keyword":{"type":"string"},"include_schema":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
+    ),
+    (
         TOOL_PIPELINE_RUN,
         "system",
         "Execute an atomic transactional array of {tool, args} steps on a session with rollback on failure and optional dry_run validation mode.",
         r#"{"type":"object","required":["steps"],"properties":{"session_id":{"type":"string"},"dry_run":{"type":"boolean"},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"PipelineStep"}}}}"#,
     ),
     (
+        TOOL_PIPELINE_BENCHMARK,
+        "system",
+        "Benchmark a multi-step tool pipeline across one or more iterations, reporting per-step and total wall-clock milliseconds with optional state restoration.",
+        r#"{"type":"object","required":["steps"],"properties":{"session_id":{"type":"string"},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"PipelineStep"}},"iterations":{"type":"integer","minimum":1,"maximum":100},"restore_after":{"type":"boolean"}}}"#,
+    ),
+    (
         TOOL_AGENT_PLAN_RECIPE,
         "planner",
-        "Deterministically plan a validated, executable pipeline.run step array from structured goals and live session telemetry.",
-        r#"{"type":"object","required":["goal"],"properties":{"session_id":{"type":"string"},"goal":{"type":"string","enum":["portrait_retouch","landscape_enhance","astro_stretch","product_cleanup","color_grade_cinematic","low_light_denoise","hdr_tone_map","video_social_cut"]},"intensity":{"type":"number","minimum":0,"maximum":2},"target_aspect":{"$ref_schema":"AspectString"},"export_path":{"type":"string"},"validate":{"type":"boolean"}}}"#,
+        "Deterministically plan a validated, executable pipeline.run step array from structured commercial goals and live session telemetry.",
+        r#"{"type":"object","required":["goal"],"properties":{"session_id":{"type":"string"},"goal":{"type":"string","enum":["portrait_retouch","portrait_studio","landscape_enhance","raw_landscape_hdr","astro_stretch","astro_narrowband","astro_planetary","product_cleanup","product_white_bg","color_grade_cinematic","low_light_denoise","hdr_tone_map","video_social_cut","video_cinema_grade","video_shorts_9x16","batch_web_export","print_soft_proof","focus_macro_stack","social_thumbnails"]},"intensity":{"type":"number","minimum":0,"maximum":2},"target_aspect":{"$ref_schema":"AspectString"},"export_path":{"type":"string"},"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"validate":{"type":"boolean"}}}"#,
     ),
     (
         TOOL_BATCH_RUN,
@@ -420,6 +436,18 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "session",
         "Close and release an open photo or video session.",
         SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_SESSION_CLONE,
+        "session",
+        "Duplicate an open photo or video session into a new independent session ID for A/B branching under configured budgets.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"target_session_id":{"type":"string","minLength":1},"include_checkpoints":{"type":"boolean"},"activate":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_SESSION_DIFF_SUMMARY,
+        "inspect",
+        "Compute a structural diff summary (layers, properties, pixels, tracks, clips, duration) between any two sessions or checkpoints.",
+        r#"{"type":"object","properties":{"source_session_id":{"type":"string"},"source_checkpoint":{"type":"string","minLength":1},"target_session_id":{"type":"string"},"target_checkpoint":{"type":"string","minLength":1}}}"#,
     ),
     (
         TOOL_SESSION_UNDO,

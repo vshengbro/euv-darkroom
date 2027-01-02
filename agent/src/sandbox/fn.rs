@@ -147,9 +147,7 @@ pub(crate) fn validate_timeline_project_paths(
                 ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
                     let _: PathBuf = sandbox.validate_read_path(path)?;
                 }
-                ClipKind::MemoryFrames { .. }
-                | ClipKind::SolidColor { .. }
-                | ClipKind::TextOverlay(_) => {}
+                _ => {}
             }
         }
     }

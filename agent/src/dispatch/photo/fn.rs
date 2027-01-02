@@ -23,6 +23,7 @@ pub(crate) fn dispatch_photo(
         TOOL_SESSION_SAVE_PROJECT => Some(save_photo_project(engine, sid, args)),
         TOOL_SESSION_EXPORT_IMAGE => Some(export_photo_image(engine, sid, args)),
         TOOL_SESSION_CLOSE => Some(close_session(engine, sid)),
+        TOOL_SESSION_CLONE => Some(clone_session(engine, sid, args)),
         TOOL_SESSION_UNDO => Some(undo_or_redo(engine, sid, true)),
         TOOL_SESSION_REDO => Some(undo_or_redo(engine, sid, false)),
         TOOL_SESSION_HISTORY => Some(session_history(engine, sid, args)),
@@ -363,6 +364,7 @@ fn close_session(
 ) -> Result<(Option<String>, u64, Value), String> {
     let sid: String = engine.resolve_session_id(requested_sid)?;
     engine.get_mut_sessions().remove(&sid);
+    engine.evict_scopes_for_session(&sid);
     if engine.active_session() == Some(sid.as_str()) {
         let next: Option<String> = engine.get_sessions().keys().next().cloned();
         engine.set_active_session(next);
@@ -370,6 +372,101 @@ fn close_session(
     let mut out: Map<String, Value> = Map::new();
     out.insert(K_CLOSED.to_string(), Value::Bool(true));
     Ok((Some(sid), 0, Value::Object(out)))
+}
+
+/// Duplicates an open photo or video session into a new independent session ID for A/B branching.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional source session ID.
+/// - `&Value` - Arguments (`target_session_id`, `include_checkpoints`, `activate`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Newly created cloned session summary.
+fn clone_session(
+    engine: &mut AgentEngine,
+    requested_sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let src_sid: String = engine.resolve_session_id(requested_sid)?;
+    let include_cps: bool = opt_bool(args, K_INCLUDE_CHECKPOINTS, false);
+    let activate: bool = opt_bool(args, K_ACTIVATE, true);
+    let (is_photo, est_bytes, w, h): (bool, usize, u32, u32) = {
+        let src: &SessionEntry = engine
+            .get_sessions()
+            .get(&src_sid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        let mut bytes: usize = sandbox::estimate_payload_bytes(src.get_payload());
+        if include_cps {
+            for cp in src.get_checkpoints().values() {
+                bytes = bytes.saturating_add(sandbox::estimate_payload_bytes(cp.get_payload()));
+            }
+        }
+        match src.get_payload() {
+            SessionPayload::Photo(doc) => {
+                let (dw, dh): (u32, u32) = doc.active_image().dimensions();
+                (true, bytes, dw, dh)
+            }
+            SessionPayload::Video(vs) => (
+                false,
+                bytes,
+                vs.get_project().get_width(),
+                vs.get_project().get_height(),
+            ),
+        }
+    };
+    let target_sid: String = opt_str(args, K_TARGET_SESSION_ID)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let prefix: &str = if is_photo {
+                PREFIX_PHOTO_SESSION
+            } else {
+                PREFIX_VIDEO_SESSION
+            };
+            engine.allocate_session_id(prefix)
+        });
+    engine.check_session_budget(&target_sid, est_bytes)?;
+    let (payload_clone, cps_clone): (SessionPayload, BTreeMap<String, SessionCheckpoint>) = {
+        let src: &SessionEntry = engine
+            .get_sessions()
+            .get(&src_sid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        let cps: BTreeMap<String, SessionCheckpoint> = if include_cps {
+            src.get_checkpoints().clone()
+        } else {
+            BTreeMap::new()
+        };
+        (src.get_payload().clone(), cps)
+    };
+    let cp_count: usize = cps_clone.len();
+    let entry: SessionEntry = SessionEntry {
+        id: target_sid.clone(),
+        payload: payload_clone,
+        revision: 0,
+        saved_revision: 0,
+        source_path: None,
+        checkpoints: cps_clone,
+    };
+    engine.evict_scopes_for_session(&target_sid);
+    engine.get_mut_sessions().insert(target_sid.clone(), entry);
+    if activate {
+        engine.set_active_session(Some(target_sid.clone()));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_SOURCE_SESSION_ID.to_string(), Value::String(src_sid));
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(
+        K_KIND.to_string(),
+        Value::String(if is_photo { K_PHOTO } else { K_VIDEO }.to_string()),
+    );
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert(K_CHECKPOINT_COUNT.to_string(), Value::from(cp_count));
+    out.insert(K_ACTIVE.to_string(), Value::Bool(activate));
+    Ok((Some(target_sid), 0, Value::Object(out)))
 }
 
 /// Runs undo or redo on either a photo document or video timeline session.
@@ -424,6 +521,7 @@ fn undo_or_redo(
         }
         None => entry.bump_revision(),
     };
+    engine.evict_scopes_for_session(&sid);
     Ok((Some(sid), final_rev, val))
 }
 

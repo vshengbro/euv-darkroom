@@ -26,25 +26,36 @@ use darkroom_document::{
     PaintTool, RetouchBrush, SelectionOp,
 };
 use darkroom_formats::{
-    ExportBitDepth, ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
+    ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
 };
 use darkroom_video::{
     AspectPreset, AudioClip, AudioTrack, ClipKind, ClipTransform, ClipTransition, CropRect,
     MaskKeyframe, MediaProbe, TimelineProject, TrackPatch, TrackPoint, VideoClip,
     VideoExportOptions, VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack, VideoTracker,
 };
-use image::{Rgba, Rgba32FImage};
+use image::{
+    ColorType, ImageEncoder, Rgba, Rgba32FImage,
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType, PngEncoder},
+    },
+};
 use lombok_macros::Data;
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, from_value, to_string, to_value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    f32::consts::{FRAC_PI_2, PI},
     ffi::OsStr,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     env, fs,
     io::{BufRead, Error, Stdin, Stdout, Write, stdin, stdout},
+    time::Instant,
 };

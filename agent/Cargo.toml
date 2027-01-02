@@ -17,6 +17,7 @@ darkroom-formats.workspace = true
 darkroom-document.workspace = true
 
 image.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 lombok-macros.workspace = true

@@ -71,4 +71,9 @@ pub struct AgentEngine {
     pub(crate) active_progress_token: Option<Value>,
     /// Outbound MCP JSON-RPC notifications emitted during the current request.
     pub(crate) pending_notifications: Vec<String>,
+    /// Bounded cache of computed broadcast scopes keyed by `(session_id, revision, dims, time_bits)`.
+    pub(crate) scopes_cache: BTreeMap<ScopesCacheKey, ImageScopes>,
+    /// Active nested dispatch recursion depth guard against cyclic pipelines or presets.
+    #[get(type(copy))]
+    pub(crate) call_depth: usize,
 }

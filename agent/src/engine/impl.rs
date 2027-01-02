@@ -17,6 +17,8 @@ impl Default for AgentEngine {
             cancelled_requests: BTreeSet::new(),
             active_progress_token: None,
             pending_notifications: Vec::new(),
+            scopes_cache: BTreeMap::new(),
+            call_depth: 0,
         }
     }
 }
@@ -155,6 +157,7 @@ impl AgentEngine {
             source_path: None,
             checkpoints: BTreeMap::new(),
         };
+        self.evict_scopes_for_session(&id);
         self.get_mut_sessions().insert(id.clone(), entry);
         self.set_active_session(Some(id));
     }
@@ -173,6 +176,7 @@ impl AgentEngine {
             source_path: None,
             checkpoints: BTreeMap::new(),
         };
+        self.evict_scopes_for_session(&id);
         self.get_mut_sessions().insert(id.clone(), entry);
         self.set_active_session(Some(id));
     }
@@ -201,7 +205,10 @@ impl AgentEngine {
     pub fn take_photo(&mut self, id: &str) -> Option<Document> {
         let entry: SessionEntry = self.get_mut_sessions().remove(id)?;
         match entry.payload {
-            SessionPayload::Photo(doc) => Some(doc),
+            SessionPayload::Photo(doc) => {
+                self.evict_scopes_for_session(id);
+                Some(doc)
+            }
             SessionPayload::Video(v) => {
                 self.get_mut_sessions().insert(
                     id.to_string(),
@@ -243,7 +250,10 @@ impl AgentEngine {
     pub fn take_video(&mut self, id: &str) -> Option<VideoSession> {
         let entry: SessionEntry = self.get_mut_sessions().remove(id)?;
         match entry.payload {
-            SessionPayload::Video(vs) => Some(*vs),
+            SessionPayload::Video(vs) => {
+                self.evict_scopes_for_session(id);
+                Some(*vs)
+            }
             SessionPayload::Photo(doc) => {
                 self.get_mut_sessions().insert(
                     id.to_string(),
@@ -259,6 +269,43 @@ impl AgentEngine {
                 None
             }
         }
+    }
+
+    /// Looks up cached broadcast scopes by exact `(session_id, revision, dims, time_bits)` key.
+    ///
+    /// # Arguments
+    /// - `&ScopesCacheKey` - Cache lookup key.
+    ///
+    /// # Returns
+    /// `Option<&ImageScopes>` - Cached scopes if present.
+    pub(crate) fn get_cached_scopes(&self, key: &ScopesCacheKey) -> Option<&ImageScopes> {
+        self.get_scopes_cache().get(key)
+    }
+
+    /// Inserts computed broadcast scopes into the bounded cache, clearing when full.
+    ///
+    /// # Arguments
+    /// - `ScopesCacheKey` - Cache key `(session_id, revision, sw, sh, vsize, time_bits)`.
+    /// - `ImageScopes` - Computed broadcast scopes.
+    pub(crate) fn insert_cached_scopes(&mut self, key: ScopesCacheKey, scopes: ImageScopes) {
+        if self.get_scopes_cache().len() >= MAX_SCOPES_CACHE_ENTRIES {
+            self.get_mut_scopes_cache().clear();
+        }
+        self.get_mut_scopes_cache().insert(key, scopes);
+    }
+
+    /// Evicts all cached broadcast scopes associated with one session ID.
+    ///
+    /// # Arguments
+    /// - `&str` - Session identifier whose cached scopes should be invalidated.
+    pub(crate) fn evict_scopes_for_session(&mut self, sid: &str) {
+        self.get_mut_scopes_cache()
+            .retain(|k: &ScopesCacheKey, _: &mut ImageScopes| k.0 != sid);
+    }
+
+    /// Clears all cached broadcast scopes across every session.
+    pub(crate) fn clear_scopes_cache(&mut self) {
+        self.get_mut_scopes_cache().clear();
     }
 
     /// Validates that opening or replacing a session fits within `max_sessions` and `max_memory_bytes`.
@@ -430,13 +477,27 @@ impl AgentEngine {
         if let Err(err) = validation::validate_tool_args(&tool, &args) {
             return AgentResponse::failure(tool, req_sid, err);
         }
-        if tool == TOOL_PIPELINE_RUN {
-            return self.run_pipeline(req_sid, &args);
+        let depth: usize = self.get_call_depth();
+        if depth >= MAX_CALL_DEPTH {
+            return AgentResponse::failure(
+                tool,
+                req_sid,
+                format!("{ERR_MAX_CALL_DEPTH} (max={MAX_CALL_DEPTH})"),
+            );
         }
-        match dispatch::route_tool(self, &tool, req_sid.as_deref(), &args) {
-            Ok((sid, rev, result)) => AgentResponse::success(tool, sid, rev, result),
-            Err(err) => AgentResponse::failure(tool, req_sid, err),
-        }
+        self.set_call_depth(depth + 1);
+        let resp: AgentResponse = if tool == TOOL_PIPELINE_RUN {
+            self.run_pipeline(req_sid, &args)
+        } else if tool == TOOL_PIPELINE_BENCHMARK {
+            self.benchmark_pipeline(req_sid, &args)
+        } else {
+            match dispatch::route_tool(self, &tool, req_sid.as_deref(), &args) {
+                Ok((sid, rev, result)) => AgentResponse::success(tool, sid, rev, result),
+                Err(err) => AgentResponse::failure(tool, req_sid, err),
+            }
+        };
+        self.set_call_depth(depth);
+        resp
     }
 
     /// Validates a pipeline step array without mutating engine state (`dry_run: true`).
@@ -452,6 +513,58 @@ impl AgentEngine {
         req_sid: Option<String>,
         steps: &[Value],
     ) -> AgentResponse {
+        let initial_sid: Option<String> =
+            req_sid.or_else(|| self.active_session().map(str::to_string));
+        self.dry_run_pipeline_depth(initial_sid, steps, 0, None)
+    }
+
+    /// Validates batch pipeline steps against a fresh virtual photo session independent of the active session.
+    ///
+    /// # Arguments
+    /// - `&[Value]` - Candidate batch pipeline steps.
+    ///
+    /// # Returns
+    /// `AgentResponse` - Dry-run validation summary or pinpoint step failure.
+    pub(crate) fn dry_run_batch_steps(&self, steps: &[Value]) -> AgentResponse {
+        let virtual_sid: String = format!("{PREFIX_PHOTO_SESSION}batch-dry");
+        self.dry_run_pipeline_depth(Some(virtual_sid), steps, 0, Some(true))
+    }
+
+    /// Validates reusable preset steps without binding to whatever session currently happens to be active.
+    ///
+    /// # Arguments
+    /// - `&[Value]` - Candidate preset pipeline steps.
+    ///
+    /// # Returns
+    /// `AgentResponse` - Dry-run validation summary or pinpoint step failure.
+    pub(crate) fn dry_run_standalone_steps(&self, steps: &[Value]) -> AgentResponse {
+        self.dry_run_pipeline_depth(None, steps, 0, None)
+    }
+
+    /// Validates a pipeline step array at a tracked nesting depth to guard against recursive cycles.
+    ///
+    /// # Arguments
+    /// - `Option<String>` - Resolved initial target session ID (or `None` for session-agnostic validation).
+    /// - `&[Value]` - Candidate pipeline steps.
+    /// - `usize` - Current nesting depth.
+    /// - `Option<bool>` - Optional virtual session kind (`Some(true)` = photo, `Some(false)` = video) for `initial_sid`.
+    ///
+    /// # Returns
+    /// `AgentResponse` - Dry-run validation summary or pinpoint step failure.
+    fn dry_run_pipeline_depth(
+        &self,
+        initial_sid: Option<String>,
+        steps: &[Value],
+        depth: usize,
+        virtual_is_photo: Option<bool>,
+    ) -> AgentResponse {
+        if depth >= MAX_CALL_DEPTH {
+            return dry_run_failure(
+                0,
+                initial_sid,
+                format!("{ERR_MAX_CALL_DEPTH} (max={MAX_CALL_DEPTH})"),
+            );
+        }
         let mut session_is_photo: BTreeMap<String, bool> = self
             .get_sessions()
             .iter()
@@ -460,9 +573,12 @@ impl AgentEngine {
                 (k.clone(), is_photo)
             })
             .collect();
-        let mut current_sid: Option<String> = req_sid
-            .clone()
-            .or_else(|| self.active_session().map(str::to_string));
+        if let Some(ref vsid) = initial_sid
+            && let Some(is_photo) = virtual_is_photo
+        {
+            session_is_photo.insert(vsid.clone(), is_photo);
+        }
+        let mut current_sid: Option<String> = initial_sid;
         let mut validated: Vec<Value> = Vec::with_capacity(steps.len());
         for (idx, step) in steps.iter().enumerate() {
             let Some(step_tool) = step.get(KEY_TOOL).and_then(Value::as_str) else {
@@ -475,9 +591,27 @@ impl AgentEngine {
             if let Err(err) = ToolCatalog::validate_args(step_tool, &step_args) {
                 return dry_run_failure(idx, current_sid, err);
             }
-            if let Err(err) = validate_step_sandbox_paths(self.get_sandbox(), step_tool, &step_args)
+            if let Err(err) =
+                validate_step_sandbox_paths(self.get_sandbox(), step_tool, &step_args, depth)
             {
                 return dry_run_failure(idx, current_sid, err);
+            }
+            if (step_tool == TOOL_PIPELINE_RUN || step_tool == TOOL_PIPELINE_BENCHMARK)
+                && let Some(nested_steps) = step_args.get(KEY_STEPS).and_then(Value::as_array)
+            {
+                let nested_check: AgentResponse = self.dry_run_pipeline_depth(
+                    current_sid.clone(),
+                    nested_steps,
+                    depth + 1,
+                    virtual_is_photo,
+                );
+                if !nested_check.get_ok() {
+                    return dry_run_failure(
+                        idx,
+                        current_sid,
+                        nested_check.error().unwrap_or(ERR_UNKNOWN_TOOL).to_string(),
+                    );
+                }
             }
             let step_sid: Option<String> = step_args
                 .get(KEY_SESSION_ID)
@@ -585,6 +719,7 @@ impl AgentEngine {
                 self.set_active_session(backup_active);
                 self.set_next_session_num(backup_next);
                 self.set_presets(backup_presets);
+                self.clear_scopes_cache();
                 return AgentResponse::failure(
                     TOOL_PIPELINE_RUN.to_string(),
                     current_sid,
@@ -610,6 +745,7 @@ impl AgentEngine {
                 self.set_active_session(backup_active);
                 self.set_next_session_num(backup_next);
                 self.set_presets(backup_presets);
+                self.clear_scopes_cache();
                 let mut err_obj: Map<String, Value> = Map::new();
                 err_obj.insert(KEY_STEP_INDEX.to_string(), Value::from(idx));
                 err_obj.insert(KEY_ROLLED_BACK.to_string(), Value::Bool(true));
@@ -632,6 +768,175 @@ impl AgentEngine {
         AgentResponse::success(
             TOOL_PIPELINE_RUN.to_string(),
             current_sid,
+            final_rev,
+            Value::Object(out),
+        )
+    }
+
+    /// Benchmarks a multi-step tool pipeline over `iterations`, reporting per-step wall-clock milliseconds.
+    ///
+    /// # Arguments
+    /// - `Option<String>` - Optional target session ID.
+    /// - `&Value` - Benchmark arguments (`steps`, optional `iterations`, `restore_after`).
+    ///
+    /// # Returns
+    /// `AgentResponse` - Timing report or rolled-back failure envelope.
+    pub(crate) fn benchmark_pipeline(
+        &mut self,
+        req_sid: Option<String>,
+        args: &Value,
+    ) -> AgentResponse {
+        let Some(steps) = args.get(KEY_STEPS).and_then(Value::as_array) else {
+            return AgentResponse::failure(
+                TOOL_PIPELINE_BENCHMARK.to_string(),
+                req_sid,
+                ERR_BENCH_STEPS.to_string(),
+            );
+        };
+        if steps.is_empty() {
+            return AgentResponse::failure(
+                TOOL_PIPELINE_BENCHMARK.to_string(),
+                req_sid,
+                ERR_BENCH_STEPS.to_string(),
+            );
+        }
+        let iterations: usize = args
+            .get(KEY_ITERATIONS)
+            .and_then(Value::as_u64)
+            .map_or(1, |v: u64| v.clamp(1, 100) as usize);
+        let restore_after: bool = args
+            .get(KEY_RESTORE_AFTER)
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let backup_sessions: BTreeMap<String, SessionEntry> = self.get_sessions().clone();
+        let backup_active: Option<String> = self.active_session().map(str::to_string);
+        let backup_next: u64 = self.get_next_session_num();
+        let backup_presets: BTreeMap<String, AgentPreset> = self.get_presets().clone();
+        let step_count: usize = steps.len();
+        let mut step_sums: Vec<f64> = vec![0.0; step_count];
+        let mut step_mins: Vec<f64> = vec![f64::INFINITY; step_count];
+        let mut step_maxs: Vec<f64> = vec![0.0; step_count];
+        let mut step_names: Vec<String> = vec![String::new(); step_count];
+        let mut cumulative_ms: f64 = 0.0;
+        let mut final_sid: Option<String> = req_sid.clone();
+        let mut final_rev: u64 = 0;
+        for iter_idx in 0..iterations {
+            if iter_idx > 0 {
+                self.set_sessions(backup_sessions.clone());
+                self.set_active_session(backup_active.clone());
+                self.set_next_session_num(backup_next);
+                self.set_presets(backup_presets.clone());
+                self.clear_scopes_cache();
+            }
+            let mut current_sid: Option<String> = req_sid.clone();
+            let iter_start: BenchTimer = bench_start();
+            for (idx, step) in steps.iter().enumerate() {
+                let Some(step_tool) = step.get(KEY_TOOL).and_then(Value::as_str) else {
+                    self.set_sessions(backup_sessions);
+                    self.set_active_session(backup_active);
+                    self.set_next_session_num(backup_next);
+                    self.set_presets(backup_presets);
+                    self.clear_scopes_cache();
+                    return AgentResponse::failure(
+                        TOOL_PIPELINE_BENCHMARK.to_string(),
+                        current_sid,
+                        ERR_STEP_TOOL_NAME.to_string(),
+                    );
+                };
+                step_names[idx] = step_tool.to_string();
+                let step_args: Value = step
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let step_sid: Option<String> = step_args
+                    .get(KEY_SESSION_ID)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| current_sid.clone());
+                let step_start: BenchTimer = bench_start();
+                let resp: AgentResponse = self.call(AgentRequest::new(
+                    step_tool.to_string(),
+                    step_sid,
+                    step_args,
+                ));
+                let step_ms: f64 = bench_elapsed_ms(step_start);
+                if !resp.get_ok() {
+                    self.set_sessions(backup_sessions);
+                    self.set_active_session(backup_active);
+                    self.set_next_session_num(backup_next);
+                    self.set_presets(backup_presets);
+                    self.clear_scopes_cache();
+                    let mut err_obj: Map<String, Value> = Map::new();
+                    err_obj.insert(KEY_STEP_INDEX.to_string(), Value::from(idx));
+                    err_obj.insert(KEY_ROLLED_BACK.to_string(), Value::Bool(true));
+                    let msg: String = resp.error().unwrap_or(ERR_UNKNOWN_TOOL).to_string();
+                    let mut fail: AgentResponse = AgentResponse::failure(
+                        TOOL_PIPELINE_BENCHMARK.to_string(),
+                        current_sid,
+                        msg,
+                    );
+                    fail.set_result(Value::Object(err_obj));
+                    return fail;
+                }
+                step_sums[idx] += step_ms;
+                if step_ms < step_mins[idx] {
+                    step_mins[idx] = step_ms;
+                }
+                if step_ms > step_maxs[idx] {
+                    step_maxs[idx] = step_ms;
+                }
+                if let Some(sid) = resp.session_id() {
+                    current_sid = Some(sid.to_string());
+                }
+                final_rev = resp.get_revision();
+            }
+            cumulative_ms += bench_elapsed_ms(iter_start);
+            final_sid = current_sid;
+        }
+        if restore_after {
+            self.set_sessions(backup_sessions);
+            self.set_active_session(backup_active);
+            self.set_next_session_num(backup_next);
+            self.set_presets(backup_presets);
+            self.clear_scopes_cache();
+            final_rev = final_sid
+                .as_deref()
+                .and_then(|id: &str| self.get_sessions().get(id))
+                .map_or(0, |e: &SessionEntry| e.get_revision());
+        }
+        let iters_f: f64 = iterations as f64;
+        let step_rows: Vec<Value> = (0..step_count)
+            .map(|idx: usize| {
+                let mut m: Map<String, Value> = Map::new();
+                m.insert(KEY_INDEX_FIELD.to_string(), Value::from(idx));
+                m.insert(KEY_TOOL.to_string(), Value::String(step_names[idx].clone()));
+                m.insert(
+                    KEY_DURATION_MS.to_string(),
+                    Value::from(step_sums[idx] / iters_f),
+                );
+                let min_v: f64 = if step_mins[idx].is_finite() {
+                    step_mins[idx]
+                } else {
+                    0.0
+                };
+                m.insert(KEY_MIN_MS.to_string(), Value::from(min_v));
+                m.insert(KEY_MAX_MS.to_string(), Value::from(step_maxs[idx]));
+                m.insert(KEY_STEP_OK.to_string(), Value::Bool(true));
+                Value::Object(m)
+            })
+            .collect();
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(KEY_ITERATIONS.to_string(), Value::from(iterations));
+        out.insert(KEY_RESTORE_AFTER.to_string(), Value::Bool(restore_after));
+        out.insert(
+            KEY_TOTAL_MS.to_string(),
+            Value::from(cumulative_ms / iters_f),
+        );
+        out.insert(KEY_CUMULATIVE_MS.to_string(), Value::from(cumulative_ms));
+        out.insert(KEY_STEPS.to_string(), Value::Array(step_rows));
+        AgentResponse::success(
+            TOOL_PIPELINE_BENCHMARK.to_string(),
+            final_sid,
             final_rev,
             Value::Object(out),
         )

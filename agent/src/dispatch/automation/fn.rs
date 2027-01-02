@@ -58,7 +58,7 @@ fn batch_run(
         .get(KEY_STEPS)
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {KEY_STEPS}"))?;
-    let dry_check: AgentResponse = engine.dry_run_pipeline(None, steps);
+    let dry_check: AgentResponse = engine.dry_run_batch_steps(steps);
     if !dry_check.get_ok() {
         return Err(dry_check.error().unwrap_or(ERR_INVALID_ARG).to_string());
     }
@@ -128,6 +128,7 @@ fn batch_run(
                 .unwrap_or(0))
         })();
         engine.get_mut_sessions().remove(&temp_sid);
+        engine.evict_scopes_for_session(&temp_sid);
         engine.set_active_session(prev_active.clone());
         engine.set_active_progress_token(saved_progress_token.clone());
         engine.emit_progress(idx + 1, total, input_path);
@@ -187,7 +188,7 @@ fn preset_save(
     if engine.get_presets().contains_key(&name) && !overwrite {
         return Err(format!("{ERR_PRESET_EXISTS}: {name}"));
     }
-    let check: AgentResponse = engine.dry_run_pipeline(None, &steps);
+    let check: AgentResponse = engine.dry_run_standalone_steps(&steps);
     if !check.get_ok() {
         return Err(check.error().unwrap_or(ERR_INVALID_ARG).to_string());
     }
