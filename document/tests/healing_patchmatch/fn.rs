@@ -125,3 +125,30 @@ fn content_aware_fill_patchmatch_reconstructs_textured_hole_and_handles_errors()
     assert!(doc.redo());
     assert_eq!(doc.active_image().as_raw(), filled.as_raw());
 }
+
+#[test]
+fn content_aware_fill_poisson_eliminates_bright_ring_boundary_seam() {
+    let img: Rgba32FImage = Rgba32FImage::from_fn(80, 80, |x: u32, y: u32| {
+        let in_hole: bool = (30..50).contains(&x) && (30..50).contains(&y);
+        let in_ring: bool = !in_hole && (27..53).contains(&x) && (27..53).contains(&y);
+        let v: f32 = if in_ring { 0.85 } else { 0.15 };
+        Rgba([v, v, v, 1.0])
+    });
+    let mut doc: Document = Document::new(img).unwrap();
+    doc.edit(Edit::Rect(30, 30, 20, 20)).unwrap();
+    doc.edit(Edit::ContentAwareFill).unwrap();
+    let filled: &Rgba32FImage = doc.active_image();
+    for (ox, oy, ix, iy) in [
+        (29, 40, 30, 40),
+        (50, 40, 49, 40),
+        (40, 29, 40, 30),
+        (40, 50, 40, 49),
+    ] {
+        let outside: f32 = filled.get_pixel(ox, oy).0[0];
+        let inside: f32 = filled.get_pixel(ix, iy).0[0];
+        assert!(
+            (outside - inside).abs() < 0.08,
+            "seam cliff between ({ox},{oy})={outside} and ({ix},{iy})={inside}"
+        );
+    }
+}

@@ -788,6 +788,102 @@ fn build_render_subtree(
     nodes
 }
 
+/// Compute maximum spatial halo radius required around a dirty rect, tracking clipping feather chains.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&State` - Document state.
+/// - `&mut u32` - Running feathered-mask halo inherited from the clipping base.
+///
+/// # Returns
+///
+/// - `u32` - Pixel padding radius needed around a dirty region.
+fn max_render_halo_with_clip(
+    nodes: &[RenderNode],
+    state: &State,
+    clip_base_feather: &mut u32,
+) -> u32 {
+    let mut pad: u32 = 0;
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if !layer.get_visible() {
+                    *clip_base_feather = 0;
+                    continue;
+                }
+                let is_tone_adj: bool = layer
+                    .get_adjustment()
+                    .is_some_and(|adj: &LayerAdjustment| !adj.is_fill_layer());
+                if layer.get_opacity() == 0.0 {
+                    if !is_tone_adj || !layer.get_clipped() {
+                        *clip_base_feather = 0;
+                    }
+                    continue;
+                }
+                let feather_pad: u32 = if layer.mask().is_some()
+                    && layer.get_mask_enabled()
+                    && layer.get_mask_feather() > 0.0
+                {
+                    (layer.get_mask_feather() * 2.0).ceil() as u32 + 2
+                } else {
+                    0
+                };
+                let style_pad: u32 = if let Some(style) = layer.get_style()
+                    && style.is_active()
+                {
+                    style.max_halo_radius().saturating_add(2)
+                } else {
+                    0
+                };
+                let alpha_halo: u32 = if layer.get_clipped() {
+                    feather_pad.max(*clip_base_feather)
+                } else {
+                    feather_pad
+                };
+                pad = pad.max(alpha_halo.saturating_add(style_pad));
+                if !is_tone_adj {
+                    *clip_base_feather = alpha_halo;
+                } else if !layer.get_clipped() {
+                    *clip_base_feather = 0;
+                }
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if !group.get_visible() || group.get_opacity() == 0.0 {
+                    *clip_base_feather = 0;
+                    continue;
+                }
+                let mut child_clip: u32 = if group.get_blend() == Blend::PassThrough
+                    && group.get_opacity() == 1.0
+                    && !group.get_clipped()
+                    && group
+                        .mask()
+                        .filter(|_: &&[f32]| group.get_mask_enabled())
+                        .is_none()
+                {
+                    *clip_base_feather
+                } else {
+                    0
+                };
+                let child_halo: u32 = max_render_halo_with_clip(children, state, &mut child_clip);
+                let eff_group_halo: u32 = if group.get_clipped() {
+                    child_halo.max(*clip_base_feather)
+                } else {
+                    child_halo
+                };
+                pad = pad.max(eff_group_halo);
+                *clip_base_feather = eff_group_halo;
+            }
+        }
+    }
+    pad
+}
+
 /// Compute maximum spatial halo radius required around a dirty rect for visible styles and feathered masks.
 ///
 /// # Arguments
@@ -799,39 +895,8 @@ fn build_render_subtree(
 ///
 /// - `u32` - Pixel padding radius needed around a dirty region.
 pub(crate) fn max_render_halo(nodes: &[RenderNode], state: &State) -> u32 {
-    let mut pad: u32 = 0;
-    for node in nodes {
-        match node {
-            RenderNode::Layer(li) => {
-                let layer: &Layer = &state.get_layers()[*li];
-                if !layer.get_visible() || layer.get_opacity() == 0.0 {
-                    continue;
-                }
-                if layer.mask().is_some()
-                    && layer.get_mask_enabled()
-                    && layer.get_mask_feather() > 0.0
-                {
-                    pad = pad.max((layer.get_mask_feather() * 2.0).ceil() as u32 + 2);
-                }
-                if let Some(style) = layer.get_style()
-                    && style.is_active()
-                {
-                    pad = pad.max(style.max_halo_radius().saturating_add(2));
-                }
-            }
-            RenderNode::Group {
-                group_idx,
-                children,
-            } => {
-                let group: &LayerGroup = &state.get_groups()[*group_idx];
-                if !group.get_visible() || group.get_opacity() == 0.0 {
-                    continue;
-                }
-                pad = pad.max(max_render_halo(children, state));
-            }
-        }
-    }
-    pad
+    let mut clip_base_feather: u32 = 0;
+    max_render_halo_with_clip(nodes, state, &mut clip_base_feather)
 }
 
 /// Check whether any visible layer in the render tree has an active layer style.

@@ -1169,11 +1169,50 @@ fn box_radii_for_sigma(sigma: f32) -> [usize; 3] {
     let m_ideal: f32 =
         (var12 - 3.0 * (wl * wl) as f32 - 12.0 * wl as f32 - 9.0) / (-4.0 * wl as f32 - 4.0);
     let m: usize = m_ideal.round().clamp(0.0, 3.0) as usize;
-    [
-        ((if 0 < m { wl } else { wu }) - 1) / 2,
-        ((if 1 < m { wl } else { wu }) - 1) / 2,
-        ((if 2 < m { wl } else { wu }) - 1) / 2,
-    ]
+    let r0: usize = ((if 0 < m { wl } else { wu }) - 1) / 2;
+    let r1: usize = ((if 1 < m { wl } else { wu }) - 1) / 2;
+    let r2: usize = ((if 2 < m { wl } else { wu }) - 1) / 2;
+    [r0.max(1), r1, r2]
+}
+
+/// Execute an exact separable small-radius 1D Gaussian blur pass across parallel rows.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Source row-major scalar plane.
+/// - `&mut [f32]` - Destination row-major scalar plane.
+/// - `usize` - Row width.
+/// - `usize` - Row count.
+/// - `&[f32]` - Normalized symmetric kernel weights of length `extent * 2 + 1`.
+/// - `usize` - Kernel half-width in pixels.
+fn gauss_blur_rows_small(
+    src: &[f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    weights: &[f32],
+    extent: usize,
+) {
+    if extent == 0 || w <= 1 || h == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let ext_i: isize = extent as isize;
+    let max_x: isize = (w - 1) as isize;
+    dst.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let srow: &[f32] = &src[y * w..(y + 1) * w];
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let xi: isize = x as isize;
+                let mut acc: f32 = 0.0;
+                for (ki, &weight) in weights.iter().enumerate() {
+                    let sx: usize = (xi + ki as isize - ext_i).clamp(0, max_x) as usize;
+                    acc += srow[sx] * weight;
+                }
+                *slot = acc;
+            }
+        });
 }
 
 /// Execute one strictly O(1)-per-pixel horizontal sliding-window box blur pass across parallel rows.
@@ -1267,12 +1306,34 @@ pub(crate) fn fast_blur_plane(src: &[f32], dims: (u32, u32), radius: f32) -> Vec
     if radius <= 0.0 || w == 0 || h == 0 {
         return src.to_vec();
     }
-    let sigma: f32 = (radius * 0.5).max(0.25);
-    let radii: [usize; 3] = if radius < 1.0 {
-        [1, 0, 0]
-    } else {
-        box_radii_for_sigma(sigma)
-    };
+    let sigma: f32 = radius * 0.5;
+    if radius <= 2.8285 {
+        let extent: usize = (sigma * 3.0).ceil().clamp(1.0, 5.0) as usize;
+        let inv_2sig2: f32 = -0.5 / (sigma * sigma).max(1.0e-6);
+        let mut weights: Vec<f32> = Vec::with_capacity(extent * 2 + 1);
+        let mut sum: f32 = 0.0;
+        for offset in -(extent as isize)..=(extent as isize) {
+            let x: f32 = offset as f32;
+            let w_val: f32 = (x * x * inv_2sig2).exp();
+            weights.push(w_val);
+            sum += w_val;
+        }
+        let inv_sum: f32 = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+        for slot in &mut weights {
+            *slot *= inv_sum;
+        }
+        let mut horiz: Vec<f32> = vec![0.0; w * h];
+        gauss_blur_rows_small(src, &mut horiz, w, h, &weights, extent);
+        let trans_in: Vec<f32> = transpose_plane(&horiz, w, h);
+        let mut trans_out: Vec<f32> = vec![0.0; w * h];
+        gauss_blur_rows_small(&trans_in, &mut trans_out, h, w, &weights, extent);
+        let mut out: Vec<f32> = transpose_plane(&trans_out, h, w);
+        out.par_iter_mut().for_each(|dst: &mut f32| {
+            *dst = dst.clamp(0.0, 1.0);
+        });
+        return out;
+    }
+    let radii: [usize; 3] = box_radii_for_sigma(sigma);
     let mut buf_a: Vec<f32> = src.to_vec();
     let mut buf_b: Vec<f32> = vec![0.0; w * h];
     for r in radii {
@@ -1290,18 +1351,9 @@ pub(crate) fn fast_blur_plane(src: &[f32], dims: (u32, u32), radius: f32) -> Vec
         }
     }
     let mut out: Vec<f32> = transpose_plane(&trans_a, h, w);
-    if radius < 1.0 {
-        let blend: f32 = radius.clamp(0.0, 1.0);
-        out.par_iter_mut()
-            .zip(src.par_iter())
-            .for_each(|(dst, &orig): (&mut f32, &f32)| {
-                *dst = (orig + (*dst - orig) * blend).clamp(0.0, 1.0);
-            });
-    } else {
-        out.par_iter_mut().for_each(|dst: &mut f32| {
-            *dst = dst.clamp(0.0, 1.0);
-        });
-    }
+    out.par_iter_mut().for_each(|dst: &mut f32| {
+        *dst = dst.clamp(0.0, 1.0);
+    });
     out
 }
 

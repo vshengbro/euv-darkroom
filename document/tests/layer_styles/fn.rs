@@ -144,3 +144,59 @@ fn inner_shadow_inner_glow_bevel_satin_and_overlays_render_and_roundtrip_v4() {
     let decoded: Document = Document::decode(&encoded).unwrap();
     assert_eq!(decoded.render().as_raw(), full_render.as_raw());
 }
+
+#[test]
+fn small_radius_blur_styles_are_nonzero_and_monotonic() {
+    let base: Rgba32FImage = Rgba32FImage::from_fn(32, 32, |x: u32, y: u32| {
+        if (10..22).contains(&x) && (10..22).contains(&y) {
+            Rgba([0.3, 0.3, 0.3, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 0.0])
+        }
+    });
+    let mut glow1: Document = Document::new(base.clone()).unwrap();
+    glow1
+        .edit(Edit::SetLayerStyle(Some(LayerStyle::with_outer_glow(
+            1,
+            2.0,
+            [1.0, 1.0, 0.0, 1.0],
+        ))))
+        .unwrap();
+    let g1_px: [f32; 4] = glow1.render().get_pixel(9, 16).0;
+    assert!(g1_px[3] > 0.05 && g1_px[0] > 0.5, "glow r=1 px={g1_px:?}");
+    let mut glow2: Document = Document::new(base.clone()).unwrap();
+    glow2
+        .edit(Edit::SetLayerStyle(Some(LayerStyle::with_outer_glow(
+            2,
+            2.0,
+            [1.0, 1.0, 0.0, 1.0],
+        ))))
+        .unwrap();
+    let g2_px: [f32; 4] = glow2.render().get_pixel(9, 16).0;
+    assert!(
+        g2_px[3] > g1_px[3],
+        "glow r=2 alpha {} should exceed r=1 alpha {}",
+        g2_px[3],
+        g1_px[3]
+    );
+    let mut sh1: Document = Document::new(base.clone()).unwrap();
+    sh1.edit(Edit::SetLayerStyle(Some(LayerStyle::with_drop_shadow(
+        0,
+        0,
+        1,
+        [0.0, 0.0, 0.0, 1.0],
+    ))))
+    .unwrap();
+    assert!(sh1.render().get_pixel(9, 16).0[3] > 0.05);
+    let mut ig1: Document = Document::new(base).unwrap();
+    let mut ig_style: LayerStyle = LayerStyle::default();
+    ig_style.set_inner_glow(Some(InnerGlowStyle::new(
+        1,
+        0.0,
+        [1.0, 0.0, 0.0, 1.0],
+        Blend::Screen,
+        false,
+    )));
+    ig1.edit(Edit::SetLayerStyle(Some(ig_style))).unwrap();
+    assert!(ig1.render().get_pixel(10, 16).0[0] > 0.35);
+}

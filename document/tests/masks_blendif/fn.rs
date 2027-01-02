@@ -105,3 +105,31 @@ fn blend_if_config_handles_source_and_underlying_gray_and_rgb_channels() {
     assert_eq!(decoded.layers()[1].get_blend_if_config(), Some(cfg));
     assert_eq!(decoded.render().as_raw(), rendered.as_raw());
 }
+
+#[test]
+fn small_mask_feather_radii_are_nonzero_and_strictly_monotonic() {
+    let base: Rgba32FImage = Rgba32FImage::from_pixel(32, 16, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let top: Rgba32FImage = Rgba32FImage::from_pixel(32, 16, Rgba([1.0, 1.0, 1.0, 1.0]));
+    let mut doc: Document = Document::new(base).unwrap();
+    doc.edit(Edit::Add("Top".into(), top)).unwrap();
+    doc.edit(Edit::Rect(0, 0, 16, 16)).unwrap();
+    doc.edit(Edit::RevealSelection).unwrap();
+    let mut prev_out: f32 = 0.0;
+    let mut prev_in: f32 = 1.0;
+    for r in [0.9_f32, 1.0, 1.1, 1.2, 2.0, 4.0] {
+        doc.edit(Edit::SetMaskFeather(r)).unwrap();
+        let img: Rgba32FImage = doc.render();
+        let out_val: f32 = img.get_pixel(16, 8).0[0];
+        let in_val: f32 = img.get_pixel(15, 8).0[0];
+        assert!(
+            out_val > prev_out + 1.0e-3 && out_val < 0.5,
+            "r={r}: out={out_val} prev_out={prev_out}"
+        );
+        assert!(
+            in_val < prev_in - 1.0e-3 && in_val > 0.5,
+            "r={r}: in={in_val} prev_in={prev_in}"
+        );
+        prev_out = out_val;
+        prev_in = in_val;
+    }
+}

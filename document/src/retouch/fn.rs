@@ -1552,27 +1552,115 @@ pub(crate) fn apply_content_aware_fill(state: &mut State) -> Result<(), String> 
     }
     let (synth_rgb, _): (Vec<[f32; 3]>, PatchNnf) =
         synthesize_patchmatch_pyramid(rw, rh, roi_rgb, roi_hole.clone(), 2);
-    let bx0: usize = (hx0 - rx0).saturating_sub(2);
-    let by0: usize = (hy0 - ry0).saturating_sub(2);
-    let bx1: usize = (hx1 - rx0 + 2).min(rw);
-    let by1: usize = (hy1 - ry0 + 2).min(rh);
+    let bx0: usize = (hx0 - rx0).saturating_sub(1);
+    let by0: usize = (hy0 - ry0).saturating_sub(1);
+    let bx1: usize = (hx1 - rx0 + 1).min(rw);
+    let by1: usize = (hy1 - ry0 + 1).min(rh);
     let bw: usize = bx1 - bx0;
     let bh: usize = by1 - by0;
     let mut p_int: Vec<bool> = vec![false; bw * bh];
-    let mut p_bnd: Vec<[f32; 3]> = vec![[0.0; 3]; bw * bh];
     for ly in 0..bh {
         let ry: usize = by0 + ly;
         for lx in 0..bw {
             let rx: usize = bx0 + lx;
-            let ridx: usize = ry * rw + rx;
+            p_int[ly * bw + lx] = roi_hole[ry * rw + rx];
+        }
+    }
+    let mut p_bnd: Vec<[f32; 3]> = vec![[0.0; 3]; bw * bh];
+    let mut has_bnd: Vec<bool> = vec![false; bw * bh];
+    let mut bnd_sum: [f64; 3] = [0.0; 3];
+    let mut bnd_cnt: f64 = 0.0;
+    for ly in 0..bh {
+        let ry: usize = by0 + ly;
+        for lx in 0..bw {
             let pidx: usize = ly * bw + lx;
-            if roi_hole[ridx] {
-                p_int[pidx] = true;
-            } else {
-                let d: [f32; 4] = orig.get_pixel((rx0 + rx) as u32, (ry0 + ry) as u32).0;
-                let g: [f32; 3] = synth_rgb[ridx];
-                p_bnd[pidx] = [d[0] - g[0], d[1] - g[1], d[2] - g[2]];
+            if p_int[pidx] {
+                continue;
             }
+            let rx: usize = bx0 + lx;
+            let mut g_sum: [f32; 3] = [0.0; 3];
+            let mut g_cnt: f32 = 0.0;
+            if lx > 0 && p_int[pidx - 1] {
+                let nb: [f32; 3] = synth_rgb[ry * rw + rx - 1];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if lx + 1 < bw && p_int[pidx + 1] {
+                let nb: [f32; 3] = synth_rgb[ry * rw + rx + 1];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if ly > 0 && p_int[pidx - bw] {
+                let nb: [f32; 3] = synth_rgb[(ry - 1) * rw + rx];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if ly + 1 < bh && p_int[pidx + bw] {
+                let nb: [f32; 3] = synth_rgb[(ry + 1) * rw + rx];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if g_cnt > 0.0 {
+                let d: [f32; 4] = orig.get_pixel((rx0 + rx) as u32, (ry0 + ry) as u32).0;
+                let diff: [f32; 3] = [
+                    d[0] - g_sum[0] / g_cnt,
+                    d[1] - g_sum[1] / g_cnt,
+                    d[2] - g_sum[2] / g_cnt,
+                ];
+                p_bnd[pidx] = diff;
+                has_bnd[pidx] = true;
+                for c in 0..3 {
+                    bnd_sum[c] += f64::from(diff[c]);
+                }
+                bnd_cnt += 1.0;
+            }
+        }
+    }
+    let global_bnd: [f32; 3] = if bnd_cnt > 0.0 {
+        [
+            (bnd_sum[0] / bnd_cnt) as f32,
+            (bnd_sum[1] / bnd_cnt) as f32,
+            (bnd_sum[2] / bnd_cnt) as f32,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    for ly in 0..bh {
+        for lx in 0..bw {
+            let pidx: usize = ly * bw + lx;
+            if p_int[pidx] || has_bnd[pidx] {
+                continue;
+            }
+            let mut n_sum: [f32; 3] = [0.0; 3];
+            let mut n_cnt: f32 = 0.0;
+            let y0: usize = ly.saturating_sub(1);
+            let y1: usize = (ly + 1).min(bh - 1);
+            let x0: usize = lx.saturating_sub(1);
+            let x1: usize = (lx + 1).min(bw - 1);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let ni: usize = ny * bw + nx;
+                    if has_bnd[ni] {
+                        for c in 0..3 {
+                            n_sum[c] += p_bnd[ni][c];
+                        }
+                        n_cnt += 1.0;
+                    }
+                }
+            }
+            p_bnd[pidx] = if n_cnt > 0.0 {
+                [n_sum[0] / n_cnt, n_sum[1] / n_cnt, n_sum[2] / n_cnt]
+            } else {
+                global_bnd
+            };
         }
     }
     let offset_field: Vec<[f32; 3]> = solve_harmonic_poisson(&p_int, &p_bnd, bw, bh);
