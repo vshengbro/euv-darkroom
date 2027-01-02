@@ -252,10 +252,14 @@ fn diff_photo_documents(doc_a: &Document, rev_a: u64, doc_b: &Document, rev_b: u
         if la.try_get_group_id() != lb.try_get_group_id() {
             fields.push(Value::String(K_GROUP_ID.to_string()));
         }
-        if la.try_get_adjustment() != lb.try_get_adjustment() {
+        let adj_a: Option<&LayerAdjustment> = la.get_adjustment();
+        let adj_b: Option<&LayerAdjustment> = lb.get_adjustment();
+        if adj_a != adj_b {
             fields.push(Value::String(K_ADJUSTMENT.to_string()));
         }
-        if la.try_get_style() != lb.try_get_style() {
+        let style_a: Option<&LayerStyle> = la.get_style();
+        let style_b: Option<&LayerStyle> = lb.get_style();
+        if style_a != style_b {
             fields.push(Value::String(K_STYLE.to_string()));
         }
         if la.source_image().as_raw() != lb.source_image().as_raw() {

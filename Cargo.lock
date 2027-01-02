@@ -265,6 +265,7 @@ dependencies = [
  "darkroom-video",
  "image",
  "lombok-macros",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

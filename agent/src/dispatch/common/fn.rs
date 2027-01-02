@@ -467,8 +467,8 @@ pub(crate) fn is_single_layer_identity(doc: &Document) -> bool {
         && (layer.get_fill_opacity() - 1.0).abs() <= 1.0e-6
         && layer.get_blend() == Blend::Normal
         && (layer.mask().is_none() || !layer.get_mask_enabled())
-        && layer.try_get_adjustment().is_none()
-        && layer.try_get_style().is_none()
+        && layer.get_adjustment().is_none()
+        && layer.get_style().is_none()
         && layer.try_get_blend_if().is_none()
         && layer.curves() == IDENTITY_CURVES
 }
