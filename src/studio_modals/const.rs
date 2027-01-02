@@ -93,3 +93,15 @@ pub(crate) const MODAL_ANCHOR_TITLE: (&str, &str) = ("扩展锚点", "Canvas Anc
 pub(crate) const MODAL_RESAMPLE_TITLE: (&str, &str) = ("重采样算法", "Resample Kernel");
 pub(crate) const MODAL_PRESETS_TITLE: (&str, &str) = ("常用画幅预设", "Presets");
 pub(crate) const MODAL_APPLIED: (&str, &str) = ("已提交操作", "Operation applied");
+pub(crate) const MODAL_VEXPORT_TITLE: (&str, &str) = (
+    "多编码视频导出  /  VIDEO EXPORT",
+    "Video Multi-Codec Export",
+);
+pub(crate) const VEXPORT_CODEC_HDR: (&str, &str) = ("视频编码器", "Video Codec");
+pub(crate) const VEXPORT_DEPTH_HDR: (&str, &str) = ("色深与 HDR", "Bit Depth & HDR");
+pub(crate) const VEXPORT_HW_HDR: (&str, &str) = ("硬件加速", "Hardware Accel");
+pub(crate) const VEXPORT_PRESET_HDR: (&str, &str) = ("编码速度预设", "Encode Preset");
+pub(crate) const VEXPORT_CODECS: [&str; 5] = ["H.264", "H.265", "ProRes", "AV1", "DNxHR"];
+pub(crate) const VEXPORT_DEPTHS: [&str; 3] = ["8-bit SDR", "10-bit SDR", "10-bit HDR10"];
+pub(crate) const VEXPORT_HWS: [&str; 3] = ["Software", "Auto", "VideoToolbox"];
+pub(crate) const VEXPORT_PRESETS: [&str; 4] = ["Ultrafast", "Fast", "Medium", "Slow"];

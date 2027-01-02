@@ -1,3 +1,5 @@
+use super::*;
+
 pub(crate) const L_PHOTO: (&str, &str) = ("返回照片", "Photo");
 pub(crate) const L_VIDEO: (&str, &str) = ("多轨视频", "Video");
 pub(crate) const L_VIDEO_SHORT: (&str, &str) = ("视频", "Video");
@@ -106,3 +108,103 @@ pub(crate) const L_SCOPES_READY: (&str, &str) = ("示波器已更新", "Scopes u
 pub(crate) const L_DIAG_READY: (&str, &str) = ("诊断视图已更新", "Diagnostic overlay updated");
 pub(crate) const L_STARS_DIAG_READY: (&str, &str) =
     ("星场光学诊断完成", "Star optical diagnostics ready");
+pub(crate) const L_AUTO_WB: (&str, &str) = ("自动白平衡", "Auto WB");
+pub(crate) const L_AUTO_TONE: (&str, &str) = ("自动色调", "Auto Tone");
+pub(crate) const L_GRP_CREATE: (&str, &str) = ("建图层组", "New Group");
+pub(crate) const L_GRP_UNGROUP: (&str, &str) = ("解散图层组", "Ungroup");
+pub(crate) const L_STYLE_BEVEL: (&str, &str) = ("斜面浮雕", "Bevel");
+pub(crate) const L_STYLE_COLOR: (&str, &str) = ("颜色叠加", "ColorFX");
+pub(crate) const L_STYLE_SIZE: (&str, &str) = ("样式尺寸", "Style Size");
+pub(crate) const L_STYLE_DEPTH: (&str, &str) = ("样式强度", "Style Depth");
+pub(crate) const L_MASK_DENSITY: (&str, &str) = ("蒙版密度", "Mask Density");
+pub(crate) const L_MASK_FEATHER: (&str, &str) = ("蒙版羽化", "Mask Feather");
+pub(crate) const L_MASK_FX_APPLY: (&str, &str) = ("应用蒙版属性", "Apply Mask FX");
+pub(crate) const L_MASK_LINK: (&str, &str) = ("链接蒙版", "Link Mask");
+pub(crate) const L_BLEND_IF_RGB: (&str, &str) = ("RGB 颜色带", "RGB Blend-If");
+pub(crate) const L_ADD_SHAPE: (&str, &str) = ("+矢量形状", "+Shape");
+pub(crate) const L_ADD_TEXT: (&str, &str) = ("+矢量文字", "+Text");
+pub(crate) const L_UPDATE_TEXT: (&str, &str) = ("更新文字", "Update Text");
+pub(crate) const L_RASTER_TEXT: (&str, &str) = ("栅格化文字", "Raster Text");
+pub(crate) const L_SMART_CONVERT: (&str, &str) = ("转智能对象", "Smart Obj");
+pub(crate) const L_SMART_BLUR: (&str, &str) = ("+高斯模糊", "+Blur");
+pub(crate) const L_SMART_USM: (&str, &str) = ("+USM", "+USM");
+pub(crate) const L_SMART_HP: (&str, &str) = ("+高反差", "+HighPass");
+pub(crate) const L_SMART_MOTION: (&str, &str) = ("+动感模糊", "+Motion");
+pub(crate) const L_SMART_NOISE: (&str, &str) = ("+颗粒", "+Noise");
+pub(crate) const L_SMART_RASTER: (&str, &str) = ("栅格化智能", "Rasterize");
+pub(crate) const L_SELECT_SUBJECT: (&str, &str) = ("主体选择", "Select Subject");
+pub(crate) const L_CONTENT_FILL: (&str, &str) = ("内容识别填", "Content Fill");
+pub(crate) const L_QUICK_SELECT: (&str, &str) = ("快速选择", "Quick Select");
+pub(crate) const L_PUPPET_WARP: (&str, &str) = ("操控变形", "Puppet Warp");
+pub(crate) const L_DECONTAM: (&str, &str) = ("边缘去色", "Decontam");
+pub(crate) const L_LOCAL_APPLY: (&str, &str) = ("应用局部调整", "Apply Local");
+pub(crate) const L_CURVE_APPLY: (&str, &str) = ("应用参数曲线", "Apply Curve");
+pub(crate) const L_CALIB_APPLY: (&str, &str) = ("应用相机校准", "Apply Calib");
+pub(crate) const L_PRESENCE_APPLY: (&str, &str) = ("应用质感清晰", "Apply Presence");
+pub(crate) const L_STARLESS: (&str, &str) = ("星点剥离", "Starless");
+pub(crate) const L_RECOMPOSE: (&str, &str) = ("星点回合成", "Recompose");
+pub(crate) const L_SCNR: (&str, &str) = ("SCNR 去绿", "SCNR Green");
+pub(crate) const L_GHS: (&str, &str) = ("GHS 拉伸", "GHS");
+pub(crate) const L_ARCSINH: (&str, &str) = ("Arcsinh 拉伸", "Arcsinh");
+pub(crate) const L_AUTO_STF: (&str, &str) = ("Auto-STF", "Auto-STF");
+pub(crate) const L_PCC: (&str, &str) = ("PCC 色彩校准", "PCC");
+pub(crate) const L_TV_RL: (&str, &str) = ("Moffat TV-RL", "TV-RL");
+pub(crate) const L_STAR_TILT: (&str, &str) = ("3×3 星场倾角", "3×3 Tilt");
+pub(crate) const L_AGENT_SEARCH: (&str, &str) = ("搜目录", "Search");
+pub(crate) const L_AGENT_DRY_RUN: (&str, &str) = ("试运行预览", "Dry-Run");
+pub(crate) const L_AGENT_RUN_RECIPE: (&str, &str) = ("运行方案", "Run Recipe");
+pub(crate) const L_AGENT_SAVE_CP: (&str, &str) = ("存检查点", "Save CP");
+pub(crate) const L_AGENT_RESTORE_CP: (&str, &str) = ("恢复检查点", "Restore CP");
+pub(crate) const L_AGENT_RUN_QA: (&str, &str) = ("QA 对比", "Run QA");
+pub(crate) const L_VS_TAB_EDIT: (&str, &str) = ("剪辑", "Edit");
+pub(crate) const L_VS_TAB_FX: (&str, &str) = ("特效", "FX");
+pub(crate) const L_VS_TAB_AUDIO: (&str, &str) = ("音频", "Audio");
+pub(crate) const L_VS_TAB_SUBS: (&str, &str) = ("字幕", "Subs");
+pub(crate) const L_VS_ADD_KEY: (&str, &str) = ("+关键帧", "+Key");
+pub(crate) const L_VS_DEL_KEY: (&str, &str) = ("删关键帧", "-Key");
+pub(crate) const L_VS_ADD_MARKER: (&str, &str) = ("+标记", "+Marker");
+pub(crate) const L_VS_DEL_MARKER: (&str, &str) = ("删标记", "-Marker");
+pub(crate) const L_VS_PROXY: (&str, &str) = ("代理模式", "Proxy");
+pub(crate) const L_VS_EXPORT_MODAL: (&str, &str) = ("高级导出", "Export Modal");
+pub(crate) const L_VS_ADD_AUDIO_TR: (&str, &str) = ("+音轨", "+Audio");
+pub(crate) const L_VS_APPLY_MIX: (&str, &str) = ("应用混音", "Apply Mix");
+pub(crate) const L_VS_MEASURE_LUFS: (&str, &str) = ("测响度 LUFS", "Measure LUFS");
+pub(crate) const L_VS_ADD_CUE: (&str, &str) = ("+字幕条", "+Cue");
+pub(crate) const L_VS_IMPORT_SUB: (&str, &str) = ("导入字幕", "Import Sub");
+pub(crate) const L_VS_EXPORT_SUB: (&str, &str) = ("导出字幕", "Export Sub");
+pub(crate) const L_VS_TOGGLE_SUB: (&str, &str) = ("显隐字幕", "Show Subs");
+pub(crate) const L_VS_STABILIZE: (&str, &str) = ("4-DOF 防抖", "4-DOF Stab");
+pub(crate) const L_VS_CLEAR_FX: (&str, &str) = ("清空特效", "Clear FX");
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const L_VS_DROP_LOADED: (&str, &str) = ("已拖入加载文件", "Dropped files loaded");
+pub(crate) const L_GRADE_PREVIEW: (&str, &str) = (GRADE, "Preview");
+pub(crate) const L_GRADE_RESTORE: (&str, &str) = (RESTORE, "Reset");
+pub(crate) const L_GRADE_APPLY: (&str, &str) = (APPLY, "Apply");
+pub(crate) const L_GRADE_CURVES: (&str, &str) = (OPEN_CURVES, "Curves");
+pub(crate) const L_GRADE_HOT: (&str, &str) = (HOT_PREVIEW, "Hot Pixels");
+pub(crate) const L_GRADE_HIGH_ISO: (&str, &str) = (HIGH_ISO, "High ISO");
+pub(crate) const L_PRO_GRADE: (&str, &str) = (pro_panels::PRO_GRADE_BTN, "Pro Develop");
+pub(crate) const L_LIGHT_HDR: (&str, &str) = (LIGHT, "LIGHT");
+pub(crate) const L_CHROMA_HDR: (&str, &str) = (CHROMA, "COLOR");
+pub(crate) const L_PRESENCE_HDR: (&str, &str) = (PRESENCE, "PRESENCE");
+pub(crate) const L_TRACK_EN: [&str; 19] = [
+    "Exposure",
+    "Contrast",
+    "Highlights",
+    "Shadows",
+    "Whites",
+    "Blacks",
+    "Temperature",
+    "Tint",
+    "Saturation",
+    "Vibrance",
+    "Clarity",
+    "Dehaze",
+    "Vignette",
+    "Sharpen",
+    "Denoise",
+    "Astro Stretch",
+    "Sky Gradient",
+    "Chroma Noise",
+    "Hot Pixels",
+];

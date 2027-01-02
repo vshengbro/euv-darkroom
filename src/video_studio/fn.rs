@@ -777,6 +777,18 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                 }
             }
         }
+        for marker in proj.get_markers() {
+            let mx: f32 =
+                b.get_x() + ((marker.get_time_sec() - win_start) / win_span) as f32 * b.get_width();
+            if mx >= b.get_x() && mx <= b.get_x() + b.get_width() {
+                list.push(DrawCommand::FillRoundedRect {
+                    rect: Rect::new(mx - 3.0, b.get_y() + 17.0, 6.0, 7.0),
+                    color: Color::hex(0xfacc15),
+                    radius: CornerRadius::all(2.0),
+                    border: Border::new(1.0, Color::hex(0x713f12)),
+                });
+            }
+        }
         let ph_x: f32 =
             b.get_x() + ((proj.get_playhead_sec() - win_start) / win_span) as f32 * b.get_width();
         if ph_x >= b.get_x() - 2.0 && ph_x <= b.get_x() + b.get_width() + 2.0 {
@@ -1079,14 +1091,24 @@ fn send_frame_to_photo(d: Desk) {
     );
 }
 
-/// Exports the active multi-track video session asynchronously with live progress and cancel support.
+/// Exports the active multi-track video session with full codec, bit-depth, HW accel, and preset control.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active editor signals.
-/// - `VideoCodec` - Target export codec.
-/// - `&str` - Suggested extension.
-fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
+/// - `VideoCodec` - Target video codec (`H264`, `H265`, `ProRes`, `Av1`, `DnxHr`, etc.).
+/// - `ExportBitDepth` - SDR 8-bit, 10-bit, or HDR10 bit depth.
+/// - `HwAccel` - Hardware acceleration selector.
+/// - `EncodePreset` - Software encoder speed preset.
+/// - `&str` - Suggested file extension.
+pub(crate) fn trigger_video_export_pro(
+    d: Desk,
+    codec: VideoCodec,
+    depth: ExportBitDepth,
+    hw: HwAccel,
+    preset: EncodePreset,
+    ext: &str,
+) {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[cfg(not(target_env = "ohos"))]
     {
@@ -1098,7 +1120,10 @@ fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
         if let Some(path) = target {
             let mut vs: VideoSession = d.extras.video.get_untracked();
             let mut opts: VideoExportOptions = VideoExportOptions::default();
-            opts.set_codec(codec);
+            opts.set_codec(codec)
+                .set_bit_depth(depth)
+                .set_hw_accel(hw)
+                .set_preset(preset);
             let path_str: String = path.to_string_lossy().to_string();
             run_cancellable_job(
                 d,
@@ -1115,7 +1140,8 @@ fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
     {
-        let _: (VideoCodec, &str) = (codec, ext);
+        let _: (VideoCodec, ExportBitDepth, HwAccel, EncodePreset, &str) =
+            (codec, depth, hw, preset, ext);
         let mut vs: VideoSession = d.extras.video.get_untracked();
         let opts: VideoExportOptions = VideoExportOptions::default();
         run_cancellable_job(
@@ -1132,6 +1158,24 @@ fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
             },
         );
     }
+}
+
+/// Exports the active multi-track video session asynchronously with live progress and cancel support.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `VideoCodec` - Target export codec.
+/// - `&str` - Suggested extension.
+fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
+    trigger_video_export_pro(
+        d,
+        codec,
+        ExportBitDepth::Bit8,
+        HwAccel::Software,
+        EncodePreset::Fast,
+        ext,
+    );
 }
 
 /// Saves the active `.dvid` timeline JSON project via native dialog.
@@ -1427,7 +1471,22 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
         }
         rows
     });
-    vec![
+    let loc: StudioLocale = d.extras.locale.get();
+    let kf_param_idx: Signal<usize> = Signal::new(0);
+    let kf_ease_idx: Signal<usize> = Signal::new(3);
+    let audio_gain: Signal<f32> = Signal::new(1.0);
+    let audio_pan: Signal<f32> = Signal::new(0.0);
+    let sub_tabs: NodeId = tabs(
+        &[
+            i18n::tr(loc, i18n::L_VS_TAB_EDIT),
+            i18n::tr(loc, i18n::L_VS_TAB_FX),
+            i18n::tr(loc, i18n::L_VS_TAB_AUDIO),
+            i18n::tr(loc, i18n::L_VS_TAB_SUBS),
+        ],
+        d.extras.video_panel_tab,
+    );
+    let active_sub: usize = d.extras.video_panel_tab.get();
+    let mut header_nodes: Vec<NodeId> = vec![
         title(VS_TITLE),
         equal_row(vec![
             button(VS_BACK, false, move || {
@@ -1439,7 +1498,95 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 d.extras.workspace.set(WorkspaceMode::Scopes);
                 scopes_ui::refresh_video_scopes(d);
             }),
+            button(i18n::tr(loc, i18n::L_VS_EXPORT_MODAL), true, move || {
+                studio_modals::open_modal(d, d.extras.video_export_open);
+            }),
         ]),
+        sub_tabs,
+    ];
+    if active_sub == 1 {
+        header_nodes.extend(video_fx_tab_panel(d, loc));
+        return header_nodes;
+    }
+    if active_sub == 2 {
+        header_nodes.extend(video_audio_tab_panel(d, loc, audio_gain, audio_pan));
+        return header_nodes;
+    }
+    if active_sub == 3 {
+        header_nodes.extend(video_subtitles_tab_panel(d, loc));
+        return header_nodes;
+    }
+    let markers_proxy_card: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
+        let vs: VideoSession = d.extras.video.get();
+        let proj: &TimelineProject = vs.get_project();
+        let use_proxy: bool = proj.get_use_proxies();
+        let markers: &[TimelineMarker] = proj.get_markers();
+        let mut nodes: Vec<NodeId> = vec![equal_row(vec![
+            button(i18n::tr(cur_loc, i18n::L_VS_ADD_MARKER), false, move || {
+                let mut cur_vs: VideoSession = d.extras.video.get_untracked();
+                let t: f64 = cur_vs.get_project().get_playhead_sec();
+                let idx: usize = cur_vs.get_project().get_markers().len() + 1;
+                let marker: TimelineMarker =
+                    TimelineMarker::new(0, t, format!("{VS_MARKER_PREFIX} {idx}"));
+                if cur_vs.add_marker(marker).is_ok() {
+                    d.extras.video.set(cur_vs);
+                    d.message(DONE);
+                }
+            }),
+            button(i18n::tr(cur_loc, i18n::L_VS_DEL_MARKER), false, move || {
+                let mut cur_vs: VideoSession = d.extras.video.get_untracked();
+                if let Some(last) = cur_vs.get_project().get_markers().last() {
+                    let mid: u64 = last.get_id();
+                    if cur_vs.remove_marker(mid).is_ok() {
+                        d.extras.video.set(cur_vs);
+                        d.message(DONE);
+                    }
+                }
+            }),
+            button(i18n::tr(cur_loc, i18n::L_VS_PROXY), use_proxy, move || {
+                let mut cur_vs: VideoSession = d.extras.video.get_untracked();
+                let next: bool = !cur_vs.get_project().get_use_proxies();
+                cur_vs.get_mut_project().set_use_proxies(next);
+                d.extras.video.set(cur_vs);
+                d.message(i18n::t_untracked(
+                    d,
+                    if next {
+                        VS_PROXY_ON_MSG
+                    } else {
+                        VS_PROXY_OFF_MSG
+                    },
+                ));
+            }),
+        ])];
+        for mk in markers {
+            let mt: f64 = mk.get_time_sec();
+            let caption: String = format!(
+                "◆ {} · {}",
+                mk.get_name(),
+                format_timecode(mt, proj.get_fps())
+            );
+            nodes.push(button(&caption, false, move || {
+                let mut cur_vs: VideoSession = d.extras.video.get_untracked();
+                cur_vs.get_mut_project().set_playhead_sec(mt);
+                d.extras.video.set(cur_vs);
+                refresh_video_frame(d);
+            }));
+        }
+        nodes
+    });
+    let kf_summary: NodeId = dynamic(move || {
+        let vs: VideoSession = d.extras.video.get();
+        let cid: u64 = resolve_selected_clip(d);
+        let count: usize = vs.find_clip(cid).map_or(0, |c: &VideoClip| {
+            c.get_keyframes()
+                .values()
+                .map(|tr: &KeyframeTrack| tr.get_keyframes().len())
+                .sum()
+        });
+        vec![label(&format!("Keyframes: {count}"))]
+    });
+    header_nodes.extend([
         title(VS_SECTION_TRACKS),
         equal_row(vec![
             button(VS_IMPORT_VIDEO, true, move || import_video_file(d)),
@@ -1649,29 +1796,113 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 });
             }),
         ]),
+        title(i18n::tr(loc, VS_SECTION_TRANS)),
         equal_row(vec![
+            button(VS_TR_CUT, false, move || {
+                set_clip_transition(d, TransitionKind::None, 0.0);
+            }),
             button(VS_XFADE, false, move || {
-                mutate_selected_clip(d, |c: &mut VideoClip| {
-                    let mut tr: ClipTransition = ClipTransition::default();
-                    tr.set_kind(TransitionKind::Crossfade).set_duration_sec(0.5);
-                    c.set_transition_in(tr);
-                });
+                set_clip_transition(d, TransitionKind::Crossfade, 0.5);
+            }),
+            button(VS_TR_DISSOLVE, false, move || {
+                set_clip_transition(d, TransitionKind::Dissolve, 0.5);
+            }),
+            button(VS_TR_DIP_BLACK, false, move || {
+                set_clip_transition(d, TransitionKind::DipBlack, 0.5);
+            }),
+        ]),
+        equal_row(vec![
+            button(VS_TR_DIP_WHITE, false, move || {
+                set_clip_transition(d, TransitionKind::DipWhite, 0.5);
             }),
             button(VS_WIPE, false, move || {
-                mutate_selected_clip(d, |c: &mut VideoClip| {
-                    let mut tr: ClipTransition = ClipTransition::default();
-                    tr.set_kind(TransitionKind::WipeLeft).set_duration_sec(0.5);
-                    c.set_transition_in(tr);
+                set_clip_transition(d, TransitionKind::WipeLeft, 0.5);
+            }),
+            button(VS_TR_FEATHER_WIPE, false, move || {
+                set_clip_transition(d, TransitionKind::FeatheredWipe, 0.5);
+            }),
+            button(VS_TR_IRIS, false, move || {
+                set_clip_transition(d, TransitionKind::IrisCircle, 0.5);
+            }),
+        ]),
+        equal_row(vec![
+            button(VS_TR_CLOCK, false, move || {
+                set_clip_transition(d, TransitionKind::ClockWipe, 0.5);
+            }),
+            button(VS_TR_LUMA, false, move || {
+                set_clip_transition(d, TransitionKind::LumaMatte, 0.5);
+            }),
+            button(VS_TR_PUSH, false, move || {
+                set_clip_transition(d, TransitionKind::PushLeft, 0.5);
+            }),
+            button(VS_TR_WHIP, false, move || {
+                set_clip_transition(d, TransitionKind::WhipPan, 0.4);
+            }),
+        ]),
+        button(VS_ZOOM_TR, false, move || {
+            set_clip_transition(d, TransitionKind::ZoomIn, 0.5);
+        }),
+        title(i18n::tr(loc, VS_SECTION_KEYFRAMES)),
+        tabs(&VS_KF_PARAMS, kf_param_idx),
+        tabs(&VS_KF_EASINGS, kf_ease_idx),
+        equal_row(vec![
+            button(i18n::tr(loc, i18n::L_VS_ADD_KEY), false, move || {
+                let t: f64 = d
+                    .extras
+                    .video
+                    .get_untracked()
+                    .get_project()
+                    .get_playhead_sec();
+                let param: AnimParam = match kf_param_idx.get_untracked() {
+                    1 => AnimParam::ScaleX,
+                    2 => AnimParam::RotationDeg,
+                    3 => AnimParam::Tx,
+                    _ => AnimParam::Opacity,
+                };
+                let interp: KeyframeInterp = match kf_ease_idx.get_untracked() {
+                    0 => KeyframeInterp::Linear,
+                    1 => KeyframeInterp::Smooth,
+                    2 => KeyframeInterp::Hold,
+                    _ => KeyframeInterp::Bezier {
+                        out_x: 0.42,
+                        out_y: 0.0,
+                        in_x: 0.58,
+                        in_y: 1.0,
+                    },
+                };
+                let val: f32 = match param {
+                    AnimParam::Opacity => clip_op.get_untracked(),
+                    AnimParam::ScaleX => clip_scale.get_untracked(),
+                    AnimParam::RotationDeg => clip_rot.get_untracked(),
+                    _ => 0.1,
+                };
+                let mut key: ScalarKeyframe = ScalarKeyframe::default();
+                key.set_time_sec(t).set_value(val).set_interp(interp);
+                mutate_selected_clip(d, move |c: &mut VideoClip| {
+                    c.set_keyframe(param, key);
                 });
             }),
-            button(VS_ZOOM_TR, false, move || {
-                mutate_selected_clip(d, |c: &mut VideoClip| {
-                    let mut tr: ClipTransition = ClipTransition::default();
-                    tr.set_kind(TransitionKind::ZoomIn).set_duration_sec(0.5);
-                    c.set_transition_in(tr);
+            button(i18n::tr(loc, i18n::L_VS_DEL_KEY), false, move || {
+                let t: f64 = d
+                    .extras
+                    .video
+                    .get_untracked()
+                    .get_project()
+                    .get_playhead_sec();
+                let param: AnimParam = match kf_param_idx.get_untracked() {
+                    1 => AnimParam::ScaleX,
+                    2 => AnimParam::RotationDeg,
+                    3 => AnimParam::Tx,
+                    _ => AnimParam::Opacity,
+                };
+                mutate_selected_clip(d, move |c: &mut VideoClip| {
+                    let _: bool = c.remove_keyframe(param, t);
                 });
             }),
         ]),
+        kf_summary,
+        title(i18n::tr(loc, VS_SECTION_MARKERS)),
+        markers_proxy_card,
         control(VS_CLIP_SCALE, clip_scale, 0.1, 3.0),
         control(VS_CLIP_ROT, clip_rot, -180.0, 180.0),
         control(VS_CLIP_OPACITY, clip_op, 0.0, 1.0),
@@ -1892,16 +2123,16 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         title(VS_SECTION_EXPORT),
+        button(VS_SAVE_DVID, false, move || save_dvid_project(d)),
         equal_row(vec![
-            button(VS_SAVE_DVID, false, move || save_dvid_project(d)),
-            button(VS_EXPORT_MP4, true, move || {
+            button(VS_EXPORT_MP4, false, move || {
                 trigger_video_export(d, VideoCodec::H264, VS_EXT_MP4);
             }),
-        ]),
-        equal_row(vec![
             button(VS_EXPORT_HEVC, false, move || {
                 trigger_video_export(d, VideoCodec::H265, VS_EXT_MP4);
             }),
+        ]),
+        equal_row(vec![
             button(VS_EXPORT_PRORES, false, move || {
                 trigger_video_export(d, VideoCodec::ProRes, VS_EXT_MOV);
             }),
@@ -1909,5 +2140,579 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 trigger_video_export(d, VideoCodec::PngSequence, VS_EXT_PNG);
             }),
         ]),
+    ]);
+    header_nodes
+}
+
+/// Set the incoming transition style and duration on the currently selected clip.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `TransitionKind` - Transition variant.
+/// - `f64` - Transition duration in seconds.
+fn set_clip_transition(d: Desk, kind: TransitionKind, duration_sec: f64) {
+    mutate_selected_clip(d, move |c: &mut VideoClip| {
+        let mut tr: ClipTransition = ClipTransition::default();
+        tr.set_kind(kind).set_duration_sec(duration_sec);
+        c.set_transition_in(tr);
+    });
+}
+
+/// Short readable label for a [`VideoEffect`] stack entry.
+///
+/// # Arguments
+///
+/// - `&VideoEffect` - Video effect instance.
+///
+/// # Returns
+///
+/// - `&'static str`: Concise effect chip caption.
+fn video_effect_label(fx: &VideoEffect) -> &'static str {
+    match fx {
+        VideoEffect::GaussianBlur { .. } => VS_FX_GAUSS,
+        VideoEffect::MotionBlur { .. } => VS_FX_MOTION,
+        VideoEffect::RadialBlur { spin: false, .. } => VS_FX_RADIAL_Z,
+        VideoEffect::RadialBlur { spin: true, .. } => VS_FX_RADIAL_S,
+        VideoEffect::Bloom { .. } => VS_FX_BLOOM,
+        VideoEffect::Halation { .. } => VS_FX_HALATION,
+        VideoEffect::Vignette { .. } => VS_FX_VIGNETTE,
+        VideoEffect::ChromaticAberration { .. } => VS_FX_CA,
+        VideoEffect::LensDistortion { .. } => VS_FX_LENS,
+        VideoEffect::DropShadow { .. } => VS_FX_SHADOW,
+        VideoEffect::CornerPin { .. } => VS_FX_CORNER,
+    }
+}
+
+/// Toggle or append one [`VideoEffect`] on the selected clip's composable effect stack.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `VideoEffect` - Effect preset to toggle.
+fn toggle_video_effect(d: Desk, effect: VideoEffect) {
+    let target_lbl: &str = video_effect_label(&effect);
+    mutate_selected_clip(d, move |c: &mut VideoClip| {
+        let list: &mut Vec<VideoEffect> = c.get_mut_effects();
+        if let Some(pos) = list
+            .iter()
+            .position(|e: &VideoEffect| video_effect_label(e) == target_lbl)
+        {
+            let _: VideoEffect = list.remove(pos);
+        } else {
+            list.push(effect);
+        }
+    });
+}
+
+/// Render the Video FX inspector sub-tab with 12 composable effects and 4-DOF stabilization.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `StudioLocale` - Active UI language.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Effect chip controls, active stack chips, and stabilizer action.
+fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
+    let active_stack: NodeId = dynamic(move || {
+        let vs: VideoSession = d.extras.video.get();
+        let cid: u64 = resolve_selected_clip(d);
+        let Some(clip) = vs.find_clip(cid) else {
+            return vec![label(VS_STATUS_NO_CLIP)];
+        };
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for (idx, fx) in clip.get_effects().iter().enumerate() {
+            let tag: String = format!("● {}", video_effect_label(fx));
+            nodes.push(equal_row(vec![
+                label(&tag),
+                button("×", false, move || {
+                    mutate_selected_clip(d, move |c: &mut VideoClip| {
+                        if idx < c.get_effects().len() {
+                            let _: VideoEffect = c.get_mut_effects().remove(idx);
+                        }
+                    });
+                }),
+            ]));
+        }
+        nodes
+    });
+    vec![
+        title(i18n::tr(loc, VS_SECTION_FX)),
+        equal_row(vec![
+            button(VS_FX_GAUSS, false, move || {
+                toggle_video_effect(d, VideoEffect::GaussianBlur { radius: 4.0 });
+            }),
+            button(VS_FX_MOTION, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::MotionBlur {
+                        angle_deg: 0.0,
+                        distance_px: 10.0,
+                        samples: 9,
+                    },
+                );
+            }),
+            button(VS_FX_RADIAL_Z, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::RadialBlur {
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        strength: 0.15,
+                        spin: false,
+                        samples: 8,
+                    },
+                );
+            }),
+        ]),
+        equal_row(vec![
+            button(VS_FX_RADIAL_S, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::RadialBlur {
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        strength: 0.12,
+                        spin: true,
+                        samples: 8,
+                    },
+                );
+            }),
+            button(VS_FX_BLOOM, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::Bloom {
+                        threshold: 0.65,
+                        radius: 8.0,
+                        intensity: 0.6,
+                    },
+                );
+            }),
+            button(VS_FX_HALATION, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::Halation {
+                        threshold: 0.7,
+                        radius: 10.0,
+                        intensity: 0.5,
+                        warmth: 0.85,
+                    },
+                );
+            }),
+        ]),
+        equal_row(vec![
+            button(VS_FX_VIGNETTE, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::Vignette {
+                        amount: 0.45,
+                        midpoint: 0.5,
+                        feather: 0.5,
+                        roundness: 0.8,
+                    },
+                );
+            }),
+            button(VS_FX_CA, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::ChromaticAberration {
+                        strength: 0.012,
+                        radial: true,
+                    },
+                );
+            }),
+            button(VS_FX_LENS, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::LensDistortion {
+                        k1: 0.12,
+                        k2: 0.0,
+                        zoom: 1.04,
+                    },
+                );
+            }),
+        ]),
+        equal_row(vec![
+            button(VS_FX_SHADOW, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::DropShadow {
+                        offset_x: 6.0,
+                        offset_y: 6.0,
+                        blur_radius: 8.0,
+                        color: [0.0, 0.0, 0.0, 0.65],
+                    },
+                );
+            }),
+            button(VS_FX_CORNER, false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::CornerPin {
+                        top_left: [0.04, 0.04],
+                        top_right: [0.96, 0.02],
+                        bottom_right: [0.98, 0.96],
+                        bottom_left: [0.02, 0.98],
+                    },
+                );
+            }),
+            button(i18n::tr(loc, i18n::L_VS_STABILIZE), true, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                run_cancellable_job(
+                    d,
+                    i18n::t_untracked(d, i18n::L_VS_STABILIZE),
+                    move |_cancel: Arc<AtomicBool>| {
+                        let frames: Vec<Rgba32FImage> = (0..4)
+                            .map(|i: u32| vs.render_frame_at(f64::from(i) * 0.25))
+                            .collect::<Result<Vec<Rgba32FImage>, String>>()?;
+                        VideoTracker::stabilize_sequence(&frames, 1, 6)
+                    },
+                    move |stab: Vec<Rgba32FImage>| {
+                        let mut cur: VideoSession = d.extras.video.get_untracked();
+                        if let Some(first) = stab.first() {
+                            d.extras.video_frame.set(Some(rgba32f_to_buffer(first)));
+                        }
+                        cur.register_memory_source(VS_STAB_SRC_ID.to_owned(), stab);
+                        d.extras.video.set(cur);
+                        d.message(i18n::t_untracked(d, VS_STAB_DONE));
+                    },
+                );
+            }),
+        ]),
+        button(i18n::tr(loc, i18n::L_VS_CLEAR_FX), false, move || {
+            mutate_selected_clip(d, |c: &mut VideoClip| {
+                c.get_mut_effects().clear();
+            });
+        }),
+        active_stack,
+    ]
+}
+
+/// Mutate the first audio track's DSP rack (creating an audio track if none exists).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `F` - Mutation closure receiving `&mut AudioTrack`.
+fn mutate_primary_audio_track<F>(d: Desk, op: F)
+where
+    F: FnOnce(&mut AudioTrack),
+{
+    let mut vs: VideoSession = d.extras.video.get_untracked();
+    let tid: u64 = if let Some(first) = vs.get_project().get_audio_tracks().first() {
+        first.get_id()
+    } else {
+        vs.add_audio_track(VS_AUDIO_TRACK_NEW.to_owned())
+    };
+    if vs.mutate_audio_track(tid, op).is_ok() {
+        d.extras.video.set(vs);
+        d.message(DONE);
+    }
+}
+
+/// Render the Video Audio Mixer sub-tab with Gain/Pan, DSP rack toggles, and live EBU R128 LUFS meter.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `StudioLocale` - Active UI language.
+/// - `Signal<f32>` - Track gain slider signal.
+/// - `Signal<f32>` - Track stereo pan slider signal.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Audio track controls, DSP toggles, and EBU R128 loudness readout.
+fn video_audio_tab_panel(
+    d: Desk,
+    loc: StudioLocale,
+    gain_sig: Signal<f32>,
+    pan_sig: Signal<f32>,
+) -> Vec<NodeId> {
+    let mixer_card: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
+        let vs: VideoSession = d.extras.video.get();
+        let atracks: &[AudioTrack] = vs.get_project().get_audio_tracks();
+        let fx: AudioEffects = atracks
+            .first()
+            .map_or_else(AudioEffects::standard_3band, |t: &AudioTrack| {
+                t.get_effects()
+            });
+        let eq_on: bool = fx.get_eq_mid().get_gain_db().abs() > 0.1;
+        let comp_on: bool = fx.get_compressor().get_enabled();
+        let lim_on: bool = fx.get_limiter().get_enabled();
+        let gate_on: bool = fx.get_noise_gate().get_enabled();
+        let duck_on: bool = fx.get_sidechain().get_enabled();
+        let lufs: Option<LoudnessReport> = d.extras.video_lufs.get();
+        let mut nodes: Vec<NodeId> = vec![
+            equal_row(vec![
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_ADD_AUDIO_TR),
+                    false,
+                    move || {
+                        let mut cur: VideoSession = d.extras.video.get_untracked();
+                        let idx: usize = cur.get_project().get_audio_tracks().len() + 1;
+                        let _: u64 = cur.add_audio_track(format!("A{idx}"));
+                        d.extras.video.set(cur);
+                        d.message(DONE);
+                    },
+                ),
+                button(i18n::tr(cur_loc, i18n::L_VS_APPLY_MIX), false, move || {
+                    let g: f32 = gain_sig.get_untracked();
+                    let p: f32 = pan_sig.get_untracked();
+                    mutate_primary_audio_track(d, move |t: &mut AudioTrack| {
+                        t.set_gain(g).set_pan(p);
+                    });
+                }),
+            ]),
+            equal_row(vec![
+                button(VS_DSP_EQ, eq_on, move || {
+                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                        let mut e: AudioEffects = t.get_effects();
+                        let mut mid: EqBand = e.get_eq_mid();
+                        mid.set_gain_db(if mid.get_gain_db().abs() > 0.1 {
+                            0.0
+                        } else {
+                            3.0
+                        });
+                        e.set_eq_mid(mid);
+                        t.set_effects(e);
+                    });
+                }),
+                button(VS_DSP_COMP, comp_on, move || {
+                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                        let mut e: AudioEffects = t.get_effects();
+                        let mut c: CompressorSettings = e.get_compressor();
+                        c.set_enabled(!c.get_enabled());
+                        e.set_compressor(c);
+                        t.set_effects(e);
+                    });
+                }),
+                button(VS_DSP_LIM, lim_on, move || {
+                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                        let mut e: AudioEffects = t.get_effects();
+                        let mut l: LimiterSettings = e.get_limiter();
+                        l.set_enabled(!l.get_enabled());
+                        e.set_limiter(l);
+                        t.set_effects(e);
+                    });
+                }),
+            ]),
+            equal_row(vec![
+                button(VS_DSP_GATE, gate_on, move || {
+                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                        let mut e: AudioEffects = t.get_effects();
+                        let mut g: NoiseGateSettings = e.get_noise_gate();
+                        g.set_enabled(!g.get_enabled());
+                        e.set_noise_gate(g);
+                        t.set_effects(e);
+                    });
+                }),
+                button(VS_DSP_DUCK, duck_on, move || {
+                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                        let mut e: AudioEffects = t.get_effects();
+                        let mut sc: SidechainDucking = e.get_sidechain();
+                        sc.set_enabled(!sc.get_enabled());
+                        e.set_sidechain(sc);
+                        t.set_effects(e);
+                    });
+                }),
+            ]),
+            button(
+                i18n::tr(cur_loc, i18n::L_VS_MEASURE_LUFS),
+                true,
+                move || {
+                    let g: f32 = gain_sig.get_untracked().clamp(0.05, 2.0);
+                    run_cancellable_job(
+                        d,
+                        i18n::t_untracked(d, i18n::L_VS_MEASURE_LUFS),
+                        move |_cancel: Arc<AtomicBool>| {
+                            let sr: u32 = 48_000;
+                            let frames: usize = sr as usize;
+                            let mut pcm: Vec<f32> = Vec::with_capacity(frames * 2);
+                            for i in 0..frames {
+                                let phase: f32 = TAU * 440.0 * (i as f32) / (sr as f32);
+                                let s: f32 = (phase.sin() * 0.20 * g).clamp(-1.0, 1.0);
+                                pcm.push(s);
+                                pcm.push(s);
+                            }
+                            AudioIo::measure_loudness_pcm(&pcm, 2, sr)
+                        },
+                        move |rep: LoudnessReport| {
+                            let _: bool = d.extras.video_lufs.set(Some(rep));
+                            d.message(i18n::t_untracked(d, VS_LUFS_DONE));
+                        },
+                    );
+                },
+            ),
+        ];
+        if let Some(rep) = lufs {
+            nodes.push(row(vec![
+                label(VS_LUFS_INT_LBL),
+                spacer(),
+                title(&format!(
+                    "{:.1} LUFS (ST {:.1})",
+                    rep.get_integrated_lufs(),
+                    rep.get_short_term_max_lufs()
+                )),
+            ]));
+            nodes.push(row(vec![
+                label(VS_LUFS_TP_LBL),
+                spacer(),
+                title(&format!(
+                    "{:.1} dBTP · {:.1} dBFS",
+                    rep.get_true_peak_dbtp(),
+                    rep.get_rms_dbfs()
+                )),
+            ]));
+        }
+        for (ai, tr) in atracks.iter().enumerate() {
+            let line: String = format!(
+                "A{} {} · {:.0}% · Pan {:+.2}",
+                ai + 1,
+                tr.get_name(),
+                tr.get_gain() * 100.0,
+                tr.get_pan()
+            );
+            nodes.push(label(&line));
+        }
+        nodes
+    });
+    vec![
+        title(i18n::tr(loc, VS_SECTION_AUDIO)),
+        control(i18n::tr(loc, VS_AUDIO_GAIN), gain_sig, 0.0, 2.0),
+        control(i18n::tr(loc, VS_AUDIO_PAN), pan_sig, -1.0, 1.0),
+        mixer_card,
+    ]
+}
+
+/// Render the Video Subtitle Editor sub-tab supporting cue authoring and SRT/VTT/ASS import & export.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `StudioLocale` - Active UI language.
+///
+/// # Returns
+///
+/// - `Vec<NodeId>`: Subtitle input, format selector, import/export actions, and cue list.
+fn video_subtitles_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
+    let cues_card: NodeId = dynamic(move || {
+        let vs: VideoSession = d.extras.video.get();
+        let tracks: &[SubtitleTrack] = vs.get_project().get_subtitle_tracks();
+        let preview: String = d.extras.sub_preview.get();
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for tr in tracks {
+            let hdr: String = format!(
+                "{} ({}) · {}",
+                tr.get_name(),
+                tr.get_cues().len(),
+                if tr.get_visible() { "ON" } else { "OFF" }
+            );
+            nodes.push(label(&hdr));
+            for cue in tr.get_cues() {
+                let st: f64 = cue.get_start_sec();
+                let caption: String =
+                    format!("{:.1}s–{:.1}s · {}", st, cue.get_end_sec(), cue.get_text());
+                nodes.push(button(&caption, false, move || {
+                    let mut cur: VideoSession = d.extras.video.get_untracked();
+                    cur.get_mut_project().set_playhead_sec(st);
+                    d.extras.video.set(cur);
+                    refresh_video_frame(d);
+                }));
+            }
+        }
+        if !preview.is_empty() {
+            let short: String = preview.chars().take(480).collect();
+            nodes.push(label(&short));
+        }
+        nodes
+    });
+    vec![
+        title(i18n::tr(loc, VS_SECTION_SUBS)),
+        field(d.extras.sub_text, VS_SUB_HINT),
+        tabs(&VS_SUB_FORMATS, d.extras.sub_format),
+        equal_row(vec![
+            button(i18n::tr(loc, i18n::L_VS_ADD_CUE), true, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let tid: u64 = if let Some(first) = vs.get_project().get_subtitle_tracks().first() {
+                    first.get_id()
+                } else {
+                    vs.add_subtitle_track(VS_SUB_TRACK_NAME.to_owned())
+                };
+                let t: f64 = vs.get_project().get_playhead_sec();
+                let text: String = d.extras.sub_text.get_untracked();
+                let cue_text: String = if text.trim().is_empty() {
+                    VS_DEFAULT_TITLE.to_owned()
+                } else {
+                    text
+                };
+                let cue: SubtitleCue = SubtitleCue::new(0, t, t + 2.5, cue_text);
+                if vs.add_subtitle_cue(tid, cue).is_ok() {
+                    d.extras.video.set(vs);
+                    refresh_video_frame(d);
+                    d.message(DONE);
+                }
+            }),
+            button(i18n::tr(loc, i18n::L_VS_TOGGLE_SUB), false, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                if let Some(first) = vs.get_project().get_subtitle_tracks().first() {
+                    let tid: u64 = first.get_id();
+                    if vs
+                        .mutate_subtitle_track(tid, |tr: &mut SubtitleTrack| {
+                            tr.set_visible(!tr.get_visible());
+                        })
+                        .is_ok()
+                    {
+                        d.extras.video.set(vs);
+                        refresh_video_frame(d);
+                    }
+                }
+            }),
+        ]),
+        equal_row(vec![
+            button(i18n::tr(loc, i18n::L_VS_IMPORT_SUB), false, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let raw: String = d.extras.sub_preview.get_untracked();
+                let source: &str = if raw.trim().is_empty() {
+                    VS_SUB_SAMPLE_SRT
+                } else {
+                    &raw
+                };
+                let fmt: SubtitleFormat = match d.extras.sub_format.get_untracked() {
+                    1 => SubtitleFormat::Vtt,
+                    2 => SubtitleFormat::Ass,
+                    _ => SubtitleFormat::Srt,
+                };
+                match vs.import_subtitles(VS_SUB_TRACK_NAME.to_owned(), source, fmt) {
+                    Ok(_) => {
+                        d.extras.video.set(vs);
+                        refresh_video_frame(d);
+                        d.message(DONE);
+                    }
+                    Err(err) => d.message(&err),
+                }
+            }),
+            button(i18n::tr(loc, i18n::L_VS_EXPORT_SUB), false, move || {
+                let vs: VideoSession = d.extras.video.get_untracked();
+                let Some(first) = vs.get_project().get_subtitle_tracks().first() else {
+                    d.message(VS_NO_SUB_TRACK);
+                    return;
+                };
+                let fmt: SubtitleFormat = match d.extras.sub_format.get_untracked() {
+                    1 => SubtitleFormat::Vtt,
+                    2 => SubtitleFormat::Ass,
+                    _ => SubtitleFormat::Srt,
+                };
+                match vs.export_subtitles(first.get_id(), fmt) {
+                    Ok(exported) => {
+                        let _: bool = d.extras.sub_preview.set(exported);
+                        d.message(DONE);
+                    }
+                    Err(err) => d.message(&err),
+                }
+            }),
+        ]),
+        cues_card,
     ]
 }

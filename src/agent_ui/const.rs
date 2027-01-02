@@ -1,19 +1,31 @@
 pub(crate) const LIVE_PHOTO_SID: &str = "live-photo";
 pub(crate) const LIVE_VIDEO_SID: &str = "live-video";
-pub(crate) const AGENT_TITLE: &str = "AI 智能体控制中心  /  AGENT & MCP";
-pub(crate) const AGENT_BACK: &str = "返回照片";
-pub(crate) const AGENT_RUN: &str = "执行 AI 指令";
-pub(crate) const AGENT_SHOW_SCHEMA: &str = "查看 92 工具 Schema";
-pub(crate) const AGENT_HINT: &str = "支持 MCP JSON-RPC 2.0 (euv-darkroom mcp) 与实时画布同步调用";
+pub(crate) const CP_REF_SID: &str = "cp-ref";
+pub(crate) const AGENT_TITLE: (&str, &str) = (
+    "AI 智能体控制中心  /  AGENT & MCP",
+    "AI AGENT & MCP CONSOLE",
+);
+pub(crate) const AGENT_BACK: (&str, &str) = ("返回照片", "Photo");
+pub(crate) const AGENT_RUN: (&str, &str) = ("执行 AI 指令", "Run JSON");
+pub(crate) const AGENT_SHOW_SCHEMA: (&str, &str) = ("查看工具目录 Schema", "Inspect Tool Schema");
+pub(crate) const AGENT_HINT: (&str, &str) = (
+    "MCP 2025-03-26 · 19 方案 · 检查点与质检",
+    "MCP 2025-03-26 · 19 Recipes · Checkpoint QA",
+);
 pub(crate) const AGENT_INPUT_HINT: &str = "输入 AgentRequest JSON 指令";
-pub(crate) const AGENT_CATS: [&str; 6] = [
-    "图层/会话",
-    "修图/选区",
-    "调色/RAW",
-    "天文堆栈",
-    "多轨视频",
-    "示波器",
-];
+pub(crate) const AGENT_SEARCH_HINT: &str = "搜索 110+ 工具 (如 denoise / astro / video)…";
+pub(crate) const AGENT_RECIPES_HDR: (&str, &str) =
+    ("19 套商业级 AI 方案  /  PRO RECIPES", "19 PRO AI RECIPES");
+pub(crate) const AGENT_QA_HDR: (&str, &str) = (
+    "检查点与视觉质检  /  CHECKPOINT & QA",
+    "CHECKPOINT & VISUAL QA",
+);
+pub(crate) const AGENT_CATALOG_HDR: (&str, &str) = (
+    "可检索工具目录  /  CATALOG SEARCH",
+    "SEARCHABLE TOOL CATALOG",
+);
+pub(crate) const AGENT_CATS: [&str; 6] = ["图层", "修图", "调色", "天文", "视频", "示波"];
+pub(crate) const AGENT_CATS_EN: [&str; 6] = ["Layer", "Edit", "Tone", "Astro", "Video", "Scope"];
 pub(crate) const AGENT_PRESET_AUDIT: &str = "AI 全维体检";
 pub(crate) const AGENT_PRESET_CINEMA: &str = "AI 电影调色";
 pub(crate) const AGENT_PRESET_ASTRO: &str = "AI 深空锐化";
@@ -24,6 +36,64 @@ pub(crate) const AGENT_JSON_AUDIT: &str = r#"{"tool":"pipeline.run","session_id"
 pub(crate) const AGENT_JSON_CINEMA: &str = r#"{"tool":"pipeline.run","session_id":"live-photo","args":{"steps":[{"tool":"develop.adjust","args":{"adjustments":{"exposure":0.25,"contrast":0.15,"highlights":-0.2,"shadows":0.25,"whites":0.0,"blacks":-0.05,"temperature":0.12,"tint":0.0,"saturation":0.08,"vibrance":0.15,"clarity":0.1,"dehaze":0.08,"vignette":0.12,"sharpen":0.15,"denoise":0.0,"stretch":0.0,"gradient":0.0,"chroma_noise":0.0,"hot_pixel":0.0}}},{"tool":"develop.sharpen","args":{"mode":"unsharp","radius":2,"amount":0.6,"threshold":0.01}}]}}"#;
 pub(crate) const AGENT_JSON_ASTRO: &str = r#"{"tool":"pipeline.run","session_id":"live-photo","args":{"steps":[{"tool":"develop.denoise","args":{"profile":{"method":"wavelet_bayes","luma_strength":0.35,"chroma_strength":0.5,"detail_preserve":0.6,"radius":2}}},{"tool":"astro.wavelets","args":{"mode":"oklab","gains":[0.3,0.4,0.2,0.0,0.0,0.0],"guard":0.8}}]}}"#;
 pub(crate) const AGENT_JSON_VIDEO: &str = r#"{"tool":"pipeline.run","session_id":"live-video","args":{"steps":[{"tool":"video.add_clip","args":{"name":"Blue Sky","kind":{"SolidColor":{"rgba":[0.08,0.22,0.85,1.0]}},"start_sec":0.0,"duration_sec":3.0}},{"tool":"video.add_track","args":{"name":"Title Overlay","kind":"video"}},{"tool":"video.render_frame","args":{"time_sec":0.5,"include_scopes":true}}]}}"#;
-pub(crate) const AGENT_EXECUTED: &str = "AI 指令已执行并同步至画布";
+pub(crate) const AGENT_EXECUTED: (&str, &str) = (
+    "AI 指令已执行并同步至画布",
+    "AI command executed and synced",
+);
+pub(crate) const AGENT_DRY_DONE: (&str, &str) =
+    ("AI 方案试运行预览已生成", "AI recipe dry-run plan ready");
+pub(crate) const AGENT_CP_SAVED: (&str, &str) = ("AI 检查点已保存", "Agent checkpoint saved");
+pub(crate) const AGENT_CP_RESTORED: (&str, &str) = ("AI 检查点已恢复", "Agent checkpoint restored");
+pub(crate) const AGENT_CP_EMPTY: (&str, &str) = ("请先保存检查点", "Save a checkpoint first");
+pub(crate) const AGENT_QA_DONE: (&str, &str) = (
+    "视觉质检 PSNR/SSIM/ΔE2000 已更新",
+    "Visual QA metrics updated",
+);
 pub(crate) const CAT_KEYS: [&str; 6] = ["layer", "paint", "develop", "astro", "video", "inspect"];
 pub(crate) const CAT_SESSION: &str = "session";
+pub(crate) const AGENT_TOOL_SEARCH: &str = "catalog.search";
+pub(crate) const AGENT_TOOL_PLAN: &str = "agent.plan_recipe";
+pub(crate) const AGENT_TOOL_PIPE: &str = "pipeline.run";
+pub(crate) const AGENT_TOOL_COMPARE: &str = "inspect.compare_snapshots";
+pub(crate) const AGENT_KEY_RESULT: &str = "result";
+pub(crate) const AGENT_KEY_STEPS: &str = "steps";
+pub(crate) const AGENT_KEY_PSNR: &str = "psnr_db";
+pub(crate) const AGENT_KEY_PSNR_INF: &str = "psnr_infinite";
+pub(crate) const AGENT_KEY_SSIM: &str = "ssim";
+pub(crate) const AGENT_KEY_DE2000: &str = "ciede2000_mean";
+pub(crate) const AGENT_KEY_TOOL: &str = "tool";
+pub(crate) const AGENT_KEY_SID: &str = "session_id";
+pub(crate) const AGENT_KEY_ARGS: &str = "args";
+pub(crate) const AGENT_KEY_GOAL: &str = "goal";
+pub(crate) const AGENT_KEY_VALIDATE: &str = "validate";
+pub(crate) const AGENT_KEY_KEYWORD: &str = "keyword";
+pub(crate) const AGENT_KEY_LIMIT: &str = "limit";
+pub(crate) const AGENT_KEY_SRC_SID: &str = "source_session_id";
+pub(crate) const AGENT_KEY_DST_SID: &str = "target_session_id";
+pub(crate) const AGENT_VIDEO_PREFIX: &str = "video_";
+pub(crate) const AGENT_ERR_PARSE: &str = "invalid agent json response";
+pub(crate) const AGENT_RECIPES: [(&str, &str, &str); 19] = [
+    ("portrait_retouch", "人像精修", "Portrait Retouch"),
+    ("portrait_studio", "影棚高低频人像", "Studio Portrait"),
+    ("landscape_enhance", "风光质感增强", "Landscape Enhance"),
+    ("raw_landscape_hdr", "RAW 风光 HDR", "RAW Landscape HDR"),
+    ("astro_stretch", "深空线性拉伸", "Astro Stretch"),
+    ("astro_narrowband", "窄带星云处理", "Astro Narrowband"),
+    ("astro_planetary", "行星色散反卷积", "Astro Planetary"),
+    ("product_cleanup", "商品净白精修", "Product Cleanup"),
+    ("product_white_bg", "电商纯白背景", "Product White BG"),
+    (
+        "color_grade_cinematic",
+        "电影感 ACES 调色",
+        "Cinematic Grade",
+    ),
+    ("low_light_denoise", "暗光高感降噪", "Low-Light Denoise"),
+    ("hdr_tone_map", "AgX HDR 色调映射", "HDR Tone Map"),
+    ("video_social_cut", "社交视频快剪", "Video Social Cut"),
+    ("video_cinema_grade", "视频电影调色", "Video Cinema Grade"),
+    ("video_shorts_9x16", "竖屏 9:16 短视频", "Video Shorts 9:16"),
+    ("batch_web_export", "Web 批量优化", "Batch Web Export"),
+    ("print_soft_proof", "印刷软打样", "Print Soft Proof"),
+    ("focus_macro_stack", "微距景深堆栈", "Focus Macro Stack"),
+    ("social_thumbnails", "封面缩略图增强", "Social Thumbnails"),
+];

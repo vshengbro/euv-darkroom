@@ -13,6 +13,7 @@ pub(crate) fn close_all_modals(d: Desk) {
     let _: bool = d.extras.resize_open.set_if_changed(false);
     let _: bool = d.extras.canvas_size_open.set_if_changed(false);
     let _: bool = d.extras.export_open.set_if_changed(false);
+    let _: bool = d.extras.video_export_open.set_if_changed(false);
     let _: bool = d.extras.prefs_open.set_if_changed(false);
     focus_shell_root(d);
 }
@@ -33,6 +34,7 @@ pub(crate) fn any_modal_open(d: Desk) -> bool {
         || d.extras.resize_open.get_untracked()
         || d.extras.canvas_size_open.get_untracked()
         || d.extras.export_open.get_untracked()
+        || d.extras.video_export_open.get_untracked()
         || d.extras.prefs_open.get_untracked()
 }
 
@@ -130,7 +132,9 @@ pub(crate) fn toggle_studio_locale(d: Desk) {
         StudioLocale::En => StudioLocale::Zh,
     };
     let _: bool = d.extras.locale.set(next);
-    show_toast(d, i18n::tr(next, i18n::L_LANG_CHANGED), EuvTone::Neutral);
+    let msg: &str = i18n::tr(next, i18n::L_LANG_CHANGED);
+    d.message(msg);
+    show_toast(d, msg, EuvTone::Neutral);
 }
 
 /// Toggle the bottom dockable broadcast scopes drawer and trigger a fresh background update.
@@ -582,10 +586,12 @@ fn preferences_modal(d: Desk) -> NodeId {
                 equal_row(vec![
                     button(PREFS_LANG_ZH, loc == StudioLocale::Zh, move || {
                         let _: bool = d.extras.locale.set_if_changed(StudioLocale::Zh);
+                        d.message(i18n::L_LANG_CHANGED.0);
                         show_toast(d, i18n::L_LANG_CHANGED.0, EuvTone::Neutral);
                     }),
                     button(PREFS_LANG_EN, loc == StudioLocale::En, move || {
                         let _: bool = d.extras.locale.set_if_changed(StudioLocale::En);
+                        d.message(i18n::L_LANG_CHANGED.1);
                         show_toast(d, i18n::L_LANG_CHANGED.1, EuvTone::Neutral);
                     }),
                 ]),
@@ -645,6 +651,72 @@ fn toast_overlay(d: Desk) -> NodeId {
     })
 }
 
+/// Mount the multi-codec Video Studio Export `EuvModal` supporting H.264/H.265/ProRes/AV1/DNxHR.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+///
+/// # Returns
+///
+/// - `NodeId`: Mounted video export modal portal.
+fn video_export_modal(d: Desk) -> NodeId {
+    let codec_idx: Signal<usize> = Signal::new(0);
+    let depth_idx: Signal<usize> = Signal::new(0);
+    let hw_idx: Signal<usize> = Signal::new(0);
+    let preset_idx: Signal<usize> = Signal::new(1);
+    localized_modal(
+        d,
+        d.extras.video_export_open,
+        MODAL_VEXPORT_TITLE,
+        move |loc: StudioLocale| {
+            vec![
+                title(i18n::tr(loc, VEXPORT_CODEC_HDR)),
+                tabs(&VEXPORT_CODECS, codec_idx),
+                title(i18n::tr(loc, VEXPORT_DEPTH_HDR)),
+                tabs(&VEXPORT_DEPTHS, depth_idx),
+                title(i18n::tr(loc, VEXPORT_HW_HDR)),
+                tabs(&VEXPORT_HWS, hw_idx),
+                title(i18n::tr(loc, VEXPORT_PRESET_HDR)),
+                tabs(&VEXPORT_PRESETS, preset_idx),
+                row(vec![
+                    spacer(),
+                    button(i18n::tr(loc, MODAL_CLOSE), false, move || {
+                        let _: bool = d.extras.video_export_open.set_if_changed(false);
+                    }),
+                    button(i18n::tr(loc, MODAL_EXPORT_NOW), true, move || {
+                        let _: bool = d.extras.video_export_open.set_if_changed(false);
+                        let (codec, ext): (VideoCodec, &str) = match codec_idx.get_untracked() {
+                            1 => (VideoCodec::H265, video_studio::VS_EXT_MP4),
+                            2 => (VideoCodec::ProRes, video_studio::VS_EXT_MOV),
+                            3 => (VideoCodec::Av1, video_studio::VS_EXT_MP4),
+                            4 => (VideoCodec::DnxHr, video_studio::VS_EXT_MOV),
+                            _ => (VideoCodec::H264, video_studio::VS_EXT_MP4),
+                        };
+                        let depth: ExportBitDepth = match depth_idx.get_untracked() {
+                            1 => ExportBitDepth::Bit10,
+                            2 => ExportBitDepth::Bit10Hdr,
+                            _ => ExportBitDepth::Bit8,
+                        };
+                        let hw: HwAccel = match hw_idx.get_untracked() {
+                            1 => HwAccel::Auto,
+                            2 => HwAccel::VideoToolbox,
+                            _ => HwAccel::Software,
+                        };
+                        let preset: EncodePreset = match preset_idx.get_untracked() {
+                            0 => EncodePreset::Ultrafast,
+                            2 => EncodePreset::Medium,
+                            3 => EncodePreset::Slow,
+                            _ => EncodePreset::Fast,
+                        };
+                        video_studio::trigger_video_export_pro(d, codec, depth, hw, preset, ext);
+                    }),
+                ]),
+            ]
+        },
+    )
+}
+
 /// Mount all studio modal dialogs and floating toast overlay once at the shell root.
 ///
 /// # Arguments
@@ -662,6 +734,7 @@ pub(crate) fn mount_studio_overlays(d: Desk) -> Vec<NodeId> {
         resize_image_modal(d),
         canvas_size_modal(d),
         export_modal(d),
+        video_export_modal(d),
         preferences_modal(d),
         toast_overlay(d),
     ]

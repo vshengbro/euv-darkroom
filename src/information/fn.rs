@@ -532,7 +532,7 @@ fn doc_memory_mb(doc: &Document) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// Compute signed luminance delta and PSNR between a stored A snapshot and the live composite.
+/// Compute signed luminance delta, PSNR, and windowed luminance SSIM between A and B snapshots.
 ///
 /// # Arguments
 ///
@@ -541,12 +541,14 @@ fn doc_memory_mb(doc: &Document) -> f64 {
 ///
 /// # Returns
 ///
-/// - `String`: Compact delta luminance and PSNR readout.
+/// - `String`: Compact delta luminance, PSNR, and SSIM readout.
 fn ab_delta_summary(a: &Snapshot, b: &Snapshot) -> String {
     let pa: &[u8] = a.buffer.get_pixels();
     let pb: &[u8] = b.buffer.get_pixels();
+    let w: usize = a.buffer.get_width().min(b.buffer.get_width()) as usize;
+    let h: usize = a.buffer.get_height().min(b.buffer.get_height()) as usize;
     let count: usize = (pa.len().min(pb.len())) / 4;
-    if count == 0 {
+    if count == 0 || w == 0 || h == 0 {
         return "—".to_owned();
     }
     let step: usize = (count / 4096).max(1);
@@ -569,13 +571,93 @@ fn ab_delta_summary(a: &Snapshot, b: &Snapshot) -> String {
         samples += 1;
         idx += step;
     }
+    let ssim: f64 = compute_buffer_ssim(
+        pa,
+        a.buffer.get_width() as usize,
+        pb,
+        b.buffer.get_width() as usize,
+        w,
+        h,
+    );
     let mean_dy: f64 = dy_sum / samples.max(1) as f64;
     let mean_mse: f64 = mse / samples.max(1) as f64;
     if mean_mse <= 1e-10 {
-        format!("ΔY {mean_dy:+.3} · ∞ dB")
+        format!("ΔY {mean_dy:+.3} · ∞ dB · SSIM {ssim:.3}")
     } else {
         let psnr: f64 = -10.0 * mean_mse.log10();
-        format!("ΔY {mean_dy:+.3} · {psnr:.1} dB")
+        format!("ΔY {mean_dy:+.3} · {psnr:.1} dB · SSIM {ssim:.3}")
+    }
+}
+
+/// Compute mean 8x8 windowed luminance SSIM over two RGBA8 preview buffers.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First RGBA8 pixel slice.
+/// - `usize` - First buffer width in pixels.
+/// - `&[u8]` - Second RGBA8 pixel slice.
+/// - `usize` - Second buffer width in pixels.
+/// - `usize` - Shared comparison width in pixels.
+/// - `usize` - Shared comparison height in pixels.
+///
+/// # Returns
+///
+/// - `f64`: Mean structural similarity index in `[-1.0, 1.0]`.
+fn compute_buffer_ssim(pa: &[u8], wa: usize, pb: &[u8], wb: usize, w: usize, h: usize) -> f64 {
+    let win: usize = 8.min(w).min(h).max(1);
+    let stride_x: usize = (w / 16).max(win);
+    let stride_y: usize = (h / 16).max(win);
+    let n: f64 = (win * win) as f64;
+    let c1: f64 = 0.01 * 0.01;
+    let c2: f64 = 0.03 * 0.03;
+    let mut sum_ssim: f64 = 0.0;
+    let mut windows: usize = 0;
+    let mut wy: usize = 0;
+    while wy + win <= h {
+        let mut wx: usize = 0;
+        while wx + win <= w {
+            let mut sa: f64 = 0.0;
+            let mut sb: f64 = 0.0;
+            let mut sa2: f64 = 0.0;
+            let mut sb2: f64 = 0.0;
+            let mut sab: f64 = 0.0;
+            for dy in 0..win {
+                for dx in 0..win {
+                    let oa: usize = ((wy + dy) * wa + (wx + dx)) * 4;
+                    let ob: usize = ((wy + dy) * wb + (wx + dx)) * 4;
+                    let ya: f64 = (0.2126 * f64::from(pa[oa])
+                        + 0.7152 * f64::from(pa[oa + 1])
+                        + 0.0722 * f64::from(pa[oa + 2]))
+                        / 255.0;
+                    let yb: f64 = (0.2126 * f64::from(pb[ob])
+                        + 0.7152 * f64::from(pb[ob + 1])
+                        + 0.0722 * f64::from(pb[ob + 2]))
+                        / 255.0;
+                    sa += ya;
+                    sb += yb;
+                    sa2 += ya * ya;
+                    sb2 += yb * yb;
+                    sab += ya * yb;
+                }
+            }
+            let ma: f64 = sa / n;
+            let mb: f64 = sb / n;
+            let va: f64 = (sa2 / n - ma * ma).max(0.0);
+            let vb: f64 = (sb2 / n - mb * mb).max(0.0);
+            let max_cov: f64 = (va * vb).sqrt();
+            let cov: f64 = (sab / n - ma * mb).clamp(-max_cov, max_cov);
+            let num: f64 = (2.0 * ma * mb + c1) * (2.0 * cov + c2);
+            let den: f64 = (ma * ma + mb * mb + c1) * (va + vb + c2);
+            sum_ssim += if den > 1e-12 { num / den } else { 1.0 };
+            windows += 1;
+            wx += stride_x;
+        }
+        wy += stride_y;
+    }
+    if windows == 0 {
+        1.0
+    } else {
+        (sum_ssim / windows as f64).clamp(-1.0, 1.0)
     }
 }
 

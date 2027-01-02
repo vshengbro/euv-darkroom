@@ -186,6 +186,8 @@ pub(crate) fn mount(d: Desk) -> NodeId {
             let _: bool = d.extras.resize_open.get();
             let _: bool = d.extras.canvas_size_open.get();
             let _: bool = d.extras.export_open.get();
+            let _: bool = d.extras.video_export_open.get();
+            let _: usize = d.extras.video_panel_tab.get();
             let _: bool = d.extras.prefs_open.get();
             scene_focus.with_write(
                 |tree: &mut SceneTree| {
@@ -431,10 +433,19 @@ fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
         let multiple: bool = tab_list.len() > 1;
         let mut items: Vec<NodeId> = Vec::with_capacity(tab_list.len() * 2 + 2);
         for (idx, title_text, is_dirty) in tab_list {
-            let caption: String = if is_dirty {
-                format!("{title_text} •")
+            let localized: String = if loc == StudioLocale::En {
+                if let Some(rest) = title_text.strip_prefix(i18n::L_TAB_PREFIX.0) {
+                    format!("{}{rest}", i18n::L_TAB_PREFIX.1)
+                } else {
+                    title_text
+                }
             } else {
                 title_text
+            };
+            let caption: String = if is_dirty {
+                format!("{localized} •")
+            } else {
+                localized
             };
             items.push(button(&caption, idx == active, move || {
                 d.switch_doc_tab(idx);
@@ -486,8 +497,14 @@ fn job_progress_bar(d: Desk) -> NodeId {
     let host: NodeId = view! { column{style:host_style} };
     Context::current().bind_style(host, move || {
         let active: bool = d.extras.job_progress.get().is_some();
+        let in_video: bool = d.extras.workspace.get() == WorkspaceMode::VideoStudio;
         style! {
             host_style
+            Space::Inset(if in_video {
+                Inset::new(None, None, Some(152.0), Some(16.0))
+            } else {
+                Inset::new(None, None, Some(34.0), Some(60.0))
+            })
             Layout::Display(if active { Display::Flex } else { Display::None })
         }
     });
@@ -1225,9 +1242,10 @@ fn image_tools(d: Desk) -> NodeId {
         let cmp: CompareMode = d.extras.compare_mode.get();
         let orig_on: bool = d.compare.get() || cmp == CompareMode::Original;
         let stretch_on: bool = d.stretch.get().is_some();
-        let rulers_on: bool = d.extras.show_rulers.get();
-        let guide_on: bool = d.extras.guide_mode.get() != CanvasGuideMode::Off;
-        let nav_on: bool = d.extras.show_navigator.get();
+        let side_by_side: bool = cmp == CompareMode::SideBySide;
+        let rulers_on: bool = !side_by_side && d.extras.show_rulers.get();
+        let guide_on: bool = !side_by_side && d.extras.guide_mode.get() != CanvasGuideMode::Off;
+        let nav_on: bool = !side_by_side && d.extras.show_navigator.get();
         let cropping: bool = d.extras.crop_box.get().is_some();
         let pct_text: String = format!("{:.0}%", d.zoom.get() * 100.0);
         let zoom_base: Style = label_style(12.0, readout_fg(live_theme()));

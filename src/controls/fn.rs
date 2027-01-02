@@ -268,24 +268,27 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
 ///
 /// - `Vec<NodeId>`: Adjustment controls.
 fn grade(d: Desk) -> Vec<NodeId> {
+    let loc: StudioLocale = d.extras.locale.get();
     let mut nodes: Vec<NodeId> = vec![
         group(vec![
-            button(GRADE, false, move || d.preview_grade()),
-            button(RESTORE, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_PREVIEW), false, move || {
+                d.preview_grade()
+            }),
+            button(i18n::tr(loc, i18n::L_GRADE_RESTORE), false, move || {
                 d.clear_draft();
                 d.message(DONE);
             }),
-            button(APPLY, true, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_APPLY), true, move || {
                 let params: Adjustments = d.settings();
                 d.filter(move |image: &Rgba32FImage| Develop::develop(image, &params));
             }),
         ]),
         equal_row(vec![
-            button(OPEN_CURVES, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_CURVES), false, move || {
                 d.clear_draft();
                 d.curve_panel.set(true);
             }),
-            button(HOT_PREVIEW, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_HOT), false, move || {
                 for ((_, key, _, _, _), param) in TRACKS.into_iter().zip(d.params) {
                     if key == HOT_KEY {
                         param.set(1.0);
@@ -293,7 +296,7 @@ fn grade(d: Desk) -> Vec<NodeId> {
                 }
                 d.preview_grade();
             }),
-            button(HIGH_ISO, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_HIGH_ISO), false, move || {
                 for ((_, _, _, _, preset), param) in TRACKS.into_iter().zip(d.params) {
                     if let Some(value) = preset {
                         param.set(value);
@@ -301,17 +304,52 @@ fn grade(d: Desk) -> Vec<NodeId> {
                 }
             }),
         ]),
+        equal_row(vec![
+            button(i18n::tr(loc, i18n::L_AUTO_WB), false, move || {
+                let Some(snap) = d.shot.try_get_untracked() else {
+                    return;
+                };
+                let [temp, tint]: [f32; 2] = Develop::auto_white_balance(snap.doc.active_image());
+                let _: bool = d.params[6].set(temp);
+                let _: bool = d.params[7].set(tint);
+                let mut adj: Adjustments = Adjustments::default();
+                adj.set_temperature(temp).set_tint(tint);
+                d.filter(move |image: &Rgba32FImage| Develop::develop(image, &adj));
+            }),
+            button(i18n::tr(loc, i18n::L_AUTO_TONE), false, move || {
+                let Some(snap) = d.shot.try_get_untracked() else {
+                    return;
+                };
+                let auto: Adjustments = Develop::auto_tone(snap.doc.active_image());
+                let _: bool = d.params[0].set(auto.get_exposure());
+                let _: bool = d.params[1].set(auto.get_contrast());
+                let _: bool = d.params[2].set(auto.get_highlights());
+                let _: bool = d.params[3].set(auto.get_shadows());
+                let _: bool = d.params[4].set(auto.get_whites());
+                let _: bool = d.params[5].set(auto.get_blacks());
+                let _: bool = d.params[9].set(auto.get_vibrance());
+                d.filter(move |image: &Rgba32FImage| Develop::develop(image, &auto));
+            }),
+            button(i18n::tr(loc, i18n::L_PRO_GRADE), false, move || {
+                d.clear_draft();
+                d.extras.pro_grade.set(true);
+            }),
+        ]),
         graph(d),
-        title(LIGHT),
+        title(i18n::tr(loc, i18n::L_LIGHT_HDR)),
     ];
     for (i, (name, _, (a, b), _, _)) in TRACKS.into_iter().enumerate() {
         if i == 6 {
-            nodes.push(title(CHROMA));
+            nodes.push(title(i18n::tr(loc, i18n::L_CHROMA_HDR)));
         }
         if i == 10 {
-            nodes.push(title(PRESENCE));
+            nodes.push(title(i18n::tr(loc, i18n::L_PRESENCE_HDR)));
         }
-        nodes.push(control(name, d.params[i], a, b));
+        let lbl: &str = match loc {
+            StudioLocale::Zh => name,
+            StudioLocale::En => i18n::L_TRACK_EN[i],
+        };
+        nodes.push(control(lbl, d.params[i], a, b));
     }
     nodes.push(group(vec![
         button(AUTO, false, move || d.filter(Develop::auto_levels)),
@@ -329,10 +367,6 @@ fn grade(d: Desk) -> Vec<NodeId> {
             doc.edit(Edit::Add(EXPOSURE_FUSION.into(), result))?;
             Ok(DONE.into())
         });
-    }));
-    nodes.push(button(pro_panels::PRO_GRADE_BTN, false, move || {
-        d.clear_draft();
-        d.extras.pro_grade.set(true);
     }));
     nodes
 }
@@ -1153,7 +1187,7 @@ fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
             }),
             title(BLENDING),
             modes,
-            stack_panel(pro_panels::pro_layer_extras(d, layer)),
+            stack_panel(pro_panels::pro_layer_extras(d, &shot.doc, layer)),
             button(MERGE_DOWN, false, move || d.edit(Edit::MergeDown)),
             group(vec![
                 button(NEW_INPUT, false, move || open_dialog(d, 1)),

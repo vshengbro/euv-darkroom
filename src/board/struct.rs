@@ -274,6 +274,42 @@ pub(crate) struct StudioExtras {
     /// Active J/K/L shuttle playback rate (`-2.0`, `-1.0`, `0.0`, `1.0`, `2.0`).
     #[get(type(copy))]
     pub(crate) video_shuttle: Signal<f64>,
+    /// Latest measured 3x3 astro optical sensor tilt and field curvature report.
+    #[get(type(copy))]
+    pub(crate) tilt_report: Signal<Option<Arc<StarTiltReport>>>,
+    /// Searchable query filter for the AI Agent `catalog.search` browser.
+    #[get(type(copy))]
+    pub(crate) agent_search: Signal<String>,
+    /// Selected index into the 19 commercial AI Agent Pro Recipes.
+    #[get(type(copy))]
+    pub(crate) agent_recipe: Signal<usize>,
+    /// Dry-run preview flag for AI Agent Pro Recipes (`true` = plan without mutating).
+    #[get(type(copy))]
+    pub(crate) agent_dry_run: Signal<bool>,
+    /// Named photo document checkpoint saved in the AI Agent Console.
+    #[get(type(copy))]
+    pub(crate) agent_checkpoint: Signal<Option<Arc<Document>>>,
+    /// Latest formatted visual QA badge (`PSNR / SSIM / ΔE2000`) from `inspect.compare_snapshots`.
+    #[get(type(copy))]
+    pub(crate) agent_qa_badge: Signal<Option<String>>,
+    /// Active Video Studio inspector sub-tab (`0=Edit, 1=FX, 2=Audio, 3=Subtitles`).
+    #[get(type(copy))]
+    pub(crate) video_panel_tab: Signal<usize>,
+    /// Open flag for the multi-codec Video Studio Export `EuvModal`.
+    #[get(type(copy))]
+    pub(crate) video_export_open: Signal<bool>,
+    /// Latest measured EBU R128 broadcast loudness report in Video Studio Audio Mixer.
+    #[get(type(copy))]
+    pub(crate) video_lufs: Signal<Option<LoudnessReport>>,
+    /// Draft subtitle cue text in the Video Studio Subtitle Editor.
+    #[get(type(copy))]
+    pub(crate) sub_text: Signal<String>,
+    /// Last exported SRT/VTT/ASS subtitle text preview in the Subtitle Editor.
+    #[get(type(copy))]
+    pub(crate) sub_preview: Signal<String>,
+    /// Active subtitle format selector (`0=SRT, 1=VTT, 2=ASS`).
+    #[get(type(copy))]
+    pub(crate) sub_format: Signal<usize>,
 }
 
 #[derive(Clone, Copy, Data)]

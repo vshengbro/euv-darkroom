@@ -199,6 +199,73 @@ impl Studio {
         agent_ui::dispatch_live_mcp(self.get_desk(), line)
     }
 
+    /// Open one or more desktop-dropped local files (photos, RAW, PSD, `.darkroom`, or `.dvid`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[PathBuf]` - Local paths dropped onto the desktop application window.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, String>`: Count of successfully loaded files or an error message.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_dropped_paths(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let d: Desk = self.get_desk();
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if paths.len() == 1 && suffix(&paths[0]) == video_studio::VS_EXT_DVID {
+            let text: String =
+                fs::read_to_string(&paths[0]).map_err(|e: io::Error| e.to_string())?;
+            let proj: TimelineProject = TimelineProject::from_json(&text)?;
+            let first_clip: u64 = proj
+                .get_video_tracks()
+                .iter()
+                .flat_map(|t: &VideoTrack| t.get_clips().iter())
+                .next()
+                .map_or(0, |c: &VideoClip| c.get_id());
+            let mut vs: VideoSession = VideoSession::new(proj);
+            vs.mark_saved();
+            let _: bool = d.extras.video_clip.set(first_clip);
+            let _: bool = d.extras.video.set(vs);
+            let _: bool = d.extras.workspace.set(WorkspaceMode::VideoStudio);
+            video_studio::refresh_video_frame_sync(d);
+            d.message(i18n::t_untracked(d, i18n::L_VS_DROP_LOADED));
+            return Ok(1);
+        }
+        let batch: Result<(Document, CameraInfo), String> =
+            import_photos(paths.iter().map(|p: &PathBuf| read_source(p.clone())), None);
+        let mode: ScreenMapping = d.screen_mapping();
+        match batch {
+            Ok((doc, camera)) => {
+                d.add_doc_tab();
+                let snap: Arc<Snapshot> = compose_for(doc, mode);
+                d.accept(snap, true);
+                d.dirty.set(true);
+                if !camera.is_empty() {
+                    d.camera.set_if_changed(camera);
+                }
+            }
+            Err(_) => {
+                for path in paths {
+                    let (doc, camera): (Document, CameraInfo) =
+                        import_photos([read_source(path.clone())].into_iter(), None)?;
+                    d.add_doc_tab();
+                    let snap: Arc<Snapshot> = compose_for(doc, mode);
+                    d.accept(snap, true);
+                    d.dirty.set(true);
+                    if !camera.is_empty() {
+                        d.camera.set_if_changed(camera);
+                    }
+                }
+            }
+        }
+        d.message(i18n::t_untracked(d, i18n::L_VS_DROP_LOADED));
+        Ok(paths.len())
+    }
+
     /// Check for edits or unfinished work before a browser or native exit.
     ///
     /// # Returns
