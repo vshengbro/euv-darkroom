@@ -18,8 +18,44 @@ pub(crate) const L_SAVE: (&str, &str) = ("存工程", "Save");
 pub(crate) const L_UNDO: (&str, &str) = (UNDO, "Undo");
 pub(crate) const L_REDO: (&str, &str) = (REDO, "Redo");
 pub(crate) const L_EXPORT: (&str, &str) = ("导出", "Export");
-pub(crate) const L_NEW_TAB: (&str, &str) = ("+新标签", "+Tab");
+pub(crate) const L_NEW_TAB: (&str, &str) = ("+新标签", "+Photo");
+pub(crate) const L_NEW_VIDEO_TAB: (&str, &str) = ("+视频项目", "+Video");
+pub(crate) const L_FORK_TAB: (&str, &str) = ("分支", "Fork");
 pub(crate) const L_TAB_PREFIX: (&str, &str) = ("画布", "Canvas");
+pub(crate) const L_VIDEO_TAB_PREFIX: (&str, &str) = ("视频", "Video");
+pub(crate) const L_FORK_PREFIX: (&str, &str) = ("分支", "Fork");
+pub(crate) const L_DUAL_PROJECT: (&str, &str) = ("双项目", "Dual Project");
+pub(crate) const L_DUAL_NEXT_B: (&str, &str) = ("切换B", "Next B");
+pub(crate) const L_DUAL_FOCUS_B: (&str, &str) = ("聚焦B", "Focus B");
+pub(crate) const L_SYNC_GRADE: (&str, &str) = ("同步调色", "Sync Grade");
+pub(crate) const L_COPY_LAYER_B: (&str, &str) = ("传层到B", "Copy Layer -> B");
+pub(crate) const L_TAB_VIDEO_CREATED: (&str, &str) =
+    ("已新建多轨视频项目标签页", "New video project tab created");
+pub(crate) const L_TAB_FORKED: (&str, &str) =
+    ("已创建项目分支标签页", "Forked project into new tab");
+pub(crate) const L_DUAL_NEED_TWO: (&str, &str) = (
+    "请先打开至少 2 个项目标签页",
+    "Open at least 2 project tabs for Dual View",
+);
+pub(crate) const L_DUAL_ON: (&str, &str) = (
+    "已开启双项目同步分屏视图",
+    "Dual-Project split view enabled",
+);
+pub(crate) const L_DUAL_OFF: (&str, &str) = ("已退出双项目视图", "Dual-Project split view closed");
+pub(crate) const L_GRADE_SYNCED: (&str, &str) = (
+    "已将项目 A 调色同步至项目 B",
+    "Synced Project A color grade to Project B",
+);
+pub(crate) const L_LAYER_COPIED_B: (&str, &str) = (
+    "已将当前图层/画面复制到项目 B",
+    "Copied active layer/frame to Project B",
+);
+pub(crate) const L_TAB_JOB_BUSY: (&str, &str) = (
+    "当前项目后台任务运行中，可切换编辑其他项目",
+    "Project job running; switch tabs freely",
+);
+pub(crate) const L_TAB_JOB_DONE: (&str, &str) =
+    ("后台项目任务已完成", "Background project job complete");
 pub(crate) const L_CANCEL_JOB: (&str, &str) = ("取消任务", "Cancel");
 pub(crate) const L_CANCELED: (&str, &str) = ("已取消", "Canceled");
 pub(crate) const L_WORKING: (&str, &str) = ("后台处理中…", "Processing…");

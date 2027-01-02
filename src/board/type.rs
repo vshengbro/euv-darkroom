@@ -17,3 +17,11 @@ pub(crate) type BgTaskSlot<T, C, E> = Option<(Receiver<Result<T, String>>, C, E)
 #[cfg(not(target_arch = "wasm32"))]
 /// Shared mutable state for a non-blocking background task poll loop.
 pub(crate) type BgTaskState<T, C, E> = Rc<RefCell<BgTaskSlot<T, C, E>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// One-shot per-project worker channel and completion handler.
+pub(crate) type TabJobSlot<T, C> = Option<(Receiver<Result<T, String>>, C)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Shared mutable poll slot for an isolated per-project async background job.
+pub(crate) type TabJobState<T, C> = Rc<RefCell<TabJobSlot<T, C>>>;

@@ -5,6 +5,7 @@ mod milestone10_certification;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 mod movie;
+mod multiproject_studio;
 mod replace;
 #[cfg(not(target_arch = "wasm32"))]
 mod source;
@@ -34,9 +35,10 @@ use {
         WindowId,
     },
     euv_automation::{
-        AiRect, AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator,
-        UiE2eFlowV1, UiE2eLocator, UiE2eRecorder, UiE2eReplayer, UiE2eResultV1, UiE2eTargetV1,
-        UiE2eVerdict, UiSelector, VerifyProtocolReportV1, VerifySuiteFilter, VerifyVerdict,
+        AiLayoutNode, AiRect, AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule,
+        UiAutomator, UiE2eFlowV1, UiE2eLocator, UiE2eRecorder, UiE2eReplayer, UiE2eResultV1,
+        UiE2eTargetV1, UiE2eVerdict, UiSelector, VerifyProtocolReportV1, VerifySuiteFilter,
+        VerifyVerdict,
     },
     euv_darkroom::{Darkroom, Studio},
     serde_json::{Value, from_str, json, to_string_pretty},

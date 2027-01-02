@@ -15,17 +15,92 @@ pub(crate) struct Snapshot {
     pub(crate) stack: Option<StackReport>,
 }
 
-/// Saved state for one open multi-document studio tab.
+/// Saved state for one open multi-project studio tab (Photo or Video).
 #[derive(Clone)]
 pub(crate) struct DocumentTab {
+    /// Stable monotonic project identifier used by tab jobs and agent sessions (`proj-{id}`).
+    pub(crate) id: u64,
+    /// Media domain owned by this tab (`Photo` or `Video`).
+    pub(crate) kind: ProjectKind,
+    /// Display title for this project tab.
     pub(crate) title: String,
+    /// Photo document, history stack, and cached display textures (`Arc` O(1) switch).
     pub(crate) snapshot: Arc<Snapshot>,
+    /// Independent multi-track video session for Video tabs.
+    pub(crate) video: Option<VideoSession>,
+    /// Cached rendered video playhead frame for instant `< 2ms` video tab switches.
+    pub(crate) video_frame: Option<ImageBuffer>,
+    /// Initial baseline texture for Before/After comparison.
     pub(crate) before: ImageBuffer,
+    /// Optional auto-stretch display texture.
     pub(crate) stretch: Option<ImageBuffer>,
+    /// Capture EXIF/FITS camera metadata.
     pub(crate) camera: CameraInfo,
+    /// Whether this tab has uncommitted edits.
     pub(crate) dirty: bool,
+    /// Saved viewport zoom multiplier for this tab.
     pub(crate) zoom: f32,
+    /// Saved viewport pan offset for this tab.
     pub(crate) pan: (f32, f32),
+    /// Per-tab pixel coordinate ruler toggle.
+    pub(crate) show_rulers: bool,
+    /// Per-tab composition guide mode.
+    pub(crate) guide_mode: CanvasGuideMode,
+    /// Per-tab active interactive canvas tool index.
+    pub(crate) active_tool: usize,
+    /// Estimated single-process RAM footprint in bytes for this tab.
+    pub(crate) ram_bytes: u64,
+    /// Latest measured render duration in milliseconds.
+    pub(crate) render_ms: f32,
+}
+
+/// Isolated background worker job metadata scoped to one project tab.
+#[derive(Clone)]
+pub(crate) struct ProjectJobState {
+    /// Stable project tab ID owning this background job.
+    pub(crate) tab_id: u64,
+    /// Localized status label shown in the progress indicator.
+    pub(crate) label: String,
+    /// Progress fraction (`0.0..=1.0`).
+    pub(crate) progress: f32,
+    /// Cooperative cancel token independent of sibling project tabs.
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+/// Completion telemetry for a single project tab executed inside a parallel AI batch.
+#[derive(Clone, Debug)]
+pub(crate) struct ParallelTabEntry {
+    /// Stable project tab identifier (`proj-{tab_id}`).
+    pub(crate) tab_id: u64,
+    /// Project display title at run time.
+    pub(crate) title: String,
+    /// Project media domain.
+    pub(crate) kind: ProjectKind,
+    /// Whether the AI tool/recipe succeeded on this tab.
+    pub(crate) ok: bool,
+    /// Individual task duration in milliseconds.
+    pub(crate) elapsed_ms: f64,
+    /// Concise per-project outcome summary.
+    pub(crate) summary: String,
+}
+
+/// Aggregated multi-project parallel AI execution summary with wall-clock speedup metrics.
+#[derive(Clone, Debug)]
+pub(crate) struct ParallelRunReport {
+    /// Name of the executed multi-tab AI preset.
+    pub(crate) preset_label: String,
+    /// Count of tabs that succeeded.
+    pub(crate) completed: usize,
+    /// Total count of open tabs executed.
+    pub(crate) total: usize,
+    /// End-to-end wall-clock execution duration in milliseconds.
+    pub(crate) wall_ms: f64,
+    /// Sum of individual tab task durations in milliseconds.
+    pub(crate) sum_task_ms: f64,
+    /// Measured parallel speedup (`sum_task_ms / wall_ms`).
+    pub(crate) speedup: f64,
+    /// Ordered per-project completion rows.
+    pub(crate) entries: Vec<ParallelTabEntry>,
 }
 
 #[derive(Clone, Data)]
@@ -337,6 +412,24 @@ pub(crate) struct StudioExtras {
     /// Weak identity of the last photo [`Snapshot`] hydrated into [`AgentEngine`] for cache invalidation.
     #[get(type(copy))]
     pub(crate) hydrated_photo_snap: Signal<Option<Weak<Snapshot>>>,
+    /// Whether Dual-Project Simultaneous Split View (`A | B`) is active in the canvas.
+    #[get(type(copy))]
+    pub(crate) dual_project: Signal<bool>,
+    /// Optional tab index displayed in the right pane (`B`) of Dual-Project Split View.
+    #[get(type(copy))]
+    pub(crate) dual_secondary_tab: Signal<Option<usize>>,
+    /// Per-project isolated background jobs keyed by stable `DocumentTab::id`.
+    #[get(type(copy))]
+    pub(crate) project_jobs: Signal<BTreeMap<u64, ProjectJobState>>,
+    /// Per-tab weak [`Snapshot`] cache-invalidation anchors keyed by `DocumentTab::id`.
+    #[get(type(copy))]
+    pub(crate) hydrated_tab_snaps: Signal<BTreeMap<u64, Weak<Snapshot>>>,
+    /// Selected preset index for the Parallel Multi-Tab AI batch runner (`0..=2`).
+    #[get(type(copy))]
+    pub(crate) multi_ai_preset: Signal<usize>,
+    /// Latest live completion and speedup report from Parallel Multi-Tab AI execution.
+    #[get(type(copy))]
+    pub(crate) multi_ai_report: Signal<Option<ParallelRunReport>>,
 }
 
 #[derive(Clone, Copy, Data)]

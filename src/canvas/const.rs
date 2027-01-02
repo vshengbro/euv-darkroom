@@ -29,3 +29,5 @@ pub(crate) const RULER_LEFT_W: f32 = 24.0;
 pub(crate) const NAV_BOX_W: f32 = 148.0;
 pub(crate) const NAV_BOX_H: f32 = 104.0;
 pub(crate) const NAV_MARGIN: f32 = 12.0;
+pub(crate) const KIND_BADGE_PHOTO: &str = "Photo";
+pub(crate) const KIND_BADGE_VIDEO: &str = "Video";

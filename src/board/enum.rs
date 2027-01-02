@@ -147,3 +147,13 @@ pub(crate) enum StackScope {
     FullFrame,
     OriginalSelection,
 }
+
+/// Media domain owned by one multi-project studio tab.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ProjectKind {
+    /// Linear-light Photo, RAW, Layers, and Astronomy document tab.
+    #[default]
+    Photo,
+    /// Multi-track Video NLE timeline project tab.
+    Video,
+}

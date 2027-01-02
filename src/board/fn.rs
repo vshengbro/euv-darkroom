@@ -609,3 +609,281 @@ pub(crate) fn stellar_selection(
     doc.edit(Edit::Coverage(plane, restrict))?;
     Ok(detected)
 }
+
+/// Estimate the single-process RAM footprint in bytes for one multi-project studio tab.
+///
+/// # Arguments
+///
+/// - `ProjectKind` - Media domain (`Photo` or `Video`).
+/// - `&Snapshot` - Backing photo snapshot.
+/// - `Option<&VideoSession>` - Optional backing video timeline session.
+/// - `Option<&ImageBuffer>` - Optional cached display frame texture for video tabs.
+///
+/// # Returns
+///
+/// - `u64`: Estimated memory usage in bytes.
+pub(crate) fn estimate_tab_ram_bytes(
+    kind: ProjectKind,
+    snap: &Snapshot,
+    video_opt: Option<&VideoSession>,
+    vframe_opt: Option<&ImageBuffer>,
+) -> u64 {
+    match kind {
+        ProjectKind::Photo => {
+            let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
+            let pixels: u64 = u64::from(w) * u64::from(h);
+            let layers: u64 = (snap.doc.layers().len() as u64).max(1);
+            let rgba32f: u64 = layers * pixels * 16;
+            let disp: u64 = u64::from(snap.buffer.get_width())
+                * u64::from(snap.buffer.get_height())
+                * 4
+                * if snap.mapped.is_some() { 2 } else { 1 };
+            rgba32f + disp + 131_072
+        }
+        ProjectKind::Video => {
+            let frame_bytes: u64 = vframe_opt.map_or(0, |buf: &ImageBuffer| {
+                u64::from(buf.get_width()) * u64::from(buf.get_height()) * 4
+            });
+            let proj_bytes: u64 = video_opt.map_or(0, |vs: &VideoSession| {
+                let p: &TimelineProject = vs.get_project();
+                let canvas_px: u64 = u64::from(p.get_width()) * u64::from(p.get_height());
+                let clip_cnt: u64 = p
+                    .get_video_tracks()
+                    .iter()
+                    .map(|tr: &VideoTrack| tr.get_clips().len() as u64)
+                    .sum();
+                canvas_px * 16 + clip_cnt * 65_536 + 262_144
+            });
+            frame_bytes + proj_bytes
+        }
+    }
+}
+
+/// Resize an `Rgba32FImage` with bilinear filtering for cross-project layer transfer.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source linear-light layer image.
+/// - `u32` - Target canvas width in pixels.
+/// - `u32` - Target canvas height in pixels.
+///
+/// # Returns
+///
+/// - `Rgba32FImage`: Resized linear-light image matching `(tw, th)`.
+pub(crate) fn resize_rgba32f_bilinear(src: &Rgba32FImage, tw: u32, th: u32) -> Rgba32FImage {
+    let (sw, sh): (u32, u32) = src.dimensions();
+    if (sw, sh) == (tw, th) || sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return src.clone();
+    }
+    let mut out: Rgba32FImage = Rgba32FImage::new(tw, th);
+    let sx_scale: f32 = sw as f32 / tw as f32;
+    let sy_scale: f32 = sh as f32 / th as f32;
+    for y in 0..th {
+        let fy: f32 = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0: u32 = fy.floor() as u32;
+        let y1: u32 = (y0 + 1).min(sh - 1);
+        let wy: f32 = fy - y0 as f32;
+        for x in 0..tw {
+            let fx: f32 = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0: u32 = fx.floor() as u32;
+            let x1: u32 = (x0 + 1).min(sw - 1);
+            let wx: f32 = fx - x0 as f32;
+            let c00: [f32; 4] = src.get_pixel(x0, y0).0;
+            let c10: [f32; 4] = src.get_pixel(x1, y0).0;
+            let c01: [f32; 4] = src.get_pixel(x0, y1).0;
+            let c11: [f32; 4] = src.get_pixel(x1, y1).0;
+            let mut px: [f32; 4] = [0.0; 4];
+            for ch in 0..4 {
+                let top: f32 = c00[ch] * (1.0 - wx) + c10[ch] * wx;
+                let bot: f32 = c01[ch] * (1.0 - wx) + c11[ch] * wx;
+                px[ch] = top * (1.0 - wy) + bot * wy;
+            }
+            out.put_pixel(x, y, Rgba(px));
+        }
+    }
+    out
+}
+
+/// Submit an isolated background job scoped strictly to `tab_id` so sibling tabs stay editable.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `u64` - Stable `DocumentTab::id` owning this job.
+/// - `&str` - Localized progress caption.
+/// - `F` - Background worker closure receiving an independent cancel token.
+/// - `C` - UI completion callback receiving `(tab_id, value)` when not canceled.
+///
+/// # Returns
+///
+/// - `bool`: `true` if the job was scheduled, `false` if `tab_id` already has a running job.
+pub(crate) fn run_tab_job<T, F, C>(
+    desk: Desk,
+    tab_id: u64,
+    label: &str,
+    work: F,
+    success: C,
+) -> bool
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
+    C: FnOnce(u64, T) + 'static,
+{
+    let already_busy: bool = desk
+        .extras
+        .project_jobs
+        .with_ref(|jobs: &BTreeMap<u64, ProjectJobState>| jobs.contains_key(&tab_id));
+    if already_busy {
+        desk.message(i18n::t_untracked(desk, i18n::L_TAB_JOB_BUSY));
+        return false;
+    }
+    let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let work_cancel: Arc<AtomicBool> = cancel.clone();
+    let done_cancel: Arc<AtomicBool> = cancel.clone();
+    let job_state: ProjectJobState = ProjectJobState {
+        tab_id,
+        label: label.to_owned(),
+        progress: 0.35,
+        cancel,
+    };
+    let _: bool = desk
+        .extras
+        .project_jobs
+        .update(|jobs: &mut BTreeMap<u64, ProjectJobState>| {
+            let _: Option<ProjectJobState> = jobs.insert(tab_id, job_state);
+            true
+        });
+    let on_done = move |result: Result<T, String>| {
+        let _: bool = desk
+            .extras
+            .project_jobs
+            .update(|jobs: &mut BTreeMap<u64, ProjectJobState>| jobs.remove(&tab_id).is_some());
+        if done_cancel.load(Ordering::Relaxed) {
+            desk.message(i18n::t_untracked(desk, i18n::L_CANCELED));
+            return;
+        }
+        match result {
+            Ok(val) => {
+                success(tab_id, val);
+            }
+            Err(err) => desk.message(&err),
+        }
+    };
+    let ctx: Context = Context::current();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _: u64 = ctx.schedule_timeout(0, move || {
+            on_done(work(work_cancel));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (sender, receiver): Channel<T> = mpsc::sync_channel(1);
+        ResourceIsolationPool::global().submit(ResourcePriority::Media, move || {
+            drop(sender.send(work(work_cancel)));
+        });
+        let state: TabJobState<T, _> = Rc::new(RefCell::new(Some((receiver, on_done))));
+        poll_tab_job(ctx, state);
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Poll one isolated per-tab background job without borrowing `RefCell` across callbacks.
+///
+/// # Arguments
+///
+/// - `Context` - Active UI runtime context.
+/// - `TabJobState<T, C>` - Shared poll slot for this tab job.
+fn poll_tab_job<T, C>(ctx: Context, state: TabJobState<T, C>)
+where
+    T: Send + 'static,
+    C: FnOnce(Result<T, String>) + 'static,
+{
+    let next_ctx: Context = ctx.clone();
+    let _: u64 = ctx.schedule_timeout(12, move || {
+        let outcome: Option<Result<T, String>> = match state.try_borrow() {
+            Ok(guard) => match guard.as_ref() {
+                Some((rx, _)) => match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(TryRecvError::Disconnected) => Some(Err(ABORT.into())),
+                    Err(TryRecvError::Empty) => None,
+                },
+                None => return,
+            },
+            Err(_) => return,
+        };
+        if let Some(res) = outcome {
+            let taken: TabJobSlot<T, C> = match state.try_borrow_mut() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => None,
+            };
+            if let Some((_, on_done)) = taken {
+                on_done(res);
+            }
+        } else {
+            poll_tab_job(next_ctx, state);
+        }
+    });
+}
+
+/// Cancel an isolated background job running for `tab_id` immediately without affecting other tabs.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `u64` - Stable `DocumentTab::id` whose job should be canceled.
+pub(crate) fn cancel_tab_job(desk: Desk, tab_id: u64) {
+    let mut removed: Option<ProjectJobState> = None;
+    let _: bool = desk
+        .extras
+        .project_jobs
+        .update(|jobs: &mut BTreeMap<u64, ProjectJobState>| {
+            removed = jobs.remove(&tab_id);
+            removed.is_some()
+        });
+    if let Some(job) = removed {
+        job.cancel.store(true, Ordering::Relaxed);
+        let msg: &str = i18n::t_untracked(desk, i18n::L_CANCELED);
+        desk.message(msg);
+        show_toast(desk, msg, EuvTone::Warning);
+    }
+}
+
+/// Run a non-blocking photo filter on the active tab's isolated worker slot without locking sibling tabs.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `&str` - Localized progress caption.
+/// - `F` - Linear-light pixel filter closure.
+pub(crate) fn run_isolated_photo_filter<F>(desk: Desk, label: &str, op: F)
+where
+    F: FnOnce(&Rgba32FImage) -> Rgba32FImage + Send + 'static,
+{
+    let Some(snap) = desk.shot.try_get_untracked() else {
+        return;
+    };
+    let tab_id: u64 = desk.active_tab_id();
+    let mode: ScreenMapping = desk.screen_mapping();
+    let mut doc: Document = snap.doc.clone();
+    let _: bool = run_tab_job(
+        desk,
+        tab_id,
+        label,
+        move |cancel: Arc<AtomicBool>| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
+            let filtered: Rgba32FImage = op(doc.active_image());
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
+            doc.edit(Edit::Filter(filtered))?;
+            Ok(compose_result(doc, mode, None))
+        },
+        move |done_tab_id: u64, next_snap: Arc<Snapshot>| {
+            desk.apply_tab_snapshot(done_tab_id, next_snap);
+        },
+    );
+}

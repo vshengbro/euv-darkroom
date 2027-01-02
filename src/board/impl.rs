@@ -12,15 +12,25 @@ impl Desk {
         let before_img: ImageBuffer = initial.mapped.as_ref().unwrap_or(&initial.buffer).clone();
         let (ui_bridge, agent_engine): (Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>) =
             agent_ui::create_live_engine_pair();
+        let initial_ram: u64 = estimate_tab_ram_bytes(ProjectKind::Photo, &initial, None, None);
         let initial_tab: DocumentTab = DocumentTab {
+            id: 1,
+            kind: ProjectKind::Photo,
             title: format!("{} 1", i18n::L_TAB_PREFIX.0),
             snapshot: initial.clone(),
+            video: None,
+            video_frame: None,
             before: before_img.clone(),
             stretch: initial.mapped.clone(),
             camera: Vec::new(),
             dirty: false,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            show_rulers: false,
+            guide_mode: CanvasGuideMode::Off,
+            active_tool: 0,
+            ram_bytes: initial_ram,
+            render_ms: initial.render_ms,
         };
         Self {
             extras: StudioExtras {
@@ -115,6 +125,12 @@ impl Desk {
                 cube_lut_preview: Signal::new(String::new()),
                 video_interchange_preview: Signal::new(String::new()),
                 hydrated_photo_snap: Signal::new(None),
+                dual_project: Signal::new(false),
+                dual_secondary_tab: Signal::new(None),
+                project_jobs: Signal::new(BTreeMap::new()),
+                hydrated_tab_snaps: Signal::new(BTreeMap::new()),
+                multi_ai_preset: Signal::new(0),
+                multi_ai_report: Signal::new(None),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
@@ -305,36 +321,143 @@ impl Desk {
             scopes_ui::refresh_scopes(self);
         }
     }
-    /// Persist the active document signals into its multi-document tab slot.
-    pub(crate) fn sync_active_tab(self) {
-        let Some(snap) = self.get_shot().try_get_untracked() else {
-            return;
-        };
+    /// Return the stable project identifier (`DocumentTab::id`) of the currently active tab.
+    ///
+    /// # Returns
+    ///
+    /// - `u64`: Active project tab ID (defaults to `1` if tabs are empty).
+    pub(crate) fn active_tab_id(self) -> u64 {
         let active: usize = self.get_extras().get_active_tab().get_untracked();
+        self.get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(active).map_or(1, |t: &DocumentTab| t.id))
+    }
+    /// Return the total estimated single-process RAM usage across all open project tabs.
+    ///
+    /// # Returns
+    ///
+    /// - `u64`: Summed RAM estimate in bytes.
+    pub(crate) fn total_workspace_ram_bytes(self) -> u64 {
+        self.get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| {
+                tabs.iter().map(|t: &DocumentTab| t.ram_bytes).sum()
+            })
+    }
+    /// Resolve the secondary tab index displayed in Pane B when Dual-Project Split View is active.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>`: Distinct open tab index for Pane B, or `None` if fewer than 2 tabs exist.
+    pub(crate) fn secondary_tab_index(self) -> Option<usize> {
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let count: usize = self.get_extras().get_tabs().with_ref(Vec::len);
+        if count < 2 {
+            return None;
+        }
+        if let Some(sec) = self.get_extras().get_dual_secondary_tab().get_untracked()
+            && sec < count
+            && sec != active
+        {
+            return Some(sec);
+        }
+        Some(if active == 0 { 1 } else { 0 })
+    }
+    /// Persist the active project signals into its multi-project tab slot.
+    pub(crate) fn sync_active_tab(self) {
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let snap_opt: Option<Arc<Snapshot>> = self.get_shot().try_get_untracked();
         let before: ImageBuffer = self.get_before().get_untracked();
         let stretch: Option<ImageBuffer> = self.get_stretch().get_untracked();
         let camera: CameraInfo = self.get_camera().get_untracked();
         let dirty: bool = self.get_dirty().get_untracked();
         let zoom: f32 = self.get_zoom().get_untracked();
         let pan: (f32, f32) = self.get_pan().get_untracked();
+        let v_session: VideoSession = self.get_extras().get_video().get_untracked();
+        let v_frame: Option<ImageBuffer> = self.get_extras().get_video_frame().get_untracked();
+        let v_zoom: f32 = self.get_extras().get_video_zoom().get_untracked();
+        let v_pan: (f32, f32) = self.get_extras().get_video_pan().get_untracked();
+        let show_rulers: bool = self.get_extras().get_show_rulers().get_untracked();
+        let guide_mode: CanvasGuideMode = self.get_extras().get_guide_mode().get_untracked();
+        let active_tool: usize = self.get_tool().get_untracked();
         let _: bool = self
             .get_extras()
             .get_tabs()
             .update(|tabs: &mut Vec<DocumentTab>| {
                 if let Some(tab) = tabs.get_mut(active) {
-                    tab.snapshot = snap;
-                    tab.before = before;
-                    tab.stretch = stretch;
-                    tab.camera = camera;
-                    tab.dirty = dirty;
-                    tab.zoom = zoom;
-                    tab.pan = pan;
-                    return true;
+                    let mut changed: bool = false;
+                    match tab.kind {
+                        ProjectKind::Photo => {
+                            if let Some(snap) = snap_opt
+                                && !Arc::ptr_eq(&tab.snapshot, &snap)
+                            {
+                                tab.render_ms = snap.render_ms;
+                                tab.snapshot = snap;
+                                changed = true;
+                            }
+                            if tab.dirty != dirty
+                                || (tab.zoom - zoom).abs() > 1.0e-5
+                                || (tab.pan.0 - pan.0).abs() > 1.0e-4
+                                || (tab.pan.1 - pan.1).abs() > 1.0e-4
+                                || tab.show_rulers != show_rulers
+                                || tab.guide_mode != guide_mode
+                                || tab.active_tool != active_tool
+                                || tab.stretch.is_some() != stretch.is_some()
+                            {
+                                changed = true;
+                            }
+                            if changed {
+                                tab.before = before;
+                                tab.stretch = stretch;
+                                tab.camera = camera;
+                                tab.dirty = dirty;
+                                tab.zoom = zoom;
+                                tab.pan = pan;
+                                tab.show_rulers = show_rulers;
+                                tab.guide_mode = guide_mode;
+                                tab.active_tool = active_tool;
+                            }
+                        }
+                        ProjectKind::Video => {
+                            let next_dirty: bool = v_session.is_dirty();
+                            let vid_diff: bool =
+                                tab.video.as_ref().is_none_or(|prev: &VideoSession| {
+                                    prev.get_revision() != v_session.get_revision()
+                                        || prev.get_cache_epoch() != v_session.get_cache_epoch()
+                                        || prev.get_project() != v_session.get_project()
+                                });
+                            if vid_diff
+                                || tab.dirty != next_dirty
+                                || (tab.zoom - v_zoom).abs() > 1.0e-5
+                                || (tab.pan.0 - v_pan.0).abs() > 1.0e-4
+                                || (tab.pan.1 - v_pan.1).abs() > 1.0e-4
+                                || tab.video_frame.is_some() != v_frame.is_some()
+                            {
+                                tab.dirty = next_dirty;
+                                tab.video = Some(v_session);
+                                tab.video_frame = v_frame;
+                                tab.zoom = v_zoom;
+                                tab.pan = v_pan;
+                                changed = true;
+                            }
+                        }
+                    }
+                    let next_ram: u64 = estimate_tab_ram_bytes(
+                        tab.kind,
+                        &tab.snapshot,
+                        tab.video.as_ref(),
+                        tab.video_frame.as_ref(),
+                    );
+                    if tab.ram_bytes != next_ram {
+                        tab.ram_bytes = next_ram;
+                        changed = true;
+                    }
+                    return changed;
                 }
                 false
             });
     }
-    /// Open a fresh blank document tab and switch focus to it without losing existing tabs.
+    /// Open a fresh blank Photo project tab and switch focus to it without losing existing tabs.
     pub(crate) fn add_doc_tab(self) {
         if self.get_busy().get_untracked() {
             self.message(WAIT_MSG);
@@ -343,8 +466,7 @@ impl Desk {
         self.sync_active_tab();
         let next_id: u64 = self.get_extras().get_next_tab_id().get_untracked();
         let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
-        let prefix: &str = i18n::t_untracked(self, i18n::L_TAB_PREFIX);
-        let title: String = format!("{prefix} {next_id}");
+        let title: String = format!("{} {next_id}", i18n::L_TAB_PREFIX.0);
         let Ok(doc) = Document::new(Rgba32FImage::from_pixel(
             512,
             384,
@@ -354,15 +476,25 @@ impl Desk {
         };
         let snap: Arc<Snapshot> = compose(doc);
         let before_img: ImageBuffer = snap.mapped.as_ref().unwrap_or(&snap.buffer).clone();
+        let ram_bytes: u64 = estimate_tab_ram_bytes(ProjectKind::Photo, &snap, None, None);
         let tab: DocumentTab = DocumentTab {
+            id: next_id,
+            kind: ProjectKind::Photo,
             title,
             snapshot: snap.clone(),
+            video: None,
+            video_frame: None,
             before: before_img.clone(),
             stretch: snap.mapped.clone(),
             camera: Vec::new(),
             dirty: false,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            show_rulers: false,
+            guide_mode: CanvasGuideMode::Off,
+            active_tool: 0,
+            ram_bytes,
+            render_ms: snap.render_ms,
         };
         let mut next_idx: usize = 0;
         let _: bool = self
@@ -374,23 +506,139 @@ impl Desk {
                 true
             });
         let _: bool = self.get_extras().get_active_tab().set(next_idx);
+        let ws: WorkspaceMode = self.get_extras().get_workspace().get_untracked();
+        if ws == WorkspaceMode::VideoStudio {
+            let _: bool = self.get_extras().get_workspace().set(WorkspaceMode::Photo);
+        }
         self.load_tab_state(snap, before_img, Vec::new(), false, 1.0, (0.0, 0.0));
+        let _: bool = self.get_extras().get_show_rulers().set_if_changed(false);
+        let _: bool = self
+            .get_extras()
+            .get_guide_mode()
+            .set_if_changed(CanvasGuideMode::Off);
+        let _: bool = self.get_tool().set_if_changed(0);
         show_toast(
             self,
             i18n::t_untracked(self, i18n::L_TAB_CREATED),
             EuvTone::Success,
         );
     }
-    /// Switch to an existing multi-document tab by index, preserving unsaved state per tab.
+    /// Open a fresh independent Multi-Track Video project tab in the same single-process studio.
+    pub(crate) fn add_video_tab(self) {
+        if self.get_busy().get_untracked() {
+            self.message(WAIT_MSG);
+            return;
+        }
+        self.sync_active_tab();
+        let next_id: u64 = self.get_extras().get_next_tab_id().get_untracked();
+        let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
+        let title: String = format!("{} {next_id}", i18n::L_VIDEO_TAB_PREFIX.0);
+        let mut vs: VideoSession = video_studio::initial_session();
+        let t: f64 = vs.get_project().get_playhead_sec();
+        let vframe: Option<ImageBuffer> = vs
+            .render_frame_at(t)
+            .ok()
+            .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+        let Some(fallback_snap) = self.get_shot().try_get_untracked() else {
+            return;
+        };
+        let before_img: ImageBuffer = vframe
+            .clone()
+            .unwrap_or_else(|| fallback_snap.buffer.clone());
+        let ram_bytes: u64 = estimate_tab_ram_bytes(
+            ProjectKind::Video,
+            &fallback_snap,
+            Some(&vs),
+            vframe.as_ref(),
+        );
+        let tab: DocumentTab = DocumentTab {
+            id: next_id,
+            kind: ProjectKind::Video,
+            title,
+            snapshot: fallback_snap,
+            video: Some(vs.clone()),
+            video_frame: vframe.clone(),
+            before: before_img,
+            stretch: None,
+            camera: Vec::new(),
+            dirty: false,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            show_rulers: false,
+            guide_mode: CanvasGuideMode::Off,
+            active_tool: 0,
+            ram_bytes,
+            render_ms: 0.0,
+        };
+        let mut next_idx: usize = 0;
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                tabs.push(tab);
+                next_idx = tabs.len().saturating_sub(1);
+                true
+            });
+        let _: bool = self.get_extras().get_active_tab().set(next_idx);
+        let _: bool = self.get_extras().get_video().set(vs);
+        let _: bool = self.get_extras().get_video_frame().set(vframe);
+        let _: bool = self.get_extras().get_video_zoom().set_if_changed(1.0);
+        let _: bool = self.get_extras().get_video_pan().set_if_changed((0.0, 0.0));
+        let ws: WorkspaceMode = self.get_extras().get_workspace().get_untracked();
+        if ws == WorkspaceMode::Photo {
+            let _: bool = self
+                .get_extras()
+                .get_workspace()
+                .set(WorkspaceMode::VideoStudio);
+        }
+        show_toast(
+            self,
+            i18n::t_untracked(self, i18n::L_TAB_VIDEO_CREATED),
+            EuvTone::Success,
+        );
+    }
+    /// Fork the active Photo or Video project into a brand-new independent tab with O(1) snapshot sharing.
+    pub(crate) fn fork_active_tab(self) {
+        if self.get_busy().get_untracked() {
+            self.message(WAIT_MSG);
+            return;
+        }
+        self.sync_active_tab();
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let src_opt: Option<DocumentTab> = self
+            .get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(active).cloned());
+        let Some(mut cloned) = src_opt else {
+            return;
+        };
+        let next_id: u64 = self.get_extras().get_next_tab_id().get_untracked();
+        let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
+        cloned.id = next_id;
+        cloned.title = format!("{} {next_id}", i18n::L_FORK_PREFIX.0);
+        let mut next_idx: usize = 0;
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                tabs.push(cloned.clone());
+                next_idx = tabs.len().saturating_sub(1);
+                true
+            });
+        let _: bool = self.get_extras().get_active_tab().set(next_idx);
+        self.activate_tab_record(cloned);
+        show_toast(
+            self,
+            i18n::t_untracked(self, i18n::L_TAB_FORKED),
+            EuvTone::Success,
+        );
+    }
+    /// Switch to an existing multi-project tab by index in `< 2ms` without blocking on sibling tab jobs.
     ///
     /// # Arguments
     ///
     /// - `usize` - Target tab index.
     pub(crate) fn switch_doc_tab(self, index: usize) {
-        if self.get_busy().get_untracked() {
-            self.message(WAIT_MSG);
-            return;
-        }
         let current: usize = self.get_extras().get_active_tab().get_untracked();
         if current == index {
             return;
@@ -401,19 +649,328 @@ impl Desk {
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(index).cloned());
         if let Some(tab) = target {
+            if self.get_extras().get_dual_secondary_tab().get_untracked() == Some(index) {
+                let _: bool = self
+                    .get_extras()
+                    .get_dual_secondary_tab()
+                    .set(Some(current));
+            }
             let _: bool = self.get_extras().get_active_tab().set(index);
-            self.load_tab_state(
-                tab.snapshot,
-                tab.before,
-                tab.camera,
-                tab.dirty,
-                tab.zoom,
-                tab.pan,
-            );
-            let _: bool = self.get_stretch().set(tab.stretch);
+            self.activate_tab_record(tab);
         }
     }
-    /// Close a non-last document tab cleanly after verifying dirty guard status.
+    /// Toggle Dual-Project Simultaneous Split View (`A | B`) when at least 2 project tabs are open.
+    pub(crate) fn toggle_dual_project(self) {
+        let count: usize = self.get_extras().get_tabs().with_ref(Vec::len);
+        if count < 2 {
+            let msg: &str = i18n::t_untracked(self, i18n::L_DUAL_NEED_TWO);
+            self.message(msg);
+            show_toast(self, msg, EuvTone::Warning);
+            return;
+        }
+        self.sync_active_tab();
+        let next: bool = !self.get_extras().get_dual_project().get_untracked();
+        let _: bool = self.get_extras().get_dual_project().set(next);
+        if next && self.secondary_tab_index().is_some() {
+            let sec: Option<usize> = self.secondary_tab_index();
+            let _: bool = self.get_extras().get_dual_secondary_tab().set(sec);
+            let msg: &str = i18n::t_untracked(self, i18n::L_DUAL_ON);
+            self.message(msg);
+            show_toast(self, msg, EuvTone::Success);
+        } else {
+            let msg: &str = i18n::t_untracked(self, i18n::L_DUAL_OFF);
+            self.message(msg);
+        }
+    }
+    /// Cycle which non-active open project tab is rendered in Pane B of Dual-Project Split View.
+    pub(crate) fn cycle_dual_secondary(self) {
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let count: usize = self.get_extras().get_tabs().with_ref(Vec::len);
+        if count < 2 {
+            return;
+        }
+        let cur_sec: usize = self.secondary_tab_index().unwrap_or(0);
+        let mut next: usize = (cur_sec + 1) % count;
+        if next == active {
+            next = (next + 1) % count;
+        }
+        let _: bool = self.get_extras().get_dual_secondary_tab().set(Some(next));
+    }
+    /// Focus Secondary Project B in Dual-Project Split View, cleanly swapping active focus A <-> B.
+    pub(crate) fn focus_dual_secondary(self) {
+        let Some(sec_idx) = self.secondary_tab_index() else {
+            return;
+        };
+        self.switch_doc_tab(sec_idx);
+    }
+    /// Transfer active Project A's perceptual OKLab color grade/look directly onto Secondary Project B.
+    pub(crate) fn sync_grade_to_secondary(self) {
+        self.sync_active_tab();
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let Some(sec_idx) = self.secondary_tab_index() else {
+            self.message(i18n::t_untracked(self, i18n::L_DUAL_NEED_TWO));
+            return;
+        };
+        let pair: Option<(DocumentTab, DocumentTab)> =
+            self.get_extras()
+                .get_tabs()
+                .with_ref(|tabs: &Vec<DocumentTab>| {
+                    Some((tabs.get(active)?.clone(), tabs.get(sec_idx)?.clone()))
+                });
+        let Some((tab_a, mut tab_b)) = pair else {
+            return;
+        };
+        let ref_img: Option<Rgba32FImage> = match tab_a.kind {
+            ProjectKind::Photo => Some(tab_a.snapshot.doc.render()),
+            ProjectKind::Video => tab_a.video.clone().and_then(|mut vs: VideoSession| {
+                let t: f64 = vs.get_project().get_playhead_sec();
+                vs.render_frame_at(t).ok()
+            }),
+        };
+        let Some(reference) = ref_img else {
+            return;
+        };
+        let loc: StudioLocale = self.get_extras().get_locale().get_untracked();
+        let src_title: String = shell::localize_tab_title(&tab_a.title, loc);
+        let mode: ScreenMapping = self.screen_mapping();
+        match tab_b.kind {
+            ProjectKind::Photo => {
+                let mut doc_b: Document = tab_b.snapshot.doc.clone();
+                let matched: Rgba32FImage =
+                    VideoIo::match_clip_color(doc_b.active_image(), &reference, 0.75);
+                if doc_b.edit(Edit::Replace(matched)).is_ok() {
+                    let next_snap: Arc<Snapshot> = compose_result(doc_b, mode, None);
+                    tab_b.render_ms = next_snap.render_ms;
+                    tab_b.snapshot = next_snap;
+                    tab_b.dirty = true;
+                    tab_b.ram_bytes =
+                        estimate_tab_ram_bytes(ProjectKind::Photo, &tab_b.snapshot, None, None);
+                }
+            }
+            ProjectKind::Video => {
+                if let Some(mut vs_b) = tab_b.video.clone() {
+                    let t: f64 = vs_b.get_project().get_playhead_sec();
+                    if let Ok(target) = vs_b.render_frame_at(t) {
+                        let matched: Rgba32FImage =
+                            VideoIo::match_clip_color(&target, &reference, 0.75);
+                        let buf: ImageBuffer = video_studio::rgba32f_to_buffer(&matched);
+                        let src_id: String = format!("sync-grade-from-{}", tab_a.id);
+                        vs_b.register_memory_source(src_id.clone(), vec![matched]);
+                        let tr_id: u64 = vs_b
+                            .get_project()
+                            .get_video_tracks()
+                            .first()
+                            .map_or(0, |tr: &VideoTrack| tr.get_id());
+                        if tr_id != 0 {
+                            let clip: VideoClip = VideoClip::with_kind(
+                                0,
+                                format!("Grade {src_title}"),
+                                ClipKind::MemoryFrames {
+                                    source_id: src_id,
+                                    fps: 30.0,
+                                },
+                                t,
+                                0.0,
+                                3.0,
+                            );
+                            let _: Result<u64, String> = vs_b.add_video_clip(tr_id, clip);
+                        }
+                        tab_b.video_frame = Some(buf);
+                        tab_b.dirty = true;
+                        tab_b.ram_bytes = estimate_tab_ram_bytes(
+                            ProjectKind::Video,
+                            &tab_b.snapshot,
+                            Some(&vs_b),
+                            tab_b.video_frame.as_ref(),
+                        );
+                        tab_b.video = Some(vs_b);
+                    }
+                }
+            }
+        }
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if let Some(slot) = tabs.get_mut(sec_idx) {
+                    *slot = tab_b;
+                    return true;
+                }
+                false
+            });
+        let msg: &str = i18n::t_untracked(self, i18n::L_GRADE_SYNCED);
+        self.message(msg);
+        show_toast(self, msg, EuvTone::Success);
+    }
+    /// Copy active Project A's active layer (or video playhead frame) into Secondary Project B in memory.
+    pub(crate) fn copy_layer_to_secondary(self) {
+        self.sync_active_tab();
+        let active: usize = self.get_extras().get_active_tab().get_untracked();
+        let Some(sec_idx) = self.secondary_tab_index() else {
+            self.message(i18n::t_untracked(self, i18n::L_DUAL_NEED_TWO));
+            return;
+        };
+        let pair: Option<(DocumentTab, DocumentTab)> =
+            self.get_extras()
+                .get_tabs()
+                .with_ref(|tabs: &Vec<DocumentTab>| {
+                    Some((tabs.get(active)?.clone(), tabs.get(sec_idx)?.clone()))
+                });
+        let Some((tab_a, mut tab_b)) = pair else {
+            return;
+        };
+        let src_img: Option<Rgba32FImage> = match tab_a.kind {
+            ProjectKind::Photo => Some(tab_a.snapshot.doc.active_image().clone()),
+            ProjectKind::Video => tab_a.video.clone().and_then(|mut vs: VideoSession| {
+                let t: f64 = vs.get_project().get_playhead_sec();
+                vs.render_frame_at(t).ok()
+            }),
+        };
+        let Some(layer_pixels) = src_img else {
+            return;
+        };
+        let loc: StudioLocale = self.get_extras().get_locale().get_untracked();
+        let src_title: String = shell::localize_tab_title(&tab_a.title, loc);
+        let mode: ScreenMapping = self.screen_mapping();
+        match tab_b.kind {
+            ProjectKind::Photo => {
+                let mut doc_b: Document = tab_b.snapshot.doc.clone();
+                let (bw, bh): (u32, u32) = doc_b.active_image().dimensions();
+                let fitted: Rgba32FImage = resize_rgba32f_bilinear(&layer_pixels, bw, bh);
+                let layer_name: String = format!("From {src_title}");
+                if doc_b.edit(Edit::Add(layer_name, fitted)).is_ok() {
+                    let next_snap: Arc<Snapshot> = compose_result(doc_b, mode, None);
+                    tab_b.render_ms = next_snap.render_ms;
+                    tab_b.snapshot = next_snap;
+                    tab_b.dirty = true;
+                    tab_b.ram_bytes =
+                        estimate_tab_ram_bytes(ProjectKind::Photo, &tab_b.snapshot, None, None);
+                }
+            }
+            ProjectKind::Video => {
+                if let Some(mut vs_b) = tab_b.video.clone() {
+                    let src_id: String = format!("layer-from-tab-{}", tab_a.id);
+                    let t: f64 = vs_b.get_project().get_playhead_sec();
+                    vs_b.register_memory_source(src_id.clone(), vec![layer_pixels]);
+                    let tr_id: u64 = vs_b
+                        .get_project()
+                        .get_video_tracks()
+                        .first()
+                        .map_or(0, |tr: &VideoTrack| tr.get_id());
+                    if tr_id != 0 {
+                        let clip: VideoClip = VideoClip::with_kind(
+                            0,
+                            format!("Layer {src_title}"),
+                            ClipKind::MemoryFrames {
+                                source_id: src_id,
+                                fps: 30.0,
+                            },
+                            t,
+                            0.0,
+                            3.0,
+                        );
+                        let _: Result<u64, String> = vs_b.add_video_clip(tr_id, clip);
+                    }
+                    let vframe: Option<ImageBuffer> = vs_b
+                        .render_frame_at(t)
+                        .ok()
+                        .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                    tab_b.video_frame = vframe;
+                    tab_b.dirty = true;
+                    tab_b.ram_bytes = estimate_tab_ram_bytes(
+                        ProjectKind::Video,
+                        &tab_b.snapshot,
+                        Some(&vs_b),
+                        tab_b.video_frame.as_ref(),
+                    );
+                    tab_b.video = Some(vs_b);
+                }
+            }
+        }
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if let Some(slot) = tabs.get_mut(sec_idx) {
+                    *slot = tab_b;
+                    return true;
+                }
+                false
+            });
+        let msg: &str = i18n::t_untracked(self, i18n::L_LAYER_COPIED_B);
+        self.message(msg);
+        show_toast(self, msg, EuvTone::Success);
+    }
+    /// Apply a completed background photo [`Snapshot`] to `tab_id` without clobbering a switched active tab.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Stable `DocumentTab::id` that originated the background work.
+    /// - `Arc<Snapshot>` - Completed snapshot to install.
+    pub(crate) fn apply_tab_snapshot(self, tab_id: u64, next_snap: Arc<Snapshot>) {
+        if self.active_tab_id() == tab_id {
+            self.accept(next_snap, false);
+            self.message(DONE);
+            return;
+        }
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if let Some(tab) = tabs.iter_mut().find(|t: &&mut DocumentTab| t.id == tab_id) {
+                    tab.render_ms = next_snap.render_ms;
+                    tab.snapshot = next_snap;
+                    tab.dirty = true;
+                    tab.ram_bytes =
+                        estimate_tab_ram_bytes(ProjectKind::Photo, &tab.snapshot, None, None);
+                    return true;
+                }
+                false
+            });
+        let msg: &str = i18n::t_untracked(self, i18n::L_TAB_JOB_DONE);
+        show_toast(self, msg, EuvTone::Success);
+    }
+    /// Apply a completed background [`VideoSession`] and rendered frame to `tab_id` cleanly.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Stable `DocumentTab::id` that originated the background work.
+    /// - `VideoSession` - Updated video session.
+    /// - `Option<ImageBuffer>` - Updated display playhead texture.
+    pub(crate) fn apply_tab_video(
+        self,
+        tab_id: u64,
+        vs: VideoSession,
+        frame_buf: Option<ImageBuffer>,
+    ) {
+        if self.active_tab_id() == tab_id {
+            if let Some(buf) = frame_buf.clone() {
+                let _: bool = self.get_extras().get_video_frame().set(Some(buf));
+            }
+            let _: bool = self.get_extras().get_video().set(vs);
+            self.sync_active_tab();
+            return;
+        }
+        let _: bool = self
+            .get_extras()
+            .get_tabs()
+            .update(|tabs: &mut Vec<DocumentTab>| {
+                if let Some(tab) = tabs.iter_mut().find(|t: &&mut DocumentTab| t.id == tab_id) {
+                    tab.dirty = true;
+                    tab.video_frame = frame_buf;
+                    tab.ram_bytes = estimate_tab_ram_bytes(
+                        ProjectKind::Video,
+                        &tab.snapshot,
+                        Some(&vs),
+                        tab.video_frame.as_ref(),
+                    );
+                    tab.video = Some(vs);
+                    return true;
+                }
+                false
+            });
+    }
+    /// Close a non-last project tab cleanly after canceling its isolated job and checking dirty status.
     ///
     /// # Arguments
     ///
@@ -425,15 +982,16 @@ impl Desk {
             return;
         }
         self.sync_active_tab();
-        let (len, is_dirty): (usize, bool) =
-            self.get_extras()
-                .get_tabs()
-                .with_ref(|tabs: &Vec<DocumentTab>| {
-                    (
-                        tabs.len(),
-                        tabs.get(index).is_some_and(|t: &DocumentTab| t.dirty),
-                    )
-                });
+        let (len, is_dirty, target_id): (usize, bool, Option<u64>) = self
+            .get_extras()
+            .get_tabs()
+            .with_ref(|tabs: &Vec<DocumentTab>| {
+                (
+                    tabs.len(),
+                    tabs.get(index).is_some_and(|t: &DocumentTab| t.dirty),
+                    tabs.get(index).map(|t: &DocumentTab| t.id),
+                )
+            });
         if len <= 1 || index >= len {
             return;
         }
@@ -442,35 +1000,106 @@ impl Desk {
             self.message(PROTECT);
             return;
         }
+        if let Some(tid) = target_id {
+            cancel_tab_job(self, tid);
+            agent_ui::remove_tab_session(self, tid);
+            let _: bool = self
+                .get_extras()
+                .get_hydrated_tab_snaps()
+                .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&tid).is_some());
+        }
         let mut next_active: usize = self.get_extras().get_active_tab().get_untracked();
+        let mut remaining: usize = 0;
         let _: bool = self
             .get_extras()
             .get_tabs()
             .update(|tabs: &mut Vec<DocumentTab>| {
                 if index < tabs.len() && tabs.len() > 1 {
                     let _: DocumentTab = tabs.remove(index);
-                    if next_active >= tabs.len() {
+                    remaining = tabs.len();
+                    if next_active > index {
+                        next_active = next_active.saturating_sub(1);
+                    } else if next_active >= tabs.len() {
                         next_active = tabs.len().saturating_sub(1);
                     }
                     return true;
                 }
                 false
             });
+        if remaining < 2 {
+            let _: bool = self.get_extras().get_dual_project().set_if_changed(false);
+            let _: bool = self
+                .get_extras()
+                .get_dual_secondary_tab()
+                .set_if_changed(None);
+        } else if let Some(sec) = self.get_extras().get_dual_secondary_tab().get_untracked() {
+            let adjusted: Option<usize> = if sec == index {
+                None
+            } else if sec > index {
+                Some(sec - 1)
+            } else {
+                Some(sec)
+            };
+            let next_sec: Option<usize> = adjusted.filter(|s: &usize| *s != next_active);
+            let _: bool = self
+                .get_extras()
+                .get_dual_secondary_tab()
+                .set_if_changed(next_sec);
+        }
         let _: bool = self.get_extras().get_active_tab().set(next_active);
         let restored: Option<DocumentTab> = self
             .get_extras()
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(next_active).cloned());
         if let Some(tab) = restored {
-            self.load_tab_state(
-                tab.snapshot,
-                tab.before,
-                tab.camera,
-                tab.dirty,
-                tab.zoom,
-                tab.pan,
-            );
-            let _: bool = self.get_stretch().set(tab.stretch);
+            self.activate_tab_record(tab);
+        }
+    }
+    /// Activate a stored [`DocumentTab`] record onto live Studio signals in O(1) time.
+    ///
+    /// # Arguments
+    ///
+    /// - `DocumentTab` - Saved project tab record to activate.
+    fn activate_tab_record(self, tab: DocumentTab) {
+        let ws: WorkspaceMode = self.get_extras().get_workspace().get_untracked();
+        match tab.kind {
+            ProjectKind::Photo => {
+                if ws == WorkspaceMode::VideoStudio {
+                    let _: bool = self.get_extras().get_workspace().set(WorkspaceMode::Photo);
+                }
+                self.load_tab_state(
+                    tab.snapshot,
+                    tab.before,
+                    tab.camera,
+                    tab.dirty,
+                    tab.zoom,
+                    tab.pan,
+                );
+                let _: bool = self.get_stretch().set(tab.stretch);
+                let _: bool = self
+                    .get_extras()
+                    .get_show_rulers()
+                    .set_if_changed(tab.show_rulers);
+                let _: bool = self
+                    .get_extras()
+                    .get_guide_mode()
+                    .set_if_changed(tab.guide_mode);
+                let _: bool = self.get_tool().set_if_changed(tab.active_tool);
+            }
+            ProjectKind::Video => {
+                if ws == WorkspaceMode::Photo {
+                    let _: bool = self
+                        .get_extras()
+                        .get_workspace()
+                        .set(WorkspaceMode::VideoStudio);
+                }
+                if let Some(vs) = tab.video {
+                    let _: bool = self.get_extras().get_video().set(vs);
+                }
+                let _: bool = self.get_extras().get_video_frame().set(tab.video_frame);
+                let _: bool = self.get_extras().get_video_zoom().set_if_changed(tab.zoom);
+                let _: bool = self.get_extras().get_video_pan().set_if_changed(tab.pan);
+            }
         }
     }
     /// Hydrate active editor signals from a selected document tab without corrupting sibling state.

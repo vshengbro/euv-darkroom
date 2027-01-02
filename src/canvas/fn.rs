@@ -598,7 +598,11 @@ fn navigator_rects(bounds: Rect, buffer: &ImageBuffer) -> (Rect, Rect) {
 /// - `&str` - Short uppercase label.
 /// - `Color` - Accent border color.
 fn draw_canvas_badge(list: &mut DisplayList, x: f32, y: f32, text: &str, accent: Color) {
-    let w: f32 = (text.chars().count() as f32 * 7.0 + 14.0).max(46.0);
+    let text_w: f32 = text
+        .chars()
+        .map(|c: char| if c.is_ascii() { 6.8 } else { 11.2 })
+        .sum();
+    let w: f32 = (text_w + 16.0).max(46.0);
     let badge: Rect = Rect::new(x, y, w, 18.0);
     list.push(DrawCommand::FillRoundedRect {
         rect: badge,
@@ -1179,6 +1183,147 @@ fn ramp_guide(list: &mut DisplayList, rect: Rect, a: Point, b: Point, shape: Gra
         });
     }
     list.push(DrawCommand::PopClip);
+}
+
+/// Render Dual-Project Simultaneous Split View with Active Project A (left) and Secondary Project B (right).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `Rect` - Total viewport canvas bounds.
+/// - `&mut DisplayList` - Canvas display list.
+///
+/// # Returns
+///
+/// - `bool`: `true` if Dual-Project Split View painted both panes, `false` to fall back to single-pane drawing.
+fn draw_dual_project(d: Desk, bounds: Rect, list: &mut DisplayList) -> bool {
+    if !d.extras.dual_project.get_untracked() || bounds.get_width() <= 200.0 {
+        return false;
+    }
+    let active_idx: usize = d.extras.active_tab.get_untracked();
+    let Some(sec_idx) = d.secondary_tab_index() else {
+        return false;
+    };
+    let pair: Option<(DocumentTab, DocumentTab)> =
+        d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+            Some((tabs.get(active_idx)?.clone(), tabs.get(sec_idx)?.clone()))
+        });
+    let Some((tab_a, tab_b)) = pair else {
+        return false;
+    };
+    let loc: StudioLocale = d.extras.locale.get_untracked();
+    let buf_a: Option<ImageBuffer> = match tab_a.kind {
+        ProjectKind::Photo => d.shot.try_get_untracked().map(|snap: Arc<Snapshot>| {
+            d.stretch
+                .get_untracked()
+                .unwrap_or_else(|| snap.buffer.clone())
+        }),
+        ProjectKind::Video => d
+            .extras
+            .video_frame
+            .get_untracked()
+            .or(tab_a.video_frame.clone()),
+    };
+    let buf_b: Option<ImageBuffer> = match tab_b.kind {
+        ProjectKind::Photo => Some(
+            tab_b
+                .stretch
+                .clone()
+                .unwrap_or_else(|| tab_b.snapshot.buffer.clone()),
+        ),
+        ProjectKind::Video => tab_b.video_frame.clone().or_else(|| {
+            tab_b.video.clone().and_then(|mut vs: VideoSession| {
+                let t: f64 = vs.get_project().get_playhead_sec();
+                vs.render_frame_at(t)
+                    .ok()
+                    .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f))
+            })
+        }),
+    };
+    let (Some(img_a), Some(img_b)) = (buf_a, buf_b) else {
+        return false;
+    };
+    let half_w: f32 = (bounds.get_width() - 8.0) * 0.5;
+    let left_vp: Rect = Rect::new(bounds.get_x(), bounds.get_y(), half_w, bounds.get_height());
+    let right_vp: Rect = Rect::new(
+        bounds.get_x() + half_w + 8.0,
+        bounds.get_y(),
+        half_w,
+        bounds.get_height(),
+    );
+    let rect_a: Rect = stage_for(d, left_vp, &img_a);
+    let rect_b: Rect = stage_for(d, right_vp, &img_b);
+    let kind_a: &str = match tab_a.kind {
+        ProjectKind::Photo => KIND_BADGE_PHOTO,
+        ProjectKind::Video => KIND_BADGE_VIDEO,
+    };
+    let kind_b: &str = match tab_b.kind {
+        ProjectKind::Photo => KIND_BADGE_PHOTO,
+        ProjectKind::Video => KIND_BADGE_VIDEO,
+    };
+    let badge_a: String = format!(
+        "A · {} [{kind_a}]",
+        shell::localize_tab_title(&tab_a.title, loc)
+    );
+    let badge_b: String = format!(
+        "B · {} [{kind_b}]",
+        shell::localize_tab_title(&tab_b.title, loc)
+    );
+    list.push(DrawCommand::PushClip(bounds));
+    list.push(DrawCommand::PushClip(left_vp));
+    list.push(DrawCommand::FillRoundedRect {
+        rect: rect_a,
+        color: Color::hex(0x161920),
+        radius: CornerRadius::all(0.0),
+        border: Border::new(2.0, Color::hex(0x6ee7d8)),
+    });
+    list.push(DrawCommand::Image {
+        rect: rect_a,
+        buffer: img_a,
+        radius: CornerRadius::all(0.0),
+        opacity: 1.0,
+    });
+    draw_canvas_badge(
+        list,
+        left_vp.get_x() + 10.0,
+        left_vp.get_y() + 10.0,
+        &badge_a,
+        Color::hex(0x6ee7d8),
+    );
+    list.push(DrawCommand::PopClip);
+    stroke(
+        list,
+        Point::new(bounds.get_x() + half_w + 4.0, bounds.get_y()),
+        Point::new(
+            bounds.get_x() + half_w + 4.0,
+            bounds.get_y() + bounds.get_height(),
+        ),
+        Color::hex(0x6ee7d8),
+        2.0,
+    );
+    list.push(DrawCommand::PushClip(right_vp));
+    list.push(DrawCommand::FillRoundedRect {
+        rect: rect_b,
+        color: Color::hex(0x161920),
+        radius: CornerRadius::all(0.0),
+        border: Border::new(1.5, Color::rgba(148, 163, 184, 140)),
+    });
+    list.push(DrawCommand::Image {
+        rect: rect_b,
+        buffer: img_b,
+        radius: CornerRadius::all(0.0),
+        opacity: 1.0,
+    });
+    draw_canvas_badge(
+        list,
+        right_vp.get_x() + 10.0,
+        right_vp.get_y() + 10.0,
+        &badge_b,
+        Color::hex(0x94a3b8),
+    );
+    list.push(DrawCommand::PopClip);
+    list.push(DrawCommand::PopClip);
+    true
 }
 
 /// Draw the selected preview and active gesture without changing the image.
@@ -1893,6 +2038,9 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     let crop_drag: CropDragState = Rc::new(Cell::new(None));
     let painter = move |rect: Rect, list: &mut DisplayList| {
         painting.set(rect);
+        if draw_dual_project(d, rect, list) {
+            return;
+        }
         if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
             video_studio::draw_video_canvas(d, rect, list);
             return;
@@ -1906,6 +2054,15 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
         draw(d, rect, list);
     };
     let handle = move |event: &Event| {
+        let b: Rect = bounds.get();
+        if let EventKind::PointerDown(p) = event.get_kind()
+            && d.extras.dual_project.get_untracked()
+            && b.get_width() > 200.0
+            && p.get_x() > b.get_x() + b.get_width() * 0.5
+        {
+            d.focus_dual_secondary();
+            return;
+        }
         if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
             video_studio::handle_video_viewport_event(d, event);
             return;
@@ -1913,10 +2070,9 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         #[cfg(not(target_env = "ohos"))]
         if d.library.get_untracked() == cut::PAGE {
-            cut::gesture(d, bounds.get(), event);
+            cut::gesture(d, b, event);
             return;
         }
-        let b: Rect = bounds.get();
         match event.get_kind() {
             EventKind::PointerDown(p) => {
                 last_cursor.set(Some((p.get_x(), p.get_y())));
@@ -2105,6 +2261,10 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     });
     watch(node, move || {
         let ws: WorkspaceMode = d.extras.workspace.get();
+        let _: bool = d.extras.dual_project.get();
+        let _: Option<usize> = d.extras.dual_secondary_tab.get();
+        let _: usize = d.extras.active_tab.get();
+        let _: usize = d.extras.tabs.with_ref(Vec::len);
         if ws == WorkspaceMode::VideoStudio {
             let _: Option<ImageBuffer> = d.extras.video_frame.get();
             let _: f32 = d.extras.video_zoom.get();
