@@ -340,6 +340,8 @@ fn transfer_layer(
             .layers()
             .get(idx)
             .ok_or_else(|| format!("{ERR_LAYER_INDEX_OOB}: {idx}"))?;
+        let adjustment: Option<LayerAdjustment> = layer.get_adjustment().cloned();
+        let style: Option<LayerStyle> = layer.get_style().cloned();
         TransferredLayer {
             name: name_override.unwrap_or_else(|| layer.get_name_ref().clone()),
             image: layer.source_image().clone(),
@@ -351,8 +353,8 @@ fn transfer_layer(
             lock_alpha: layer.get_lock_alpha(),
             lock_pixels: layer.get_lock_pixels(),
             curves: layer.curves(),
-            adjustment: layer.get_adjustment().cloned(),
-            style: layer.get_style().cloned(),
+            adjustment,
+            style,
             mask: layer.mask().map(|m: &[f32]| m.to_vec()),
             mask_enabled: layer.get_mask_enabled(),
         }
