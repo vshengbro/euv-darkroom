@@ -20,7 +20,7 @@ pub(crate) fn dispatch_video(
         TOOL_VIDEO_CREATE => Some(video_create(engine, sid, args)),
         TOOL_VIDEO_OPEN_PROJECT => Some(video_open_project(engine, sid, args)),
         TOOL_VIDEO_SAVE_PROJECT => Some(video_save_project(engine, sid, args)),
-        TOOL_VIDEO_PROBE => Some(video_probe(args)),
+        TOOL_VIDEO_PROBE => Some(video_probe(engine, args)),
         TOOL_VIDEO_ADD_TRACK => Some(video_add_track(engine, sid, args)),
         TOOL_VIDEO_ADD_CLIP => Some(video_add_clip(engine, sid, args)),
         TOOL_VIDEO_ADD_AUDIO_CLIP => Some(video_add_audio_clip(engine, sid, args)),
@@ -72,6 +72,7 @@ fn video_create(
     let id: String = sid
         .map(str::to_string)
         .unwrap_or_else(|| engine.allocate_session_id(PREFIX_VIDEO_SESSION));
+    engine.check_session_budget(&id, sandbox::estimate_video_bytes(&vs))?;
     engine.attach_video(id.clone(), vs);
     let mut out: Map<String, Value> = Map::new();
     out.insert(KEY_SESSION_ID.to_string(), Value::String(id.clone()));
@@ -100,7 +101,7 @@ fn video_open_project(
     let text: String = if let Some(inline) = opt_str(args, K_TEXT) {
         inline.to_string()
     } else if let Some(path) = path_opt {
-        let bytes: Vec<u8> = read_local_file(path)?;
+        let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
         String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?
     } else {
         return Err(ERR_NO_VIDEO_SOURCE.to_string());
@@ -121,6 +122,7 @@ fn video_open_project(
     let id: String = sid
         .map(str::to_string)
         .unwrap_or_else(|| engine.allocate_session_id(PREFIX_VIDEO_SESSION));
+    engine.check_session_budget(&id, sandbox::estimate_video_bytes(&vs))?;
     engine.attach_video(id.clone(), vs);
     if let Some(path) = path_opt
         && let Some(entry) = engine.get_mut_sessions().get_mut(&id)
@@ -150,6 +152,8 @@ fn video_save_project(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let path: &str = req_str(args, K_PATH)?;
+    let sandbox_cfg: AgentSandboxConfig = engine.get_sandbox().clone();
+    let _: PathBuf = sandbox_cfg.validate_write_path(path)?;
     let target_sid: String = engine.resolve_session_id(sid)?;
     let entry: &mut SessionEntry = engine
         .get_mut_sessions()
@@ -158,7 +162,7 @@ fn video_save_project(
     let json_text: String = match entry.get_mut_payload() {
         SessionPayload::Video(vs) => {
             let text: String = vs.get_project().to_json()?;
-            write_local_file(path, text.as_bytes())?;
+            write_sandboxed_file(&sandbox_cfg, path, text.as_bytes())?;
             vs.mark_saved();
             text
         }
@@ -176,13 +180,15 @@ fn video_save_project(
 /// Probes technical dimensions, fps, duration and audio stream presence of a local video file.
 ///
 /// # Arguments
+/// - `&AgentEngine` - Engine state carrying sandbox configuration.
 /// - `&Value` - Tool arguments (`path`).
 ///
 /// # Returns
 /// `Result<(Option<String>, u64, Value), String>` - Serialized `MediaProbe`.
-fn video_probe(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+fn video_probe(engine: &AgentEngine, args: &Value) -> Result<(Option<String>, u64, Value), String> {
     let path: &str = req_str(args, K_PATH)?;
-    let probe: MediaProbe = VideoIo::probe_file(path)?;
+    let resolved: PathBuf = engine.get_sandbox().validate_read_path(path)?;
+    let probe: MediaProbe = VideoIo::probe_file(&resolved.to_string_lossy())?;
     let val: Value = to_value(probe).map_err(|_| ERR_INVALID_ARG.to_string())?;
     Ok((None, 0, val))
 }
@@ -235,7 +241,13 @@ fn video_add_clip(
     let raw_kind: &Value = args
         .get(K_KIND)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_KIND}"))?;
-    let kind: ClipKind = from_value(raw_kind.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let kind: ClipKind = validation::deserialize_at(raw_kind, K_KIND)?;
+    match &kind {
+        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
+            let _: PathBuf = engine.get_sandbox().validate_read_path(path)?;
+        }
+        _ => {}
+    }
     let start_sec: f64 = req_f64(args, K_START_SEC)?;
     let duration_sec: f64 = req_f64(args, K_DURATION_SEC)?;
     let source_in_sec: f64 = opt_f64(args, K_SOURCE_IN_SEC, 0.0);
@@ -288,6 +300,7 @@ fn video_add_audio_clip(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let path: String = req_str(args, K_PATH)?.to_string();
+    let _: PathBuf = engine.get_sandbox().validate_read_path(&path)?;
     let start_sec: f64 = req_f64(args, K_START_SEC)?;
     let duration_sec: f64 = req_f64(args, K_DURATION_SEC)?;
     let source_in_sec: f64 = opt_f64(args, K_SOURCE_IN_SEC, 0.0);
@@ -470,11 +483,11 @@ fn video_set_clip_props(
 ) -> Result<(Option<String>, u64, Value), String> {
     let clip_id: u64 = req_u64(args, K_CLIP_ID)?;
     let transform: Option<ClipTransform> = match args.get(K_TRANSFORM) {
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_TRANSFORM)?),
         None => None,
     };
     let crop: Option<CropRect> = match args.get(K_CROP) {
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_CROP)?),
         None => None,
     };
     let aspect: Option<AspectPreset> = opt_str(args, K_ASPECT).map(|s: &str| parse_aspect(Some(s)));
@@ -501,11 +514,11 @@ fn video_set_clip_props(
     let reversed: Option<bool> = args.get(K_REVERSED).and_then(Value::as_bool);
     let freeze_update: Option<Option<f64>> = args.get(K_FREEZE_FRAME).map(|v: &Value| v.as_f64());
     let transition_in: Option<ClipTransition> = match args.get(K_TRANSITION_IN) {
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_TRANSITION_IN)?),
         None => None,
     };
     let transition_out: Option<ClipTransition> = match args.get(K_TRANSITION_OUT) {
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_TRANSITION_OUT)?),
         None => None,
     };
     let muted: Option<bool> = args.get(K_MUTED).and_then(Value::as_bool);
@@ -515,11 +528,12 @@ fn video_set_clip_props(
         .map(|v: f64| v as f32);
     let fade_in: Option<f64> = args.get(K_FADE_IN_SEC).and_then(Value::as_f64);
     let fade_out: Option<f64> = args.get(K_FADE_OUT_SEC).and_then(Value::as_f64);
+    let sandbox_cfg: AgentSandboxConfig = engine.get_sandbox().clone();
     mutate_video(engine, sid, |vs: &mut VideoSession| {
         let proj_w: u32 = vs.get_project().get_width();
         let proj_h: u32 = vs.get_project().get_height();
         let (src_w, src_h): (u32, u32) = if aspect.is_some() {
-            resolve_clip_source_dims(vs, clip_id).unwrap_or((proj_w, proj_h))
+            resolve_clip_source_dims(vs, &sandbox_cfg, clip_id).unwrap_or((proj_w, proj_h))
         } else {
             (proj_w, proj_h)
         };
@@ -576,11 +590,16 @@ fn video_set_clip_props(
 ///
 /// # Arguments
 /// - `&VideoSession` - Active timeline session.
+/// - `&AgentSandboxConfig` - Sandbox policy governing local image/video reads.
 /// - `u64` - Target clip identifier.
 ///
 /// # Returns
 /// `Option<(u32, u32)>` - Source `(width, height)` if resolvable from memory frames or media metadata.
-fn resolve_clip_source_dims(vs: &VideoSession, clip_id: u64) -> Option<(u32, u32)> {
+fn resolve_clip_source_dims(
+    vs: &VideoSession,
+    sandbox: &AgentSandboxConfig,
+    clip_id: u64,
+) -> Option<(u32, u32)> {
     let clip: &VideoClip = vs.find_clip(clip_id)?;
     match clip.get_kind() {
         ClipKind::MemoryFrames { source_id, .. } => vs
@@ -588,12 +607,15 @@ fn resolve_clip_source_dims(vs: &VideoSession, clip_id: u64) -> Option<(u32, u32
             .get(source_id)
             .and_then(|frames: &Arc<Vec<Rgba32FImage>>| frames.first())
             .map(Rgba32FImage::dimensions),
-        ClipKind::VideoFile { path } => VideoIo::probe_file(path)
-            .ok()
-            .filter(|p: &MediaProbe| p.get_width() > 0 && p.get_height() > 0)
-            .map(|p: MediaProbe| (p.get_width(), p.get_height())),
+        ClipKind::VideoFile { path } => {
+            let resolved: PathBuf = sandbox.validate_read_path(path).ok()?;
+            VideoIo::probe_file(&resolved.to_string_lossy())
+                .ok()
+                .filter(|p: &MediaProbe| p.get_width() > 0 && p.get_height() > 0)
+                .map(|p: MediaProbe| (p.get_width(), p.get_height()))
+        }
         ClipKind::ImageFile { path } => {
-            let bytes: Vec<u8> = read_local_file(path).ok()?;
+            let bytes: Vec<u8> = read_sandboxed_file(sandbox, path).ok()?;
             let ext: &str = path.rsplit('.').next().unwrap_or("");
             let meta: MediaMetadata = Formats::inspect_metadata(&bytes, ext);
             if meta.get_width() > 0 && meta.get_height() > 0 {
@@ -624,7 +646,7 @@ fn video_set_clip_grade(
     let raw: &Value = args
         .get(K_GRADE)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_GRADE}"))?;
-    let grade: VideoPsGrade = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let grade: VideoPsGrade = validation::deserialize_with_defaults(raw, K_GRADE)?;
     mutate_video(engine, sid, |vs: &mut VideoSession| {
         vs.mutate_clip(clip_id, |clip: &mut VideoClip| {
             clip.set_grade(grade);
@@ -653,7 +675,7 @@ fn video_add_mask(
     let raw: &Value = args
         .get(K_MASK)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_MASK}"))?;
-    let mut mask: VideoMask = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let mut mask: VideoMask = validation::deserialize_at(raw, K_MASK)?;
     mutate_video(engine, sid, |vs: &mut VideoSession| {
         if mask.get_id() == 0 {
             let id: u64 = vs.get_mut_project().allocate_id();
@@ -688,8 +710,7 @@ fn video_track_motion(
     let raw_patch: &Value = args
         .get(K_PATCH)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PATCH}"))?;
-    let patch: TrackPatch =
-        from_value(raw_patch.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let patch: TrackPatch = validation::deserialize_with_defaults(raw_patch, K_PATCH)?;
     let mask_id_opt: Option<u64> = args.get(K_MASK_ID).and_then(Value::as_u64);
     let frame_count: usize = opt_u32(args, K_FRAME_COUNT, 8).clamp(2, 120) as usize;
     mutate_video(engine, sid, |vs: &mut VideoSession| {
@@ -781,6 +802,7 @@ fn video_render_frame(
     }
     if let Some(photo_sid) = to_photo {
         let doc: Document = Document::new(frame)?;
+        engine.check_session_budget(&photo_sid, sandbox::estimate_document_bytes(&doc))?;
         engine.attach_photo(photo_sid.clone(), doc);
         out.insert(K_PHOTO_SESSION_ID.to_string(), Value::String(photo_sid));
     }
@@ -802,12 +824,14 @@ fn video_export(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let output_path: &str = req_str(args, K_OUTPUT_PATH)?;
+    let resolved_out: PathBuf = engine.get_sandbox().validate_write_path(output_path)?;
+    let resolved_str: String = resolved_out.to_string_lossy().to_string();
     let opts: VideoExportOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => VideoExportOptions::default(),
     };
     mutate_video(engine, sid, |vs: &mut VideoSession| {
-        let frames: usize = VideoIo::export_to_file(vs, output_path, &opts)?;
+        let frames: usize = VideoIo::export_to_file(vs, &resolved_str, &opts)?;
         let mut out: Map<String, Value> = Map::new();
         out.insert(
             K_OUTPUT_PATH.to_string(),

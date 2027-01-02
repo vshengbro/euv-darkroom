@@ -47,7 +47,7 @@ fn develop_adjust(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let mut adj: Adjustments = match args.get(K_ADJUSTMENTS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_ADJUSTMENTS)?,
         None => Adjustments::default(),
     };
     let auto_levels: bool = opt_bool(args, K_AUTO_LEVELS, false);
@@ -121,7 +121,7 @@ fn develop_color_grade(
     let raw: &Value = args
         .get(K_GRADE)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_GRADE}"))?;
-    let grade: ColorGrade = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let grade: ColorGrade = validation::deserialize_with_defaults(raw, K_GRADE)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         let graded: Rgba32FImage = Develop::color_grade(doc.active_image(), &grade);
         doc.edit(Edit::Filter(graded))?;
@@ -148,7 +148,7 @@ fn develop_curves(
     let raw: &Value = args
         .get(K_CURVES)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CURVES}"))?;
-    let curves: [[f32; 5]; 4] = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let curves: [[f32; 5]; 4] = validation::deserialize_at(raw, K_CURVES)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         doc.edit(Edit::Curves(curves))?;
         let mut out: Map<String, Value> = Map::new();
@@ -174,7 +174,7 @@ fn develop_apply_lut(
     let cube_text: String = if let Some(inline) = opt_str(args, K_CUBE_TEXT) {
         inline.to_string()
     } else if let Some(path) = opt_str(args, K_PATH) {
-        let bytes: Vec<u8> = read_local_file(path)?;
+        let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
         String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?
     } else {
         return Err(ERR_NO_LUT_INPUT.to_string());
@@ -207,8 +207,7 @@ fn develop_denoise(
     let raw: &Value = args
         .get(K_PROFILE)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PROFILE}"))?;
-    let profile: DenoiseProfile =
-        from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let profile: DenoiseProfile = validation::deserialize_with_defaults(raw, K_PROFILE)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         let out_img: Rgba32FImage = Develop::denoise_advanced(doc.active_image(), &profile);
         doc.edit(Edit::Filter(out_img))?;
@@ -275,7 +274,7 @@ fn develop_lens_correct(
     let raw: &Value = args
         .get(K_LENS)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_LENS}"))?;
-    let lens: LensCorrection = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let lens: LensCorrection = validation::deserialize_with_defaults(raw, K_LENS)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         let out_img: Rgba32FImage = Develop::lens_correct(doc.active_image(), &lens);
         doc.edit(Edit::Filter(out_img))?;
@@ -328,7 +327,7 @@ fn develop_hdr_merge(
 ) -> Result<(Option<String>, u64, Value), String> {
     let fusion: bool = opt_bool(args, K_FUSION, false);
     let ev_offsets: Vec<f32> = match args.get(K_EV_OFFSETS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_at(v, K_EV_OFFSETS)?,
         None => Vec::new(),
     };
     mutate_photo(engine, sid, |doc: &mut Document| {
@@ -396,16 +395,17 @@ fn develop_raw_open(
 ) -> Result<(Option<String>, u64, Value), String> {
     let path: &str = req_str(args, K_PATH)?;
     let opts: RawDevelopOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => RawDevelopOptions::default(),
     };
-    let bytes: Vec<u8> = read_local_file(path)?;
+    let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
     let img: Rgba32FImage = Formats::decode_raw_with_options(&bytes, &opts)?;
     let (w, h): (u32, u32) = img.dimensions();
     let doc: Document = Document::new(img)?;
     let id: String = sid
         .map(str::to_string)
         .unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&id, sandbox::estimate_document_bytes(&doc))?;
     engine.attach_photo(id.clone(), doc);
     if let Some(entry) = engine.get_mut_sessions().get_mut(&id) {
         entry.set_source_path(Some(path.to_string()));

@@ -48,7 +48,7 @@ fn astro_stack(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let opts: StackOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => StackOptions::default(),
     };
     let use_sel: bool = opt_bool(args, K_USE_SELECTION, false);
@@ -109,7 +109,7 @@ fn astro_analyze(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let opts: StackOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => StackOptions::default(),
     };
     read_photo(engine, sid, |doc: &Document| {
@@ -160,7 +160,7 @@ fn astro_drizzle(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let opts: DrizzleOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => DrizzleOptions::default(),
     };
     let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
@@ -176,6 +176,7 @@ fn astro_drizzle(
     let new_doc: Document = Document::new(drizzled)?;
     let target_sid: String =
         output_sid_opt.unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
     engine.attach_photo(target_sid.clone(), new_doc);
     let mut out: Map<String, Value> = Map::new();
     out.insert(
@@ -202,7 +203,7 @@ fn astro_deconvolve(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let opts: DeconvolveOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => DeconvolveOptions::default(),
     };
     mutate_photo(engine, sid, |doc: &mut Document| {
@@ -229,9 +230,9 @@ fn astro_wavelets(
     let raw_gains: &Value = args
         .get(K_GAINS)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_GAINS}"))?;
-    let gains: [f32; 6] = from_value(raw_gains.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let gains: [f32; 6] = validation::deserialize_at(raw_gains, K_GAINS)?;
     let noise: [f32; 6] = match args.get(K_NOISE) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_at(v, K_NOISE)?,
         None => [0.0; 6],
     };
     let guard: f32 = opt_f32(args, K_GUARD, 0.5);
@@ -317,7 +318,7 @@ fn astro_stack_comet(
     let raw: &Value = args
         .get(K_OPTIONS)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_OPTIONS}"))?;
-    let opts: CometOptions = from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let opts: CometOptions = validation::deserialize_with_defaults(raw, K_OPTIONS)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         let refs: Vec<&Rgba32FImage> = doc.images();
         let count: usize = refs.len();
@@ -346,8 +347,7 @@ fn astro_derotate_planet(
     let raw: &Value = args
         .get(K_OPTIONS)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_OPTIONS}"))?;
-    let opts: DerotationOptions =
-        from_value(raw.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let opts: DerotationOptions = validation::deserialize_with_defaults(raw, K_OPTIONS)?;
     mutate_photo(engine, sid, |doc: &mut Document| {
         let refs: Vec<&Rgba32FImage> = doc.images();
         let count: usize = refs.len();
@@ -409,7 +409,7 @@ fn astro_rgb_dispersion(
 ) -> Result<(Option<String>, u64, Value), String> {
     let apply: bool = opt_bool(args, K_APPLY, false);
     let manual: Option<[f32; 4]> = match args.get(K_OFFSETS) {
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_at(v, K_OFFSETS)?),
         None => None,
     };
     if apply {

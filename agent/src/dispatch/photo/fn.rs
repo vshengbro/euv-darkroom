@@ -30,10 +30,7 @@ pub(crate) fn dispatch_photo(
             Ok(layers_json(doc))
         })),
         TOOL_LAYER_ADD => Some(layer_add(engine, sid, args)),
-        TOOL_LAYER_DUPLICATE => Some(mutate_photo(engine, sid, |doc: &mut Document| {
-            doc.edit(Edit::Duplicate)?;
-            Ok(layers_json(doc))
-        })),
+        TOOL_LAYER_DUPLICATE => Some(layer_duplicate(engine, sid)),
         TOOL_LAYER_REMOVE => Some(mutate_photo(engine, sid, |doc: &mut Document| {
             doc.edit(Edit::Delete)?;
             Ok(layers_json(doc))
@@ -154,11 +151,13 @@ fn create_photo_session(
         Some(v) => parse_rgba(v)?,
         None => [0.0, 0.0, 0.0, 0.0],
     };
-    let img: Rgba32FImage = Rgba32FImage::from_pixel(width, height, Rgba(fill));
-    let doc: Document = Document::new(img)?;
     let sid: String = requested_sid
         .map(str::to_string)
         .unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    let est_bytes: usize = sandbox::estimate_image_bytes(width, height);
+    engine.check_session_budget(&sid, est_bytes)?;
+    let img: Rgba32FImage = Rgba32FImage::from_pixel(width, height, Rgba(fill));
+    let doc: Document = Document::new(img)?;
     let out: Value = layers_json(&doc);
     engine.attach_photo(sid.clone(), doc);
     Ok((Some(sid), 0, out))
@@ -179,7 +178,7 @@ fn open_photo_file(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let path: &str = req_str(args, K_PATH)?;
-    let bytes: Vec<u8> = read_local_file(path)?;
+    let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
     let ext: String = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let doc: Document = if ext == K_DARKROOM_EXT {
         Document::decode(&bytes)?
@@ -233,6 +232,7 @@ fn open_photo_file(
     let sid: String = requested_sid
         .map(str::to_string)
         .unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&sid, sandbox::estimate_document_bytes(&doc))?;
     let summary: Value = layers_json(&doc);
     engine.attach_photo(sid.clone(), doc);
     if let Some(entry) = engine.get_mut_sessions().get_mut(&sid) {
@@ -273,7 +273,7 @@ fn save_photo_project(
         }
         SessionPayload::Video(_) => return Err(ERR_NOT_PHOTO.to_string()),
     };
-    write_local_file(path, &bytes)?;
+    write_sandboxed_file(engine.get_sandbox(), path, &bytes)?;
     let rev: u64 = if let Some(entry) = engine.get_mut_sessions().get_mut(&sid) {
         entry.mark_saved();
         entry.set_source_path(Some(path.to_string()));
@@ -307,9 +307,11 @@ fn export_photo_image(
         .unwrap_or(K_PNG_EXT)
         .to_ascii_lowercase();
     let opts: ExportOptions = match args.get(K_OPTIONS) {
-        Some(v) => from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?,
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
         None => ExportOptions::default(),
     };
+    let sandbox_cfg: AgentSandboxConfig = engine.get_sandbox().clone();
+    let _: PathBuf = sandbox_cfg.validate_write_path(path)?;
     read_photo(engine, requested_sid, |doc: &Document| {
         let bytes: Vec<u8> = if ext == K_PSD_EXT || ext == K_PSB_EXT {
             let psd_layers: Vec<PsdLayer> = doc
@@ -339,7 +341,7 @@ fn export_photo_image(
             let composite: Rgba32FImage = doc.render();
             Formats::encode_with_options(&composite, &ext, &opts)?
         };
-        write_local_file(path, &bytes)?;
+        write_sandboxed_file(&sandbox_cfg, path, &bytes)?;
         let mut out: Map<String, Value> = Map::new();
         out.insert(K_PATH.to_string(), Value::String(path.to_string()));
         out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
@@ -555,10 +557,18 @@ fn layer_add(
         Some(v) => Some(parse_rgba(v)?),
         None => None,
     };
-    mutate_photo(engine, sid, |doc: &mut Document| {
+    let sandbox_cfg: AgentSandboxConfig = engine.get_sandbox().clone();
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let (cw, ch): (u32, u32) = engine
+        .photo_document(&target_sid)
+        .ok_or_else(|| ERR_NOT_PHOTO.to_string())?
+        .active_image()
+        .dimensions();
+    engine.check_memory_budget(sandbox::estimate_image_bytes(cw, ch))?;
+    mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
         let (w, h): (u32, u32) = doc.active_image().dimensions();
         let img: Rgba32FImage = if let Some(path) = path_opt {
-            let bytes: Vec<u8> = read_local_file(&path)?;
+            let bytes: Vec<u8> = read_sandboxed_file(&sandbox_cfg, &path)?;
             let ext: &str = path.rsplit('.').next().unwrap_or(K_PNG_EXT);
             let mut decoded: Vec<Rgba32FImage> = Formats::decode(&bytes, ext)?;
             decoded
@@ -569,6 +579,31 @@ fn layer_add(
             Rgba32FImage::from_pixel(w, h, Rgba(fill_opt.unwrap_or([0.0; 4])))
         };
         doc.edit(Edit::Add(name, img))?;
+        Ok(layers_json(doc))
+    })
+}
+
+/// Duplicates the active layer while enforcing the configured pixel memory budget.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layer stack.
+fn layer_duplicate(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let (cw, ch): (u32, u32) = engine
+        .photo_document(&target_sid)
+        .ok_or_else(|| ERR_NOT_PHOTO.to_string())?
+        .active_image()
+        .dimensions();
+    engine.check_memory_budget(sandbox::estimate_image_bytes(cw, ch))?;
+    mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
+        doc.edit(Edit::Duplicate)?;
         Ok(layers_json(doc))
     })
 }
@@ -722,7 +757,7 @@ fn layer_adjustment(
         .to_string();
     let adj: Option<LayerAdjustment> = match args.get(K_ADJUSTMENT) {
         None | Some(Value::Null) => None,
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_at(v, K_ADJUSTMENT)?),
     };
     mutate_photo(engine, sid, |doc: &mut Document| {
         if add_new {
@@ -751,7 +786,7 @@ fn layer_style(
 ) -> Result<(Option<String>, u64, Value), String> {
     let style: Option<LayerStyle> = match args.get(K_STYLE) {
         None | Some(Value::Null) => None,
-        Some(v) => Some(from_value(v.clone()).map_err(|_| ERR_INVALID_ARG.to_string())?),
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_STYLE)?),
     };
     mutate_photo(engine, sid, |doc: &mut Document| {
         doc.edit(Edit::SetLayerStyle(style))?;
@@ -1390,7 +1425,16 @@ fn transform_resize(
     let w: u32 = req_u32(args, K_WIDTH)?;
     let h: u32 = req_u32(args, K_HEIGHT)?;
     let filter: ResampleFilter = parse_filter(opt_str(args, K_FILTER));
-    mutate_photo(engine, sid, |doc: &mut Document| {
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let (layer_count, old_bytes): (usize, usize) = {
+        let doc: &Document = engine
+            .photo_document(&target_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        (doc.layers().len(), sandbox::estimate_document_bytes(doc))
+    };
+    let new_bytes: usize = sandbox::estimate_image_bytes(w, h).saturating_mul(layer_count.max(1));
+    engine.check_memory_budget(new_bytes.saturating_sub(old_bytes))?;
+    mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
         doc.edit(Edit::ResizeFiltered(w, h, filter))?;
         Ok(layers_json(doc))
     })
@@ -1417,7 +1461,16 @@ fn transform_canvas_size(
         Some(v) => parse_rgba(v)?,
         None => [0.0; 4],
     };
-    mutate_photo(engine, sid, |doc: &mut Document| {
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let (layer_count, old_bytes): (usize, usize) = {
+        let doc: &Document = engine
+            .photo_document(&target_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        (doc.layers().len(), sandbox::estimate_document_bytes(doc))
+    };
+    let new_bytes: usize = sandbox::estimate_image_bytes(w, h).saturating_mul(layer_count.max(1));
+    engine.check_memory_budget(new_bytes.saturating_sub(old_bytes))?;
+    mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
         doc.edit(Edit::CanvasSize(w, h, anchor, fill))?;
         Ok(layers_json(doc))
     })
@@ -1499,12 +1552,10 @@ fn transform_perspective(
     sid: Option<&str>,
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
-    let matrix: [[f64; 3]; 3] = from_value(
-        args.get(K_MATRIX)
-            .cloned()
-            .ok_or_else(|| ERR_MISSING_ARG.to_string())?,
-    )
-    .map_err(|_| ERR_INVALID_ARG.to_string())?;
+    let raw_mat: &Value = args
+        .get(K_MATRIX)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_MATRIX}"))?;
+    let matrix: [[f64; 3]; 3] = validation::deserialize_at(raw_mat, K_MATRIX)?;
     let filter: ResampleFilter = parse_filter(opt_str(args, K_FILTER));
     mutate_photo(engine, sid, |doc: &mut Document| {
         doc.edit(Edit::PerspectiveTransform(matrix, filter))?;

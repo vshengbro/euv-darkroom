@@ -1,8 +1,11 @@
 mod astro;
+mod automation;
+mod checkpoint;
 mod common;
 mod develop;
 mod inspect;
 mod photo;
+mod planner;
 mod router;
 mod video;
 
