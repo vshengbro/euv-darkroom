@@ -319,3 +319,159 @@ impl VideoFrameCache {
         self.get_mut_entries().insert(key, frame);
     }
 }
+
+/// Inherent implementation of [`RenderSessionAccess`].
+impl<'a> RenderSessionAccess<'a> {
+    /// Borrows the underlying [`VideoSession`] immutably.
+    ///
+    /// # Returns
+    /// - `&VideoSession` - Shared session reference.
+    pub(crate) fn session(&self) -> &VideoSession {
+        match self {
+            Self::Exclusive(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    /// Looks up a cached decoded source frame for `(source, frame_idx, width, height)`.
+    ///
+    /// # Arguments
+    /// - `&str` - Source media path or key.
+    /// - `i64` - Discrete source frame index.
+    /// - `u32` - Expected cached width (`0` for native still images).
+    /// - `u32` - Expected cached height (`0` for native still images).
+    ///
+    /// # Returns
+    /// - `Option<Arc<Rgba32FImage>>` - Shared cached frame on hit.
+    pub(crate) fn get_source_frame(
+        &mut self,
+        source: &str,
+        frame_idx: i64,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<Rgba32FImage>> {
+        match self {
+            Self::Exclusive(s) => s
+                .get_mut_frame_cache()
+                .get(source, frame_idx, width, height),
+            Self::Shared(s) => {
+                let mut guard: MutexGuard<'_, FrameCache> = s
+                    .get_concurrent_frame_cache()
+                    .lock()
+                    .unwrap_or_else(|e: PoisonError<MutexGuard<'_, FrameCache>>| e.into_inner());
+                guard.get(source, frame_idx, width, height)
+            }
+        }
+    }
+
+    /// Stores a decoded source frame under its image dimensions.
+    ///
+    /// # Arguments
+    /// - `String` - Source key.
+    /// - `i64` - Discrete source frame index.
+    /// - `Arc<Rgba32FImage>` - Shared decoded linear frame.
+    pub(crate) fn insert_source_frame(
+        &mut self,
+        source: String,
+        frame_idx: i64,
+        frame: Arc<Rgba32FImage>,
+    ) {
+        match self {
+            Self::Exclusive(s) => s.get_mut_frame_cache().insert(source, frame_idx, frame),
+            Self::Shared(s) => {
+                let mut guard: MutexGuard<'_, FrameCache> = s
+                    .get_concurrent_frame_cache()
+                    .lock()
+                    .unwrap_or_else(|e: PoisonError<MutexGuard<'_, FrameCache>>| e.into_inner());
+                guard.insert(source, frame_idx, frame);
+            }
+        }
+    }
+
+    /// Stores a decoded source frame under explicit dimension keys.
+    ///
+    /// # Arguments
+    /// - `String` - Source key.
+    /// - `i64` - Discrete source frame index.
+    /// - `u32` - Key width (`0` for native still images).
+    /// - `u32` - Key height (`0` for native still images).
+    /// - `Arc<Rgba32FImage>` - Shared decoded linear frame.
+    pub(crate) fn insert_source_frame_with_dims(
+        &mut self,
+        source: String,
+        frame_idx: i64,
+        width: u32,
+        height: u32,
+        frame: Arc<Rgba32FImage>,
+    ) {
+        match self {
+            Self::Exclusive(s) => s
+                .get_mut_frame_cache()
+                .insert_with_dims(source, frame_idx, width, height, frame),
+            Self::Shared(s) => {
+                let mut guard: MutexGuard<'_, FrameCache> = s
+                    .get_concurrent_frame_cache()
+                    .lock()
+                    .unwrap_or_else(|e: PoisonError<MutexGuard<'_, FrameCache>>| e.into_inner());
+                guard.insert_with_dims(source, frame_idx, width, height, frame);
+            }
+        }
+    }
+
+    /// Resolves and caches a parsed 3D `.cube` LUT on either the exclusive or concurrent session LUT cache.
+    ///
+    /// # Arguments
+    /// - `Option<&str>` - Optional inline `.cube` text.
+    ///
+    /// # Returns
+    /// - `Option<Arc<CubeLut>>` - Parsed shared 3D LUT when valid.
+    pub(crate) fn resolve_lut(&mut self, cube_text: Option<&str>) -> Option<Arc<CubeLut>> {
+        let text: &str = cube_text?;
+        match self {
+            Self::Exclusive(s) => {
+                if let Some(cached) = s.get_lut_cache().get(text) {
+                    return Some(Arc::clone(cached));
+                }
+                let parsed: Arc<CubeLut> = Arc::new(CubeLut::parse_cube(text).ok()?);
+                let cache: &mut BTreeMap<String, Arc<CubeLut>> = s.get_mut_lut_cache();
+                if cache.len() >= MAX_LUT_CACHE_ENTRIES
+                    && let Some(first_key) = cache.keys().next().cloned()
+                {
+                    cache.remove(&first_key);
+                }
+                cache.insert(text.to_string(), Arc::clone(&parsed));
+                Some(parsed)
+            }
+            Self::Shared(s) => {
+                if let Some(cached) = s.get_lut_cache().get(text) {
+                    return Some(Arc::clone(cached));
+                }
+                {
+                    let guard: MutexGuard<'_, BTreeMap<String, Arc<CubeLut>>> =
+                        s.get_concurrent_lut_cache().lock().unwrap_or_else(
+                            |e: PoisonError<MutexGuard<'_, BTreeMap<String, Arc<CubeLut>>>>| {
+                                e.into_inner()
+                            },
+                        );
+                    if let Some(cached) = guard.get(text) {
+                        return Some(Arc::clone(cached));
+                    }
+                }
+                let parsed: Arc<CubeLut> = Arc::new(CubeLut::parse_cube(text).ok()?);
+                let mut guard: MutexGuard<'_, BTreeMap<String, Arc<CubeLut>>> =
+                    s.get_concurrent_lut_cache().lock().unwrap_or_else(
+                        |e: PoisonError<MutexGuard<'_, BTreeMap<String, Arc<CubeLut>>>>| {
+                            e.into_inner()
+                        },
+                    );
+                if guard.len() >= MAX_LUT_CACHE_ENTRIES
+                    && let Some(first_key) = guard.keys().next().cloned()
+                {
+                    guard.remove(&first_key);
+                }
+                guard.insert(text.to_string(), Arc::clone(&parsed));
+                Some(parsed)
+            }
+        }
+    }
+}

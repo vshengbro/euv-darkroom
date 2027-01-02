@@ -404,73 +404,217 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
     })
 }
 
-/// Mount the compact desktop multi-document tab strip.
+/// Localize a stored multi-project tab title for display in the active interface language.
+///
+/// # Arguments
+///
+/// - `&str` - Raw tab title stored on `DocumentTab`.
+/// - `StudioLocale` - Active UI locale.
+///
+/// # Returns
+///
+/// - `String`: Localized display title.
+pub(crate) fn localize_tab_title(title_text: &str, loc: StudioLocale) -> String {
+    if loc == StudioLocale::En {
+        if let Some(rest) = title_text.strip_prefix(i18n::L_TAB_PREFIX.0) {
+            return format!("{}{rest}", i18n::L_TAB_PREFIX.1);
+        }
+        if let Some(rest) = title_text.strip_prefix(i18n::L_VIDEO_TAB_PREFIX.0) {
+            return format!("{}{rest}", i18n::L_VIDEO_TAB_PREFIX.1);
+        }
+        if let Some(rest) = title_text.strip_prefix(i18n::L_FORK_PREFIX.0) {
+            return format!("{}{rest}", i18n::L_FORK_PREFIX.1);
+        }
+    }
+    title_text.to_owned()
+}
+
+/// Format the compact single-process multi-project RAM and project count readout.
+///
+/// # Arguments
+///
+/// - `usize` - Number of open project tabs.
+/// - `u64` - Summed estimated workspace memory in bytes.
+/// - `StudioLocale` - Active UI locale.
+///
+/// # Returns
+///
+/// - `String`: Formatted telemetry badge text.
+fn format_workspace_ram(count: usize, ram_bytes: u64, loc: StudioLocale) -> String {
+    let mb: f64 = ram_bytes as f64 / (1024.0 * 1024.0);
+    match loc {
+        StudioLocale::Zh => format!("{count} 项目 · {mb:.1} MB"),
+        StudioLocale::En => {
+            let unit: &str = if count == 1 { "Project" } else { "Projects" };
+            format!("{count} {unit} · {mb:.1} MB")
+        }
+    }
+}
+
+/// Build a wrapping flex strip that keeps many open tabs and controls unclipped on narrow viewports.
+///
+/// # Arguments
+///
+/// - `Vec<NodeId>` - Child buttons and labels.
+///
+/// # Returns
+///
+/// - `NodeId`: Wrapping row container.
+fn tab_wrap_row(children: Vec<NodeId>) -> NodeId {
+    let strip_style: Style = style! {
+        Flex::Direction(FlexDirection::Row)
+        Flex::Wrap(FlexWrap::Wrap)
+        Flex::AlignItems(AlignItems::Center)
+        Width::Size(Length::Percent(100.0))
+        Space::Gap(Length::Number(6.0))
+    };
+    let strip: NodeId = view! { row{style:strip_style} };
+    Context::current().append_many(strip, &children);
+    strip
+}
+
+/// Render the mixed Photo + Video multi-project tab strip with Dual-Project controls and RAM badge.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active editor signals.
-/// - `Signal<Size>` - Live viewport size signal.
+/// - `Signal<Size>` - Viewport size signal.
 ///
 /// # Returns
 ///
-/// - `NodeId`: Document tab strip host.
+/// - `NodeId`: Multi-project tab strip host.
 fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
     let host: NodeId = dynamic(move || {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();
         let loc: StudioLocale = d.extras.locale.get();
-        let tab_list: Vec<(usize, String, bool)> =
-            d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
-                tabs.iter()
-                    .enumerate()
-                    .map(|(i, tab): (usize, &DocumentTab)| (i, tab.title.clone(), tab.dirty))
-                    .collect()
-            });
-        if ws != WorkspaceMode::Photo || (w < 1040.0 && tab_list.len() <= 1) {
+        let dual_on: bool = d.extras.dual_project.get();
+        let _: Option<usize> = d.extras.dual_secondary_tab.get();
+        let active_jobs: BTreeMap<u64, ProjectJobState> = d.extras.project_jobs.get();
+        let tab_list: Vec<TabStripItem> = d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+            tabs.iter()
+                .enumerate()
+                .map(|(i, tab): (usize, &DocumentTab)| {
+                    (
+                        i,
+                        tab.id,
+                        tab.kind,
+                        tab.title.clone(),
+                        tab.dirty,
+                        tab.ram_bytes,
+                    )
+                })
+                .collect()
+        });
+        let show_ws: bool = matches!(ws, WorkspaceMode::Photo | WorkspaceMode::VideoStudio);
+        if !show_ws || (w < 1040.0 && tab_list.len() <= 1) {
             return Vec::new();
         }
         let active: usize = d.extras.active_tab.get();
-        let multiple: bool = tab_list.len() > 1;
-        let mut items: Vec<NodeId> = Vec::with_capacity(tab_list.len() * 2 + 2);
-        for (idx, title_text, is_dirty) in tab_list {
-            let localized: String = if loc == StudioLocale::En {
-                if let Some(rest) = title_text.strip_prefix(i18n::L_TAB_PREFIX.0) {
-                    format!("{}{rest}", i18n::L_TAB_PREFIX.1)
-                } else {
-                    title_text
-                }
-            } else {
-                title_text
+        let count: usize = tab_list.len();
+        let multiple: bool = count > 1;
+        let total_ram: u64 = d.total_workspace_ram_bytes();
+        let mut items: Vec<NodeId> = Vec::with_capacity(count * 2 + 6);
+        for (idx, tid, kind, title_text, is_dirty, _) in &tab_list {
+            let localized: String = localize_tab_title(title_text, loc);
+            let is_busy: bool = active_jobs.contains_key(tid);
+            let mut caption: String = match kind {
+                ProjectKind::Photo => localized,
+                ProjectKind::Video => format!("[V] {localized}"),
             };
-            let caption: String = if is_dirty {
-                format!("{localized} •")
-            } else {
-                localized
-            };
-            items.push(button(&caption, idx == active, move || {
-                d.switch_doc_tab(idx);
+            if *is_dirty {
+                caption.push_str(" ●");
+            }
+            if is_busy {
+                caption.push_str(" …");
+            }
+            let target_idx: usize = *idx;
+            items.push(button(&caption, target_idx == active, move || {
+                d.switch_doc_tab(target_idx);
             }));
             if multiple {
                 items.push(button(TAB_CLOSE_BTN, false, move || {
-                    d.close_doc_tab(idx, false);
+                    d.close_doc_tab(target_idx, false);
                 }));
             }
         }
         items.push(button(i18n::tr(loc, i18n::L_NEW_TAB), false, move || {
             d.add_doc_tab();
         }));
-        items.push(spacer());
-        vec![row(items)]
+        items.push(button(
+            i18n::tr(loc, i18n::L_NEW_VIDEO_TAB),
+            false,
+            move || {
+                d.add_video_tab();
+            },
+        ));
+        items.push(button(i18n::tr(loc, i18n::L_FORK_TAB), false, move || {
+            d.fork_active_tab();
+        }));
+        items.push(button(
+            i18n::tr(loc, i18n::L_DUAL_PROJECT),
+            dual_on && multiple,
+            move || {
+                d.toggle_dual_project();
+            },
+        ));
+        let ram_text: String = format_workspace_ram(count, total_ram, loc);
+        let ram_style: Style = label_style(11.5, readout_fg(live_theme()));
+        let ram_pill: NodeId = Context::current().text(ram_text, ram_style);
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[ram_pill]),
+            (),
+        );
+        items.push(ram_pill);
+        let mut rows: Vec<NodeId> = vec![tab_wrap_row(items)];
+        if dual_on
+            && multiple
+            && let Some(sec_idx) = d.secondary_tab_index()
+        {
+            let name_a: String = tab_list
+                .get(active)
+                .map_or_else(String::new, |entry: &TabStripItem| {
+                    localize_tab_title(&entry.3, loc)
+                });
+            let name_b: String = tab_list
+                .get(sec_idx)
+                .map_or_else(String::new, |entry: &TabStripItem| {
+                    localize_tab_title(&entry.3, loc)
+                });
+            let dual_lbl_text: String = match loc {
+                StudioLocale::Zh => format!("双项目 A: {name_a}  |  B: {name_b}"),
+                StudioLocale::En => format!("Dual A: {name_a}  |  B: {name_b}"),
+            };
+            let dual_lbl: NodeId = title(&dual_lbl_text);
+            rows.push(tab_wrap_row(vec![
+                dual_lbl,
+                button(i18n::tr(loc, i18n::L_DUAL_NEXT_B), false, move || {
+                    d.cycle_dual_secondary();
+                }),
+                button(i18n::tr(loc, i18n::L_DUAL_FOCUS_B), false, move || {
+                    d.focus_dual_secondary();
+                }),
+                button(i18n::tr(loc, i18n::L_SYNC_GRADE), true, move || {
+                    d.sync_grade_to_secondary();
+                }),
+                button(i18n::tr(loc, i18n::L_COPY_LAYER_B), false, move || {
+                    d.copy_layer_to_secondary();
+                }),
+            ]));
+        }
+        rows
     });
     Context::current().bind_style(host, move || {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();
         let count: usize = d.extras.tabs.with_ref(Vec::len);
-        let visible: bool = ws == WorkspaceMode::Photo && (w >= 1040.0 || count > 1);
+        let show_ws: bool = matches!(ws, WorkspaceMode::Photo | WorkspaceMode::VideoStudio);
+        let visible: bool = show_ws && (w >= 1040.0 || count > 1);
         style! {
             Flex::Direction(FlexDirection::Column)
             Flex::AlignItems(AlignItems::Stretch)
             Width::Size(Length::Percent(100.0))
+            Space::Gap(Length::Number(4.0))
             Flex::Shrink(FlexFactor::Number(0.0))
             Layout::Display(if visible { Display::Flex } else { Display::None })
         }
@@ -496,7 +640,9 @@ fn job_progress_bar(d: Desk) -> NodeId {
     };
     let host: NodeId = view! { column{style:host_style} };
     Context::current().bind_style(host, move || {
-        let active: bool = d.extras.job_progress.get().is_some();
+        let active_global: bool = d.extras.job_progress.get().is_some();
+        let active_tab_jobs: bool = !d.extras.project_jobs.get().is_empty();
+        let active: bool = active_global || active_tab_jobs;
         let in_video: bool = d.extras.workspace.get() == WorkspaceMode::VideoStudio;
         style! {
             host_style
@@ -509,9 +655,11 @@ fn job_progress_bar(d: Desk) -> NodeId {
         }
     });
     Context::current().bind_children(host, move || {
-        let Some((caption, frac)) = d.extras.job_progress.get() else {
+        let global_job: Option<(String, f32)> = d.extras.job_progress.get();
+        let tab_jobs: BTreeMap<u64, ProjectJobState> = d.extras.project_jobs.get();
+        if global_job.is_none() && tab_jobs.is_empty() {
             return Vec::new();
-        };
+        }
         let loc: StudioLocale = d.extras.locale.get();
         let tok: ThemeTokens = live_theme();
         let preset: StudioTheme = d.extras.studio_theme.get();
@@ -519,7 +667,6 @@ fn job_progress_bar(d: Desk) -> NodeId {
             Width::Size(Length::Number(140.0))
             Height::Size(Length::Number(8.0))
         };
-        let prog: NodeId = EuvProgress::new(frac, tok).style(bar_style).mount();
         let pill_style: Style = style! {
             Flex::Direction(FlexDirection::Row)
             Flex::AlignItems(AlignItems::Center)
@@ -530,16 +677,36 @@ fn job_progress_bar(d: Desk) -> NodeId {
             Paint::Radius(Length::Number(8.0))
             Interact::PointerEvents(PointerEvents::Auto)
         };
-        let lbl: NodeId = label(&caption);
-        let cancel_btn: NodeId = button(i18n::tr(loc, i18n::L_CANCEL_JOB), false, move || {
-            cancel_active_job(d);
-        });
-        let pill: NodeId = view! { row{style:pill_style {lbl} {prog} {cancel_btn}} };
-        Context::current().get_scene().with_write(
-            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[pill]),
-            (),
-        );
-        vec![pill]
+        let mut pills: Vec<NodeId> = Vec::new();
+        if let Some((caption, frac)) = global_job {
+            let prog: NodeId = EuvProgress::new(frac, tok).style(bar_style).mount();
+            let lbl: NodeId = label(&caption);
+            let cancel_btn: NodeId = button(i18n::tr(loc, i18n::L_CANCEL_JOB), false, move || {
+                cancel_active_job(d);
+            });
+            let pill: NodeId = view! { row{style:pill_style {lbl} {prog} {cancel_btn}} };
+            Context::current().get_scene().with_write(
+                |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[pill]),
+                (),
+            );
+            pills.push(pill);
+        }
+        for job in tab_jobs.values() {
+            let tid: u64 = job.tab_id;
+            let prog: NodeId = EuvProgress::new(job.progress, tok).style(bar_style).mount();
+            let caption: String = format!("#{tid} · {}", job.label);
+            let lbl: NodeId = label(&caption);
+            let cancel_btn: NodeId = button(i18n::tr(loc, i18n::L_CANCEL_JOB), false, move || {
+                cancel_tab_job(d, tid);
+            });
+            let pill: NodeId = view! { row{style:pill_style {lbl} {prog} {cancel_btn}} };
+            Context::current().get_scene().with_write(
+                |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[pill]),
+                (),
+            );
+            pills.push(pill);
+        }
+        pills
     });
     host
 }

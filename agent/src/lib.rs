@@ -5,12 +5,13 @@
 mod catalog;
 mod dispatch;
 mod engine;
+mod hub;
 mod protocol;
 mod sandbox;
 mod ui_bridge;
 mod validation;
 
-pub use {catalog::*, engine::*, protocol::*, sandbox::*, ui_bridge::*};
+pub use {catalog::*, engine::*, hub::*, protocol::*, sandbox::*, ui_bridge::*};
 
 use darkroom_astro::{
     AdaptiveApOptions, AlignmentPoint, AnnotatedObject, Astro, AutoStfOptions, BayerDrizzleOptions,
@@ -59,7 +60,7 @@ use image::{
         png::{CompressionType, FilterType, PngEncoder},
     },
 };
-use lombok_macros::Data;
+use lombok_macros::{Data, Getter};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::{
@@ -72,13 +73,19 @@ use std::{
     f32::consts::{FRAC_PI_2, PI},
     ffi::OsStr,
     fmt::Debug,
+    mem::take,
     path::{Component, Path, PathBuf},
     str::from_utf8,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     env, fs,
     io::{BufRead, Error, Stdin, Stdout, Write, stdin, stdout},
-    time::Instant,
+    sync::WaitTimeoutResult,
+    thread,
+    time::{Duration, Instant},
 };

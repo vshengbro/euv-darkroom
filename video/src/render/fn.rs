@@ -1,5 +1,19 @@
 use super::*;
 
+/// Converts a finite non-negative timeline timestamp in seconds to a rounded millisecond key for [`VideoWorkspaceCache`].
+///
+/// # Arguments
+/// - `f64` - Timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Option<u64>` - Rounded non-negative millisecond timestamp when valid and in range.
+pub(crate) fn timestamp_sec_to_ms(time_sec: f64) -> Option<u64> {
+    if !time_sec.is_finite() || !(0.0..=1.0e11).contains(&time_sec) {
+        return None;
+    }
+    Some((time_sec * 1000.0).round() as u64)
+}
+
 /// Renders the composited multi-track RGBA32F timeline frame at `time_sec`, including animated keyframes, video effects, overlapping A-to-B transitions, nested timelines, multicam, retiming and subtitles.
 ///
 /// # Arguments
@@ -12,20 +26,72 @@ pub(crate) fn render_timeline_frame(
     session: &mut VideoSession,
     time_sec: f64,
 ) -> Result<Rgba32FImage, String> {
-    render_timeline_frame_depth(session, time_sec, 0)
+    let mut access: RenderSessionAccess<'_> = RenderSessionAccess::Exclusive(session);
+    render_timeline_frame_depth(&mut access, time_sec, 0)
+}
+
+/// Renders the composited multi-track timeline frame at `time_sec` through an immutable shared `&VideoSession` for parallel multi-frame and multi-project execution.
+///
+/// # Arguments
+/// - `&VideoSession` - Shared immutable timeline session.
+/// - `f64` - Timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Result<Rgba32FImage, String>` - Rendered linear straight-alpha RGBA32F frame.
+pub(crate) fn render_timeline_frame_shared(
+    session: &VideoSession,
+    time_sec: f64,
+) -> Result<Rgba32FImage, String> {
+    let mut access: RenderSessionAccess<'_> = RenderSessionAccess::Shared(session);
+    render_timeline_frame_depth(&mut access, time_sec, 0)
+}
+
+/// Renders a timeline frame via `&VideoSession`, checking and populating an attached [`VideoWorkspaceCache`] when configured.
+///
+/// # Arguments
+/// - `&VideoSession` - Shared immutable timeline session.
+/// - `f64` - Timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Result<Rgba32FImage, String>` - Rendered or cached linear RGBA32F frame.
+pub(crate) fn render_timeline_frame_shared_cached(
+    session: &VideoSession,
+    time_sec: f64,
+) -> Result<Rgba32FImage, String> {
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return Err(ERR_RENDER_TIME.to_string());
+    }
+    let width: u32 = session.get_project().get_width();
+    let height: u32 = session.get_project().get_height();
+    if let Some(ws_cache) = session.try_get_shared_cache()
+        && let Some(ts_ms) = timestamp_sec_to_ms(time_sec)
+    {
+        let pid: u64 = session.get_project_id();
+        let epoch: u64 = session.get_cache_epoch();
+        if let Some(hit) = ws_cache.get(pid, epoch, ts_ms)
+            && hit.dimensions() == (width, height)
+        {
+            return Ok(Arc::as_ref(&hit).clone());
+        }
+        let rendered: Rgba32FImage = render_timeline_frame_shared(session, time_sec)?;
+        let shared_img: Arc<Rgba32FImage> = Arc::new(rendered.clone());
+        let _: bool = ws_cache.insert(pid, epoch, ts_ms, shared_img);
+        return Ok(rendered);
+    }
+    render_timeline_frame_shared(session, time_sec)
 }
 
 /// Renders a multi-track timeline frame with an explicit recursion depth bound for nested compound clips.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session.
+/// - `&mut RenderSessionAccess<'_>` - Exclusive or shared session access wrapper.
 /// - `f64` - Timeline timestamp in seconds.
 /// - `u8` - Current compound/multicam nesting depth.
 ///
 /// # Returns
 /// - `Result<Rgba32FImage, String>` - Rendered linear straight-alpha RGBA32F frame.
 fn render_timeline_frame_depth(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     time_sec: f64,
     depth: u8,
 ) -> Result<Rgba32FImage, String> {
@@ -35,11 +101,12 @@ fn render_timeline_frame_depth(
     if depth > MAX_NESTED_DEPTH {
         return Err(ERR_NESTED_DEPTH.to_string());
     }
-    let width: u32 = session.get_project().get_width();
-    let height: u32 = session.get_project().get_height();
-    let fps: f64 = session.get_project().get_fps();
-    let tracks: Vec<VideoTrack> = session.get_project().get_video_tracks().clone();
-    let subtitle_tracks: Vec<SubtitleTrack> = session.get_project().get_subtitle_tracks().clone();
+    let width: u32 = access.session().get_project().get_width();
+    let height: u32 = access.session().get_project().get_height();
+    let fps: f64 = access.session().get_project().get_fps();
+    let tracks: Vec<VideoTrack> = access.session().get_project().get_video_tracks().clone();
+    let subtitle_tracks: Vec<SubtitleTrack> =
+        access.session().get_project().get_subtitle_tracks().clone();
     let mut canvas_opt: Option<Rgba32FImage> = None;
     for track in &tracks {
         if !track.get_visible() || track.get_opacity() <= 0.0 {
@@ -55,7 +122,7 @@ fn render_timeline_frame_depth(
                     let has_fx: bool = !eff_grade.is_neutral() || !clip.get_effects().is_empty();
                     if has_fx {
                         let cached_lut: Option<Arc<CubeLut>> =
-                            resolve_cached_lut(session, eff_grade.lut_cube());
+                            access.resolve_lut(eff_grade.lut_cube());
                         let mut graded: Rgba32FImage = if !eff_grade.is_neutral() {
                             apply_video_ps_grade_with_lut(
                                 canvas,
@@ -106,9 +173,9 @@ fn render_timeline_frame_depth(
                 let clip_a: &VideoClip = active[idx];
                 let clip_b: &VideoClip = active[idx + 1];
                 let frame_a: Rgba32FImage =
-                    render_clip_prepared(session, clip_a, time_sec, (width, height, fps, depth))?;
+                    render_clip_prepared(access, clip_a, time_sec, (width, height, fps, depth))?;
                 let frame_b: Rgba32FImage =
-                    render_clip_prepared(session, clip_b, time_sec, (width, height, fps, depth))?;
+                    render_clip_prepared(access, clip_b, time_sec, (width, height, fps, depth))?;
                 let merged: Rgba32FImage = apply_ab_transition(&frame_a, &frame_b, kind, p);
                 let op_a: f32 = clip_a.effective_opacity_at(time_sec);
                 let op_b: f32 = clip_b.effective_opacity_at(time_sec);
@@ -134,7 +201,7 @@ fn render_timeline_frame_depth(
             let base_opacity: f32 =
                 (clip.effective_opacity_at(time_sec) * track_opacity).clamp(0.0, 1.0);
             if try_composite_identity_fused(
-                session,
+                access,
                 &mut canvas_opt,
                 clip,
                 time_sec,
@@ -146,7 +213,7 @@ fn render_timeline_frame_depth(
                 continue;
             }
             let placed: Rgba32FImage =
-                render_clip_prepared(session, clip, time_sec, (width, height, fps, depth))?;
+                render_clip_prepared(access, clip, time_sec, (width, height, fps, depth))?;
             let (trans_frame, trans_opacity): (Rgba32FImage, f32) =
                 apply_clip_transitions(placed, clip, time_sec);
             let final_opacity: f32 = (base_opacity * trans_opacity).clamp(0.0, 1.0);
@@ -248,7 +315,7 @@ fn composite_into_canvas(
 /// Renders one active clip through source fetch, crop/transform, Video PS grade, video effects and masks.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session.
+/// - `&mut RenderSessionAccess<'_>` - Active timeline session access wrapper.
 /// - `&VideoClip` - Active clip covering `time_sec`.
 /// - `f64` - Timeline timestamp in seconds.
 /// - `(u32, u32, f64, u8)` - Render context `(width, height, fps, depth)`.
@@ -256,7 +323,7 @@ fn composite_into_canvas(
 /// # Returns
 /// - `Result<Rgba32FImage, String>` - Placed, graded, effected and masked linear frame.
 fn render_clip_prepared(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     clip: &VideoClip,
     time_sec: f64,
     ctx: (u32, u32, f64, u8),
@@ -275,12 +342,12 @@ fn render_clip_prepared(
             fps: src_fps,
         } = clip.get_kind()
     {
-        let frames: Arc<Vec<Rgba32FImage>> =
-            session
-                .get_memory_sources()
-                .get(source_id)
-                .cloned()
-                .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
+        let frames: Arc<Vec<Rgba32FImage>> = access
+            .session()
+            .get_memory_sources()
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
         if frames.is_empty() {
             return Err(ERR_MEMORY_SOURCE_MISSING.to_string());
         }
@@ -293,7 +360,7 @@ fn render_clip_prepared(
         crop_and_transform(&frames[idx], width, height, eff_crop, eff_transform)
     } else {
         let raw_frame: Arc<Rgba32FImage> =
-            fetch_retimed_clip_frame(session, clip, src_time, local_t, (width, height, depth))?;
+            fetch_retimed_clip_frame(access, clip, src_time, local_t, (width, height, depth))?;
         crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform)
     };
     let temporal_strength: f32 = eff_grade.get_temporal_denoise();
@@ -303,13 +370,13 @@ fn render_clip_prepared(
             let prev_t: f64 = (src_time - step).max(clip.get_source_in_sec());
             let next_t: f64 = (src_time + step).min(clip.get_source_out_sec());
             let p: Option<Rgba32FImage> =
-                fetch_clip_frame_depth(session, clip, prev_t, local_t, (width, height, depth))
+                fetch_clip_frame_depth(access, clip, prev_t, local_t, (width, height, depth))
                     .ok()
                     .map(|f: Arc<Rgba32FImage>| {
                         crop_and_transform(&f, width, height, eff_crop, eff_transform)
                     });
             let n: Option<Rgba32FImage> =
-                fetch_clip_frame_depth(session, clip, next_t, local_t, (width, height, depth))
+                fetch_clip_frame_depth(access, clip, next_t, local_t, (width, height, depth))
                     .ok()
                     .map(|f: Arc<Rgba32FImage>| {
                         crop_and_transform(&f, width, height, eff_crop, eff_transform)
@@ -319,7 +386,7 @@ fn render_clip_prepared(
             (None, None)
         };
     if !eff_grade.is_neutral() {
-        let cached_lut: Option<Arc<CubeLut>> = resolve_cached_lut(session, eff_grade.lut_cube());
+        let cached_lut: Option<Arc<CubeLut>> = access.resolve_lut(eff_grade.lut_cube());
         let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
             &placed,
             &eff_grade,
@@ -343,7 +410,7 @@ fn render_clip_prepared(
     }
     if !clip.get_effects().is_empty() {
         let mut effected: Rgba32FImage = apply_clip_effects_with_context(
-            session,
+            access,
             clip,
             &placed,
             (time_sec, src_time, local_t),
@@ -443,12 +510,13 @@ pub(crate) fn render_single_clip_frame(
     let eff_crop: CropRect = clip.effective_crop_at(clamped_t);
     let eff_transform: ClipTransform = clip.effective_transform_at(clamped_t);
     let eff_grade: VideoPsGrade = clip.effective_grade_at(clamped_t);
+    let mut access: RenderSessionAccess<'_> = RenderSessionAccess::Exclusive(session);
     let raw_frame: Arc<Rgba32FImage> =
-        fetch_retimed_clip_frame(session, &clip, src_time, local_t, (width, height, 0))?;
+        fetch_retimed_clip_frame(&mut access, &clip, src_time, local_t, (width, height, 0))?;
     let mut placed: Rgba32FImage =
         crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform);
     if !eff_grade.is_neutral() {
-        let cached_lut: Option<Arc<CubeLut>> = resolve_cached_lut(session, eff_grade.lut_cube());
+        let cached_lut: Option<Arc<CubeLut>> = access.resolve_lut(eff_grade.lut_cube());
         placed =
             apply_video_ps_grade_with_lut(&placed, &eff_grade, None, None, cached_lut.as_deref());
     }
@@ -461,7 +529,7 @@ pub(crate) fn render_single_clip_frame(
 /// Evaluates a clip's [`VideoEffect`] stack with full temporal-neighbor access for [`VideoEffect::TemporalDenoise`] and exact timestamps for [`VideoEffect::TimecodeBurnIn`].
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session for fetching temporal neighbors.
+/// - `&mut RenderSessionAccess<'_>` - Active timeline session access wrapper for fetching temporal neighbors.
 /// - `&VideoClip` - Clip owning the effect stack.
 /// - `&Rgba32FImage` - Placed and graded center frame.
 /// - `(f64, f64, f64)` - Timing tuple `(time_sec, src_time, local_t)`.
@@ -472,7 +540,7 @@ pub(crate) fn render_single_clip_frame(
 /// # Returns
 /// - `Rgba32FImage` - Processed frame after all clip video effects.
 fn apply_clip_effects_with_context(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     clip: &VideoClip,
     placed: &Rgba32FImage,
     timing: (f64, f64, f64),
@@ -496,7 +564,7 @@ fn apply_clip_effects_with_context(
     let src_out: f64 = clip.get_source_out_sec();
     let grade_active: bool = !eff_grade.is_neutral();
     let cached_lut: Option<Arc<CubeLut>> = if grade_active {
-        resolve_cached_lut(session, eff_grade.lut_cube())
+        access.resolve_lut(eff_grade.lut_cube())
     } else {
         None
     };
@@ -519,7 +587,7 @@ fn apply_clip_effects_with_context(
                     continue;
                 }
                 if let Ok(raw_n) =
-                    fetch_clip_frame_depth(session, clip, nt, local_t, (width, height, depth))
+                    fetch_clip_frame_depth(access, clip, nt, local_t, (width, height, depth))
                 {
                     let mut placed_n: Rgba32FImage =
                         crop_and_transform(&raw_n, width, height, eff_crop, eff_transform);
@@ -710,7 +778,7 @@ fn grade_pointwise_pixel(pixel: [f32; 4], p: &[f32; 16], stretch_terms: (f32, f3
 /// Attempts zero-copy identity-transform + fused color-grade/opacity/blend compositing directly into `canvas_opt`.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session.
+/// - `&mut RenderSessionAccess<'_>` - Active timeline session access wrapper.
 /// - `&mut Option<Rgba32FImage>` - Lazily initialized destination canvas.
 /// - `&VideoClip` - Active clip to render.
 /// - `f64` - Current timeline timestamp in seconds.
@@ -721,7 +789,7 @@ fn grade_pointwise_pixel(pixel: [f32; 4], p: &[f32; 16], stretch_terms: (f32, f3
 /// # Returns
 /// - `Result<bool, String>` - `Ok(true)` when handled via the zero-resample fused fast path, `Ok(false)` to fall back to general clip rendering.
 fn try_composite_identity_fused(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     canvas_opt: &mut Option<Rgba32FImage>,
     clip: &VideoClip,
     time_sec: f64,
@@ -765,12 +833,12 @@ fn try_composite_identity_fused(
             fps: src_fps,
         } = clip.get_kind()
     {
-        let frames: Arc<Vec<Rgba32FImage>> =
-            session
-                .get_memory_sources()
-                .get(source_id)
-                .cloned()
-                .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
+        let frames: Arc<Vec<Rgba32FImage>> = access
+            .session()
+            .get_memory_sources()
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
         if frames.is_empty() {
             return Err(ERR_MEMORY_SOURCE_MISSING.to_string());
         }
@@ -790,7 +858,7 @@ fn try_composite_identity_fused(
         return Ok(true);
     }
     let raw_frame: Arc<Rgba32FImage> =
-        fetch_retimed_clip_frame(session, clip, src_time, local_t, (width, height, depth))?;
+        fetch_retimed_clip_frame(access, clip, src_time, local_t, (width, height, depth))?;
     if raw_frame.dimensions() != (width, height) {
         return Ok(false);
     }
@@ -965,34 +1033,10 @@ fn composite_identity_fused(
         });
 }
 
-/// Resolves and caches a parsed 3D `.cube` LUT on the active session so LUT text is parsed once.
-///
-/// # Arguments
-/// - `&mut VideoSession` - Session owning the bounded LUT cache.
-/// - `Option<&str>` - Optional inline `.cube` text.
-///
-/// # Returns
-/// - `Option<Arc<CubeLut>>` - Parsed shared LUT table if present and valid.
-fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Option<Arc<CubeLut>> {
-    let text: &str = cube_text?;
-    if let Some(cached) = session.get_lut_cache().get(text) {
-        return Some(Arc::clone(cached));
-    }
-    let parsed: Arc<CubeLut> = Arc::new(CubeLut::parse_cube(text).ok()?);
-    let cache: &mut BTreeMap<String, Arc<CubeLut>> = session.get_mut_lut_cache();
-    if cache.len() >= MAX_LUT_CACHE_ENTRIES
-        && let Some(first_key) = cache.keys().next().cloned()
-    {
-        cache.remove(&first_key);
-    }
-    cache.insert(text.to_string(), Arc::clone(&parsed));
-    Some(parsed)
-}
-
 /// Fetches a clip frame honoring [`RetimingMode`] (`Nearest`, `FrameBlend`, `OpticalFlow`).
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session.
+/// - `&mut RenderSessionAccess<'_>` - Active timeline session access wrapper.
 /// - `&VideoClip` - Clip being evaluated.
 /// - `f64` - Continuous source media timestamp in seconds.
 /// - `f64` - Local elapsed clip timestamp in seconds for multicam switching.
@@ -1001,7 +1045,7 @@ fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Op
 /// # Returns
 /// - `Result<Arc<Rgba32FImage>, String>` - Raw or temporally interpolated source frame.
 fn fetch_retimed_clip_frame(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     clip: &VideoClip,
     src_time: f64,
     local_t: f64,
@@ -1009,7 +1053,7 @@ fn fetch_retimed_clip_frame(
 ) -> Result<Arc<Rgba32FImage>, String> {
     let mode: RetimingMode = clip.get_retiming();
     if mode == RetimingMode::Nearest {
-        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
+        return fetch_clip_frame_depth(access, clip, src_time, local_t, ctx);
     }
     let src_fps: Option<f64> = match clip.get_kind() {
         ClipKind::MemoryFrames { fps, .. } => Some(if fps.is_finite() && *fps > 0.0 {
@@ -1017,22 +1061,22 @@ fn fetch_retimed_clip_frame(
         } else {
             DEFAULT_FPS
         }),
-        ClipKind::VideoFile { .. } => Some(session.get_project().get_fps().max(1.0)),
+        ClipKind::VideoFile { .. } => Some(access.session().get_project().get_fps().max(1.0)),
         _ => None,
     };
     let Some(rate) = src_fps else {
-        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
+        return fetch_clip_frame_depth(access, clip, src_time, local_t, ctx);
     };
     let exact: f64 = src_time.max(0.0) * rate;
     let f0: f64 = exact.floor();
     let frac: f32 = (exact - f0).clamp(0.0, 1.0) as f32;
     if frac <= 1.0e-3 || frac >= 1.0 - 1.0e-3 {
-        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
+        return fetch_clip_frame_depth(access, clip, src_time, local_t, ctx);
     }
     let t0: f64 = (f0 / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
     let t1: f64 = ((f0 + 1.0) / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
-    let frame_a: Arc<Rgba32FImage> = fetch_clip_frame_depth(session, clip, t0, local_t, ctx)?;
-    let frame_b: Arc<Rgba32FImage> = fetch_clip_frame_depth(session, clip, t1, local_t, ctx)?;
+    let frame_a: Arc<Rgba32FImage> = fetch_clip_frame_depth(access, clip, t0, local_t, ctx)?;
+    let frame_b: Arc<Rgba32FImage> = fetch_clip_frame_depth(access, clip, t1, local_t, ctx)?;
     if frame_a.dimensions() != frame_b.dimensions() {
         return Ok(frame_a);
     }
@@ -1365,7 +1409,7 @@ fn interpolate_optical_flow(a: &Rgba32FImage, b: &Rgba32FImage, alpha: f32) -> R
 /// Fetches a raw linear source frame for one clip using proxy routing, nested timelines, multicam, LRU cache and persistent [`StreamingDecoderPool`].
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active editing session.
+/// - `&mut RenderSessionAccess<'_>` - Active editing session access wrapper.
 /// - `&VideoClip` - Clip being rendered.
 /// - `f64` - Source media timestamp in seconds.
 /// - `f64` - Local elapsed clip time in seconds for multicam switching.
@@ -1374,7 +1418,7 @@ fn interpolate_optical_flow(a: &Rgba32FImage, b: &Rgba32FImage, alpha: f32) -> R
 /// # Returns
 /// - `Result<Arc<Rgba32FImage>, String>` - Shared source RGBA32F frame.
 fn fetch_clip_frame_depth(
-    session: &mut VideoSession,
+    access: &mut RenderSessionAccess<'_>,
     clip: &VideoClip,
     src_time: f64,
     local_t: f64,
@@ -1394,7 +1438,8 @@ fn fetch_clip_frame_depth(
             Ok(Arc::new(render_text_overlay(style, canvas_w, canvas_h)))
         }
         ClipKind::MemoryFrames { source_id, fps } => {
-            let frames: &Arc<Vec<Rgba32FImage>> = session
+            let frames: &Arc<Vec<Rgba32FImage>> = access
+                .session()
                 .get_memory_sources()
                 .get(source_id)
                 .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
@@ -1410,58 +1455,45 @@ fn fetch_clip_frame_depth(
             Ok(Arc::new(frames[idx].clone()))
         }
         ClipKind::ImageFile { path } => {
-            if let Some(cached) = session.get_mut_frame_cache().get(path, 0, 0, 0) {
+            if let Some(cached) = access.get_source_frame(path, 0, 0, 0) {
                 return Ok(cached);
             }
             let img: Arc<Rgba32FImage> = Arc::new(load_image_clip(path)?);
-            session
-                .get_mut_frame_cache()
-                .insert_with_dims(path.clone(), 0, 0, 0, Arc::clone(&img));
+            access.insert_source_frame_with_dims(path.clone(), 0, 0, 0, Arc::clone(&img));
             Ok(img)
         }
         ClipKind::VideoFile { path } => {
-            let effective_path: String = if session.get_project().get_use_proxies() {
+            let effective_path: String = if access.session().get_project().get_use_proxies() {
                 clip.proxy_path().unwrap_or(path.as_str()).to_string()
             } else {
                 path.clone()
             };
-            let fps: f64 = session.get_project().get_fps().max(1.0);
+            let fps: f64 = access.session().get_project().get_fps().max(1.0);
             let frame_idx: i64 = (src_time * fps).round() as i64;
             if let Some(cached) =
-                session
-                    .get_mut_frame_cache()
-                    .get(&effective_path, frame_idx, canvas_w, canvas_h)
+                access.get_source_frame(&effective_path, frame_idx, canvas_w, canvas_h)
             {
                 return Ok(cached);
             }
-            let frame: Arc<Rgba32FImage> = {
-                let mut pool: MutexGuard<'_, StreamingDecoderPool> =
-                    session.get_stream_pool().lock().unwrap_or_else(
-                        |e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner(),
-                    );
-                pool.decode_frame(&effective_path, src_time, fps, canvas_w, canvas_h)?
-            };
-            session
-                .get_mut_frame_cache()
-                .insert(effective_path, frame_idx, Arc::clone(&frame));
+            let frame: Arc<Rgba32FImage> = access.session().get_stream_pool().decode_frame(
+                &effective_path,
+                src_time,
+                fps,
+                canvas_w,
+                canvas_h,
+            )?;
+            access.insert_source_frame(effective_path, frame_idx, Arc::clone(&frame));
             Ok(frame)
         }
         ClipKind::NestedTimeline { project } => {
-            let mut nested_session: VideoSession = VideoSession {
-                project: (**project).clone(),
-                undo_stack: Vec::new(),
-                redo_stack: Vec::new(),
-                revision: 0,
-                cache_epoch: 0,
-                saved_revision: 0,
-                memory_sources: session.get_memory_sources().clone(),
-                frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
-                render_cache: VideoFrameCache::new(1),
-                lut_cache: session.get_lut_cache().clone(),
-                stream_pool: Arc::clone(session.get_stream_pool()),
-            };
+            let mut nested_session: VideoSession = VideoSession::new((**project).clone());
+            nested_session.set_memory_sources(access.session().get_memory_sources().clone());
+            nested_session.set_lut_cache(access.session().get_lut_cache().clone());
+            nested_session.attach_stream_pool(Arc::clone(access.session().get_stream_pool()));
+            let mut nested_access: RenderSessionAccess<'_> =
+                RenderSessionAccess::Exclusive(&mut nested_session);
             let nested_frame: Rgba32FImage =
-                render_timeline_frame_depth(&mut nested_session, src_time.max(0.0), depth + 1)?;
+                render_timeline_frame_depth(&mut nested_access, src_time.max(0.0), depth + 1)?;
             Ok(Arc::new(nested_frame))
         }
         ClipKind::MultiCam {
@@ -1483,7 +1515,7 @@ fn fetch_clip_frame_depth(
             temp_clip.set_kind(angle.get_kind().clone());
             let angle_src_time: f64 = (src_time + angle.get_sync_offset_sec()).max(0.0);
             fetch_clip_frame_depth(
-                session,
+                access,
                 &temp_clip,
                 angle_src_time,
                 local_t,

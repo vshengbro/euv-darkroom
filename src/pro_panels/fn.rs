@@ -97,12 +97,18 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
         film_pills,
         equal_row(vec![
             button(i18n::tr(loc, PRO_ORTON_BTN), false, move || {
-                d.filter(|img: &Rgba32FImage| Develop::orton_glow(img, 8, 0.35, 0.15));
+                run_isolated_photo_filter(
+                    d,
+                    i18n::t_untracked(d, PRO_ORTON_BTN),
+                    |img: &Rgba32FImage| Develop::orton_glow(img, 8, 0.35, 0.15),
+                );
             }),
             button(i18n::tr(loc, PRO_TILTSHIFT_BTN), false, move || {
-                d.filter(|img: &Rgba32FImage| {
-                    Develop::tilt_shift_blur(img, 0.5, 0.25, 0.18, 8, 0.25)
-                });
+                run_isolated_photo_filter(
+                    d,
+                    i18n::t_untracked(d, PRO_TILTSHIFT_BTN),
+                    |img: &Rgba32FImage| Develop::tilt_shift_blur(img, 0.5, 0.25, 0.18, 8, 0.25),
+                );
             }),
         ]),
         button(i18n::tr(loc, PRO_CUBE_BTN), true, move || {

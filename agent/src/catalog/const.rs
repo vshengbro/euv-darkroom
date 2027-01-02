@@ -275,6 +275,18 @@ pub(crate) const TOOL_VIDEO_INSERT_FREEZE_FRAME: &str = "video.insert_freeze_fra
 pub(crate) const TOOL_VIDEO_REVERSE_CLIP: &str = "video.reverse_clip";
 pub(crate) const TOOL_VIDEO_AUDIT_HEALTH: &str = "video.audit_health";
 pub(crate) const TOOL_VIDEO_MIXDOWN_AUDIO: &str = "video.mixdown_audio";
+pub(crate) const TOOL_PARALLEL_EXECUTE: &str = "parallel.execute";
+pub(crate) const TOOL_PARALLEL_MAP_SESSIONS: &str = "parallel.map_sessions";
+pub(crate) const TOOL_WORKSPACE_OPEN_MANY: &str = "workspace.open_many";
+pub(crate) const TOOL_WORKSPACE_LIST_PROJECTS: &str = "workspace.list_projects";
+pub(crate) const TOOL_WORKSPACE_MEMORY_STATS: &str = "workspace.memory_stats";
+pub(crate) const TOOL_WORKSPACE_TRANSFER_LAYER: &str = "workspace.transfer_layer";
+pub(crate) const TOOL_WORKSPACE_TRANSFER_GRADE: &str = "workspace.transfer_grade";
+pub(crate) const TOOL_JOBS_SUBMIT: &str = "jobs.submit";
+pub(crate) const TOOL_JOBS_STATUS: &str = "jobs.status";
+pub(crate) const TOOL_JOBS_AWAIT: &str = "jobs.await";
+pub(crate) const TOOL_JOBS_CANCEL: &str = "jobs.cancel";
+pub(crate) const TOOL_JOBS_LIST: &str = "jobs.list";
 pub(crate) const SCHEMA_EMPTY_OBJECT: &str =
     r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#;
 pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
@@ -841,6 +853,14 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     (
         "TitlePreset",
         r#"{"type":"string","enum":["LowerThird","CenteredCard","EndCrawl"]}"#,
+    ),
+    (
+        "ParallelTask",
+        r#"{"type":"object","required":["tool"],"properties":{"id":{"type":"string","minLength":1},"tool":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"args":{"type":"object","additionalProperties":true}}}"#,
+    ),
+    (
+        "WorkspaceOpenFileSpec",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"kind":{"type":"string","enum":["auto","photo","video"]},"psd_compat":{"type":"boolean"},"raw_options":{"$ref_schema":"RawDevelopOptions"},"raw_preview_fallback":{"type":"boolean"},"fps":{"type":"number","minimum":1,"maximum":240},"duration_sec":{"type":"number","minimum":0.01}}}"#,
     ),
 ];
 pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
@@ -2499,5 +2519,77 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "video",
         "Sum multiple gain/pan-adjusted interleaved PCM tracks with an optional broadcast lookahead True-Peak master limiter.",
         r#"{"type":"object","required":["tracks"],"properties":{"tracks":{"type":"array","minItems":1,"items":{"$ref_schema":"AudioMixTrack"}},"channels":{"type":"integer","minimum":1,"maximum":16},"sample_rate":{"type":"integer","minimum":8000,"maximum":384000},"master_limiter":{"$ref_schema":"AudioLimiter"},"include_pcm":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_PARALLEL_EXECUTE,
+        "parallel",
+        "Execute an array of tool tasks concurrently across disjoint open photo and video sessions with bounded Rayon concurrency, within-session ordering, and optional per-session atomic rollback.",
+        r#"{"type":"object","required":["tasks"],"properties":{"tasks":{"type":"array","minItems":1,"items":{"$ref_schema":"ParallelTask"}},"concurrency":{"type":"integer","minimum":1,"maximum":32},"fail_fast":{"type":"boolean"},"atomic_per_session":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_PARALLEL_MAP_SESSIONS,
+        "parallel",
+        "Fan out one tool call, saved macro, or deterministic recipe across explicit session_ids or '*' matching open sessions concurrently in one call.",
+        r#"{"type":"object","anyOf":[{"required":["tool"]},{"required":["macro_name"]},{"required":["recipe"]}],"properties":{"session_ids":{"oneOf":[{"type":"string","enum":["*"]},{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},"domain":{"type":"string","enum":["all","photo","video"]},"tool":{"type":"string","minLength":1},"args":{"type":"object","additionalProperties":true},"macro_name":{"type":"string","minLength":1},"variables":{"type":"object","additionalProperties":true},"recipe":{"type":"string","minLength":1},"intensity":{"type":"number","minimum":0,"maximum":2},"concurrency":{"type":"integer","minimum":1,"maximum":32},"fail_fast":{"type":"boolean"},"atomic_per_session":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_WORKSPACE_OPEN_MANY,
+        "workspace",
+        "Open multiple photo, RAW, PSD, FITS, .darkroom, .dvid/.dcut, or video media files in parallel into named workspace sessions with upfront sandbox validation and atomic budget checks.",
+        r#"{"type":"object","required":["files"],"properties":{"files":{"type":"array","minItems":1,"items":{"$ref_schema":"WorkspaceOpenFileSpec"}},"concurrency":{"type":"integer","minimum":1,"maximum":32},"continue_on_error":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_WORKSPACE_LIST_PROJECTS,
+        "workspace",
+        "List every open photo and video project in the workspace with dimensions, kind, revision, estimated RAM bytes, checkpoints, source path, and active background jobs.",
+        r#"{"type":"object","properties":{"kind":{"type":"string","enum":["all","photo","video"]}}}"#,
+    ),
+    (
+        TOOL_WORKSPACE_MEMORY_STATS,
+        "workspace",
+        "Report single-process workspace RAM usage across open projects, checkpoints, preview cache, scopes cache, sandbox budget pressure ratio, and per-project breakdown.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_WORKSPACE_TRANSFER_LAYER,
+        "workspace",
+        "Transfer a layer with pixels, opacity, blend mode, mask (with density/feather/resampling), layer style, Blend-If config, curves, and adjustment between two open photo projects with zero disk I/O.",
+        r#"{"type":"object","required":["source_session_id"],"properties":{"source_session_id":{"type":"string","minLength":1},"target_session_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"layer_index":{"type":"integer","minimum":0},"name":{"type":"string","minLength":1},"resample":{"$ref_schema":"ResampleFilter"},"preserve_props":{"type":"boolean"},"preserve_mask":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_WORKSPACE_TRANSFER_GRADE,
+        "workspace",
+        "Transfer color grading between two open projects by copying VideoPsGrade and optional effects between video clips or running OKLab perceptual shot color matching across photo and video sessions.",
+        r#"{"type":"object","required":["source_session_id"],"properties":{"source_session_id":{"type":"string","minLength":1},"target_session_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"mode":{"type":"string","enum":["auto","clip_grade","oklab_match"]},"source_clip_id":{"type":"integer","minimum":1},"target_clip_id":{"type":"integer","minimum":1},"copy_effects":{"type":"boolean"},"strength":{"type":"number","minimum":0,"maximum":1},"source_time_sec":{"type":"number","minimum":0},"target_time_sec":{"type":"number","minimum":0}}}"#,
+    ),
+    (
+        TOOL_JOBS_SUBMIT,
+        "jobs",
+        "Submit a tool, pipeline.run, batch.run, or parallel.execute workload to the bounded async background AI job queue and return job_id immediately without blocking other open projects.",
+        r#"{"type":"object","required":["tool"],"properties":{"tool":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"args":{"type":"object","additionalProperties":true},"label":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_JOBS_STATUS,
+        "jobs",
+        "Inspect current status, progress, elapsed time, and response payload of a tracked background AI job.",
+        r#"{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string","minLength":1},"include_result":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_JOBS_AWAIT,
+        "jobs",
+        "Wait efficiently on a condition variable until a background AI job finishes or timeout_ms elapses, returning final status and response.",
+        r#"{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":600000}}}"#,
+    ),
+    (
+        TOOL_JOBS_CANCEL,
+        "jobs",
+        "Request cooperative atomic cancellation of a queued or running background AI job with clean pipeline rollback.",
+        r#"{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_JOBS_LIST,
+        "jobs",
+        "List tracked background AI jobs with optional status filter and result limit.",
+        r#"{"type":"object","properties":{"status":{"type":"string","enum":["all","active","queued","running","completed","failed","cancelled"]},"limit":{"type":"integer","minimum":1,"maximum":200}}}"#,
     ),
 ];

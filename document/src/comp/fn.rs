@@ -8,6 +8,7 @@ use super::*;
 /// - `i32` - Horizontal shift in pixels.
 /// - `i32` - Vertical shift in pixels.
 /// - `(u32, u32)` - Canvas `(width, height)`.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -17,6 +18,7 @@ pub(crate) fn shift_layer_by(
     dx: i32,
     dy: i32,
     dims: (u32, u32),
+    doc_id: u64,
 ) -> Result<(), String> {
     if dx == 0 && dy == 0 {
         return Ok(());
@@ -29,7 +31,7 @@ pub(crate) fn shift_layer_by(
     let output: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
         let combined: [[f64; 3]; 3] = mat3_mul(move_mat, smart.get_transform());
         smart.set_transform(combined);
-        smart.render_to_canvas(dims)?
+        smart.render_to_canvas_for_doc(doc_id, dims)?
     } else {
         let source: &Rgba32FImage = layer.get_image();
         let mut shifted: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
@@ -133,11 +135,16 @@ pub(crate) fn apply_save_layer_comp(
 ///
 /// - `&mut State` - Target document state.
 /// - `&str` - Layer Comp name to apply.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
 /// - `Result<(), String>` - Completion status or missing-comp error.
-pub(crate) fn apply_restore_layer_comp(state: &mut State, name: &str) -> Result<(), String> {
+pub(crate) fn apply_restore_layer_comp(
+    state: &mut State,
+    name: &str,
+    doc_id: u64,
+) -> Result<(), String> {
     let comp: LayerComp = state
         .get_layer_comps()
         .iter()
@@ -170,7 +177,7 @@ pub(crate) fn apply_restore_layer_comp(state: &mut State, name: &str) -> Result<
                 let target: (i32, i32) = entry.get_position();
                 let dx: i32 = target.0.saturating_sub(cur.0);
                 let dy: i32 = target.1.saturating_sub(cur.1);
-                shift_layer_by(layer, dx, dy, dims)?;
+                shift_layer_by(layer, dx, dy, dims, doc_id)?;
                 layer.set_position(target);
             }
             if cap_app {
@@ -200,7 +207,7 @@ pub(crate) fn apply_restore_layer_comp(state: &mut State, name: &str) -> Result<
                 let target: (i32, i32) = entry.get_position();
                 let dx: i32 = target.0.saturating_sub(cur.0);
                 let dy: i32 = target.1.saturating_sub(cur.1);
-                shift_layer_by(layer, dx, dy, dims)?;
+                shift_layer_by(layer, dx, dy, dims, doc_id)?;
                 layer.set_position(target);
             }
             if cap_app {

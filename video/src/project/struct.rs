@@ -450,8 +450,13 @@ pub struct TimelineProject {
 }
 
 /// Stateful editing session wrapping a [`TimelineProject`] with Undo/Redo history, media bank, streaming pipes and LRU frame cache.
-#[derive(Clone, Data, Debug)]
+#[derive(Data, Debug)]
 pub struct VideoSession {
+    /// Process-unique project identifier used to isolate multi-project shared cache entries.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) project_id: u64,
     /// Active mutable timeline project.
     pub(crate) project: TimelineProject,
     /// Undo history snapshots with operation labels.
@@ -469,17 +474,31 @@ pub struct VideoSession {
     pub(crate) saved_revision: u64,
     /// In-memory registered frame sequences keyed by `source_id` with O(1) clone sharing.
     pub(crate) memory_sources: BTreeMap<String, Arc<Vec<Rgba32FImage>>>,
-    /// Bounded LRU cache of decoded source frames.
+    /// Bounded LRU cache of decoded source frames for exclusive single-session rendering.
     pub(crate) frame_cache: FrameCache,
-    /// Revision-and-timestamp-keyed LRU cache of fully rendered timeline frames for sub-millisecond scrubbing.
-    pub(crate) render_cache: VideoFrameCache,
-    /// Bounded cache of parsed 3D `.cube` LUT tables keyed by inline LUT text.
-    pub(crate) lut_cache: BTreeMap<String, Arc<CubeLut>>,
-    /// Shared pool of persistent FFmpeg streaming pipe decoders for high-speed sequential playback and export.
+    /// Thread-safe source frame cache used during concurrent `&self` parallel rendering.
     #[get(pub(crate))]
     #[get_mut(skip)]
     #[set(skip)]
-    pub(crate) stream_pool: Arc<Mutex<StreamingDecoderPool>>,
+    pub(crate) concurrent_frame_cache: Arc<Mutex<FrameCache>>,
+    /// Revision-and-timestamp-keyed LRU cache of fully rendered timeline frames for standalone scrubbing.
+    pub(crate) render_cache: VideoFrameCache,
+    /// Optional shared multi-project sharded LRU frame cache attached via [`VideoSession::attach_shared_cache`].
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) shared_cache: Option<Arc<VideoWorkspaceCache>>,
+    /// Bounded cache of parsed 3D `.cube` LUT tables keyed by inline LUT text.
+    pub(crate) lut_cache: BTreeMap<String, Arc<CubeLut>>,
+    /// Thread-safe parsed 3D `.cube` LUT cache used during concurrent `&self` parallel rendering.
+    #[get(pub(crate))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) concurrent_lut_cache: Arc<Mutex<BTreeMap<String, Arc<CubeLut>>>>,
+    /// Thread-safe reusable pool of persistent FFmpeg streaming pipe decoders shared across edits and projects.
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) stream_pool: Arc<StreamingDecoderPool>,
 }
 
 /// One diagnostic issue uncovered by [`TimelineProject::audit_health`].

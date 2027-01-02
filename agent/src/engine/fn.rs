@@ -137,6 +137,37 @@ pub(crate) fn validate_step_sandbox_paths(
             }
         }
     }
+    if tool == TOOL_WORKSPACE_OPEN_MANY
+        && let Some(files) = args.get(KEY_ARG_FILES).and_then(Value::as_array)
+    {
+        for entry in files {
+            if let Some(p) = entry.get(KEY_ARG_PATH).and_then(Value::as_str) {
+                let _: PathBuf = sandbox.validate_read_path(p)?;
+            }
+        }
+    }
+    if tool == TOOL_PARALLEL_EXECUTE
+        && let Some(tasks) = args.get(KEY_ARG_TASKS).and_then(Value::as_array)
+    {
+        for task in tasks {
+            if let Some(task_tool) = task.get(KEY_TOOL).and_then(Value::as_str) {
+                let task_args: Value = task
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                validate_step_sandbox_paths(sandbox, task_tool, &task_args, depth + 1)?;
+            }
+        }
+    }
+    if (tool == TOOL_PARALLEL_MAP_SESSIONS || tool == TOOL_JOBS_SUBMIT)
+        && let Some(inner_tool) = args.get(KEY_TOOL).and_then(Value::as_str)
+    {
+        let inner_args: Value = args
+            .get(KEY_ARGS)
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        validate_step_sandbox_paths(sandbox, inner_tool, &inner_args, depth + 1)?;
+    }
     Ok(())
 }
 
@@ -358,6 +389,35 @@ pub(crate) fn register_dry_run_virtual_sessions(
         }
         return Ok(());
     }
+    if step_tool == TOOL_WORKSPACE_OPEN_MANY
+        && let Some(files) = step_args.get(KEY_ARG_FILES).and_then(Value::as_array)
+    {
+        for (fidx, item) in files.iter().enumerate() {
+            let kind_opt: Option<&str> = item.get(KEY_ARG_KIND).and_then(Value::as_str);
+            let path_str: &str = item.get(KEY_ARG_PATH).and_then(Value::as_str).unwrap_or("");
+            let ext: String = path_str
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_video: bool = kind_opt == Some(KEY_ARG_VIDEO)
+                || (kind_opt != Some(KEY_ARG_PHOTO)
+                    && VIDEO_MEDIA_EXTENSIONS.contains(&ext.as_str()));
+            let prefix: &str = if is_video {
+                PREFIX_VIDEO_SESSION
+            } else {
+                PREFIX_PHOTO_SESSION
+            };
+            let virtual_sid: String = item
+                .get(KEY_SESSION_ID)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{prefix}dry-{idx}-{fidx}"));
+            session_is_photo.insert(virtual_sid.clone(), !is_video);
+            *current_sid = Some(virtual_sid);
+        }
+        return Ok(());
+    }
     if step_tool == TOOL_SESSION_CLONE
         && let Some(src) = step_sid
         && let Some(&is_photo) = session_is_photo.get(src)
@@ -366,6 +426,14 @@ pub(crate) fn register_dry_run_virtual_sessions(
             .and_then(Value::as_str)
     {
         session_is_photo.insert(dst.to_string(), is_photo);
+    }
+    if step_tool == TOOL_SESSION_CLOSE
+        && let Some(closed_sid) = step_sid
+    {
+        let _: Option<bool> = session_is_photo.remove(closed_sid);
+        if current_sid.as_deref() == Some(closed_sid) {
+            *current_sid = session_is_photo.keys().next().cloned();
+        }
     }
     for aux_key in [
         KEY_ARG_OUTPUT_SESSION,
@@ -377,6 +445,72 @@ pub(crate) fn register_dry_run_virtual_sessions(
     ] {
         if let Some(aux_sid) = step_args.get(aux_key).and_then(Value::as_str) {
             session_is_photo.insert(aux_sid.to_string(), true);
+        }
+    }
+    Ok(())
+}
+
+/// Validates session existence and domain compatibility for `workspace.transfer_layer` and `workspace.transfer_grade` during `dry_run`.
+///
+/// # Arguments
+/// - `&str` - Step or task tool identifier.
+/// - `&Value` - Tool argument object.
+/// - `Option<&str>` - Resolved fallback target session ID.
+/// - `&BTreeMap<String, bool>` - Open and virtual session domain map (`true` = photo, `false` = video).
+///
+/// # Returns
+/// `Result<(), (Option<String>, String)>` - `Ok(())` when valid or `(offending_session_id, error_message)`.
+pub(crate) fn validate_dry_run_transfer_step(
+    tool: &str,
+    args: &Value,
+    fallback_sid: Option<&str>,
+    session_is_photo: &BTreeMap<String, bool>,
+) -> Result<(), (Option<String>, String)> {
+    if tool != TOOL_WORKSPACE_TRANSFER_LAYER && tool != TOOL_WORKSPACE_TRANSFER_GRADE {
+        return Ok(());
+    }
+    let Some(src_sid) = args.get(KEY_ARG_SOURCE_SESSION).and_then(Value::as_str) else {
+        return Err((None, ERR_NO_SESSION.to_string()));
+    };
+    let Some(&src_is_photo) = session_is_photo.get(src_sid) else {
+        return Err((
+            Some(src_sid.to_string()),
+            format!("{ERR_NO_SESSION}: {src_sid}"),
+        ));
+    };
+    let dst_sid_opt: Option<&str> = args
+        .get(KEY_ARG_TARGET_SESSION)
+        .and_then(Value::as_str)
+        .or(fallback_sid);
+    let Some(dst_sid) = dst_sid_opt else {
+        return Err((None, ERR_NO_SESSION.to_string()));
+    };
+    let Some(&dst_is_photo) = session_is_photo.get(dst_sid) else {
+        return Err((
+            Some(dst_sid.to_string()),
+            format!("{ERR_NO_SESSION}: {dst_sid}"),
+        ));
+    };
+    if tool == TOOL_WORKSPACE_TRANSFER_LAYER {
+        if !src_is_photo {
+            return Err((
+                Some(src_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
+        }
+        if !dst_is_photo {
+            return Err((
+                Some(dst_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
+        }
+    } else if tool == TOOL_WORKSPACE_TRANSFER_GRADE {
+        let mode: &str = args.get(KEY_ARG_MODE).and_then(Value::as_str).unwrap_or("");
+        if mode == MODE_CLIP_GRADE && (src_is_photo || dst_is_photo) {
+            return Err((
+                Some(dst_sid.to_string()),
+                format!("{ERR_DOMAIN_MISMATCH}: {tool}"),
+            ));
         }
     }
     Ok(())

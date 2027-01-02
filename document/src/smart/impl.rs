@@ -232,6 +232,24 @@ impl SmartObject {
     ///
     /// - `Result<Rgba32FImage, String>` - Rendered canvas-sized image or transform error.
     pub fn render_to_canvas(&self, dims: (u32, u32)) -> Result<Rgba32FImage, String> {
-        cached_smart_raster(self, dims)
+        self.render_to_canvas_for_doc(SHARED_ANON_DOC_ID, dims)
+    }
+
+    /// Evaluates the Smart Object using the sharded render cache partition for `doc_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier.
+    /// - `(u32, u32)` - Target canvas `(width, height)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Rendered canvas-sized image or transform error.
+    pub(crate) fn render_to_canvas_for_doc(
+        &self,
+        doc_id: u64,
+        dims: (u32, u32),
+    ) -> Result<Rgba32FImage, String> {
+        cached_smart_raster(doc_id, self, dims)
     }
 }

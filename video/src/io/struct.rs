@@ -114,6 +114,20 @@ pub struct StreamingDecoder {
     /// Cumulative number of FFmpeg child spawns performed by this decoder instance.
     #[get(type(copy))]
     pub(crate) spawn_count: u64,
+    /// Number of spawns already credited to an owning [`StreamingDecoderPool`].
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    #[get(pub(crate), type(copy))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) accounted_spawns: u64,
+    /// Active pool lease token releasing concurrency permits on return or drop.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    #[get(skip)]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) pool_lease: Option<DecoderLeaseToken>,
     /// Reusable raw RGBA byte buffer sized to `width * height * 4`.
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[cfg(not(target_env = "ohos"))]
@@ -144,24 +158,81 @@ pub struct StreamingDecoder {
     pub(crate) stdout: Option<ChildStdout>,
 }
 
-/// Bounded LRU pool of persistent [`StreamingDecoder`] instances owned by [`VideoSession`].
-#[derive(Data, Debug, Default)]
-pub(crate) struct StreamingDecoderPool {
-    /// Active stream decoders keyed by `(path, width, height, fps_milli)`.
-    #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(crate) decoders: BTreeMap<(String, u32, u32, u64), StreamingDecoder>,
-    /// LRU eviction order of active stream keys.
-    #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(crate) order: VecDeque<(String, u32, u32, u64)>,
-    /// Cumulative FFmpeg child spawns executed across the lifetime of this pool.
-    #[get(pub(crate), type(copy))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(crate) spawns: u64,
+/// One idle [`StreamingDecoder`] waiting in [`StreamingDecoderPool`] for lock-free reuse.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[derive(Debug)]
+pub(crate) struct IdleDecoderEntry {
+    /// Warm persistent streaming decoder ready for checkout.
+    pub(crate) decoder: StreamingDecoder,
+    /// Monotonic idle insertion sequence number for strict LRU eviction.
+    pub(crate) idle_seq: u64,
+    /// Wall-clock timestamp when this decoder became idle.
+    pub(crate) returned_at: Instant,
+}
+
+/// Synchronized idle-bucket state guarded by [`DecoderPoolInner::state`].
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[derive(Debug, Default)]
+pub(crate) struct DecoderPoolState {
+    /// Idle warm decoders grouped by `(canonical_path, width, height)`.
+    pub(crate) idle: HashMap<(String, u32, u32), Vec<IdleDecoderEntry>>,
+    /// Cached probed native `(width, height)` keyed by canonical path so `(0, 0)` requests reuse exact keys.
+    pub(crate) native_dims: HashMap<String, (u32, u32)>,
+    /// Active lease count per thread to guarantee re-entrant same-thread leases never deadlock.
+    pub(crate) owner_counts: HashMap<ThreadId, usize>,
+    /// Monotonic sequence number assigned whenever a decoder returns to idle.
+    pub(crate) next_idle_seq: u64,
+    /// Epoch bumped on [`StreamingDecoderPool::close_all`] to retire in-flight pre-close decoders on return.
+    pub(crate) generation: u64,
+}
+
+/// Lease permit attached to a checked-out [`StreamingDecoder`] ensuring automatic release even on early drop.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[derive(Debug)]
+pub(crate) struct DecoderLeaseToken {
+    /// Shared pool core owning this lease permit.
+    pub(crate) inner: Arc<DecoderPoolInner>,
+    /// Thread that originally acquired this lease permit.
+    pub(crate) owner: ThreadId,
+    /// Pool generation active at lease acquisition time.
+    pub(crate) generation: u64,
+}
+
+/// Shared atomic and synchronized core backing [`StreamingDecoderPool`].
+#[derive(Debug)]
+pub(crate) struct DecoderPoolInner {
+    /// Configured maximum concurrent/idle pooled decoders (`>= 1`).
+    pub(crate) max_decoders: usize,
+    /// Cumulative FFmpeg child spawns executed through this pool.
+    pub(crate) spawns: AtomicU64,
+    /// Cumulative warm decoder reuses served without spawning a new FFmpeg child.
+    pub(crate) reuses: AtomicU64,
+    /// Cumulative idle decoder evictions executed to honor bounds or age limits.
+    pub(crate) evictions: AtomicU64,
+    /// Number of decoders currently leased out to active callers.
+    pub(crate) active_leases: AtomicUsize,
+    /// High-water mark of simultaneously checked-out decoders observed on this pool.
+    pub(crate) peak_active_leases: AtomicUsize,
+    /// Number of warm decoders currently parked in the idle pool.
+    pub(crate) idle_count: AtomicUsize,
+    /// Synchronized idle map and re-entrant owner tracking on desktop targets.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    pub(crate) state: Mutex<DecoderPoolState>,
+    /// Condition variable waking blocked callers as soon as a warm decoder returns.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    pub(crate) available: Condvar,
+}
+
+/// Thread-safe bounded reusable pool of persistent FFmpeg [`StreamingDecoder`] pipes keyed by `(canonical_path, width, height)`.
+#[derive(Debug)]
+pub struct StreamingDecoderPool {
+    /// Shared internally synchronized decoder pool state.
+    pub(crate) inner: Arc<DecoderPoolInner>,
 }
 
 /// One resolved audio segment queued for FFmpeg multi-track audio mixing during export.

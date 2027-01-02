@@ -28,15 +28,18 @@ mod text_layers;
 mod vector_shapes;
 mod wave4_pro_tools;
 mod wave5_synergy_finishing;
+mod wave6_multiproj;
 
 use std::{
     f64::consts::PI,
     io::{Read, Write},
     sync::{Mutex, MutexGuard},
+    thread,
     time::Instant,
 };
 use {
     darkroom_document::*,
     flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder},
     image::{Rgba, Rgba32FImage, RgbaImage},
+    render_cache::r#static::CACHE_TEST_LOCK,
 };

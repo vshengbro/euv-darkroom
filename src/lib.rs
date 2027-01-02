@@ -103,6 +103,7 @@ use {
     std::{
         array::from_fn,
         cell::Cell,
+        collections::BTreeMap,
         f32::consts::TAU,
         fmt::{self, Write},
         iter::Zip,
@@ -148,7 +149,7 @@ type WebDocument = web_sys::Document;
 type WebEvent = web_sys::Event;
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    rayon::current_num_threads,
+    rayon::{current_num_threads, prelude::IntoParallelIterator},
     serde_json::to_string_pretty,
     std::{
         cell::RefCell,

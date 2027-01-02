@@ -168,16 +168,29 @@ fn batch_run(
         let macros_snap: BTreeMap<String, AgentMacro> = engine.get_macros().clone();
         let log_level: String = engine.mcp_log_level().to_string();
         let steps_owned: Vec<Value> = steps.clone();
+        let cancel_opt: Option<Arc<AtomicBool>> = engine.cancel_flag_arc();
         let outcomes: Vec<(String, String, Result<u64, String>, f64)> = run_batch_workers(
             &inputs,
             &output_paths,
             concurrency,
             |idx: usize, in_p: &str, out_p: &str| {
                 let item_start: BenchTimer = bench_start();
+                if cancel_opt
+                    .as_ref()
+                    .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst))
+                {
+                    return (
+                        in_p.to_string(),
+                        out_p.to_string(),
+                        Err(ERR_JOB_CANCELLED.to_string()),
+                        0.0,
+                    );
+                }
                 let mut worker: AgentEngine = AgentEngine::with_sandbox(sandbox_cfg.clone());
                 worker.set_presets(presets_snap.clone());
                 worker.set_macros(macros_snap.clone());
                 worker.set_mcp_log_level(log_level.clone());
+                worker.set_cancel_flag_arc(cancel_opt.clone());
                 let temp_sid: String = format!("{PREFIX_BATCH_SESSION}w-{idx}");
                 let res: Result<u64, String> = run_single_batch_file(
                     &mut worker,
@@ -235,6 +248,9 @@ fn batch_run(
         for (idx, (input_path, output_path_str)) in
             inputs.iter().zip(output_paths.iter()).enumerate()
         {
+            if engine.is_cancelled() {
+                return Err(ERR_JOB_CANCELLED.to_string());
+            }
             let temp_sid: String = engine.allocate_session_id(PREFIX_BATCH_SESSION);
             engine.set_active_progress_token(None);
             let item_start: BenchTimer = bench_start();

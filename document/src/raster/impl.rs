@@ -124,7 +124,7 @@ impl Document {
                 if source.curves() == IDENTITY_CURVES && self.selection().is_none() {
                     result
                 } else {
-                    reduce_filtered_layer(source, raw, &result, self.selection())
+                    reduce_filtered_layer(source, raw, &result, self.selection(), self.doc_id())
                 };
             state.get_mut_layers()[index].set_image(Arc::new(adjusted));
         }
@@ -179,10 +179,12 @@ impl Document {
                 } else {
                     layer.tone_table()
                 };
-                let image: Rgba32FImage =
-                    reduce_layer(layer, target, |_: usize, _: usize, raw: &[f32]| {
-                        Tone::rgb(curves.as_ref(), raw)
-                    });
+                let image: Rgba32FImage = reduce_layer(
+                    layer,
+                    target,
+                    self.doc_id(),
+                    |_: usize, _: usize, raw: &[f32]| Tone::rgb(curves.as_ref(), raw),
+                );
                 *layer = Layer {
                     image: Arc::new(image),
                     mask: None,
@@ -250,6 +252,7 @@ impl Document {
             cursor: 0,
         };
         Self {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         }

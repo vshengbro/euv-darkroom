@@ -277,8 +277,13 @@ impl Studio {
             .extras
             .tabs
             .with_ref(|tabs: &Vec<DocumentTab>| tabs.iter().any(|t: &DocumentTab| t.dirty));
+        let any_tab_job: bool = desk
+            .extras
+            .project_jobs
+            .with_ref(|jobs: &BTreeMap<u64, ProjectJobState>| !jobs.is_empty());
         desk.dirty.get_untracked()
             || any_tab_dirty
+            || any_tab_job
             || desk.busy.get_untracked()
             || desk.draft.get_untracked().is_some()
             || desk.extras.video.get_untracked().is_dirty()

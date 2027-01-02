@@ -191,9 +191,11 @@ pub struct AgentEngine {
     /// Currently selected default session ID.
     #[get(skip)]
     pub(crate) active_session: Option<String>,
-    /// Monotonic counter for generated session IDs.
-    #[get(type(copy))]
-    pub(crate) next_session_num: u64,
+    /// Shared atomic monotonic counter for generated session IDs.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) next_session_num: Arc<AtomicU64>,
     /// Security sandbox allowlist and resource budget policy.
     pub(crate) sandbox: AgentSandboxConfig,
     /// Saved multi-step pipeline presets/macros keyed by preset name.
@@ -230,4 +232,10 @@ pub struct AgentEngine {
     /// Active nested dispatch recursion depth guard against cyclic pipelines or presets.
     #[get(type(copy))]
     pub(crate) call_depth: usize,
+    /// Shared bounded async background AI job manager for `jobs.*` tools.
+    #[set(skip)]
+    pub(crate) job_manager: Arc<JobManager>,
+    /// Optional cooperative cancellation flag checked between multi-step operations.
+    #[get(skip)]
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
 }

@@ -226,11 +226,10 @@ pub(crate) fn solve_harmonic_poisson(
 /// # Arguments
 ///
 /// - `&mut State` - Target document state.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `(u32, u32)` - Sample origin `(sx, sy)` in active-layer pixel coordinates.
 /// - `&[(u32, u32)]` - Destination stroke vertices.
-/// - `f32` - Positive brush radius.
-/// - `f32` - Brush hardness in `[0, 1]`.
-/// - `f32` - Blend strength in `(0, 1]`.
+/// - `(f32, f32, f32)` - Brush `(radius, hardness, strength)` parameters.
 /// - `bool` - Sample visible composite (`true`) or active layer (`false`).
 ///
 /// # Returns
@@ -238,13 +237,13 @@ pub(crate) fn solve_harmonic_poisson(
 /// - `Result<(), String>` - Completion status or validation error.
 pub(crate) fn apply_heal_brush(
     state: &mut State,
+    doc_id: u64,
     source_origin: (u32, u32),
     path: &[(u32, u32)],
-    radius: f32,
-    hardness: f32,
-    strength: f32,
+    params: (f32, f32, f32),
     sample_all: bool,
 ) -> Result<(), String> {
+    let (radius, hardness, strength): (f32, f32, f32) = params;
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
         return Err(ERROR_PIXELS_LOCKED.to_owned());
@@ -274,7 +273,7 @@ pub(crate) fn apply_heal_brush(
     let dx_off: i32 = source_origin.0 as i32 - first.0 as i32;
     let dy_off: i32 = source_origin.1 as i32 - first.1 as i32;
     let sample_img: Rgba32FImage = if sample_all {
-        state.render_all()
+        state.render_all_for_doc(doc_id)
     } else {
         state.get_layers()[active].source_image().clone()
     };
@@ -388,6 +387,7 @@ pub(crate) fn apply_heal_brush(
 /// # Arguments
 ///
 /// - `&mut State` - Target document state.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `(u32, u32)` - Center of the spot to remove.
 /// - `f32` - Positive spot radius.
 /// - `f32` - Brush hardness in `[0, 1]`.
@@ -397,6 +397,7 @@ pub(crate) fn apply_heal_brush(
 /// - `Result<(), String>` - Completion status or validation error.
 pub(crate) fn apply_spot_heal(
     state: &mut State,
+    doc_id: u64,
     center: (u32, u32),
     radius: f32,
     hardness: f32,
@@ -477,7 +478,14 @@ pub(crate) fn apply_spot_heal(
             }
         }
     }
-    apply_heal_brush(state, best, &[center], radius, hardness, 1.0, false)
+    apply_heal_brush(
+        state,
+        doc_id,
+        best,
+        &[center],
+        (radius, hardness, 1.0),
+        false,
+    )
 }
 
 /// Apply an advanced retouching brush stroke with hardness, flow, and full tool dynamics.
@@ -799,6 +807,7 @@ fn point_seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 /// - `f32` - Positive brush radius.
 /// - `f32` - Brush hardness in `[0, 1]`.
 /// - `f32` - Clone opacity in `(0, 1]`.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -810,6 +819,7 @@ pub(crate) fn apply_clone_stamp_composite(
     radius: f32,
     hardness: f32,
     opacity: f32,
+    doc_id: u64,
 ) -> Result<(), String> {
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
@@ -835,7 +845,7 @@ pub(crate) fn apply_clone_stamp_composite(
     }
     let dx_off: i32 = source_origin.0 as i32 - path[0].0 as i32;
     let dy_off: i32 = source_origin.1 as i32 - path[0].1 as i32;
-    let sample_img: Rgba32FImage = state.render_all();
+    let sample_img: Rgba32FImage = state.render_all_for_doc(doc_id);
     let selection: Option<Arc<[f32]>> = state.get_selection_arc();
     let mut min_x: i32 = w as i32;
     let mut max_x: i32 = 0;
@@ -2161,6 +2171,7 @@ fn validate_stamp_strokes(strokes: &[Vec<(f32, f32)>]) -> Result<(), String> {
 /// - `&mut State` - Target document state.
 /// - `&[Vec<(f32, f32)>]` - Ordered stroke polylines.
 /// - `&StampStrokeConfig` - Brush geometry, spacing, alignment, and source sampling options.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -2169,6 +2180,7 @@ pub(crate) fn apply_clone_stamp_stroke(
     state: &mut State,
     strokes: &[Vec<(f32, f32)>],
     cfg: &StampStrokeConfig,
+    doc_id: u64,
 ) -> Result<(), String> {
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
@@ -2180,7 +2192,7 @@ pub(crate) fn apply_clone_stamp_stroke(
     let (w, h): (u32, u32) = dims;
     let w_usize: usize = w as usize;
     let sample_img: Rgba32FImage = if cfg.get_sample_all() {
-        state.render_all()
+        state.render_all_for_doc(doc_id)
     } else {
         state.get_layers()[active].source_image().clone()
     };
@@ -2326,6 +2338,7 @@ fn blend_retouch_straight_over(
 /// - `&mut State` - Target document state.
 /// - `&[Vec<(f32, f32)>]` - Ordered stroke polylines.
 /// - `&StampStrokeConfig` - Brush geometry, spacing, alignment, and source sampling options.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -2334,6 +2347,7 @@ pub(crate) fn apply_healing_brush_stroke(
     state: &mut State,
     strokes: &[Vec<(f32, f32)>],
     cfg: &StampStrokeConfig,
+    doc_id: u64,
 ) -> Result<(), String> {
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
@@ -2345,7 +2359,7 @@ pub(crate) fn apply_healing_brush_stroke(
     let (w, h): (u32, u32) = dims;
     let w_usize: usize = w as usize;
     let sample_img: Rgba32FImage = if cfg.get_sample_all() {
-        state.render_all()
+        state.render_all_for_doc(doc_id)
     } else {
         state.get_layers()[active].source_image().clone()
     };

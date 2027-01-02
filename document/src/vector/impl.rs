@@ -268,7 +268,21 @@ impl ShapeLayer {
     ///
     /// - `Rgba32FImage` - Supersampled anti-aliased shape image.
     pub fn rasterize(&self, dims: (u32, u32)) -> Rgba32FImage {
-        cached_shape_raster(self, dims)
+        self.rasterize_for_doc(SHARED_ANON_DOC_ID, dims)
+    }
+
+    /// Rasterizes this shape layer using the sharded render cache partition for `doc_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier.
+    /// - `(u32, u32)` - Target document `(width, height)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Supersampled anti-aliased shape image.
+    pub(crate) fn rasterize_for_doc(&self, doc_id: u64, dims: (u32, u32)) -> Rgba32FImage {
+        cached_shape_raster(doc_id, self, dims)
     }
 }
 

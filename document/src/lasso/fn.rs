@@ -95,6 +95,7 @@ pub(crate) fn apply_lasso(
 /// - `bool` - Restrict to 4-connected contiguous region when `true`.
 /// - `bool` - Sample visible composite (`true`) or active layer (`false`).
 /// - `SelectionOp` - Combination operation against existing selection.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -106,13 +107,14 @@ pub(crate) fn apply_magic_wand(
     contiguous: bool,
     sample_all: bool,
     op: SelectionOp,
+    doc_id: u64,
 ) -> Result<(), String> {
     let (w, h): (u32, u32) = state.dimensions();
     if seed.0 >= w || seed.1 >= h || !tolerance.is_finite() || !(0.0..=1.0).contains(&tolerance) {
         return Err(ERROR_WAND_PARAMS.to_owned());
     }
     let source: Rgba32FImage = if sample_all {
-        state.render_all()
+        state.render_all_for_doc(doc_id)
     } else {
         state.get_layers()[state.get_active()]
             .source_image()
@@ -345,11 +347,16 @@ pub(crate) fn apply_edge_refine_selection(
 ///
 /// - `&mut State` - Target document state.
 /// - `f32` - Decontamination strength in `0..=1`.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
 /// - `Result<(), String>` - Completion status or validation error.
-pub(crate) fn apply_edge_decontaminate(state: &mut State, amount: f32) -> Result<(), String> {
+pub(crate) fn apply_edge_decontaminate(
+    state: &mut State,
+    amount: f32,
+    doc_id: u64,
+) -> Result<(), String> {
     if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
         return Err(ERROR_DECONTAMINATE_AMOUNT.to_owned());
     }
@@ -367,7 +374,7 @@ pub(crate) fn apply_edge_decontaminate(state: &mut State, amount: f32) -> Result
     let src_raw: Vec<f32> = state.get_layers()[active].source_image().as_raw().to_vec();
     let src_px: &[[f32; 4]] = src_raw.as_chunks::<4>().0;
     let mask_opt: Option<Vec<f32>> =
-        state.get_layers()[active].effective_mask_plane((w_u32, h_u32));
+        state.get_layers()[active].effective_mask_plane_for_doc(doc_id, (w_u32, h_u32));
     let sel_opt: Option<Arc<[f32]>> = state.get_selection_arc();
     let mut eff: Vec<f32> = vec![0.0; n];
     for i in 0..n {
@@ -453,6 +460,7 @@ pub(crate) fn apply_edge_decontaminate(state: &mut State, amount: f32) -> Result
 /// - `&[(f32, f32)]` - Brush stroke polyline vertices.
 /// - `f32` - Brush seed radius in pixels (`0.5..=256`).
 /// - `SelectionOp` - Combination mode against existing selection.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -462,6 +470,7 @@ pub(crate) fn apply_quick_select(
     points: &[(f32, f32)],
     radius: f32,
     op: SelectionOp,
+    doc_id: u64,
 ) -> Result<(), String> {
     if points.is_empty()
         || points.len() > MAX_STROKE_POINTS
@@ -477,7 +486,7 @@ pub(crate) fn apply_quick_select(
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     let n: usize = w * h;
-    let rendered: Rgba32FImage = state.render_all();
+    let rendered: Rgba32FImage = state.render_all_for_doc(doc_id);
     let px_slice: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
     let lab: Vec<[f32; 3]> = px_slice
         .par_iter()
@@ -741,15 +750,16 @@ fn eval_oklab_gmm3(v: [f32; 3], gmm: &[([f32; 3], [f32; 3], f32); 3]) -> f32 {
 /// # Arguments
 ///
 /// - `&mut State` - Target document state.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
 /// - `Result<(), String>` - Completion status or validation error.
-pub(crate) fn apply_select_subject(state: &mut State) -> Result<(), String> {
+pub(crate) fn apply_select_subject(state: &mut State, doc_id: u64) -> Result<(), String> {
     let (w_u32, h_u32): (u32, u32) = state.dimensions();
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
-    let rendered: Rgba32FImage = state.render_all();
+    let rendered: Rgba32FImage = state.render_all_for_doc(doc_id);
     let px_full: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
     let max_dim: usize = w.max(h);
     let (sw, sh): (usize, usize) = if max_dim > SUBJECT_WORK_MAX_EDGE {
@@ -1036,6 +1046,7 @@ fn sanitize_mask_rgb(p: [f32; 4]) -> [f32; 3] {
 /// - `[f32; 3]` - Target linear RGB color (finite, `>= 0`).
 /// - `f32` - OKLab perceptual fuzziness radius in `0.001..=1.5`.
 /// - `SelectionOp` - Combination mode against any existing selection.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -1045,6 +1056,7 @@ pub(crate) fn apply_select_color_range(
     target_rgb: [f32; 3],
     fuzziness: f32,
     op: SelectionOp,
+    doc_id: u64,
 ) -> Result<(), String> {
     let rgb_ok: bool = target_rgb
         .iter()
@@ -1053,7 +1065,7 @@ pub(crate) fn apply_select_color_range(
     if !rgb_ok || !fuzz_ok {
         return Err(ERROR_SELECT_COLOR_RANGE_PARAMS.to_owned());
     }
-    let rendered: Rgba32FImage = state.render_all();
+    let rendered: Rgba32FImage = state.render_all_for_doc(doc_id);
     let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
     let target_lab: [f32; 3] = ColorMath::linear_to_oklab(target_rgb);
     let inner: f32 = fuzziness * 0.35;
@@ -1099,6 +1111,7 @@ pub(crate) fn apply_select_color_range(
 /// - `f32` - Falling ramp plateau end luminance in `0..=1`.
 /// - `f32` - Falling ramp zero cutoff luminance in `0..=1`.
 /// - `SelectionOp` - Combination mode against any existing selection.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -1110,6 +1123,7 @@ pub(crate) fn apply_select_luminosity_range(
     high_in: f32,
     high_out: f32,
     op: SelectionOp,
+    doc_id: u64,
 ) -> Result<(), String> {
     let stops: [f32; 4] = [low_in, low_out, high_in, high_out];
     let finite_ok: bool = stops
@@ -1119,7 +1133,7 @@ pub(crate) fn apply_select_luminosity_range(
     if !finite_ok || !ordered_ok {
         return Err(ERROR_SELECT_LUMINOSITY_RANGE_PARAMS.to_owned());
     }
-    let rendered: Rgba32FImage = state.render_all();
+    let rendered: Rgba32FImage = state.render_all_for_doc(doc_id);
     let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
     let cov: Vec<f32> = px
         .par_iter()
@@ -1161,6 +1175,7 @@ pub(crate) fn apply_select_luminosity_range(
 /// - `f32` - Normalized sharpness cutoff in `0..=1`.
 /// - `f32` - Soft transition width in `0..=1`.
 /// - `SelectionOp` - Combination mode against any existing selection.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -1170,6 +1185,7 @@ pub(crate) fn apply_select_focus_area(
     threshold: f32,
     softness: f32,
     op: SelectionOp,
+    doc_id: u64,
 ) -> Result<(), String> {
     let thresh_ok: bool = threshold.is_finite() && (0.0..=1.0).contains(&threshold);
     let soft_ok: bool = softness.is_finite() && (0.0..=1.0).contains(&softness);
@@ -1179,7 +1195,7 @@ pub(crate) fn apply_select_focus_area(
     let (w_u32, h_u32): (u32, u32) = state.dimensions();
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
-    let rendered: Rgba32FImage = state.render_all();
+    let rendered: Rgba32FImage = state.render_all_for_doc(doc_id);
     let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
     let luma: Vec<f32> = px
         .par_iter()

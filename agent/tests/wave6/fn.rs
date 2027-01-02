@@ -66,14 +66,14 @@ fn make_starfield_w6(width: u32, height: u32, dx: f32, dy: f32, gradient: f32) -
 }
 
 #[test]
-fn wave6_catalog_276_tools_openapi_annotations_and_completions() {
+fn wave6_catalog_288_tools_openapi_annotations_and_completions() {
     let defs: Vec<ToolDefinition> = ToolCatalog::all();
     assert!(
         defs.len() >= 275,
         "expected >= 275 tools, got {}",
         defs.len()
     );
-    assert_eq!(defs.len(), 276);
+    assert_eq!(defs.len(), 288);
     let mut names: BTreeSet<String> = BTreeSet::new();
     for def in &defs {
         assert!(
@@ -170,7 +170,7 @@ fn wave6_catalog_276_tools_openapi_annotations_and_completions() {
     let paths: &Map<String, Value> = openapi.get_result()["paths"]
         .as_object()
         .expect("openapi paths");
-    assert_eq!(paths.len(), 276);
+    assert_eq!(paths.len(), 288);
     let comp_line: String = McpServer::handle_line(
         &mut engine,
         &json!({

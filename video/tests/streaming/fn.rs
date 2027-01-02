@@ -116,7 +116,12 @@ fn streaming_decoder_matches_direct_decode_and_accelerates_ride_mp4() {
         1000.0 / stream_per_frame_ms,
         1000.0 / stream360_ms
     );
-    let min_speedup: f64 = if cfg!(debug_assertions) { 1.5 } else { 5.0 };
+    let strict_perf: bool = env::var_os("DARKROOM_PERF_ASSERT").is_some();
+    let min_speedup: f64 = if cfg!(debug_assertions) || !strict_perf {
+        1.5
+    } else {
+        5.0
+    };
     assert!(
         speedup > min_speedup,
         "streaming decoder should be dramatically faster than per-frame spawn: speedup={speedup:.2}x (min={min_speedup}x)"

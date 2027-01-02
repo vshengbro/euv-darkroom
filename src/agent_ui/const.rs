@@ -1,6 +1,39 @@
 pub(crate) const LIVE_PHOTO_SID: &str = "live-photo";
 pub(crate) const LIVE_VIDEO_SID: &str = "live-video";
+pub(crate) const PROJ_SID_PREFIX: &str = "proj-";
 pub(crate) const CP_REF_SID: &str = "cp-ref";
+pub(crate) const AGENT_MULTI_AI_HDR: (&str, &str) = (
+    "多项目并行 AI  /  PARALLEL MULTI-TAB AI",
+    "PARALLEL MULTI-TAB AI",
+);
+pub(crate) const AGENT_MULTI_AI_RUN: (&str, &str) =
+    ("并行AI全项目", "Run AI Across All Tabs (Parallel)");
+pub(crate) const AGENT_MULTI_AI_DONE: (&str, &str) =
+    ("多项目并行 AI 执行完成", "Parallel Multi-Tab AI complete");
+pub(crate) const AGENT_MULTI_PRESET_AUTO: &str = "auto_tone";
+pub(crate) const AGENT_MULTI_PRESET_CINEMA: &str = "cinema_look";
+pub(crate) const AGENT_MULTI_PRESET_AUDIT: &str = "qa_audit";
+pub(crate) const AGENT_MULTI_PRESETS: [(&str, &str, &str); 3] = [
+    (AGENT_MULTI_PRESET_AUTO, "自动增强", "Auto Tone"),
+    (AGENT_MULTI_PRESET_CINEMA, "电影调色", "Cinema Grade"),
+    (AGENT_MULTI_PRESET_AUDIT, "全项目巡检", "QA Audit"),
+];
+pub(crate) const AGENT_TOOL_DEVELOP_ADJ: &str = "develop.adjust";
+pub(crate) const AGENT_TOOL_VIDEO_GRADE: &str = "video.set_clip_grade";
+pub(crate) const AGENT_TOOL_SCOPES: &str = "inspect.scopes";
+pub(crate) const AGENT_KEY_ADJUSTMENTS: &str = "adjustments";
+pub(crate) const AGENT_KEY_EXPOSURE: &str = "exposure";
+pub(crate) const AGENT_KEY_CONTRAST: &str = "contrast";
+pub(crate) const AGENT_KEY_TEMPERATURE: &str = "temperature";
+pub(crate) const AGENT_KEY_SATURATION: &str = "saturation";
+pub(crate) const AGENT_KEY_VIBRANCE: &str = "vibrance";
+pub(crate) const AGENT_KEY_CLIP_ID: &str = "clip_id";
+pub(crate) const AGENT_KEY_GRADE: &str = "grade";
+pub(crate) const AGENT_SUMMARY_AUDITED: &str = "audited";
+pub(crate) const AGENT_SUMMARY_CANCELED: &str = "canceled";
+pub(crate) const AGENT_SUMMARY_ERR: &str = "error";
+pub(crate) const AGENT_KIND_PHOTO: &str = "Photo";
+pub(crate) const AGENT_KIND_VIDEO: &str = "Video";
 pub(crate) const AGENT_TITLE: (&str, &str) = (
     "AI 智能体控制中心  /  AGENT & MCP",
     "AI AGENT & MCP CONSOLE",

@@ -38,6 +38,8 @@ pub(crate) struct PreparedLayer {
 /// Shared immutable context passed through recursive hierarchical render passes.
 #[derive(Clone, Copy)]
 pub(crate) struct RenderContext<'a> {
+    /// Owning document identifier for sharded cache lookups.
+    pub(crate) doc_id: u64,
     /// Document snapshot being composited.
     pub(crate) state: &'a State,
     /// Precomputed per-layer caches.
@@ -556,6 +558,11 @@ pub(crate) struct History {
 /// A copy-on-write document with bounded undo and redo history.
 #[derive(Clone, Data, Debug)]
 pub struct Document {
+    /// RAII cache-partition ownership token isolating sharded entries and auto-evicting on final drop.
+    #[get(pub(crate))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) cache_owner: Arc<DocCacheGuard>,
     /// Current immutable document snapshot.
     #[get(pub(crate))]
     #[get_mut(skip)]

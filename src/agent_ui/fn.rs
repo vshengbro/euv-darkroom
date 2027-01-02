@@ -362,7 +362,20 @@ fn collect_ui_bridge_delta(engine: &AgentEngine, prev_seq: u64) -> Option<UiBrid
     }
 }
 
-/// Hydrates Studio's persistent [`AgentEngine`] in-place without wiping branching checkpoints or custom sessions.
+/// Remove a closed tab's `proj-{tab_id}` session from Studio's persistent [`AgentEngine`].
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
+/// - `u64` - Closed `DocumentTab::id`.
+pub(crate) fn remove_tab_session(d: Desk, tab_id: u64) {
+    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
+    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+    let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
+    let _: Option<SessionEntry> = engine.get_mut_sessions().remove(&sid);
+}
+
+/// Hydrates Studio's persistent [`AgentEngine`] in-place across all open project tabs (`proj-{id}` + live aliases).
 ///
 /// # Arguments
 ///
@@ -371,8 +384,9 @@ fn collect_ui_bridge_delta(engine: &AgentEngine, prev_seq: u64) -> Option<UiBrid
 ///
 /// # Returns
 ///
-/// - `HydrateSnapshot`: `(photo_rev, video_rev, last_ui_event_seq)` captured immediately before dispatch.
+/// - `HydrateSnapshot`: Live revisions, UI event sequence, and per-tab revisions before dispatch.
 fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapshot {
+    d.sync_active_tab();
     let prev_active: Option<String> = engine.active_session().map(str::to_owned);
     if let Some(snap) = d.shot.try_get_untracked() {
         let same_snap: bool = d
@@ -422,8 +436,78 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
     if !video_in_place {
         engine.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
     }
+    let open_tabs: Vec<DocumentTab> = d
+        .extras
+        .tabs
+        .with_ref(|tabs: &Vec<DocumentTab>| tabs.clone());
+    let mut tab_revs: BTreeMap<u64, (ProjectKind, u64)> = BTreeMap::new();
+    let mut tab_snaps: BTreeMap<u64, Weak<Snapshot>> = d.extras.hydrated_tab_snaps.get_untracked();
+    let mut tab_snaps_dirty: bool = false;
+    for tab in open_tabs {
+        let sid: String = format!("{PROJ_SID_PREFIX}{}", tab.id);
+        match tab.kind {
+            ProjectKind::Photo => {
+                let same_tab: bool = tab_snaps
+                    .get(&tab.id)
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|prev: Arc<Snapshot>| Arc::ptr_eq(&prev, &tab.snapshot));
+                let in_place: bool = if let Some(entry) = engine.get_mut_sessions().get_mut(&sid)
+                    && let SessionPayload::Photo(slot) = entry.get_mut_payload()
+                {
+                    if !same_tab {
+                        *slot = tab.snapshot.doc.clone();
+                        let _: u64 = entry.bump_revision();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !in_place {
+                    engine.attach_photo(sid.clone(), tab.snapshot.doc.clone());
+                }
+                if !same_tab || !in_place {
+                    let _: Option<Weak<Snapshot>> =
+                        tab_snaps.insert(tab.id, Arc::downgrade(&tab.snapshot));
+                    tab_snaps_dirty = true;
+                }
+            }
+            ProjectKind::Video => {
+                if let Some(tvs) = tab.video {
+                    let in_place: bool = if let Some(entry) =
+                        engine.get_mut_sessions().get_mut(&sid)
+                        && let SessionPayload::Video(slot) = entry.get_mut_payload()
+                    {
+                        let changed: bool = slot.get_revision() != tvs.get_revision()
+                            || slot.get_cache_epoch() != tvs.get_cache_epoch()
+                            || slot.get_project() != tvs.get_project();
+                        if changed {
+                            **slot = tvs.clone();
+                            let _: u64 = entry.bump_revision();
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if !in_place {
+                        engine.attach_video(sid.clone(), tvs);
+                    }
+                }
+            }
+        }
+        let rev: u64 = engine
+            .get_sessions()
+            .get(&sid)
+            .map_or(0, |e: &SessionEntry| e.get_revision());
+        let _: Option<(ProjectKind, u64)> = tab_revs.insert(tab.id, (tab.kind, rev));
+    }
+    if tab_snaps_dirty {
+        let _: bool = d.extras.hydrated_tab_snaps.set(tab_snaps);
+    }
     let keep_custom: bool = prev_active.as_deref().is_some_and(|sid: &str| {
-        sid != LIVE_PHOTO_SID && sid != LIVE_VIDEO_SID && engine.get_sessions().contains_key(sid)
+        sid != LIVE_PHOTO_SID
+            && sid != LIVE_VIDEO_SID
+            && !sid.starts_with(PROJ_SID_PREFIX)
+            && engine.get_sessions().contains_key(sid)
     });
     if keep_custom {
         engine.set_active_session(prev_active);
@@ -452,10 +536,51 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
         .peek_ui_events()
         .last()
         .map_or(0, |ev: &UiBridgeEvent| ev.get_seq());
-    (photo_rev, video_rev, last_event_seq)
+    (photo_rev, video_rev, last_event_seq, tab_revs)
 }
 
-/// Commits any document, video, selective UI bridge, and macro mutations back into the live GUI `Desk`.
+/// Apply collected per-tab session mutations back into `Desk` with optional ABA-safe anchor refresh.
+///
+/// # Arguments
+///
+/// - `Desk` - Mounted GUI editor signals.
+/// - `Vec<TabMutation>` - Mutated project tab payloads to install.
+/// - `bool` - `true` when mutations originated from Studio's persistent `AgentEngine`, `false` for detached worker runs.
+fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool) {
+    if mutations.is_empty() {
+        return;
+    }
+    let active_id: u64 = d.active_tab_id();
+    let mut snap_map: BTreeMap<u64, Weak<Snapshot>> = d.extras.hydrated_tab_snaps.get_untracked();
+    let mut updated_snaps: bool = false;
+    for (tid, kind, snap_opt, vid_opt) in mutations {
+        match kind {
+            ProjectKind::Photo => {
+                if let Some(next_snap) = snap_opt {
+                    let weak: Weak<Snapshot> = Arc::downgrade(&next_snap);
+                    d.apply_tab_snapshot(tid, next_snap);
+                    if mark_hydrated {
+                        let _: Option<Weak<Snapshot>> = snap_map.insert(tid, weak);
+                        updated_snaps = true;
+                        if tid == active_id {
+                            let _: bool = d.extras.hydrated_photo_snap.set(None);
+                        }
+                    }
+                }
+            }
+            ProjectKind::Video => {
+                if let Some((vs, buf)) = vid_opt {
+                    d.apply_tab_video(tid, vs, buf);
+                }
+            }
+        }
+    }
+    if updated_snaps {
+        let _: bool = d.extras.hydrated_tab_snaps.set(snap_map);
+    }
+}
+
+/// Commits any document, video, per-tab, selective UI bridge, and macro mutations back into the live GUI `Desk`.
 ///
 /// # Arguments
 ///
@@ -463,37 +588,31 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
 /// - `&mut AgentEngine` - Engine after tool execution.
 /// - `HydrateSnapshot` - Revisions and UI event sequence recorded before execution.
 fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnapshot) {
-    let (prev_photo_rev, prev_video_rev, prev_event_seq): HydrateSnapshot = before;
-    let photo_changed: bool = engine
-        .get_sessions()
-        .get(LIVE_PHOTO_SID)
-        .is_some_and(|e: &SessionEntry| e.get_revision() != prev_photo_rev);
-    if photo_changed && let Some(doc) = engine.photo_document(LIVE_PHOTO_SID).cloned() {
-        let mode: ScreenMapping = d.screen_mapping();
-        let next: Arc<Snapshot> = compose_result(doc, mode, None);
+    let mode: ScreenMapping = d.screen_mapping();
+    let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
+        extract_engine_updates(engine, mode, before);
+    if let Some(next) = next_snap {
+        let active_id: u64 = d.active_tab_id();
         let next_weak: Weak<Snapshot> = Arc::downgrade(&next);
         d.accept(next, false);
         let _: bool = d.extras.hydrated_photo_snap.set(Some(next_weak));
+        let _: bool = d
+            .extras
+            .hydrated_tab_snaps
+            .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
-    let video_changed: bool = engine
-        .get_sessions()
-        .get(LIVE_VIDEO_SID)
-        .is_some_and(|e: &SessionEntry| e.get_revision() != prev_video_rev);
-    if video_changed && let Some(mut vs) = engine.video_session(LIVE_VIDEO_SID).cloned() {
-        let t: f64 = vs.get_project().get_playhead_sec();
-        if let Ok(frame) = vs.render_frame_at(t) {
-            let buf: ImageBuffer = video_studio::rgba32f_to_buffer(&frame);
-            d.extras.video_frame.set(Some(buf));
+    if let Some((vs, buf)) = next_video {
+        if let Some(frame_buf) = buf {
+            d.extras.video_frame.set(Some(frame_buf));
         }
         d.extras.video.set(vs);
+        d.sync_active_tab();
     }
-    if let Some((after_ui, mask)) = collect_ui_bridge_delta(engine, prev_event_seq) {
+    apply_tab_mutations(d, tab_muts, true);
+    if let Some((after_ui, mask)) = next_ui {
         apply_ui_state_to_desk(d, &after_ui, mask);
     }
-    let _: bool = d
-        .extras
-        .macro_recording
-        .set_if_changed(engine.active_recording().is_some());
+    let _: bool = d.extras.macro_recording.set_if_changed(recording);
 }
 
 /// Executes an `AgentRequest` JSON payload live against the mounted GUI `Desk`.
@@ -550,7 +669,7 @@ fn extract_engine_updates(
     mode: ScreenMapping,
     before: HydrateSnapshot,
 ) -> AgentEngineUpdates {
-    let (prev_photo_rev, prev_video_rev, prev_event_seq): HydrateSnapshot = before;
+    let (prev_photo_rev, prev_video_rev, prev_event_seq, tab_revs): HydrateSnapshot = before;
     let photo_changed: bool = engine
         .get_sessions()
         .get(LIVE_PHOTO_SID)
@@ -582,9 +701,38 @@ fn extract_engine_updates(
     } else {
         None
     };
+    let mut tab_muts: Vec<TabMutation> = Vec::new();
+    for (tid, (kind, prev_rev)) in tab_revs {
+        let sid: String = format!("{PROJ_SID_PREFIX}{tid}");
+        let changed: bool = engine
+            .get_sessions()
+            .get(&sid)
+            .is_some_and(|e: &SessionEntry| e.get_revision() != prev_rev);
+        if !changed {
+            continue;
+        }
+        match kind {
+            ProjectKind::Photo => {
+                if let Some(doc) = engine.photo_document(&sid).cloned() {
+                    let snap: Arc<Snapshot> = compose_result(doc, mode, None);
+                    tab_muts.push((tid, kind, Some(snap), None));
+                }
+            }
+            ProjectKind::Video => {
+                if let Some(mut vs) = engine.video_session(&sid).cloned() {
+                    let t: f64 = vs.get_project().get_playhead_sec();
+                    let buf: Option<ImageBuffer> = vs
+                        .render_frame_at(t)
+                        .ok()
+                        .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                    tab_muts.push((tid, kind, None, Some((vs, buf))));
+                }
+            }
+        }
+    }
     let ui_update: Option<UiBridgeDelta> = collect_ui_bridge_delta(engine, prev_event_seq);
     let recording: bool = engine.active_recording().is_some();
-    (next_snap, next_video, ui_update, recording)
+    (next_snap, next_video, ui_update, recording, tab_muts)
 }
 
 /// Applies the completed background agent outcome back onto Studio's live GUI signals.
@@ -595,18 +743,25 @@ fn extract_engine_updates(
 /// - `AgentRunOutcome` - Worker output tuple.
 /// - `(&'static str, &'static str)` - Bilingual completion status message.
 fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'static str)) {
-    let (reply, next_snap, next_video, next_ui, recording): AgentRunOutcome = outcome;
+    let (reply, next_snap, next_video, next_ui, recording, tab_muts): AgentRunOutcome = outcome;
     if let Some(snap) = next_snap {
+        let active_id: u64 = d.active_tab_id();
         let snap_weak: Weak<Snapshot> = Arc::downgrade(&snap);
         d.accept(snap, false);
         let _: bool = d.extras.hydrated_photo_snap.set(Some(snap_weak));
+        let _: bool = d
+            .extras
+            .hydrated_tab_snaps
+            .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
     if let Some((vs, buf)) = next_video {
         if let Some(frame_buf) = buf {
             d.extras.video_frame.set(Some(frame_buf));
         }
         d.extras.video.set(vs);
+        d.sync_active_tab();
     }
+    apply_tab_mutations(d, tab_muts, true);
     if let Some((ui_state, mask)) = next_ui {
         apply_ui_state_to_desk(d, &ui_state, mask);
     }
@@ -667,9 +822,9 @@ fn run_console_request(d: Desk, payload: String) {
         move |_cancel: Arc<AtomicBool>| {
             let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
             let reply: String = engine.dispatch_json(&payload);
-            let (next_snap, next_video, next_ui, recording): AgentEngineUpdates =
+            let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
                 extract_engine_updates(&mut engine, mode, before);
-            Ok((reply, next_snap, next_video, next_ui, recording))
+            Ok((reply, next_snap, next_video, next_ui, recording, tab_muts))
         },
         move |outcome: AgentRunOutcome| {
             apply_agent_outcome(d, outcome, AGENT_EXECUTED);
@@ -731,7 +886,7 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
             let plan_reply: String = engine.dispatch_json(&plan_req);
             if dry_run {
                 let rec: bool = engine.active_recording().is_some();
-                return Ok((plan_reply, None, None, None, rec));
+                return Ok((plan_reply, None, None, None, rec, Vec::new()));
             }
             let parsed: Value = from_str::<Value>(&plan_reply)
                 .ok()
@@ -745,9 +900,11 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
             let _: Option<Value> = pipe_args.insert(AGENT_KEY_STEPS.to_owned(), steps);
             let pipe_req: String = encode_agent_request(AGENT_TOOL_PIPE, Some(sid), pipe_args);
             let exec_reply: String = engine.dispatch_json(&pipe_req);
-            let (next_snap, next_video, next_ui, recording): AgentEngineUpdates =
+            let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
                 extract_engine_updates(&mut engine, mode, before);
-            Ok((exec_reply, next_snap, next_video, next_ui, recording))
+            Ok((
+                exec_reply, next_snap, next_video, next_ui, recording, tab_muts,
+            ))
         },
         move |outcome: AgentRunOutcome| {
             let msg: (&str, &str) = if dry_run {
@@ -756,6 +913,286 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
                 AGENT_EXECUTED
             };
             apply_agent_outcome(d, outcome, msg);
+        },
+    );
+}
+
+/// Execute one detached project tab's AI operation on its own isolated [`AgentEngine`] instance.
+///
+/// # Arguments
+///
+/// - `ParallelTabWorkItem` - Detached tab payload `(tab_id, title, kind, photo_doc, video_session)`.
+/// - `&'static str` - Selected multi-tab preset token (`"auto_tone"`, `"cinema_look"`, `"qa_audit"`).
+/// - `ScreenMapping` - Active display mapping mode for recomposing photo snapshots.
+/// - `&AtomicBool` - Cooperative cancellation flag checked before dispatch and snapshot compose.
+///
+/// # Returns
+///
+/// - `ParallelTabWorkOut`: Completion telemetry entry plus optional mutated tab payload.
+fn execute_parallel_tab_ai_item(
+    item: ParallelTabWorkItem,
+    preset_key: &'static str,
+    mode: ScreenMapping,
+    cancel: &AtomicBool,
+) -> ParallelTabWorkOut {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started: Instant = Instant::now();
+    let (tab_id, title_text, kind, doc, video_opt): ParallelTabWorkItem = item;
+    if cancel.load(Ordering::Relaxed) {
+        let entry: ParallelTabEntry = ParallelTabEntry {
+            tab_id,
+            title: title_text,
+            kind,
+            ok: false,
+            elapsed_ms: 0.0,
+            summary: AGENT_SUMMARY_CANCELED.to_owned(),
+        };
+        return (entry, (tab_id, kind, None, None));
+    }
+    let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
+    let mut engine: AgentEngine = AgentEngine::new();
+    let (req, mutates): (String, bool) = match kind {
+        ProjectKind::Photo => {
+            engine.attach_photo(sid.clone(), doc);
+            if preset_key == AGENT_MULTI_PRESET_AUDIT {
+                (
+                    encode_agent_request(AGENT_TOOL_SCOPES, Some(&sid), Map::new()),
+                    false,
+                )
+            } else {
+                let mut adj: Map<String, Value> = Map::new();
+                if preset_key == AGENT_MULTI_PRESET_CINEMA {
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_EXPOSURE.to_owned(), Value::from(0.25));
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_CONTRAST.to_owned(), Value::from(0.20));
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_TEMPERATURE.to_owned(), Value::from(0.15));
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_SATURATION.to_owned(), Value::from(0.12));
+                } else {
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_EXPOSURE.to_owned(), Value::from(0.35));
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_CONTRAST.to_owned(), Value::from(0.12));
+                    let _: Option<Value> =
+                        adj.insert(AGENT_KEY_VIBRANCE.to_owned(), Value::from(0.15));
+                }
+                let mut args: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    args.insert(AGENT_KEY_ADJUSTMENTS.to_owned(), Value::Object(adj));
+                (
+                    encode_agent_request(AGENT_TOOL_DEVELOP_ADJ, Some(&sid), args),
+                    true,
+                )
+            }
+        }
+        ProjectKind::Video => {
+            let first_clip_id: Option<u64> = video_opt.as_ref().and_then(|vs: &VideoSession| {
+                vs.get_project()
+                    .get_video_tracks()
+                    .iter()
+                    .flat_map(|tr: &VideoTrack| tr.get_clips().iter())
+                    .next()
+                    .map(|c: &VideoClip| c.get_id())
+            });
+            if let Some(vs) = video_opt {
+                engine.attach_video(sid.clone(), vs);
+            }
+            if preset_key == AGENT_MULTI_PRESET_AUDIT || first_clip_id.is_none() {
+                (
+                    encode_agent_request(AGENT_TOOL_SCOPES, Some(&sid), Map::new()),
+                    false,
+                )
+            } else {
+                let cid: u64 = first_clip_id.unwrap_or(1);
+                let mut adj: Map<String, Value> = Map::new();
+                let _: Option<Value> = adj.insert(
+                    AGENT_KEY_EXPOSURE.to_owned(),
+                    Value::from(if preset_key == AGENT_MULTI_PRESET_CINEMA {
+                        0.25
+                    } else {
+                        0.35
+                    }),
+                );
+                let _: Option<Value> = adj.insert(AGENT_KEY_CONTRAST.to_owned(), Value::from(0.15));
+                let mut grade_obj: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    grade_obj.insert(AGENT_KEY_ADJUSTMENTS.to_owned(), Value::Object(adj));
+                let mut args: Map<String, Value> = Map::new();
+                let _: Option<Value> = args.insert(AGENT_KEY_CLIP_ID.to_owned(), Value::from(cid));
+                let _: Option<Value> =
+                    args.insert(AGENT_KEY_GRADE.to_owned(), Value::Object(grade_obj));
+                (
+                    encode_agent_request(AGENT_TOOL_VIDEO_GRADE, Some(&sid), args),
+                    true,
+                )
+            }
+        }
+    };
+    let reply: String = engine.dispatch_json(&req);
+    let ok: bool = from_str::<Value>(&reply)
+        .ok()
+        .and_then(|v: Value| v.get(AGENT_KEY_OK).and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mutation: TabMutation = if ok && mutates && !cancel.load(Ordering::Relaxed) {
+        match kind {
+            ProjectKind::Photo => {
+                let snap: Option<Arc<Snapshot>> = engine
+                    .photo_document(&sid)
+                    .cloned()
+                    .map(|updated: Document| compose_result(updated, mode, None));
+                (tab_id, kind, snap, None)
+            }
+            ProjectKind::Video => {
+                let v_upd: Option<AgentVideoUpdate> =
+                    engine
+                        .video_session(&sid)
+                        .cloned()
+                        .map(|mut vs: VideoSession| {
+                            let t: f64 = vs.get_project().get_playhead_sec();
+                            let buf: Option<ImageBuffer> = vs
+                                .render_frame_at(t)
+                                .ok()
+                                .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                            (vs, buf)
+                        });
+                (tab_id, kind, None, v_upd)
+            }
+        }
+    } else {
+        (tab_id, kind, None, None)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let elapsed_ms: f64 = started.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let elapsed_ms: f64 = 1.0;
+    let summary: String = if ok {
+        if mutates {
+            preset_key.to_owned()
+        } else {
+            AGENT_SUMMARY_AUDITED.to_owned()
+        }
+    } else {
+        AGENT_SUMMARY_ERR.to_owned()
+    };
+    let entry: ParallelTabEntry = ParallelTabEntry {
+        tab_id,
+        title: title_text,
+        kind,
+        ok,
+        elapsed_ms,
+        summary,
+    };
+    (entry, mutation)
+}
+
+/// Execute the chosen AI preset across all open project tabs in parallel off the UI thread.
+///
+/// # Arguments
+///
+/// - `Desk` - Active GUI editor signals.
+/// - `usize` - Preset index into `AGENT_MULTI_PRESETS`.
+fn run_parallel_all_tabs_ai(d: Desk, preset_idx: usize) {
+    d.sync_active_tab();
+    let idx: usize = preset_idx.min(AGENT_MULTI_PRESETS.len() - 1);
+    let (preset_key, zh_lbl, en_lbl): (&'static str, &'static str, &'static str) =
+        AGENT_MULTI_PRESETS[idx];
+    let preset_label: String = match d.extras.locale.get_untracked() {
+        StudioLocale::Zh => zh_lbl.to_owned(),
+        StudioLocale::En => en_lbl.to_owned(),
+    };
+    let items: Vec<ParallelTabWorkItem> = d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+        tabs.iter()
+            .map(|t: &DocumentTab| {
+                (
+                    t.id,
+                    t.title.clone(),
+                    t.kind,
+                    t.snapshot.doc.clone(),
+                    t.video.clone(),
+                )
+            })
+            .collect()
+    });
+    if items.is_empty() {
+        return;
+    }
+    let mode: ScreenMapping = d.screen_mapping();
+    let active_id: u64 = d.active_tab_id();
+    let _: bool = run_tab_job(
+        d,
+        active_id,
+        i18n::t_untracked(d, AGENT_MULTI_AI_RUN),
+        move |cancel: Arc<AtomicBool>| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let wall_start: Instant = Instant::now();
+            #[cfg(not(target_arch = "wasm32"))]
+            let results: Vec<ParallelTabWorkOut> = items
+                .into_par_iter()
+                .map(|item: ParallelTabWorkItem| {
+                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
+                })
+                .collect();
+            #[cfg(target_arch = "wasm32")]
+            let results: Vec<ParallelTabWorkOut> = items
+                .into_iter()
+                .map(|item: ParallelTabWorkItem| {
+                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
+                })
+                .collect();
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let wall_ms: f64 = wall_start.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let wall_ms: f64 = 1.0;
+            let mut entries: Vec<ParallelTabEntry> = Vec::with_capacity(results.len());
+            let mut mutations: Vec<TabMutation> = Vec::with_capacity(results.len());
+            let mut sum_task_ms: f64 = 0.0;
+            let mut completed: usize = 0;
+            for (entry, mutation) in results {
+                if entry.ok {
+                    completed += 1;
+                }
+                sum_task_ms += entry.elapsed_ms;
+                entries.push(entry);
+                mutations.push(mutation);
+            }
+            let total: usize = entries.len();
+            let speedup: f64 = if wall_ms > 0.01 {
+                (sum_task_ms / wall_ms).max(1.0)
+            } else {
+                1.0
+            };
+            let report: ParallelRunReport = ParallelRunReport {
+                preset_label,
+                completed,
+                total,
+                wall_ms,
+                sum_task_ms,
+                speedup,
+                entries,
+            };
+            Ok((report, mutations))
+        },
+        move |_tid: u64, (report, mutations): ParallelBatchOutcome| {
+            apply_tab_mutations(d, mutations, false);
+            let summary: String = format!(
+                "Parallel AI ({}) {}/{} · wall {:.1}ms · sum {:.1}ms · {:.2}x",
+                report.preset_label,
+                report.completed,
+                report.total,
+                report.wall_ms,
+                report.sum_task_ms,
+                report.speedup
+            );
+            let _: bool = d.extras.multi_ai_report.set(Some(report));
+            d.extras.agent_output.set(summary);
+            let msg: &str = i18n::t_untracked(d, AGENT_MULTI_AI_DONE);
+            d.message(msg);
+            show_toast(d, msg, EuvTone::Success);
         },
     );
 }
@@ -871,6 +1308,56 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         ])];
         if let Some(text) = badge {
             nodes.push(title(&text));
+        }
+        nodes
+    });
+    let multi_ai_card: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
+        let p_idx: usize = d
+            .extras
+            .multi_ai_preset
+            .get()
+            .min(AGENT_MULTI_PRESETS.len() - 1);
+        let tab_count: usize = d.extras.tabs.with_ref(Vec::len);
+        let report_opt: Option<ParallelRunReport> = d.extras.multi_ai_report.get();
+        let mut preset_btns: Vec<NodeId> = Vec::with_capacity(AGENT_MULTI_PRESETS.len());
+        for (i, (_, zh, en)) in AGENT_MULTI_PRESETS.iter().enumerate() {
+            let txt: &str = match cur_loc {
+                StudioLocale::Zh => zh,
+                StudioLocale::En => en,
+            };
+            preset_btns.push(button(txt, i == p_idx, move || {
+                let _: bool = d.extras.multi_ai_preset.set(i);
+            }));
+        }
+        let mut nodes: Vec<NodeId> = vec![
+            equal_row(preset_btns),
+            button(i18n::tr(cur_loc, AGENT_MULTI_AI_RUN), true, move || {
+                run_parallel_all_tabs_ai(d, d.extras.multi_ai_preset.get_untracked());
+            }),
+            label(&match cur_loc {
+                StudioLocale::Zh => format!("已同步 {tab_count} 个项目会话 (proj-*)"),
+                StudioLocale::En => format!("{tab_count} open project sessions hydrated (proj-*)"),
+            }),
+        ];
+        if let Some(rep) = report_opt {
+            let header: String = format!(
+                "{}/{} · {:.1}ms wall / {:.1}ms sum · {:.2}x",
+                rep.completed, rep.total, rep.wall_ms, rep.sum_task_ms, rep.speedup
+            );
+            nodes.push(title(&header));
+            for entry in rep.entries {
+                let tag: &str = if entry.ok { "✓" } else { "✕" };
+                let kind_lbl: &str = match entry.kind {
+                    ProjectKind::Photo => AGENT_KIND_PHOTO,
+                    ProjectKind::Video => AGENT_KIND_VIDEO,
+                };
+                let loc_title: String = shell::localize_tab_title(&entry.title, cur_loc);
+                nodes.push(label(&format!(
+                    "{tag} proj-{} · {loc_title} ({kind_lbl}) · {:.1}ms · {}",
+                    entry.tab_id, entry.elapsed_ms, entry.summary
+                )));
+            }
         }
         nodes
     });
@@ -1050,6 +1537,8 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         ]),
         title(i18n::tr(loc, AGENT_BRIDGE_HDR)),
         bridge_card,
+        title(i18n::tr(loc, AGENT_MULTI_AI_HDR)),
+        multi_ai_card,
         title(i18n::tr(loc, AGENT_MACROS_HDR)),
         macro_card,
         title(i18n::tr(loc, AGENT_RECIPES_HDR)),

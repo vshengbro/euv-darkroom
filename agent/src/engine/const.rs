@@ -46,6 +46,9 @@ pub(crate) const KEY_ARG_LOW_REJ_SESSION: &str = "low_rejection_session_id";
 pub(crate) const KEY_ARG_HIGH_REJ_SESSION: &str = "high_rejection_session_id";
 pub(crate) const KEY_ARG_TO_PHOTO_SESSION: &str = "to_photo_session";
 pub(crate) const KEY_ARG_TARGET_SESSION: &str = "target_session_id";
+pub(crate) const KEY_ARG_SOURCE_SESSION: &str = "source_session_id";
+pub(crate) const KEY_ARG_MODE: &str = "mode";
+pub(crate) const MODE_CLIP_GRADE: &str = "clip_grade";
 pub(crate) const KEY_ARG_PCM_SAMPLES: &str = "pcm_samples";
 pub(crate) const KEY_ARG_FILTERS: &str = "filters";
 pub(crate) const KEY_ARG_ATTACH_CLIP_ID: &str = "attach_clip_id";
@@ -79,3 +82,13 @@ pub(crate) const KEY_CUMULATIVE_MS: &str = "cumulative_ms";
 pub(crate) const KEY_DURATION_MS: &str = "duration_ms";
 pub(crate) const KEY_MIN_MS: &str = "min_ms";
 pub(crate) const KEY_MAX_MS: &str = "max_ms";
+pub(crate) const KEY_ARG_TASKS: &str = "tasks";
+pub(crate) const KEY_ARG_FILES: &str = "files";
+pub(crate) const KEY_ARG_VIDEO: &str = "video";
+pub(crate) const KEY_ARG_PHOTO: &str = "photo";
+pub(crate) const ERR_JOB_CANCELLED: &str = "background job was cancelled";
+pub(crate) const ERR_RECURSIVE_JOB: &str =
+    "jobs.submit cannot wrap jobs.submit or jobs.await to prevent worker pool deadlocks";
+pub(crate) const VIDEO_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "mxf", "dvid", "dcut",
+];

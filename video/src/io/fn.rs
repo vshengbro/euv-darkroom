@@ -517,6 +517,9 @@ pub(crate) fn streaming_decoder_open_impl(
     fps: f64,
     target_dims: Option<(u32, u32)>,
 ) -> Result<StreamingDecoder, String> {
+    if !Path::new(path).is_file() {
+        return Err(ERR_FFMPEG_PROBE.to_string());
+    }
     let (w, h): (u32, u32) = match target_dims {
         Some((tw, th)) if tw > 0 && th > 0 => (tw, th),
         _ => {
@@ -539,6 +542,8 @@ pub(crate) fn streaming_decoder_open_impl(
         next_frame_idx: (safe_start * safe_fps).round() as i64,
         eof: false,
         spawn_count: 0,
+        accounted_spawns: 0,
+        pool_lease: None,
         raw_buf: vec![0u8; w as usize * h as usize * 4],
         last_frame: None,
         child: None,
@@ -839,6 +844,672 @@ pub(crate) fn streaming_decoder_decode_at_impl(
     _time_sec: f64,
 ) -> Result<Arc<Rgba32FImage>, String> {
     Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Resolves `path` to a canonical filesystem key when available so path aliases share pooled decoders.
+///
+/// # Arguments
+/// - `&str` - Source media path.
+///
+/// # Returns
+/// - `String` - Canonicalized path string or original path fallback.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn canonicalize_media_path(path: &str) -> String {
+    fs::canonicalize(path)
+        .map(|p: PathBuf| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// Locks [`DecoderPoolState`] recovering cleanly if poisoned.
+///
+/// # Arguments
+/// - `&Mutex<DecoderPoolState>` - Pool synchronization mutex.
+///
+/// # Returns
+/// - `MutexGuard<'_, DecoderPoolState>` - Active pool state guard.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn lock_decoder_pool(state: &Mutex<DecoderPoolState>) -> MutexGuard<'_, DecoderPoolState> {
+    state
+        .lock()
+        .unwrap_or_else(|e: PoisonError<MutexGuard<'_, DecoderPoolState>>| e.into_inner())
+}
+
+/// Atomically updates `peak` to `max(peak, candidate)`.
+///
+/// # Arguments
+/// - `&AtomicUsize` - Peak high-water atomic counter.
+/// - `usize` - Observed concurrent count.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn update_peak_atomic(peak: &AtomicUsize, candidate: usize) {
+    let mut cur: usize = peak.load(Ordering::Relaxed);
+    while candidate > cur {
+        match peak.compare_exchange_weak(cur, candidate, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Credits any newly incurred FFmpeg spawns on `decoder` to `inner`.
+///
+/// # Arguments
+/// - `&DecoderPoolInner` - Owning pool core.
+/// - `&mut StreamingDecoder` - Decoder whose spawn counter should be synced.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn sync_decoder_spawns(inner: &DecoderPoolInner, decoder: &mut StreamingDecoder) {
+    let sc: u64 = decoder.get_spawn_count();
+    let acc: u64 = decoder.get_accounted_spawns();
+    if sc > acc {
+        let _: u64 = inner.spawns.fetch_add(sc - acc, Ordering::Relaxed);
+        decoder.set_accounted_spawns(sc);
+    }
+}
+
+/// Releases one active lease permit owned by `owner` and wakes one blocked thread if present.
+///
+/// # Arguments
+/// - `&DecoderPoolInner` - Owning pool core.
+/// - `ThreadId` - Thread identifier that acquired the lease.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn release_pool_permit(inner: &DecoderPoolInner, owner: ThreadId) {
+    let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+    let _: usize = inner.active_leases.fetch_sub(1, Ordering::AcqRel);
+    if let Some(cnt) = guard.owner_counts.get_mut(&owner) {
+        if *cnt <= 1 {
+            guard.owner_counts.remove(&owner);
+        } else {
+            *cnt -= 1;
+        }
+    }
+    inner.available.notify_one();
+}
+
+/// Pops the globally oldest idle decoder (lowest `idle_seq`) from `state`.
+///
+/// # Arguments
+/// - `&mut DecoderPoolState` - Locked pool state.
+///
+/// # Returns
+/// - `Option<StreamingDecoder>` - Oldest evicted decoder to drop outside the mutex.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn pop_oldest_idle_decoder(state: &mut DecoderPoolState) -> Option<StreamingDecoder> {
+    let mut oldest: Option<((String, u32, u32), usize, u64)> = None;
+    for (key, bucket) in &state.idle {
+        for (idx, entry) in bucket.iter().enumerate() {
+            let better: bool = match &oldest {
+                Some((_, _, best_seq)) => entry.idle_seq < *best_seq,
+                None => true,
+            };
+            if better {
+                oldest = Some((key.clone(), idx, entry.idle_seq));
+            }
+        }
+    }
+    let (victim_key, victim_idx, _): ((String, u32, u32), usize, u64) = oldest?;
+    let mut remove_bucket: bool = false;
+    let decoder: Option<StreamingDecoder> = if let Some(bucket) = state.idle.get_mut(&victim_key) {
+        let entry: IdleDecoderEntry = bucket.swap_remove(victim_idx);
+        remove_bucket = bucket.is_empty();
+        Some(entry.decoder)
+    } else {
+        None
+    };
+    if remove_bucket {
+        state.idle.remove(&victim_key);
+    }
+    decoder
+}
+
+/// Selects the best reusable idle decoder inside `bucket` for `(safe_fps, target_idx)`.
+///
+/// # Arguments
+/// - `&mut [IdleDecoderEntry]` - Idle decoders sharing the same `(canonical_path, width, height)`.
+/// - `f64` - Requested stream frame rate.
+/// - `i64` - Target discrete frame index.
+///
+/// # Returns
+/// - `Option<usize>` - Index into `bucket` of the best warm decoder to reuse.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn select_best_idle_index(
+    bucket: &mut [IdleDecoderEntry],
+    safe_fps: f64,
+    target_idx: i64,
+) -> Option<usize> {
+    let mut best_pos: Option<usize> = None;
+    let mut best_rank: (u8, i64, u64) = (u8::MAX, i64::MAX, u64::MAX);
+    for (idx, entry) in bucket.iter_mut().enumerate() {
+        if (entry.decoder.get_fps() - safe_fps).abs() > 1.0e-3 {
+            continue;
+        }
+        let rank: (u8, i64, u64) = if let Some((last_idx, _)) =
+            entry.decoder.get_mut_last_frame().as_ref()
+            && *last_idx == target_idx
+        {
+            (0, 0, u64::MAX - entry.idle_seq)
+        } else {
+            let delta: i64 = target_idx - entry.decoder.get_next_frame_idx();
+            if !entry.decoder.get_eof() && (0..=STREAM_SKIP_THRESHOLD).contains(&delta) {
+                (1, delta, u64::MAX - entry.idle_seq)
+            } else {
+                (2, delta.abs(), u64::MAX - entry.idle_seq)
+            }
+        };
+        if rank < best_rank {
+            best_rank = rank;
+            best_pos = Some(idx);
+        }
+    }
+    best_pos
+}
+
+/// Releases any pool lease permit held by `decoder` during [`Drop`] so abandoned decoders never leak permits or block waiters.
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder being dropped.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_release_lease_on_drop(decoder: &mut StreamingDecoder) {
+    if let Some(token) = decoder.get_mut_pool_lease().take() {
+        sync_decoder_spawns(&token.inner, decoder);
+        release_pool_permit(&token.inner, token.owner);
+    }
+}
+
+/// Non-desktop no-op lease cleanup stub during [`StreamingDecoder`] drop.
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder being dropped.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_release_lease_on_drop(_decoder: &mut StreamingDecoder) {}
+
+/// Constructs a new thread-safe [`StreamingDecoderPool`] bounded to `max_decoders` (`>= 1`).
+///
+/// # Arguments
+/// - `usize` - Maximum warm/concurrent pooled decoders (`>= 1`).
+///
+/// # Returns
+/// - `StreamingDecoderPool` - Empty thread-safe decoder pool.
+pub(crate) fn streaming_pool_new_impl(max_decoders: usize) -> StreamingDecoderPool {
+    let cap: usize = max_decoders.max(1);
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    let inner: DecoderPoolInner = DecoderPoolInner {
+        max_decoders: cap,
+        spawns: AtomicU64::new(0),
+        reuses: AtomicU64::new(0),
+        evictions: AtomicU64::new(0),
+        active_leases: AtomicUsize::new(0),
+        peak_active_leases: AtomicUsize::new(0),
+        idle_count: AtomicUsize::new(0),
+        state: Mutex::new(DecoderPoolState::default()),
+        available: Condvar::new(),
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+    let inner: DecoderPoolInner = DecoderPoolInner {
+        max_decoders: cap,
+        spawns: AtomicU64::new(0),
+        reuses: AtomicU64::new(0),
+        evictions: AtomicU64::new(0),
+        active_leases: AtomicUsize::new(0),
+        peak_active_leases: AtomicUsize::new(0),
+        idle_count: AtomicUsize::new(0),
+    };
+    StreamingDecoderPool {
+        inner: Arc::new(inner),
+    }
+}
+
+/// Leases a warm reusable [`StreamingDecoder`] or opens a new pipe outside the pool lock on desktop targets.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target thread-safe pool.
+/// - `&str` - Source media file path.
+/// - `u32` - Target width in pixels.
+/// - `u32` - Target height in pixels.
+/// - `f64` - Target stream frame rate in fps.
+/// - `f64` - Target decode timestamp in seconds.
+///
+/// # Returns
+/// - `Result<StreamingDecoder, String>` - Checked-out decoder ready for lock-free reads.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_pool_lease_impl(
+    pool: &StreamingDecoderPool,
+    path: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    start_sec: f64,
+) -> Result<StreamingDecoder, String> {
+    let inner: &Arc<DecoderPoolInner> = &pool.inner;
+    let canon: String = canonicalize_media_path(path);
+    let (resolved_w, resolved_h): (u32, u32) = if width > 0 && height > 0 {
+        (width, height)
+    } else {
+        let cached_dims: Option<(u32, u32)> = {
+            let guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+            guard.native_dims.get(&canon).copied()
+        };
+        if let Some(dims) = cached_dims {
+            dims
+        } else {
+            if !Path::new(&canon).is_file() {
+                return Err(ERR_FFMPEG_PROBE.to_string());
+            }
+            let probe: MediaProbe = probe_file_impl(&canon)?;
+            let dims: (u32, u32) = (probe.get_width(), probe.get_height());
+            if dims.0 == 0 || dims.1 == 0 {
+                return Err(ERR_FFMPEG_PROBE.to_string());
+            }
+            let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+            guard.native_dims.insert(canon.clone(), dims);
+            dims
+        }
+    };
+    let safe_fps: f64 = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let safe_start: f64 = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let target_idx: i64 = (safe_start * safe_fps).round() as i64;
+    let key: (String, u32, u32) = (canon.clone(), resolved_w, resolved_h);
+    let caller: ThreadId = thread::current().id();
+    let mut evicted_outside: Vec<StreamingDecoder> = Vec::new();
+    let (reused_opt, generation): (Option<StreamingDecoder>, u64) = {
+        let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+        while inner.active_leases.load(Ordering::Acquire) >= inner.max_decoders
+            && guard.owner_counts.get(&caller).copied().unwrap_or(0) == 0
+        {
+            guard = inner
+                .available
+                .wait(guard)
+                .unwrap_or_else(|e: PoisonError<MutexGuard<'_, DecoderPoolState>>| e.into_inner());
+        }
+        let prev_active: usize = inner.active_leases.fetch_add(1, Ordering::AcqRel);
+        update_peak_atomic(&inner.peak_active_leases, prev_active + 1);
+        *guard.owner_counts.entry(caller).or_insert(0) += 1;
+        let pool_gen: u64 = guard.generation;
+        let mut reused: Option<StreamingDecoder> = None;
+        let mut remove_empty_bucket: bool = false;
+        if let Some(bucket) = guard.idle.get_mut(&key)
+            && let Some(best_idx) = select_best_idle_index(bucket, safe_fps, target_idx)
+        {
+            let entry: IdleDecoderEntry = bucket.swap_remove(best_idx);
+            remove_empty_bucket = bucket.is_empty();
+            reused = Some(entry.decoder);
+        }
+        if remove_empty_bucket {
+            guard.idle.remove(&key);
+        }
+        if reused.is_some() {
+            let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+            let _: u64 = inner.reuses.fetch_add(1, Ordering::Relaxed);
+        } else {
+            while inner.idle_count.load(Ordering::Acquire) > 0
+                && inner.active_leases.load(Ordering::Acquire)
+                    + inner.idle_count.load(Ordering::Acquire)
+                    > inner.max_decoders
+            {
+                if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
+                    let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+                    let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
+                    evicted_outside.push(old);
+                } else {
+                    break;
+                }
+            }
+        }
+        (reused, pool_gen)
+    };
+    drop(evicted_outside);
+    if let Some(mut decoder) = reused_opt {
+        decoder.set_pool_lease(Some(DecoderLeaseToken {
+            inner: Arc::clone(inner),
+            owner: caller,
+            generation,
+        }));
+        return Ok(decoder);
+    }
+    match StreamingDecoder::open(&canon, safe_start, safe_fps, Some((resolved_w, resolved_h))) {
+        Ok(mut decoder) => {
+            sync_decoder_spawns(inner, &mut decoder);
+            decoder.set_pool_lease(Some(DecoderLeaseToken {
+                inner: Arc::clone(inner),
+                owner: caller,
+                generation,
+            }));
+            Ok(decoder)
+        }
+        Err(err) => {
+            release_pool_permit(inner, caller);
+            Err(err)
+        }
+    }
+}
+
+/// Non-desktop stub for leasing from [`StreamingDecoderPool`].
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `&str` - Source path.
+/// - `u32` - Width.
+/// - `u32` - Height.
+/// - `f64` - Frame rate.
+/// - `f64` - Timestamp.
+///
+/// # Returns
+/// - `Result<StreamingDecoder, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_pool_lease_impl(
+    _pool: &StreamingDecoderPool,
+    _path: &str,
+    _width: u32,
+    _height: u32,
+    _fps: f64,
+    _start_sec: f64,
+) -> Result<StreamingDecoder, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Returns a [`StreamingDecoder`] to the desktop pool, enforcing `max_decoders` and closing evicted children outside the lock.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `StreamingDecoder` - Warm decoder to return.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_pool_release_impl(
+    pool: &StreamingDecoderPool,
+    mut decoder: StreamingDecoder,
+) {
+    let inner: &Arc<DecoderPoolInner> = &pool.inner;
+    let lease_opt: Option<DecoderLeaseToken> = decoder.get_mut_pool_lease().take();
+    let same_pool_token: Option<DecoderLeaseToken> = match lease_opt {
+        Some(token) if Arc::ptr_eq(&token.inner, inner) => {
+            sync_decoder_spawns(inner, &mut decoder);
+            Some(token)
+        }
+        Some(foreign_token) => {
+            sync_decoder_spawns(&foreign_token.inner, &mut decoder);
+            release_pool_permit(&foreign_token.inner, foreign_token.owner);
+            None
+        }
+        None => None,
+    };
+    let key: (String, u32, u32) = (
+        canonicalize_media_path(decoder.get_path()),
+        decoder.get_width(),
+        decoder.get_height(),
+    );
+    let mut dropped_outside: Vec<StreamingDecoder> = Vec::new();
+    {
+        let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+        let mut stale_gen: bool = false;
+        if let Some(token) = same_pool_token {
+            let _: usize = inner.active_leases.fetch_sub(1, Ordering::AcqRel);
+            if let Some(cnt) = guard.owner_counts.get_mut(&token.owner) {
+                if *cnt <= 1 {
+                    guard.owner_counts.remove(&token.owner);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            stale_gen = token.generation != guard.generation;
+        }
+        let current_active: usize = inner.active_leases.load(Ordering::Acquire);
+        if stale_gen || decoder.get_eof() || current_active >= inner.max_decoders {
+            dropped_outside.push(decoder);
+            while inner.idle_count.load(Ordering::Acquire) > 0
+                && current_active + inner.idle_count.load(Ordering::Acquire) > inner.max_decoders
+            {
+                if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
+                    let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+                    let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
+                    dropped_outside.push(old);
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let max_idle_before_push: usize = inner.max_decoders.saturating_sub(current_active + 1);
+            while inner.idle_count.load(Ordering::Acquire) > max_idle_before_push {
+                if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
+                    let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+                    let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
+                    dropped_outside.push(old);
+                } else {
+                    break;
+                }
+            }
+            guard.next_idle_seq = guard.next_idle_seq.wrapping_add(1);
+            let seq: u64 = guard.next_idle_seq;
+            guard.idle.entry(key).or_default().push(IdleDecoderEntry {
+                decoder,
+                idle_seq: seq,
+                returned_at: Instant::now(),
+            });
+            let _: usize = inner.idle_count.fetch_add(1, Ordering::AcqRel);
+        }
+        inner.available.notify_one();
+    }
+    drop(dropped_outside);
+}
+
+/// Non-desktop stub for returning a [`StreamingDecoder`] to the pool.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `StreamingDecoder` - Decoder to drop.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_pool_release_impl(
+    _pool: &StreamingDecoderPool,
+    _decoder: StreamingDecoder,
+) {
+}
+
+/// Decodes one frame lock-free through [`StreamingDecoderPool`] using lease -> decode -> return.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Shared thread-safe decoder pool.
+/// - `&str` - Source media file path.
+/// - `f64` - Source timestamp in seconds.
+/// - `f64` - Target stream frame rate in fps.
+/// - `u32` - Target width in pixels.
+/// - `u32` - Target height in pixels.
+///
+/// # Returns
+/// - `Result<Arc<Rgba32FImage>, String>` - Shared decoded linear RGBA32F frame.
+pub(crate) fn streaming_pool_decode_frame_impl(
+    pool: &StreamingDecoderPool,
+    path: &str,
+    time_sec: f64,
+    fps: f64,
+    width: u32,
+    height: u32,
+) -> Result<Arc<Rgba32FImage>, String> {
+    let mut decoder: StreamingDecoder =
+        streaming_pool_lease_impl(pool, path, width, height, fps, time_sec)?;
+    let frame_res: Result<Arc<Rgba32FImage>, String> = decoder.decode_at_arc(time_sec);
+    if frame_res.is_ok() {
+        streaming_pool_release_impl(pool, decoder);
+    }
+    frame_res
+}
+
+/// Evicts oldest idle decoders until at most `max_idle_keep` remain in the desktop pool.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `usize` - Maximum idle decoders to retain.
+///
+/// # Returns
+/// - `usize` - Number of idle decoders evicted and closed.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_pool_evict_idle_impl(
+    pool: &StreamingDecoderPool,
+    max_idle_keep: usize,
+) -> usize {
+    let inner: &Arc<DecoderPoolInner> = &pool.inner;
+    let mut evicted: Vec<StreamingDecoder> = Vec::new();
+    {
+        let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+        while inner.idle_count.load(Ordering::Acquire) > max_idle_keep {
+            if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
+                let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+                let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
+                evicted.push(old);
+            } else {
+                break;
+            }
+        }
+    }
+    let count: usize = evicted.len();
+    drop(evicted);
+    count
+}
+
+/// Non-desktop stub for evicting idle decoders.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `usize` - Maximum idle decoders to keep.
+///
+/// # Returns
+/// - `usize` - Always zero on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_pool_evict_idle_impl(
+    _pool: &StreamingDecoderPool,
+    _max_idle_keep: usize,
+) -> usize {
+    0
+}
+
+/// Evicts desktop idle decoders that have remained unused for at least `max_age_ms` milliseconds.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `u64` - Minimum idle age in milliseconds for eviction.
+///
+/// # Returns
+/// - `usize` - Number of idle decoders evicted and closed.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_pool_evict_older_than_impl(
+    pool: &StreamingDecoderPool,
+    max_age_ms: u64,
+) -> usize {
+    let inner: &Arc<DecoderPoolInner> = &pool.inner;
+    let threshold: u128 = u128::from(max_age_ms);
+    let mut evicted: Vec<StreamingDecoder> = Vec::new();
+    {
+        let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+        let keys: Vec<(String, u32, u32)> = guard.idle.keys().cloned().collect();
+        for key in keys {
+            let mut empty_after: bool = false;
+            if let Some(bucket) = guard.idle.get_mut(&key) {
+                let mut i: usize = 0;
+                while i < bucket.len() {
+                    if bucket[i].returned_at.elapsed().as_millis() >= threshold {
+                        let entry: IdleDecoderEntry = bucket.swap_remove(i);
+                        evicted.push(entry.decoder);
+                    } else {
+                        i += 1;
+                    }
+                }
+                empty_after = bucket.is_empty();
+            }
+            if empty_after {
+                guard.idle.remove(&key);
+            }
+        }
+        let count: usize = evicted.len();
+        if count > 0 {
+            let _: usize = inner.idle_count.fetch_sub(count, Ordering::AcqRel);
+            let _: u64 = inner.evictions.fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+    let count: usize = evicted.len();
+    drop(evicted);
+    count
+}
+
+/// Non-desktop stub for age-based idle decoder eviction.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+/// - `u64` - Idle age threshold in milliseconds.
+///
+/// # Returns
+/// - `usize` - Always zero on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_pool_evict_older_than_impl(
+    _pool: &StreamingDecoderPool,
+    _max_age_ms: u64,
+) -> usize {
+    0
+}
+
+/// Closes and drops every idle decoder in the desktop pool outside the lock and advances the retirement generation.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+///
+/// # Returns
+/// - `usize` - Number of idle decoders closed.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_pool_close_all_impl(pool: &StreamingDecoderPool) -> usize {
+    let inner: &Arc<DecoderPoolInner> = &pool.inner;
+    let mut closed: Vec<StreamingDecoder> = Vec::new();
+    {
+        let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.native_dims.clear();
+        for (_, mut bucket) in guard.idle.drain() {
+            for entry in bucket.drain(..) {
+                closed.push(entry.decoder);
+            }
+        }
+        let count: usize = closed.len();
+        if count > 0 {
+            let _: usize = inner.idle_count.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
+    let count: usize = closed.len();
+    drop(closed);
+    count
+}
+
+/// Non-desktop stub for closing all idle decoders.
+///
+/// # Arguments
+/// - `&StreamingDecoderPool` - Target pool.
+///
+/// # Returns
+/// - `usize` - Always zero on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_pool_close_all_impl(_pool: &StreamingDecoderPool) -> usize {
+    0
 }
 
 /// Builds the FFmpeg audio filter graph string for a timeline window without executing FFmpeg.
