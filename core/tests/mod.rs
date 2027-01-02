@@ -1,5 +1,6 @@
 mod blend;
 mod color;
+mod fuzz;
 mod math;
 mod resample;
 
@@ -9,5 +10,5 @@ use {
         WorkingColorSpace,
     },
     image::{Rgba, Rgba32FImage},
-    std::{f32::consts::PI, hint::black_box, time::Instant},
+    std::{f32::consts::PI, f64::consts, hint::black_box, time::Instant},
 };

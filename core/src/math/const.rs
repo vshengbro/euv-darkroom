@@ -28,3 +28,14 @@ pub(crate) const CONV_STRIP_ROWS: usize = 32;
 pub(crate) const CONV_TILE_W: usize = 64;
 /// Maximum vertical kernel length using strip-fused intermediate buffers before 2-pass fallback.
 pub(crate) const CONV_MAX_STRIP_KERNEL: usize = 129;
+/// Error reported when inverse 2D FFT dimensions are not powers of two or mismatch spectrum length.
+pub(crate) const ERROR_FFT_DIMS: &str =
+    "FFT dimensions must be powers of two matching spectrum length";
+/// Error reported when requested inverse FFT crop exceeds spectrum dimensions.
+pub(crate) const ERROR_FFT_CROP: &str = "output dimensions must not exceed FFT spectrum dimensions";
+/// Finite magnitude clamp preventing butterfly overflow on extreme `f32::MAX` FFT inputs.
+pub(crate) const FFT_CLAMP_LIMIT: f32 = 1.0e18;
+/// Finite magnitude clamp preventing squared overflow during `f64` box mean-variance accumulation.
+pub(crate) const MEAN_VAR_CLAMP_LIMIT: f32 = 1.0e15;
+/// Square L1 cache tile edge for tiled `f64` and complex `[f32; 2]` transposes.
+pub(crate) const TRANSPOSE_TILE_WIDE: usize = 16;

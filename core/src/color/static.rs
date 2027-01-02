@@ -49,3 +49,5 @@ pub(crate) static LOGC3_DEC_LUT: OnceLock<UniformLut> = OnceLock::new();
 pub(crate) static LOGC4_ENC_LUT: OnceLock<FloatBitLut> = OnceLock::new();
 /// Cached uniform decode LUT for ARRI LogC4 exp2 segment.
 pub(crate) static LOGC4_DEC_LUT: OnceLock<UniformLut> = OnceLock::new();
+/// Cached 4097-entry `(cos, sin)` lookup table over `[0, 360]` degrees for fast batch OKLCh decode.
+pub(crate) static OKLCH_TRIG_LUT: OnceLock<Box<[(f32, f32); OKLCH_TRIG_LEN]>> = OnceLock::new();
