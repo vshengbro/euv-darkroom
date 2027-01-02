@@ -542,57 +542,12 @@ pub(crate) fn guided_filter_with_guide(
     if eps <= 1.0e-9 || w == 0 || h == 0 {
         return src.to_vec();
     }
-    let n: usize = guide.len();
-    let r: u32 = radius.clamp(1, MAX_LOCAL_RADIUS);
-    let mut scratch: Vec<f32> = vec![0.0; n];
-    let mut mean_i: Vec<f32> = vec![0.0; n];
-    let mut mean_p: Vec<f32> = vec![0.0; n];
-    let mut buf_a: Vec<f32> = vec![0.0; n];
-    let mut buf_b: Vec<f32> = vec![0.0; n];
-    box_blur_into(guide, &mut scratch, &mut mean_i, w, h, r);
-    box_blur_into(src, &mut scratch, &mut mean_p, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .zip(guide.par_iter())
-        .for_each(|(dst, &g): (&mut f32, &f32)| {
-            *dst = g * g;
-        });
-    let mut mean_ii: Vec<f32> = vec![0.0; n];
-    box_blur_into(&buf_a, &mut scratch, &mut mean_ii, w, h, r);
-    buf_b
-        .par_iter_mut()
-        .zip(guide.par_iter())
-        .zip(src.par_iter())
-        .for_each(|((dst, &g), &p): ((&mut f32, &f32), &f32)| {
-            *dst = g * p;
-        });
-    let mut mean_ip: Vec<f32> = vec![0.0; n];
-    box_blur_into(&buf_b, &mut scratch, &mut mean_ip, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .zip(buf_b.par_iter_mut())
-        .enumerate()
-        .for_each(|(i, (a, b)): (usize, (&mut f32, &mut f32))| {
-            let mi: f32 = mean_i[i];
-            let mp: f32 = mean_p[i];
-            let var: f32 = (mean_ii[i] - mi * mi).max(0.0);
-            let cov: f32 = mean_ip[i] - mi * mp;
-            let coef: f32 = cov / (var + eps);
-            *a = coef;
-            *b = mp - coef * mi;
-        });
-    box_blur_into(&buf_a, &mut scratch, &mut mean_i, w, h, r);
-    box_blur_into(&buf_b, &mut scratch, &mut mean_p, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(i, out): (usize, &mut f32)| {
-            *out = mean_i[i] * guide[i] + mean_p[i];
-        });
-    buf_a
+    let r: usize = radius.clamp(1, MAX_LOCAL_RADIUS) as usize;
+    ImageMath::guided_filter_plane(guide, src, w as usize, h as usize, r, eps)
+        .unwrap_or_else(|_: String| src.to_vec())
 }
 
-/// Apply linear-time He-Sun-Tang edge-preserving self-guided filter with minimal buffer reuse.
+/// Apply linear-time He-Sun-Tang edge-preserving self-guided filter via `darkroom-core` `f64` guided filter.
 ///
 /// # Arguments
 ///
@@ -615,41 +570,9 @@ pub(crate) fn guided_filter_plane(
     if eps <= 1.0e-9 || w == 0 || h == 0 {
         return plane.to_vec();
     }
-    let n: usize = plane.len();
-    let r: u32 = radius.clamp(1, MAX_LOCAL_RADIUS);
-    let mut scratch: Vec<f32> = vec![0.0; n];
-    let mut mean_i: Vec<f32> = vec![0.0; n];
-    let mut buf_a: Vec<f32> = vec![0.0; n];
-    let mut buf_b: Vec<f32> = vec![0.0; n];
-    box_blur_into(plane, &mut scratch, &mut mean_i, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .zip(plane.par_iter())
-        .for_each(|(dst, &v): (&mut f32, &f32)| {
-            *dst = v * v;
-        });
-    box_blur_into(&buf_a, &mut scratch, &mut buf_b, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .zip(buf_b.par_iter_mut())
-        .enumerate()
-        .for_each(|(i, (a, b)): (usize, (&mut f32, &mut f32))| {
-            let mi: f32 = mean_i[i];
-            let var: f32 = (*b - mi * mi).max(0.0);
-            let coef: f32 = var / (var + eps);
-            *a = coef;
-            *b = mi - coef * mi;
-        });
-    let mut mean_b: Vec<f32> = vec![0.0; n];
-    box_blur_into(&buf_a, &mut scratch, &mut mean_i, w, h, r);
-    box_blur_into(&buf_b, &mut scratch, &mut mean_b, w, h, r);
-    buf_a
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(i, out): (usize, &mut f32)| {
-            *out = mean_i[i] * plane[i] + mean_b[i];
-        });
-    buf_a
+    let r: usize = radius.clamp(1, MAX_LOCAL_RADIUS) as usize;
+    ImageMath::guided_filter_plane(plane, plane, w as usize, h as usize, r, eps)
+        .unwrap_or_else(|_: String| plane.to_vec())
 }
 
 /// Apply O(1)-radius Paris & Durand Quantized Bilateral Grid filtering to a scalar plane.

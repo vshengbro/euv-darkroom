@@ -1,6 +1,6 @@
 use super::*;
 
-/// Automatic white-balance and tonal metering extensions on [`Develop`].
+/// Automatic white-balance, tonal metering, and horizon tilt extensions on [`Develop`].
 impl Develop {
     /// Estimate scene white balance `[temperature, tint]` using a hybrid Grey-World, Shades-of-Grey (`p = 6`), and Robust White-Patch algorithm.
     ///
@@ -22,7 +22,8 @@ impl Develop {
             .fold(
                 || ([0.0_f64; 3], 0.0_f64, 0_usize),
                 |(mut acc, mut peak, mut cnt): ([f64; 3], f64, usize), px: &[f32; 4]| {
-                    if px[3] > 0.0
+                    if px[3].is_finite()
+                        && px[3] > 0.0
                         && px[0].is_finite()
                         && px[1].is_finite()
                         && px[2].is_finite()
@@ -56,32 +57,41 @@ impl Develop {
             return [0.0, 0.0];
         }
         let inv_peak: f64 = 1.0 / peak_rgb;
-        let stride: usize = (pixel_count / MAX_LEVEL_SAMPLES).max(1);
-        let mut lum_samples: Vec<f32> = Vec::with_capacity(pixel_count.div_ceil(stride));
-        for px in pixels.iter().step_by(stride) {
-            if px[3] > 0.0
-                && px[0].is_finite()
-                && px[1].is_finite()
-                && px[2].is_finite()
-                && px[0] > AWB_MIN_LUMA
-                && px[1] > AWB_MIN_LUMA
-                && px[2] > AWB_MIN_LUMA
-            {
-                lum_samples.push(ColorMath::luminance([px[0], px[1], px[2]]));
-            }
-        }
-        lum_samples.sort_unstable_by(f32::total_cmp);
-        let wp_thresh: f32 = if lum_samples.is_empty() {
-            0.0
-        } else {
-            sorted_quantile(&lum_samples, 0.98)
-        };
+        let block_size: usize = level_block_size(pixel_count);
+        let raw_slice: &[f32] = &image.as_raw()[..pixel_count * 4];
+        let block_count: usize = pixel_count.div_ceil(block_size);
+        let mut lum_samples: Vec<f32> = vec![f32::NAN; block_count];
+        lum_samples.par_chunks_mut(4096).enumerate().for_each(
+            |(chunk_idx, dst_chunk): (usize, &mut [f32])| {
+                let base_ord: usize = chunk_idx * 4096;
+                for (offset, slot) in dst_chunk.iter_mut().enumerate() {
+                    let ord: usize = base_ord + offset;
+                    let start: usize = ord * block_size * 4;
+                    let end: usize = ((ord + 1) * block_size * 4).min(raw_slice.len());
+                    let px: &[f32] = level_pixel(ord, &raw_slice[start..end]);
+                    if px[3].is_finite()
+                        && px[3] > 0.0
+                        && px[0].is_finite()
+                        && px[1].is_finite()
+                        && px[2].is_finite()
+                        && px[0] > AWB_MIN_LUMA
+                        && px[1] > AWB_MIN_LUMA
+                        && px[2] > AWB_MIN_LUMA
+                    {
+                        *slot = ColorMath::luminance([px[0], px[1], px[2]]);
+                    }
+                }
+            },
+        );
+        let q98: Vec<f32> = ImageMath::quantile_plane_fast(&lum_samples, &[0.98]);
+        let wp_thresh: f32 = q98.first().copied().unwrap_or(0.0);
         let (sog_pow, wp_sum, wp_cnt): ([f64; 3], [f64; 3], usize) = pixels
             .par_iter()
             .fold(
                 || ([0.0_f64; 3], [0.0_f64; 3], 0_usize),
                 |(mut sog, mut wp, mut wcnt): ([f64; 3], [f64; 3], usize), px: &[f32; 4]| {
-                    if px[3] > 0.0
+                    if px[3].is_finite()
+                        && px[3] > 0.0
                         && px[0].is_finite()
                         && px[1].is_finite()
                         && px[2].is_finite()
@@ -151,7 +161,7 @@ impl Develop {
         ]
     }
 
-    /// Analyze scene luminance percentiles and chroma to compute balanced automatic tonal [`Adjustments`].
+    /// Analyze scene luminance percentiles via parallel O(N) radix quantiles and chroma to compute balanced automatic tonal [`Adjustments`].
     ///
     /// # Arguments
     ///
@@ -165,39 +175,65 @@ impl Develop {
         if pixel_count == 0 {
             return Adjustments::default();
         }
-        let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..pixel_count];
-        let stride: usize = (pixel_count / MAX_LEVEL_SAMPLES).max(1);
-        let mut lumas: Vec<f32> = Vec::with_capacity(pixel_count.div_ceil(stride));
-        let mut log_sum: f64 = 0.0;
-        let mut chroma_sum: f64 = 0.0;
-        let mut chroma_cnt: usize = 0;
-        for px in pixels.iter().step_by(stride) {
-            if px[3] <= 0.0 || !px[0].is_finite() || !px[1].is_finite() || !px[2].is_finite() {
-                continue;
-            }
-            let r: f32 = px[0].max(0.0);
-            let g: f32 = px[1].max(0.0);
-            let b: f32 = px[2].max(0.0);
-            let lum: f32 = ColorMath::luminance([r, g, b]);
-            lumas.push(lum);
-            log_sum += f64::from(lum.max(1.0e-4)).ln();
-            let max_c: f32 = r.max(g).max(b);
-            let min_c: f32 = r.min(g).min(b);
-            if max_c > EPSILON {
-                chroma_sum += f64::from((max_c - min_c) / max_c);
-                chroma_cnt += 1;
-            }
-        }
-        if lumas.is_empty() {
+        let raw_slice: &[f32] = &image.as_raw()[..pixel_count * 4];
+        let block_size: usize = level_block_size(pixel_count);
+        let block_count: usize = pixel_count.div_ceil(block_size);
+        let mut lumas: Vec<f32> = vec![f32::NAN; block_count];
+        let (valid_cnt, log_sum, chroma_sum, chroma_cnt): (usize, f64, f64, usize) = lumas
+            .par_chunks_mut(4096)
+            .enumerate()
+            .map(|(chunk_idx, dst_chunk): (usize, &mut [f32])| {
+                let base_ord: usize = chunk_idx * 4096;
+                let mut l_cnt: usize = 0;
+                let mut l_log: f64 = 0.0;
+                let mut l_chroma: f64 = 0.0;
+                let mut l_ccnt: usize = 0;
+                for (offset, slot) in dst_chunk.iter_mut().enumerate() {
+                    let ord: usize = base_ord + offset;
+                    let start: usize = ord * block_size * 4;
+                    let end: usize = ((ord + 1) * block_size * 4).min(raw_slice.len());
+                    let px: &[f32] = level_pixel(ord, &raw_slice[start..end]);
+                    if !px[3].is_finite()
+                        || px[3] <= 0.0
+                        || !px[0].is_finite()
+                        || !px[1].is_finite()
+                        || !px[2].is_finite()
+                    {
+                        continue;
+                    }
+                    let r: f32 = px[0].clamp(0.0, AUTO_TONE_HDR_CAP);
+                    let g: f32 = px[1].clamp(0.0, AUTO_TONE_HDR_CAP);
+                    let b: f32 = px[2].clamp(0.0, AUTO_TONE_HDR_CAP);
+                    let lum: f32 = ColorMath::luminance([r, g, b]);
+                    *slot = lum;
+                    l_cnt += 1;
+                    l_log += f64::from(lum.max(1.0e-4)).ln();
+                    let max_c: f32 = r.max(g).max(b);
+                    let min_c: f32 = r.min(g).min(b);
+                    if max_c > EPSILON {
+                        l_chroma += f64::from((max_c - min_c) / max_c);
+                        l_ccnt += 1;
+                    }
+                }
+                (l_cnt, l_log, l_chroma, l_ccnt)
+            })
+            .reduce(
+                || (0_usize, 0.0_f64, 0.0_f64, 0_usize),
+                |(n0, ls0, cs0, cc0): (usize, f64, f64, usize),
+                 (n1, ls1, cs1, cc1): (usize, f64, f64, usize)| {
+                    (n0 + n1, ls0 + ls1, cs0 + cs1, cc0 + cc1)
+                },
+            );
+        if valid_cnt == 0 {
             return Adjustments::default();
         }
-        let log_key: f32 = (log_sum / lumas.len() as f64).exp() as f32;
-        lumas.sort_unstable_by(f32::total_cmp);
-        let p01: f32 = sorted_quantile(&lumas, 0.01);
-        let p10: f32 = sorted_quantile(&lumas, 0.10);
-        let p90: f32 = sorted_quantile(&lumas, 0.90);
-        let p99: f32 = sorted_quantile(&lumas, 0.99);
-        if p99 <= EPSILON {
+        let log_key: f32 = (log_sum / valid_cnt as f64).exp() as f32;
+        let qs: Vec<f32> = ImageMath::quantile_plane_fast(&lumas, &[0.01, 0.10, 0.90, 0.99]);
+        let p01: f32 = qs[0];
+        let p10: f32 = qs[1];
+        let p90: f32 = qs[2];
+        let p99: f32 = qs[3];
+        if !p99.is_finite() || p99 <= EPSILON {
             return Adjustments::default();
         }
         let raw_ev: f32 = (AUTO_TONE_TARGET_MID / log_key.max(1.0e-4)).log2();
@@ -273,5 +309,87 @@ impl Develop {
             .set_blacks(blacks)
             .set_vibrance(vibrance);
         adj
+    }
+
+    /// Estimate the dominant horizon or architectural vertical tilt angle within `[-15.0, +15.0]` degrees via coherent signed-gradient sparse Radon projection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F image.
+    ///
+    /// # Returns
+    ///
+    /// - `f32` - Estimated clockwise tilt angle in degrees within `[-15.0, +15.0]` (`0.0` for flat, isotropic, empty, or invalid images).
+    pub fn estimate_horizon_angle(image: &Rgba32FImage) -> f32 {
+        let (luma, valid, dw, dh): (Vec<f32>, Vec<u8>, usize, usize) =
+            horizon_downsampled_luma(image);
+        if dw < 5 || dh < 5 {
+            return 0.0;
+        }
+        let edges: Vec<[f32; 4]> = extract_horizon_edges(&luma, &valid, dw, dh);
+        if edges.is_empty() {
+            return 0.0;
+        }
+        let diag: usize = ((dw as f64).hypot(dh as f64).ceil() as usize) + 4;
+        let coarse: Vec<(f64, f64)> = (0..HORIZON_COARSE_STEPS)
+            .into_par_iter()
+            .map(|step_idx: usize| {
+                let deg: f64 = step_idx as f64 * 0.5 - 45.0;
+                (deg, score_horizon_radon(&edges, diag, deg))
+            })
+            .collect();
+        let mut sum_s: f64 = 0.0;
+        let mut best_deg: f64 = 0.0;
+        let mut best_s: f64 = -1.0;
+        for &(deg, score) in &coarse {
+            if score.is_finite() {
+                sum_s += score;
+                if score > best_s {
+                    best_s = score;
+                    best_deg = deg;
+                }
+            }
+        }
+        let mean_s: f64 = sum_s / coarse.len() as f64;
+        if best_s <= 1.0e-9
+            || best_deg.abs() > f64::from(HORIZON_MAX_ANGLE_DEG) + 0.5
+            || best_s < mean_s * HORIZON_MIN_PEAK_RATIO
+        {
+            return 0.0;
+        }
+        let fine: Vec<(f64, f64)> = (0..21_usize)
+            .into_par_iter()
+            .map(|i: usize| {
+                let deg: f64 = best_deg + (i as f64 - 10.0) * 0.05;
+                (deg, score_horizon_radon(&edges, diag, deg))
+            })
+            .collect();
+        let mut best_i: usize = 10;
+        let mut fine_best: f64 = -1.0;
+        for (i, &(_, score)) in fine.iter().enumerate() {
+            if score > fine_best {
+                fine_best = score;
+                best_i = i;
+            }
+        }
+        let est_deg: f64 = if best_i > 0 && best_i + 1 < fine.len() {
+            let y0: f64 = fine[best_i - 1].1;
+            let y1: f64 = fine[best_i].1;
+            let y2: f64 = fine[best_i + 1].1;
+            let denom: f64 = y0 - 2.0 * y1 + y2;
+            let sub: f64 = if denom.abs() > 1.0e-12 {
+                (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            fine[best_i].0 + sub * 0.05
+        } else {
+            fine[best_i].0
+        };
+        if est_deg.is_finite() {
+            (est_deg as f32).clamp(-HORIZON_MAX_ANGLE_DEG, HORIZON_MAX_ANGLE_DEG)
+        } else {
+            0.0
+        }
     }
 }

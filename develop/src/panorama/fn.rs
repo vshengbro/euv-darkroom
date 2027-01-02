@@ -646,7 +646,43 @@ pub(crate) fn overlap_zncc(
     ((sum_ab - sum_a * sum_b / cf) / denom, cnt)
 }
 
-/// Estimate pairwise transform mapping `src -> dst` via deterministic RANSAC and verify overlap ZNCC.
+/// Estimate a fast subpixel translation candidate mapping `src -> dst` via `ImageMath::phase_correlate_subpixel` when both projected frames share dimensions.
+///
+/// # Arguments
+///
+/// - `&ProjectedFrame` - Destination anchor frame.
+/// - `&ProjectedFrame` - Source neighbor frame.
+///
+/// # Returns
+///
+/// - `Option<[f64; 9]>` - Candidate 3x3 translation matrix when phase correlation finds a strong peak.
+fn phase_correlate_translation(dst: &ProjectedFrame, src: &ProjectedFrame) -> Option<[f64; 9]> {
+    let (dw, dh): (u32, u32) = dst.image.dimensions();
+    let (sw, sh): (u32, u32) = src.image.dimensions();
+    if dw != sw || dh != sh || dw.min(dh) < 16 {
+        return None;
+    }
+    let d_luma: Vec<f32> = luma_plane(&dst.image);
+    let s_luma: Vec<f32> = luma_plane(&src.image);
+    let (dx, dy, peak): (f32, f32, f32) =
+        ImageMath::phase_correlate_subpixel(&d_luma, &s_luma, dw as usize, dh as usize).ok()?;
+    if !dx.is_finite() || !dy.is_finite() || !peak.is_finite() || peak < 0.02 {
+        return None;
+    }
+    Some([
+        1.0,
+        0.0,
+        -f64::from(dx),
+        0.0,
+        1.0,
+        -f64::from(dy),
+        0.0,
+        0.0,
+        1.0,
+    ])
+}
+
+/// Estimate pairwise transform mapping `src -> dst` via deterministic RANSAC, FFT phase correlation, and verified overlap ZNCC.
 ///
 /// # Arguments
 ///
@@ -758,6 +794,13 @@ pub(crate) fn estimate_pairwise_transform(
         clusters.sort_unstable_by_key(|a: &(f64, f64, usize)| Reverse(a.2));
         let mut best_h: Option<[f64; 9]> = None;
         let mut best_zncc: f64 = PANO_MIN_ZNCC;
+        if let Some(h_pc) = phase_correlate_translation(dst, src) {
+            let (z, cnt): (f64, usize) = overlap_zncc(dst, src, h_pc);
+            if cnt >= 32 && z > best_zncc {
+                best_zncc = z;
+                best_h = Some(h_pc);
+            }
+        }
         for &(tx, ty, _) in clusters.iter().take(12) {
             let h_cand: [f64; 9] = [1.0, 0.0, tx, 0.0, 1.0, ty, 0.0, 0.0, 1.0];
             let (z, cnt): (f64, usize) = overlap_zncc(dst, src, h_cand);
@@ -766,7 +809,9 @@ pub(crate) fn estimate_pairwise_transform(
                 best_h = Some(h_cand);
             }
         }
-        if let Some(h_zncc) = search_translation_zncc(dst, src) {
+        if best_zncc < 0.70
+            && let Some(h_zncc) = search_translation_zncc(dst, src)
+        {
             let (z, cnt): (f64, usize) = overlap_zncc(dst, src, h_zncc);
             if cnt >= 32 && z > best_zncc {
                 best_h = Some(h_zncc);
@@ -778,6 +823,12 @@ pub(crate) fn estimate_pairwise_transform(
         let (zncc, cnt): (f64, usize) = overlap_zncc(dst, src, h);
         if cnt >= 32 && zncc >= PANO_MIN_ZNCC {
             return Ok(h);
+        }
+    }
+    if let Some(h_pc) = phase_correlate_translation(dst, src) {
+        let (zncc, cnt): (f64, usize) = overlap_zncc(dst, src, h_pc);
+        if cnt >= 32 && zncc >= PANO_MIN_ZNCC {
+            return Ok(h_pc);
         }
     }
     Err(ERROR_PANO_ALIGN.to_owned())

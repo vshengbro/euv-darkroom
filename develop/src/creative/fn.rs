@@ -316,3 +316,161 @@ pub(crate) fn sanitized_rgb_planes(image: &Rgba32FImage) -> (Vec<f32>, Vec<f32>,
         );
     (r_plane, g_plane, b_plane)
 }
+
+/// Build a normalized, axis-flipped dense `(2 * radius + 1)^2` polygonal PSF kernel matching spatial gather under `ImageMath::fft_convolve_2d`.
+///
+/// # Arguments
+///
+/// - `u32` - Circumradius in pixels (`>= 1`).
+/// - `u32` - Aperture blade count (`5..=12`).
+///
+/// # Returns
+///
+/// - `(Vec<f32>, usize)` - Normalized dense convolution kernel and its side length.
+pub(crate) fn build_polygonal_bokeh_fft_kernel(radius: u32, blades: u32) -> (Vec<f32>, usize) {
+    let r: i32 = radius.max(1) as i32;
+    let side: usize = (2 * r + 1) as usize;
+    let taps: Vec<(i32, i32, f32)> = build_polygonal_bokeh_kernel(radius, blades);
+    let mut dense: Vec<f32> = vec![0.0; side * side];
+    let mut w_sum: f64 = 0.0;
+    for &(dx, dy, kw) in &taps {
+        let kx: usize = (r - dx) as usize;
+        let ky: usize = (r - dy) as usize;
+        dense[ky * side + kx] = kw;
+        w_sum += f64::from(kw);
+    }
+    if w_sum > 1.0e-12 {
+        let inv: f32 = (1.0 / w_sum) as f32;
+        for v in dense.iter_mut() {
+            *v *= inv;
+        }
+    }
+    (dense, side)
+}
+
+/// Execute the `O(N log N)` 2D FFT convolution fast path for uniform-depth large-radius polygonal lens bokeh.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source RGBA32F pixel slice.
+/// - `&[[f32; 3]]` - Pre-sanitized non-negative linear RGB slice.
+/// - `&[f32]` - Per-pixel specular and visibility weight slice (`0.0` on transparent pixels).
+/// - `(usize, usize)` - Image `(width, height)`.
+/// - `(u32, u32)` - Bokeh `(radius, blade_count)`.
+/// - `bool` - Whether any pixel has a non-unit weight (specular boost or transparency).
+///
+/// # Returns
+///
+/// - `Option<Vec<f32>>` - Flat RGBA32F output buffer on success, or `None` to fall back to spatial gather.
+pub(crate) fn lens_blur_bokeh_fft(
+    pixels: &[[f32; 4]],
+    src_rgb: &[[f32; 3]],
+    spec_w: &[f32],
+    dims: (usize, usize),
+    aperture: (u32, u32),
+    has_non_unit_w: bool,
+) -> Option<Vec<f32>> {
+    let (w, h): (usize, usize) = dims;
+    let (radius, blades): (u32, u32) = aperture;
+    let n: usize = w * h;
+    let (k_dense, k_side): (Vec<f32>, usize) = build_polygonal_bokeh_fft_kernel(radius, blades);
+    let mut wr: Vec<f32> = vec![0.0; n];
+    let mut wg: Vec<f32> = vec![0.0; n];
+    let mut wb: Vec<f32> = vec![0.0; n];
+    wr.par_chunks_mut(4096)
+        .zip(wg.par_chunks_mut(4096))
+        .zip(wb.par_chunks_mut(4096))
+        .enumerate()
+        .for_each(|(chunk_idx, ((rc, gc), bc)): WeightedPlaneChunk<'_>| {
+            let base: usize = chunk_idx * 4096;
+            for i in 0..rc.len() {
+                let idx: usize = base + i;
+                let sw: f32 = spec_w[idx];
+                let c: [f32; 3] = src_rgb[idx];
+                rc[i] = c[0] * sw;
+                gc[i] = c[1] * sw;
+                bc[i] = c[2] * sw;
+            }
+        });
+    let plane_count: usize = if has_non_unit_w { 4 } else { 3 };
+    let convolved: Vec<Result<Vec<f32>, String>> = (0..plane_count)
+        .into_par_iter()
+        .map(|plane_idx: usize| {
+            let src_plane: &[f32] = match plane_idx {
+                0 => &wr,
+                1 => &wg,
+                2 => &wb,
+                _ => spec_w,
+            };
+            ImageMath::fft_convolve_2d(src_plane, w, h, &k_dense, k_side, k_side)
+        })
+        .collect();
+    let cr: &[f32] = convolved.first()?.as_ref().ok()?;
+    let cg: &[f32] = convolved.get(1)?.as_ref().ok()?;
+    let cb: &[f32] = convolved.get(2)?.as_ref().ok()?;
+    let cw: Option<&[f32]> = if has_non_unit_w {
+        Some(convolved.get(3)?.as_ref().ok()?.as_slice())
+    } else {
+        None
+    };
+    let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
+    dst_raw.par_chunks_mut(4096 * 4).enumerate().for_each(
+        |(chunk_idx, dst_chunk): (usize, &mut [f32])| {
+            let base: usize = chunk_idx * 4096;
+            let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+            for (offset, dst) in dst_px.iter_mut().enumerate() {
+                let idx: usize = base + offset;
+                let alpha: f32 = sanitize_finite(pixels[idx][3]);
+                dst[3] = alpha;
+                if alpha <= 0.0 {
+                    dst[0] = sanitize_finite(pixels[idx][0]);
+                    dst[1] = sanitize_finite(pixels[idx][1]);
+                    dst[2] = sanitize_finite(pixels[idx][2]);
+                    continue;
+                }
+                if let Some(w_plane) = cw {
+                    let inv: f32 = 1.0 / w_plane[idx].max(1.0e-12);
+                    dst[0] = finite_nonnegative(cr[idx] * inv);
+                    dst[1] = finite_nonnegative(cg[idx] * inv);
+                    dst[2] = finite_nonnegative(cb[idx] * inv);
+                } else {
+                    dst[0] = finite_nonnegative(cr[idx]);
+                    dst[1] = finite_nonnegative(cg[idx]);
+                    dst[2] = finite_nonnegative(cb[idx]);
+                }
+            }
+        },
+    );
+    Some(dst_raw)
+}
+
+/// Compute smooth OKLCh skin-tone selection weight and shortest signed hue delta toward `target_lch`.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - Pixel polar OKLCh `[L, C, H_deg]`.
+/// - `[f32; 3]` - Reference skin swatch polar OKLCh `[L, C, H_deg]`.
+/// - `f32` - Hue selectivity half-width in degrees (`5..=60`).
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Smooth weight in `[0, 1]` and shortest signed hue delta `target_h - pixel_h` in `[-180, +180]`.
+pub(crate) fn skin_uniform_weight(lch: [f32; 3], target_lch: [f32; 3], tol: f32) -> (f32, f32) {
+    let l: f32 = lch[0];
+    let c: f32 = lch[1];
+    let h: f32 = lch[2];
+    let dh: f32 = (target_lch[2] - h + 540.0).rem_euclid(360.0) - 180.0;
+    let abs_dh: f32 = dh.abs();
+    let outer_tol: f32 = tol * 1.45;
+    if abs_dh >= outer_tol {
+        return (0.0, dh);
+    }
+    let w_hue: f32 = 1.0 - smoothstep(tol * 0.65, outer_tol, abs_dh);
+    let t_c: f32 = target_lch[1];
+    let c_lo: f32 = (t_c * 0.25).clamp(0.01, 0.04);
+    let w_chroma_lo: f32 = smoothstep(c_lo * 0.5, c_lo, c);
+    let w_chroma_hi: f32 = 1.0 - smoothstep(t_c * 2.2 + 0.04, t_c * 3.2 + 0.10, c);
+    let w_luma: f32 = smoothstep(0.10, 0.22, l) * (1.0 - smoothstep(0.92, 0.99, l));
+    let w: f32 = (w_hue * w_chroma_lo * w_chroma_hi * w_luma).clamp(0.0, 1.0);
+    (w, dh)
+}

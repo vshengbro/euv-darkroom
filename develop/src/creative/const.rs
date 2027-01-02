@@ -60,3 +60,15 @@ pub(crate) const FREQ_SEP_HF_EPS: f32 = 0.008;
 pub(crate) const FREQ_SEP_LF_EPS: f32 = 0.009;
 /// Maximum low-frequency guided-filter radius for portrait frequency separation.
 pub(crate) const MAX_FREQ_SEP_RADIUS: u32 = 24;
+/// Minimum uniform bokeh radius routed to the `O(N log N)` 2D FFT convolution fast path.
+pub(crate) const BOKEH_FFT_MIN_RADIUS: u32 = 12;
+/// Maximum linear channel magnitude allowed on the `f32` FFT bokeh path before falling back to `f64` spatial gather.
+pub(crate) const BOKEH_FFT_MAX_CHANNEL: f32 = 1.0e12;
+/// Minimum OKLCh hue selectivity half-width in degrees for CaptureOne-style skin uniformity.
+pub(crate) const SKIN_UNIFORM_MIN_TOL: f32 = 5.0;
+/// Maximum OKLCh hue selectivity half-width in degrees for CaptureOne-style skin uniformity.
+pub(crate) const SKIN_UNIFORM_MAX_TOL: f32 = 60.0;
+/// Default OKLCh hue selectivity half-width in degrees when tolerance is non-finite.
+pub(crate) const SKIN_UNIFORM_DEFAULT_TOL: f32 = 25.0;
+/// Upper linear RGB ceiling above which extreme HDR pixels bypass skin-tone uniformity.
+pub(crate) const SKIN_UNIFORM_HDR_LIMIT: f32 = 1.0e6;
