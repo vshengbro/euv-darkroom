@@ -1945,3 +1945,273 @@ fn parse_fps(line: &str) -> Option<f64> {
     }
     None
 }
+
+/// Converts a contiguous raw RGBA u8 byte stream of `tw x th` frames into linear RGBA32F thumbnails.
+///
+/// # Arguments
+/// - `&[u8]` - Concatenated raw RGBA u8 frame bytes.
+/// - `u32` - Thumbnail width in pixels.
+/// - `u32` - Thumbnail height in pixels.
+///
+/// # Returns
+/// - `Vec<Rgba32FImage>` - Decoded linear thumbnails.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn decode_raw_rgba_stream(bytes: &[u8], tw: u32, th: u32) -> Vec<Rgba32FImage> {
+    let frame_bytes: usize = tw as usize * th as usize * 4;
+    if frame_bytes == 0 || bytes.len() < frame_bytes {
+        return Vec::new();
+    }
+    let frame_count: usize = bytes.len() / frame_bytes;
+    let lut: &[f32; 256] = srgb_u8_to_linear_lut();
+    (0..frame_count)
+        .into_par_iter()
+        .map(|i: usize| {
+            let slice: &[u8] = &bytes[i * frame_bytes..(i + 1) * frame_bytes];
+            let mut linear: Vec<f32> = vec![0.0; frame_bytes];
+            for (dst, src) in linear
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(slice.as_chunks::<4>().0.iter())
+            {
+                dst[0] = lut[usize::from(src[0])];
+                dst[1] = lut[usize::from(src[1])];
+                dst[2] = lut[usize::from(src[2])];
+                dst[3] = f32::from(src[3]) / 255.0;
+            }
+            Rgba32FImage::from_raw(tw, th, linear).unwrap_or_else(|| Rgba32FImage::new(tw, th))
+        })
+        .collect()
+}
+
+/// Resamples a non-empty thumbnail slice evenly to exact `target_count` entries.
+///
+/// # Arguments
+/// - `&[Rgba32FImage]` - Decoded candidate frames.
+/// - `usize` - Desired output count (`>= 1`).
+///
+/// # Returns
+/// - `Vec<Rgba32FImage>` - Evenly sampled thumbnail sequence of length `target_count`.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn sample_filmstrip_count(frames: &[Rgba32FImage], target_count: usize) -> Vec<Rgba32FImage> {
+    if frames.len() == target_count {
+        return frames.to_vec();
+    }
+    if target_count <= 1 {
+        return vec![frames[0].clone()];
+    }
+    let max_idx: usize = frames.len() - 1;
+    let denom: usize = target_count - 1;
+    (0..target_count)
+        .map(|i: usize| {
+            let idx: usize = ((i * max_idx * 2 + denom) / (denom * 2)).min(max_idx);
+            frames[idx].clone()
+        })
+        .collect()
+}
+
+/// Extracts `count` evenly spaced linear filmstrip thumbnails via a single fast FFmpeg pipe pass on desktop.
+///
+/// # Arguments
+/// - `&str` - Local video file path.
+/// - `usize` - Requested thumbnail count (`1..=256`).
+/// - `u32` - Thumbnail width in pixels.
+/// - `u32` - Thumbnail height in pixels.
+///
+/// # Returns
+/// - `Result<Vec<Rgba32FImage>, String>` - Decoded linear RGBA32F thumbnails or FFmpeg error.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn extract_filmstrip_impl(
+    path: &str,
+    count: usize,
+    thumb_width: u32,
+    thumb_height: u32,
+) -> Result<Vec<Rgba32FImage>, String> {
+    if path.trim().is_empty() || count == 0 {
+        return Err(ERR_FFMPEG_DECODE.to_string());
+    }
+    let n: usize = count.clamp(1, MAX_FILMSTRIP_FRAMES);
+    let tw: u32 = thumb_width.clamp(8, 1920);
+    let th: u32 = thumb_height.clamp(8, 1080);
+    let scale_expr: String = format!("scale={tw}:{th}:flags=fast_bilinear");
+    let kf_out: Output = Command::new(resolve_ffmpeg_bin())
+        .args([
+            FFMPEG_ARG_NOSTDIN,
+            FFMPEG_ARG_HIDE_BANNER,
+            FFMPEG_ARG_LOGLEVEL,
+            FFMPEG_VAL_ERROR,
+            FFMPEG_ARG_FLAGS2,
+            PRESET_FAST,
+            FFMPEG_ARG_SKIP_LOOP,
+            FFMPEG_VAL_ALL,
+            FFMPEG_ARG_SKIP_FRAME,
+            FFMPEG_VAL_NOKEY,
+            FFMPEG_ARG_INPUT,
+            path,
+            FFMPEG_ARG_AN,
+            FFMPEG_ARG_SN,
+            FFMPEG_ARG_DN,
+            FFMPEG_ARG_VF,
+            &scale_expr,
+            FFMPEG_ARG_FPS_MODE,
+            FFMPEG_VAL_VFR,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_RAWVIDEO,
+            FFMPEG_ARG_PIXFMT,
+            FFMPEG_VAL_RGBA,
+            FFMPEG_VAL_PIPE_OUT,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
+    if kf_out.status.success() {
+        let kf_frames: Vec<Rgba32FImage> = decode_raw_rgba_stream(&kf_out.stdout, tw, th);
+        if kf_frames.len() >= 2 || (n == 1 && !kf_frames.is_empty()) {
+            return Ok(sample_filmstrip_count(&kf_frames, n));
+        }
+    }
+    let probe: MediaProbe = probe_file_impl(path)?;
+    let dur: f64 = probe.duration_sec().unwrap_or(1.0).max(0.1);
+    let sample_fps: f64 = (n as f64 / dur).clamp(0.05, 60.0);
+    let vf: String = format!("fps={sample_fps:.4},{scale_expr}");
+    let n_str: String = n.to_string();
+    let out: Output = Command::new(resolve_ffmpeg_bin())
+        .args([
+            FFMPEG_ARG_NOSTDIN,
+            FFMPEG_ARG_HIDE_BANNER,
+            FFMPEG_ARG_LOGLEVEL,
+            FFMPEG_VAL_ERROR,
+            FFMPEG_ARG_FLAGS2,
+            PRESET_FAST,
+            FFMPEG_ARG_SKIP_LOOP,
+            FFMPEG_VAL_ALL,
+            FFMPEG_ARG_INPUT,
+            path,
+            FFMPEG_ARG_AN,
+            FFMPEG_ARG_SN,
+            FFMPEG_ARG_DN,
+            FFMPEG_ARG_VF,
+            &vf,
+            FFMPEG_ARG_VFRAMES,
+            &n_str,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_RAWVIDEO,
+            FFMPEG_ARG_PIXFMT,
+            FFMPEG_VAL_RGBA,
+            FFMPEG_VAL_PIPE_OUT,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
+    if !out.status.success() {
+        return Err(ERR_FFMPEG_DECODE.to_string());
+    }
+    let frames: Vec<Rgba32FImage> = decode_raw_rgba_stream(&out.stdout, tw, th);
+    if frames.is_empty() {
+        return Err(ERR_FFMPEG_DECODE.to_string());
+    }
+    Ok(sample_filmstrip_count(&frames, n))
+}
+
+/// Non-desktop stub for [`VideoIo::extract_filmstrip`].
+///
+/// # Arguments
+/// - `&str` - Video file path.
+/// - `usize` - Thumbnail count.
+/// - `u32` - Thumbnail width.
+/// - `u32` - Thumbnail height.
+///
+/// # Returns
+/// - `Result<Vec<Rgba32FImage>, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn extract_filmstrip_impl(
+    _path: &str,
+    _count: usize,
+    _thumb_width: u32,
+    _thumb_height: u32,
+) -> Result<Vec<Rgba32FImage>, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Generates an ultrafast low-resolution H.264 editing proxy file via FFmpeg on desktop targets.
+///
+/// # Arguments
+/// - `&str` - Source master media path.
+/// - `&str` - Destination proxy `.mp4` path.
+/// - `u32` - Maximum proxy width in pixels (`64..=1920`).
+///
+/// # Returns
+/// - `Result<MediaProbe, String>` - Probed stream metadata for the written proxy file.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn generate_proxy_impl(
+    input_path: &str,
+    output_path: &str,
+    max_width: u32,
+) -> Result<MediaProbe, String> {
+    if input_path.trim().is_empty() || output_path.trim().is_empty() {
+        return Err(ERR_FFMPEG_ENCODE.to_string());
+    }
+    let mw: u32 = (max_width.clamp(64, 1920) / 2) * 2;
+    let vf: String = format!("scale='min({mw},iw)':-2:flags=fast_bilinear");
+    let status: ExitStatus = Command::new(resolve_ffmpeg_bin())
+        .args([
+            FFMPEG_ARG_OVERWRITE,
+            FFMPEG_ARG_NOSTDIN,
+            FFMPEG_ARG_HIDE_BANNER,
+            FFMPEG_ARG_LOGLEVEL,
+            FFMPEG_VAL_ERROR,
+            FFMPEG_ARG_INPUT,
+            input_path,
+            FFMPEG_ARG_VF,
+            &vf,
+            FFMPEG_ARG_VCODEC,
+            FFMPEG_CODEC_H264,
+            FFMPEG_ARG_PRESET,
+            PRESET_ULTRAFAST,
+            FFMPEG_ARG_CRF,
+            PROXY_CRF_STR,
+            FFMPEG_ARG_PIXFMT,
+            FFMPEG_VAL_YUV420P,
+            FFMPEG_ARG_ACODEC,
+            FFMPEG_ACODEC_AAC,
+            FFMPEG_ARG_ABITRATE,
+            PROXY_AUDIO_BITRATE,
+            FFMPEG_ARG_MOVFLAGS,
+            FFMPEG_VAL_FASTSTART,
+            output_path,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
+    if !status.success() {
+        let _: Result<(), Error> = fs::remove_file(output_path);
+        return Err(ERR_FFMPEG_ENCODE.to_string());
+    }
+    probe_file_impl(output_path)
+}
+
+/// Non-desktop stub for [`VideoIo::generate_proxy`].
+///
+/// # Arguments
+/// - `&str` - Source media path.
+/// - `&str` - Destination proxy path.
+/// - `u32` - Maximum proxy width.
+///
+/// # Returns
+/// - `Result<MediaProbe, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn generate_proxy_impl(
+    _input_path: &str,
+    _output_path: &str,
+    _max_width: u32,
+) -> Result<MediaProbe, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}

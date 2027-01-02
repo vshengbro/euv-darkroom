@@ -14,6 +14,10 @@ pub(crate) const UNDO_LABEL_MARKER: &str = "Marker";
 pub(crate) const UNDO_LABEL_MULTICAM: &str = "MultiCam";
 /// Undo label for NLE trim operations (slip, slide, roll, ripple insert).
 pub(crate) const UNDO_LABEL_TRIM: &str = "Trim";
+/// Undo label for split-screen and PiP layout preset application.
+pub(crate) const UNDO_LABEL_LAYOUT: &str = "Layout";
+/// Undo label for multi-timestamp clip splits.
+pub(crate) const UNDO_LABEL_MULTI_SPLIT: &str = "MultiSplit";
 /// Default canvas width in pixels.
 pub(crate) const DEFAULT_WIDTH: u32 = 1920;
 /// Default canvas height in pixels.

@@ -59,3 +59,17 @@ pub struct Motion4Dof {
     #[get(type(copy))]
     pub(crate) confidence: f32,
 }
+
+/// Detected editorial scene boundary between consecutive video frames.
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SceneCut {
+    /// Timestamp of the first frame of the new scene in seconds.
+    #[get(type(copy))]
+    pub(crate) time_sec: f64,
+    /// Zero-based frame index where the new scene begins.
+    #[get(type(copy))]
+    pub(crate) frame_index: usize,
+    /// Normalized cut dissimilarity score in `0..=1` (higher indicates sharper cut).
+    #[get(type(copy))]
+    pub(crate) score: f32,
+}

@@ -94,4 +94,17 @@ impl VideoTracker {
     ) -> Result<Vec<Rgba32FImage>, String> {
         stabilize_frames(frames, smooth_radius, search_radius)
     }
+
+    /// Detects hard editorial scene cuts across a frame sequence using parallel color-histogram and spatial-grid signatures.
+    ///
+    /// # Arguments
+    /// - `&[Rgba32FImage]` - Ordered frame sequence.
+    /// - `f64` - Sequence frame rate in frames per second.
+    /// - `f32` - Dissimilarity threshold in `0..=1` (typically `0.30..=0.45`).
+    ///
+    /// # Returns
+    /// - `Vec<SceneCut>` - Detected scene cuts sorted by ascending frame index.
+    pub fn detect_scene_cuts(frames: &[Rgba32FImage], fps: f64, threshold: f32) -> Vec<SceneCut> {
+        detect_scene_cuts_impl(frames, fps, threshold)
+    }
 }

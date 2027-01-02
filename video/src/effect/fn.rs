@@ -35,6 +35,22 @@ pub(crate) fn sanitize_pixel(p: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Clones an image while sanitizing any non-finite pixels against NaN or infinity propagation.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source image.
+///
+/// # Returns
+/// - `Rgba32FImage` - Guaranteed finite copy of `src`.
+fn sanitize_image(src: &Rgba32FImage) -> Rgba32FImage {
+    let mut out: Rgba32FImage = src.clone();
+    let px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+    px.par_iter_mut().for_each(|slot: &mut [f32; 4]| {
+        *slot = sanitize_pixel(*slot);
+    });
+    out
+}
+
 /// Samples a row-major RGBA32F buffer with direct 4-tap clamped bilinear interpolation.
 ///
 /// # Arguments
@@ -125,7 +141,7 @@ pub(crate) fn sample_bilinear_transparent(
 /// - `Rgba32FImage` - Output frame after applying every effect.
 pub(crate) fn apply_video_effects(src: &Rgba32FImage, effects: &[VideoEffect]) -> Rgba32FImage {
     if effects.is_empty() {
-        return src.clone();
+        return sanitize_image(src);
     }
     let mut current: Rgba32FImage = apply_video_effect(src, &effects[0]);
     for effect in &effects[1..] {
@@ -472,7 +488,7 @@ pub(crate) fn apply_gaussian_blur(src: &Rgba32FImage, radius: f32) -> Rgba32FIma
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || !radius.is_finite() || radius <= 1.0e-3 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let clamped: f32 = radius.clamp(0.0, MAX_BLUR_RADIUS);
     if clamped < 1.5 {
@@ -508,7 +524,7 @@ pub(crate) fn apply_fast_box_blur(src: &Rgba32FImage, radius: usize) -> Rgba32FI
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || radius == 0 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let src_px: &[[f32; 4]] = src.as_raw().as_chunks::<4>().0;
     let len: usize = w * h;
@@ -558,7 +574,7 @@ fn apply_motion_blur(
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || !distance_px.is_finite() || distance_px.abs() < 0.25 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let n: usize = samples.clamp(MIN_BLUR_SAMPLES, MAX_BLUR_SAMPLES) as usize;
     let dist: f32 = distance_px.clamp(-256.0, 256.0);
@@ -629,7 +645,7 @@ fn apply_radial_blur(
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || !strength.is_finite() || strength.abs() < 1.0e-4 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let n: usize = samples.clamp(MIN_BLUR_SAMPLES, MAX_BLUR_SAMPLES) as usize;
     let cx: f32 = if center_x.is_finite() {
@@ -725,7 +741,7 @@ fn apply_glow_pass(
     let valid_params: bool =
         w > 0 && h > 0 && intensity.is_finite() && intensity > 0.0 && radius.is_finite();
     if !valid_params {
-        return src.clone();
+        return sanitize_image(src);
     }
     let thresh: f32 = if threshold.is_finite() {
         threshold.max(0.0)
@@ -815,7 +831,7 @@ fn apply_vignette(
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || !amount.is_finite() || amount.abs() < 1.0e-5 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let amt: f32 = amount.clamp(-1.0, 1.0);
     let mid: f32 = if midpoint.is_finite() {
@@ -888,7 +904,7 @@ fn apply_chromatic_aberration(src: &Rgba32FImage, strength: f32, radial: bool) -
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 || !strength.is_finite() || strength.abs() < 1.0e-5 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let s: f32 = strength.clamp(-0.5, 0.5);
     let cx: f32 = w as f32 * 0.5;
@@ -937,7 +953,7 @@ fn apply_lens_distortion(src: &Rgba32FImage, k1: f32, k2: f32, zoom: f32) -> Rgb
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let ck1: f32 = if k1.is_finite() {
         k1.clamp(-2.0, 2.0)
@@ -955,7 +971,7 @@ fn apply_lens_distortion(src: &Rgba32FImage, k1: f32, k2: f32, zoom: f32) -> Rgb
         1.0
     };
     if ck1.abs() < 1.0e-6 && ck2.abs() < 1.0e-6 && (z - 1.0).abs() < 1.0e-6 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let cx: f32 = w as f32 * 0.5;
     let cy: f32 = h as f32 * 0.5;
@@ -1005,7 +1021,7 @@ fn apply_drop_shadow(
     let h: usize = h_u32 as usize;
     let sc: [f32; 4] = sanitize_pixel(color);
     if w == 0 || h == 0 || sc[3] <= 0.0 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let ox: f32 = if offset_x.is_finite() { offset_x } else { 0.0 };
     let oy: f32 = if offset_y.is_finite() { offset_y } else { 0.0 };
@@ -1136,7 +1152,7 @@ fn apply_corner_pin(
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w == 0 || h == 0 {
-        return src.clone();
+        return sanitize_image(src);
     }
     let Some(hm) =
         compute_inverse_corner_homography([top_left, top_right, bottom_right, bottom_left])

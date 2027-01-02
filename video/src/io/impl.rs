@@ -522,4 +522,40 @@ impl VideoIo {
     {
         export_to_file_with_progress_impl(session, output_path, options, on_progress)
     }
+
+    /// Extracts `count` evenly distributed timeline filmstrip thumbnails in a single fast FFmpeg pipe pass.
+    ///
+    /// # Arguments
+    /// - `&str` - Local video file path.
+    /// - `usize` - Number of thumbnails to extract (`1..=256`).
+    /// - `u32` - Output thumbnail width in pixels.
+    /// - `u32` - Output thumbnail height in pixels.
+    ///
+    /// # Returns
+    /// - `Result<Vec<Rgba32FImage>, String>` - Linear RGBA32F thumbnails ready for visual timeline scrubbing.
+    pub fn extract_filmstrip(
+        path: &str,
+        count: usize,
+        thumb_width: u32,
+        thumb_height: u32,
+    ) -> Result<Vec<Rgba32FImage>, String> {
+        extract_filmstrip_impl(path, count, thumb_width, thumb_height)
+    }
+
+    /// Generates an ultrafast downscaled H.264 editing proxy video file preserving source aspect ratio.
+    ///
+    /// # Arguments
+    /// - `&str` - Source master video path.
+    /// - `&str` - Destination proxy `.mp4` path.
+    /// - `u32` - Maximum proxy output width in pixels (`64..=1920`).
+    ///
+    /// # Returns
+    /// - `Result<MediaProbe, String>` - Probed metadata of the newly generated proxy file.
+    pub fn generate_proxy(
+        input_path: &str,
+        output_path: &str,
+        max_width: u32,
+    ) -> Result<MediaProbe, String> {
+        generate_proxy_impl(input_path, output_path, max_width)
+    }
 }

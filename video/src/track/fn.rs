@@ -522,3 +522,121 @@ fn parabolic_peak(left: f64, center: f64, right: f64) -> f32 {
         (0.5 * (left - right) / denom).clamp(-0.5, 0.5) as f32
     }
 }
+
+/// Extracts a compact normalized RGB+luma histogram and 4x4 spatial luminance signature for one frame.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear RGBA32F input frame.
+///
+/// # Returns
+/// - `([f32; 64], [f32; 16])` - Concatenated 4x16 normalized histograms and 16-cell mean luminance grid.
+fn frame_scene_signature(frame: &Rgba32FImage) -> ([f32; 64], [f32; 16]) {
+    let mut hist: [f32; 64] = [0.0; 64];
+    let mut grid: [f32; 16] = [0.0; 16];
+    let mut grid_cnt: [u32; 16] = [0; 16];
+    let (w_u32, h_u32): (u32, u32) = frame.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    if w == 0 || h == 0 {
+        return (hist, grid);
+    }
+    let px: &[[f32; 4]] = frame.as_raw().as_chunks::<4>().0;
+    let step_x: usize = (w / 128).max(1);
+    let step_y: usize = (h / 128).max(1);
+    let max_bin: f32 = (SCENE_HIST_BINS - 1) as f32;
+    let mut total: f32 = 0.0;
+    let mut y: usize = 0;
+    while y < h {
+        let gy: usize = ((y * SCENE_GRID_DIM) / h).min(SCENE_GRID_DIM - 1);
+        let row_off: usize = y * w;
+        let mut x: usize = 0;
+        while x < w {
+            let p: [f32; 4] = sanitize_pixel(px[row_off + x]);
+            let r: f32 = p[0].clamp(0.0, 1.0);
+            let g: f32 = p[1].clamp(0.0, 1.0);
+            let b: f32 = p[2].clamp(0.0, 1.0);
+            let luma: f32 = ColorMath::luminance([r, g, b]).clamp(0.0, 1.0);
+            let br: usize = (r * max_bin).round() as usize;
+            let bg: usize = (g * max_bin).round() as usize;
+            let bb: usize = (b * max_bin).round() as usize;
+            let bl: usize = (luma * max_bin).round() as usize;
+            hist[br] += 1.0;
+            hist[SCENE_HIST_BINS + bg] += 1.0;
+            hist[SCENE_HIST_BINS * 2 + bb] += 1.0;
+            hist[SCENE_HIST_BINS * 3 + bl] += 1.0;
+            let gx: usize = ((x * SCENE_GRID_DIM) / w).min(SCENE_GRID_DIM - 1);
+            let gi: usize = gy * SCENE_GRID_DIM + gx;
+            grid[gi] += luma;
+            grid_cnt[gi] += 1;
+            total += 1.0;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if total > 0.0 {
+        let inv: f32 = 1.0 / total;
+        for h_val in &mut hist {
+            *h_val *= inv;
+        }
+    }
+    for i in 0..16 {
+        if grid_cnt[i] > 0 {
+            grid[i] /= grid_cnt[i] as f32;
+        }
+    }
+    (hist, grid)
+}
+
+/// Detects scene-cut boundaries across consecutive video frames using parallel histogram and spatial-grid comparison.
+///
+/// # Arguments
+/// - `&[Rgba32FImage]` - Ordered input frames.
+/// - `f64` - Sequence frame rate in frames per second.
+/// - `f32` - Normalized cut dissimilarity threshold in `0..=1`.
+///
+/// # Returns
+/// - `Vec<SceneCut>` - Detected scene transitions sorted by ascending frame index.
+pub(crate) fn detect_scene_cuts_impl(
+    frames: &[Rgba32FImage],
+    fps: f64,
+    threshold: f32,
+) -> Vec<SceneCut> {
+    if frames.len() < 2 {
+        return Vec::new();
+    }
+    let rate: f64 = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        DEFAULT_FPS
+    };
+    let thresh: f32 = if threshold.is_finite() {
+        threshold.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SCENE_THRESHOLD
+    };
+    let sigs: Vec<([f32; 64], [f32; 16])> = frames.par_iter().map(frame_scene_signature).collect();
+    let mut cuts: Vec<SceneCut> = Vec::new();
+    for i in 1..sigs.len() {
+        let (h0, g0): &([f32; 64], [f32; 16]) = &sigs[i - 1];
+        let (h1, g1): &([f32; 64], [f32; 16]) = &sigs[i];
+        let mut h_l1: f32 = 0.0;
+        for k in 0..64 {
+            h_l1 += (h0[k] - h1[k]).abs();
+        }
+        let hist_diff: f32 = (h_l1 / 8.0).clamp(0.0, 1.0);
+        let mut g_l1: f32 = 0.0;
+        for k in 0..16 {
+            g_l1 += (g0[k] - g1[k]).abs();
+        }
+        let grid_diff: f32 = (g_l1 / 16.0).clamp(0.0, 1.0);
+        let score: f32 = (0.65 * hist_diff + 0.35 * grid_diff).clamp(0.0, 1.0);
+        if score >= thresh {
+            cuts.push(SceneCut {
+                time_sec: i as f64 / rate,
+                frame_index: i,
+                score,
+            });
+        }
+    }
+    cuts
+}

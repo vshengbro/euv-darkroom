@@ -403,6 +403,90 @@ pub(crate) fn extract_waveform_peaks_pcm_impl(
     })
 }
 
+/// Detects contiguous silence spans `(start_sec, end_sec)` where windowed RMS falls below `threshold_db`.
+///
+/// # Arguments
+/// - `&[f32]` - Interleaved linear PCM samples.
+/// - `u32` - Sample rate in Hertz.
+/// - `u16` - Interleaved channel count.
+/// - `f32` - Silence threshold in dBFS.
+/// - `f64` - Minimum span duration in seconds.
+///
+/// # Returns
+/// - `Vec<(f64, f64)>` - Chronological `(start_sec, end_sec)` silence regions.
+pub(crate) fn detect_silence_regions_impl(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    threshold_db: f32,
+    min_duration_sec: f64,
+) -> Vec<(f64, f64)> {
+    let ch: usize = usize::from(channels);
+    if sample_rate == 0 || ch == 0 || samples.len() < ch {
+        return Vec::new();
+    }
+    let thresh_db: f64 = if threshold_db.is_finite() {
+        f64::from(threshold_db.clamp(-140.0, 0.0))
+    } else {
+        f64::from(DEFAULT_SILENCE_THRESHOLD_DB)
+    };
+    let min_dur: f64 = if min_duration_sec.is_finite() && min_duration_sec >= 0.0 {
+        min_duration_sec
+    } else {
+        DEFAULT_SILENCE_MIN_DUR_SEC
+    };
+    let total_frames: usize = samples.len() / ch;
+    let win_frames: usize = (sample_rate / SILENCE_WINDOWS_PER_SEC).max(1) as usize;
+    let sr_f: f64 = f64::from(sample_rate);
+    let mut regions: Vec<(f64, f64)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut f: usize = 0;
+    while f < total_frames {
+        let f_end: usize = (f + win_frames).min(total_frames);
+        let mut sum_sq: f64 = 0.0;
+        let mut count: usize = 0;
+        for frame_idx in f..f_end {
+            let base: usize = frame_idx * ch;
+            for c in 0..ch {
+                let raw: f32 = samples[base + c];
+                let v: f64 = if raw.is_finite() { f64::from(raw) } else { 0.0 };
+                sum_sq += v * v;
+                count += 1;
+            }
+        }
+        let rms: f64 = if count > 0 {
+            (sum_sq / count as f64).sqrt()
+        } else {
+            0.0
+        };
+        let db: f64 = if rms > 1.0e-10 {
+            20.0 * rms.log10()
+        } else {
+            SILENCE_FLOOR_DB
+        };
+        if db < thresh_db {
+            if run_start.is_none() {
+                run_start = Some(f);
+            }
+        } else if let Some(s_frame) = run_start.take() {
+            let start_sec: f64 = s_frame as f64 / sr_f;
+            let end_sec: f64 = f as f64 / sr_f;
+            if end_sec - start_sec >= min_dur {
+                regions.push((start_sec, end_sec));
+            }
+        }
+        f = f_end;
+    }
+    if let Some(s_frame) = run_start {
+        let start_sec: f64 = s_frame as f64 / sr_f;
+        let end_sec: f64 = total_frames as f64 / sr_f;
+        if end_sec - start_sec >= min_dur {
+            regions.push((start_sec, end_sec));
+        }
+    }
+    regions
+}
+
 /// Decodes an audio/media file to interleaved 48 kHz stereo float32 PCM via FFmpeg on desktop targets.
 ///
 /// # Arguments

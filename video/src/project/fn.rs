@@ -24,6 +24,18 @@ pub(crate) fn default_max_width_frac() -> f32 {
     0.9
 }
 
+/// Returns `v` when finite, or `fallback` when `v` is NaN or infinite.
+///
+/// # Arguments
+/// - `f32` - Candidate scalar value.
+/// - `f32` - Safe finite fallback value.
+///
+/// # Returns
+/// - `f32` - Finite scalar value.
+pub(crate) fn sanitize_finite_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
 /// Parses a legacy `.dcut` project (either key=value or 11-line `DARKROOM-CUT 1` record format) into a [`TimelineProject`].
 ///
 /// # Arguments

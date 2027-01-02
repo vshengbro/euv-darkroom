@@ -372,3 +372,55 @@ pub(crate) const FFMPEG_VAL_ONE: &str = "1";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const FFMPEG_VAL_DASH: &str = "-";
+/// Maximum thumbnail count extracted in one filmstrip pass.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const MAX_FILMSTRIP_FRAMES: usize = 256;
+/// FFmpeg fast decode flags2 argument.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_FLAGS2: &str = "-flags2";
+/// FFmpeg skip-loop-filter argument.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_SKIP_LOOP: &str = "-skip_loop_filter";
+/// FFmpeg skip-frame argument for fast keyframe-only thumbnail scanning.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_SKIP_FRAME: &str = "-skip_frame";
+/// FFmpeg skip-frame value retaining only I-frames.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_NOKEY: &str = "nokey";
+/// FFmpeg disable-all value for skip_loop_filter.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_ALL: &str = "all";
+/// FFmpeg fps_mode flag replacing legacy vsync.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_FPS_MODE: &str = "-fps_mode";
+/// FFmpeg variable frame rate mode token.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_VFR: &str = "vfr";
+/// FFmpeg disable-audio stream flag.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_AN: &str = "-an";
+/// FFmpeg disable-subtitle stream flag.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_SN: &str = "-sn";
+/// FFmpeg disable-data stream flag.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_DN: &str = "-dn";
+/// Proxy encode CRF quality value balancing speed and preview clarity.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const PROXY_CRF_STR: &str = "28";
+/// Proxy encode audio bitrate value.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const PROXY_AUDIO_BITRATE: &str = "96k";
