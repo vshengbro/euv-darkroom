@@ -7,6 +7,9 @@ pub(crate) struct Snapshot {
     pub(crate) mapped: Option<ImageBuffer>,
     pub(crate) hist: [[u32; 256]; 3],
     pub(crate) hist_texture: ImageBuffer,
+    pub(crate) ants_texture: Option<ImageBuffer>,
+    pub(crate) rubylith_texture: Option<ImageBuffer>,
+    pub(crate) render_ms: f32,
     pub(crate) range: Option<LinearRange>,
     pub(crate) description: String,
     pub(crate) stack: Option<StackReport>,
@@ -208,6 +211,69 @@ pub(crate) struct StudioExtras {
     /// Mounted focusable studio root node for restoring keyboard shortcut focus.
     #[get(type(copy))]
     pub(crate) shell_root: Signal<Option<NodeId>>,
+    /// Active Before/After comparison mode (`Off`, `Original`, `SplitWipe`, `SideBySide`).
+    #[get(type(copy))]
+    pub(crate) compare_mode: Signal<CompareMode>,
+    /// Normalized horizontal divider position (`0.05..=0.95`) for Split-Wipe comparison.
+    #[get(type(copy))]
+    pub(crate) split_wipe_x: Signal<f32>,
+    /// Active viewport diagnostic mode (`FalseColorIre`, `Zebra`, `FocusPeaking`, `GamutWarning`).
+    #[get(type(copy))]
+    pub(crate) diag_overlay: Signal<DiagnosticOverlay>,
+    /// Pre-rasterized GPU texture for the active viewport diagnostic overlay.
+    #[get(type(copy))]
+    pub(crate) diag_texture: Signal<Option<ImageBuffer>>,
+    /// Generation counter for non-blocking background diagnostic overlay rasterization.
+    #[get(type(copy))]
+    pub(crate) diag_epoch: Signal<u64>,
+    /// Active canvas composition guide mode (`Off`, `RuleOfThirds`, `GoldenRatio`, `PixelGrid`).
+    #[get(type(copy))]
+    pub(crate) guide_mode: Signal<CanvasGuideMode>,
+    /// Toggle for top/left pixel coordinate rulers around the photo canvas.
+    #[get(type(copy))]
+    pub(crate) show_rulers: Signal<bool>,
+    /// Rubylith (`Q`) Quick Mask tint toggle over unselected canvas pixels.
+    #[get(type(copy))]
+    pub(crate) quick_mask: Signal<bool>,
+    /// Toggle for the floating Navigator mini-preview overlay.
+    #[get(type(copy))]
+    pub(crate) show_navigator: Signal<bool>,
+    /// Latest pointer hover coordinates in canvas-local logical space.
+    #[get(type(copy))]
+    pub(crate) hover_pos: Signal<Option<(f32, f32)>>,
+    /// Temporary Space-bar Hand/Pan override active in Photo workspace.
+    #[get(type(copy))]
+    pub(crate) space_pan: Signal<bool>,
+    /// Normalized interactive 8-handle Crop rectangle `[x0, y0, x1, y1]` in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) crop_box: Signal<Option<[f32; 4]>>,
+    /// Multi-pin `#1..#4` persistent image-space color sampler coordinates.
+    #[get(type(copy))]
+    pub(crate) color_pins: Signal<Vec<(u32, u32)>>,
+    /// Toggle enabling canvas click placement of `#1..#4` color sampler pins.
+    #[get(type(copy))]
+    pub(crate) pin_mode: Signal<bool>,
+    /// Optional stored A-reference snapshot for A/B delta and split comparison.
+    #[get(type(copy))]
+    pub(crate) ab_snapshot: Signal<Option<Arc<Snapshot>>>,
+    /// Toggle comparing against stored `ab_snapshot` rather than initial `before`.
+    #[get(type(copy))]
+    pub(crate) ab_compare: Signal<bool>,
+    /// Latest measured document render + compose duration in milliseconds.
+    #[get(type(copy))]
+    pub(crate) last_render_ms: Signal<f32>,
+    /// Collapsible inspector drawer visibility on compact/mobile viewports (`w < 780`).
+    #[get(type(copy))]
+    pub(crate) mobile_drawer: Signal<bool>,
+    /// Horizontal timeline zoom multiplier (`0.5..=8.0`) in Video Studio.
+    #[get(type(copy))]
+    pub(crate) timeline_zoom: Signal<f32>,
+    /// Horizontal timeline scroll offset in seconds in Video Studio.
+    #[get(type(copy))]
+    pub(crate) timeline_scroll: Signal<f64>,
+    /// Active J/K/L shuttle playback rate (`-2.0`, `-1.0`, `0.0`, `1.0`, `2.0`).
+    #[get(type(copy))]
+    pub(crate) video_shuttle: Signal<f64>,
 }
 
 #[derive(Clone, Copy, Data)]

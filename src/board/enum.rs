@@ -97,6 +97,50 @@ pub(crate) enum Integration {
     Selection,
 }
 
+/// Before/After canvas comparison presentation mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CompareMode {
+    /// Normal processed composite view.
+    #[default]
+    Off,
+    /// Full-frame original baseline view.
+    Original,
+    /// Interactive draggable vertical split-wipe divider between After and Before.
+    SplitWipe,
+    /// Matched dual side-by-side Before and After viewports.
+    SideBySide,
+}
+
+/// Real-time viewport diagnostic overlay computed asynchronously as a GPU texture.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DiagnosticOverlay {
+    /// No diagnostic tint active.
+    #[default]
+    None,
+    /// Broadcast Arri/Atomos IRE False Color exposure map.
+    FalseColorIre,
+    /// 45-degree diagonal Zebra highlight/shadow clipping stripes.
+    Zebra,
+    /// Sobel edge-gradient Focus Peaking overlay.
+    FocusPeaking,
+    /// Out-of-sRGB-gamut HDR pixel warning overlay.
+    GamutWarning,
+}
+
+/// Composition and alignment guide grid rendered over the photo canvas.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CanvasGuideMode {
+    /// Guides hidden.
+    #[default]
+    Off,
+    /// Classic 3x3 Rule-of-Thirds overlay.
+    RuleOfThirds,
+    /// Phi (0.382 / 0.618) Golden-Ratio composition overlay.
+    GoldenRatio,
+    /// Fine pixel-aligned grid lines.
+    PixelGrid,
+}
+
 /// Pixel scope used for quality measurements at stack submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StackScope {

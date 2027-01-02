@@ -254,6 +254,271 @@ pub(crate) fn zoom_by(d: Desk, factor: f32) {
     d.zoom.set(next);
 }
 
+/// Zoom the photo canvas anchored around a specific cursor point inside `bounds`.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Rect` - Canvas bounds.
+/// - `Point` - Anchor point in canvas coordinates.
+/// - `f32` - Zoom multiplier.
+pub(crate) fn zoom_at(d: Desk, bounds: Rect, anchor: Point, factor: f32) {
+    let old: f32 = d.zoom.get_untracked();
+    let next: f32 = (old * factor).clamp(0.10, 32.0);
+    if (next - old).abs() < 1e-6 {
+        return;
+    }
+    let ratio: f32 = next / old;
+    let cx: f32 = bounds.get_x() + bounds.get_width() * 0.5;
+    let cy: f32 = bounds.get_y() + bounds.get_height() * 0.5;
+    let (px, py): (f32, f32) = d.pan.get_untracked();
+    let dx: f32 = anchor.get_x() - cx;
+    let dy: f32 = anchor.get_y() - cy;
+    let next_px: f32 = dx - (dx - px) * ratio;
+    let next_py: f32 = dy - (dy - py) * ratio;
+    d.pan.set((next_px, next_py));
+    d.zoom.set(next);
+}
+
+/// Locate the live layout bounds of the photo viewport canvas node.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `Rect`: Laid-out canvas rectangle or viewport-derived fallback estimate.
+fn find_canvas_bounds(d: Desk) -> Rect {
+    let vp: Size = Context::current().get_viewport_size().get_untracked();
+    let mut found: Rect = Rect::default();
+    if let Some(root) = d.extras.shell_root.get_untracked() {
+        Context::current().get_scene().with_read(
+            |tree: &SceneTree| {
+                let mut stack: Vec<NodeId> = vec![root];
+                let mut best_area: f32 = 0.0;
+                while let Some(id) = stack.pop() {
+                    if let Some(node) = tree.get_node(id) {
+                        if matches!(node.get_kind(), NodeKind::Canvas(_)) {
+                            let b: Rect = node.get_layout_box().get_bounds();
+                            let area: f32 = b.get_width() * b.get_height();
+                            if area > best_area {
+                                best_area = area;
+                                found = b;
+                            }
+                        }
+                        for child in tree.children_vec(id) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            },
+            (),
+        );
+    }
+    if found.get_width() > 8.0 && found.get_height() > 8.0 {
+        return found;
+    }
+    let ratio: f32 = if vp.get_width() < 780.0 {
+        1.0
+    } else {
+        d.extras.split_ratio.get_untracked().clamp(55.0, 82.0) / 100.0
+    };
+    let est_w: f32 = ((vp.get_width() - 16.0) * ratio - 48.0).max(160.0);
+    let est_h: f32 = (vp.get_height() - 140.0).max(120.0);
+    Rect::new(0.0, 0.0, est_w, est_h)
+}
+
+/// Set zoom so one image pixel maps directly to one logical screen pixel (`1:1`).
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn actual_pixels(d: Desk) {
+    let Some(snap) = d.shot.try_get_untracked() else {
+        return;
+    };
+    let bounds: Rect = find_canvas_bounds(d);
+    let w: f32 = snap.buffer.get_width().max(1) as f32;
+    let h: f32 = snap.buffer.get_height().max(1) as f32;
+    let fit_scale: f32 = (bounds.get_width() / w)
+        .min(bounds.get_height() / h)
+        .max(1e-4);
+    let target_zoom: f32 = (1.0 / fit_scale).clamp(0.10, 32.0);
+    d.pan.set((0.0, 0.0));
+    d.zoom.set(target_zoom);
+    d.message(ACTUAL_PIXELS_MSG);
+}
+
+/// Toggle a Before/After canvas comparison mode cleanly.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `CompareMode` - Requested comparison mode.
+pub(crate) fn toggle_compare_mode(d: Desk, target: CompareMode) {
+    let cur: CompareMode = d.extras.compare_mode.get_untracked();
+    let next: CompareMode = if cur == target {
+        CompareMode::Off
+    } else {
+        target
+    };
+    d.clear_source();
+    let _: bool = d.extras.compare_mode.set(next);
+    let _: bool = d.compare.set(next == CompareMode::Original);
+    match next {
+        CompareMode::Off => d.message(DONE),
+        CompareMode::Original => d.message(BEFORE_MSG),
+        CompareMode::SplitWipe => d.message(COMPARE_SPLIT_MSG),
+        CompareMode::SideBySide => d.message(COMPARE_SIDE_MSG),
+    }
+}
+
+/// Toggle pixel coordinate rulers along the top and left canvas edges.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn toggle_rulers(d: Desk) {
+    let next: bool = !d.extras.show_rulers.get_untracked();
+    let _: bool = d.extras.show_rulers.set(next);
+    d.message(if next { RULERS_ON_MSG } else { RULERS_OFF_MSG });
+}
+
+/// Cycle canvas composition guides (`Off -> RuleOfThirds -> GoldenRatio -> PixelGrid -> Off`).
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn cycle_guide_mode(d: Desk) {
+    let next: CanvasGuideMode = match d.extras.guide_mode.get_untracked() {
+        CanvasGuideMode::Off => CanvasGuideMode::RuleOfThirds,
+        CanvasGuideMode::RuleOfThirds => CanvasGuideMode::GoldenRatio,
+        CanvasGuideMode::GoldenRatio => CanvasGuideMode::PixelGrid,
+        CanvasGuideMode::PixelGrid => CanvasGuideMode::Off,
+    };
+    let _: bool = d.extras.guide_mode.set(next);
+    d.message(match next {
+        CanvasGuideMode::Off => GUIDE_OFF_MSG,
+        CanvasGuideMode::RuleOfThirds => GUIDE_THIRDS_MSG,
+        CanvasGuideMode::GoldenRatio => GUIDE_GOLDEN_MSG,
+        CanvasGuideMode::PixelGrid => GUIDE_PIXEL_MSG,
+    });
+}
+
+/// Toggle the floating Navigator mini-preview overlay.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn toggle_navigator(d: Desk) {
+    let next: bool = !d.extras.show_navigator.get_untracked();
+    let _: bool = d.extras.show_navigator.set(next);
+    d.message(if next { NAV_ON_MSG } else { NAV_OFF_MSG });
+}
+
+/// Toggle Rubylith (`Q`) Quick Mask tint over unselected pixels.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn toggle_quick_mask(d: Desk) {
+    let next: bool = !d.extras.quick_mask.get_untracked();
+    let _: bool = d.extras.quick_mask.set(next);
+    d.message(if next {
+        QUICK_MASK_ON_MSG
+    } else {
+        QUICK_MASK_OFF_MSG
+    });
+}
+
+/// Scale the active brush radius and announce the new diameter in the status bar.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `f32` - Multiplicative scale factor.
+pub(crate) fn adjust_brush_radius(d: Desk, factor: f32) {
+    let next: f32 = (d.radius.get_untracked() * factor).clamp(1.0, 200.0);
+    let _: bool = d.radius.set(next);
+    d.message(&format!("画笔半径 {next:.0}px"));
+}
+
+/// Activate the interactive 8-handle Crop rectangle on the photo canvas.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn start_crop_box(d: Desk) {
+    if d.extras.crop_box.get_untracked().is_none() {
+        let _: bool = d.extras.crop_box.set(Some([0.10, 0.10, 0.90, 0.90]));
+    }
+    d.message(CROP_READY_MSG);
+}
+
+/// Commit the active interactive 8-handle Crop rectangle to document history.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn apply_crop_box(d: Desk) {
+    let Some([x0, y0, x1, y1]) = d.extras.crop_box.get_untracked() else {
+        return;
+    };
+    let Some(snap) = d.shot.try_get_untracked() else {
+        return;
+    };
+    let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
+    let left: u32 =
+        ((x0.min(x1).clamp(0.0, 1.0) * w as f32).floor() as u32).min(w.saturating_sub(1));
+    let top: u32 =
+        ((y0.min(y1).clamp(0.0, 1.0) * h as f32).floor() as u32).min(h.saturating_sub(1));
+    let right: u32 = ((x0.max(x1).clamp(0.0, 1.0) * w as f32).ceil() as u32).clamp(left + 1, w);
+    let bottom: u32 = ((y0.max(y1).clamp(0.0, 1.0) * h as f32).ceil() as u32).clamp(top + 1, h);
+    let _: bool = d.extras.crop_box.set(None);
+    if right > left + 1 && bottom > top + 1 {
+        d.edit(Edit::Crop(left, top, right - left, bottom - top));
+    }
+}
+
+/// Dismiss the active interactive Crop box without modifying the document.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+pub(crate) fn cancel_crop_box(d: Desk) {
+    if d.extras.crop_box.get_untracked().is_some() {
+        let _: bool = d.extras.crop_box.set(None);
+        d.message(CROP_CANCELED_MSG);
+    }
+}
+
+/// Fit an image buffer into a viewport rectangle using the active zoom and pan.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Rect` - Viewport rectangle.
+/// - `&ImageBuffer` - Image whose dimensions set the aspect ratio.
+///
+/// # Returns
+///
+/// - `Rect`: Destination image rectangle.
+fn stage_for(d: Desk, bounds: Rect, buffer: &ImageBuffer) -> Rect {
+    let (w, h): (f32, f32) = (
+        buffer.get_width().max(1) as f32,
+        buffer.get_height().max(1) as f32,
+    );
+    let scale: f32 = (bounds.get_width() / w).min(bounds.get_height() / h) * d.zoom.get_untracked();
+    let (x, y): (f32, f32) = d.pan.get_untracked();
+    Rect::new(
+        bounds.get_x() + (bounds.get_width() - scale * w) * 0.5 + x,
+        bounds.get_y() + (bounds.get_height() - scale * h) * 0.5 + y,
+        scale * w,
+        scale * h,
+    )
+}
+
 /// Fit the photo into the available area and apply view transforms.
 ///
 /// # Arguments
@@ -268,16 +533,559 @@ fn stage(d: Desk, bounds: Rect) -> Rect {
     let Some(snap) = d.shot.try_get_untracked() else {
         return Rect::default();
     };
-    let buffer: &ImageBuffer = &snap.buffer;
-    let (w, h): (f32, f32) = (buffer.get_width() as f32, buffer.get_height() as f32);
-    let scale: f32 = (bounds.get_width() / w).min(bounds.get_height() / h) * d.zoom.get_untracked();
-    let (x, y): (f32, f32) = d.pan.get_untracked();
-    Rect::new(
-        bounds.get_x() + (bounds.get_width() - scale * w) * 0.5 + x,
-        bounds.get_y() + (bounds.get_height() - scale * h) * 0.5 + y,
-        scale * w,
-        scale * h,
-    )
+    stage_for(d, bounds, &snap.buffer)
+}
+
+/// Check whether the current photo tool uses a circular brush cursor footprint.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+///
+/// # Returns
+///
+/// - `bool`: True when a brush footprint ring should track hover position.
+fn is_brush_cursor_tool(d: Desk) -> bool {
+    if d.extras.space_pan.get_untracked() || d.extras.pin_mode.get_untracked() {
+        return false;
+    }
+    if d.tool_panel.get_untracked() == ToolPanel::Stamp {
+        return true;
+    }
+    let tool: usize = d.tool.get_untracked();
+    (1..=5).contains(&tool) || tool == 14 || (17..=21).contains(&tool)
+}
+
+/// Compute the floating Navigator card outer box and fitted image thumbnail box.
+///
+/// # Arguments
+///
+/// - `Rect` - Canvas bounds.
+/// - `&ImageBuffer` - Active image buffer for aspect fitting.
+///
+/// # Returns
+///
+/// - `(Rect, Rect)`: Outer card rectangle and inner image thumbnail rectangle.
+fn navigator_rects(bounds: Rect, buffer: &ImageBuffer) -> (Rect, Rect) {
+    let ox: f32 = bounds.get_x() + bounds.get_width() - NAV_BOX_W - NAV_MARGIN;
+    let oy: f32 = bounds.get_y() + bounds.get_height() - NAV_BOX_H - NAV_MARGIN;
+    let outer: Rect = Rect::new(ox, oy, NAV_BOX_W, NAV_BOX_H);
+    let inner_x: f32 = ox + 6.0;
+    let inner_y: f32 = oy + 18.0;
+    let inner_w: f32 = NAV_BOX_W - 12.0;
+    let inner_h: f32 = NAV_BOX_H - 24.0;
+    let bw: f32 = buffer.get_width().max(1) as f32;
+    let bh: f32 = buffer.get_height().max(1) as f32;
+    let s: f32 = (inner_w / bw).min(inner_h / bh);
+    let tw: f32 = bw * s;
+    let th: f32 = bh * s;
+    let thumb: Rect = Rect::new(
+        inner_x + (inner_w - tw) * 0.5,
+        inner_y + (inner_h - th) * 0.5,
+        tw,
+        th,
+    );
+    (outer, thumb)
+}
+
+/// Draw a small high-contrast pill badge on the canvas display list.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `f32` - Left X position.
+/// - `f32` - Top Y position.
+/// - `&str` - Short uppercase label.
+/// - `Color` - Accent border color.
+fn draw_canvas_badge(list: &mut DisplayList, x: f32, y: f32, text: &str, accent: Color) {
+    let w: f32 = (text.chars().count() as f32 * 7.0 + 14.0).max(46.0);
+    let badge: Rect = Rect::new(x, y, w, 18.0);
+    list.push(DrawCommand::FillRoundedRect {
+        rect: badge,
+        color: Color::rgba(12, 16, 22, 218),
+        radius: CornerRadius::all(4.0),
+        border: Border::new(1.0, accent),
+    });
+    let mut style: TextStyle = TextStyle::default();
+    let _: &mut TextStyle = style
+        .set_font_size(10.0)
+        .set_color(Color::hex(0xf1f5f9))
+        .set_line_height(1.2)
+        .set_overflow(TextOverflow::Clip);
+    list.push(DrawCommand::TextRun {
+        rect: Rect::new(x + 6.0, y + 3.0, w - 10.0, 14.0),
+        text: text.to_owned(),
+        style,
+    });
+}
+
+/// Draw composition or pixel grid guide lines across `rect`.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Displayed image rectangle.
+/// - `CanvasGuideMode` - Active guide mode.
+/// - `(u32, u32)` - Image pixel dimensions.
+fn draw_guides(list: &mut DisplayList, rect: Rect, mode: CanvasGuideMode, dims: (u32, u32)) {
+    if mode == CanvasGuideMode::Off {
+        return;
+    }
+    list.push(DrawCommand::PushClip(rect));
+    let shade: Color = Color::rgba(10, 14, 20, 128);
+    let light: Color = Color::rgba(125, 240, 224, 175);
+    match mode {
+        CanvasGuideMode::Off => {}
+        CanvasGuideMode::RuleOfThirds | CanvasGuideMode::GoldenRatio => {
+            let fracs: [f32; 2] = if mode == CanvasGuideMode::RuleOfThirds {
+                [1.0 / 3.0, 2.0 / 3.0]
+            } else {
+                [0.381_966, 0.618_034]
+            };
+            for (col, width) in [(shade, 2.0), (light, 1.0)] {
+                for f in fracs {
+                    let gx: f32 = rect.get_x() + rect.get_width() * f;
+                    let gy: f32 = rect.get_y() + rect.get_height() * f;
+                    stroke(
+                        list,
+                        Point::new(gx, rect.get_y()),
+                        Point::new(gx, rect.get_y() + rect.get_height()),
+                        col,
+                        width,
+                    );
+                    stroke(
+                        list,
+                        Point::new(rect.get_x(), gy),
+                        Point::new(rect.get_x() + rect.get_width(), gy),
+                        col,
+                        width,
+                    );
+                }
+            }
+        }
+        CanvasGuideMode::PixelGrid => {
+            let (iw, ih): (u32, u32) = dims;
+            let pitch: f32 = rect.get_width() / iw.max(1) as f32;
+            let cols: usize = if pitch >= 4.0 && iw <= 128 {
+                iw as usize
+            } else {
+                8
+            };
+            let rows: usize = if pitch >= 4.0 && ih <= 128 {
+                ih as usize
+            } else {
+                8
+            };
+            let grid_col: Color = Color::rgba(148, 226, 213, 105);
+            for i in 1..cols {
+                let gx: f32 = rect.get_x() + rect.get_width() * (i as f32 / cols as f32);
+                stroke(
+                    list,
+                    Point::new(gx, rect.get_y()),
+                    Point::new(gx, rect.get_y() + rect.get_height()),
+                    grid_col,
+                    0.8,
+                );
+            }
+            for j in 1..rows {
+                let gy: f32 = rect.get_y() + rect.get_height() * (j as f32 / rows as f32);
+                stroke(
+                    list,
+                    Point::new(rect.get_x(), gy),
+                    Point::new(rect.get_x() + rect.get_width(), gy),
+                    grid_col,
+                    0.8,
+                );
+            }
+        }
+    }
+    list.push(DrawCommand::PopClip);
+}
+
+/// Draw the interactive 8-handle Crop box with dimmed outer mask and rule-of-thirds grid.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Displayed image rectangle.
+/// - `[f32; 4]` - Normalized `[x0, y0, x1, y1]` crop bounds.
+fn draw_crop_overlay(list: &mut DisplayList, rect: Rect, cb: [f32; 4]) {
+    let cx0: f32 = rect.get_x() + cb[0].min(cb[2]).clamp(0.0, 1.0) * rect.get_width();
+    let cy0: f32 = rect.get_y() + cb[1].min(cb[3]).clamp(0.0, 1.0) * rect.get_height();
+    let cx1: f32 = rect.get_x() + cb[0].max(cb[2]).clamp(0.0, 1.0) * rect.get_width();
+    let cy1: f32 = rect.get_y() + cb[1].max(cb[3]).clamp(0.0, 1.0) * rect.get_height();
+    let crop_r: Rect = Rect::new(cx0, cy0, (cx1 - cx0).max(2.0), (cy1 - cy0).max(2.0));
+    let dim: Color = Color::rgba(6, 9, 14, 148);
+    list.push(DrawCommand::PushClip(rect));
+    let strips: [Rect; 4] = [
+        Rect::new(
+            rect.get_x(),
+            rect.get_y(),
+            rect.get_width(),
+            (cy0 - rect.get_y()).max(0.0),
+        ),
+        Rect::new(
+            rect.get_x(),
+            cy1,
+            rect.get_width(),
+            (rect.get_y() + rect.get_height() - cy1).max(0.0),
+        ),
+        Rect::new(
+            rect.get_x(),
+            cy0,
+            (cx0 - rect.get_x()).max(0.0),
+            (cy1 - cy0).max(0.0),
+        ),
+        Rect::new(
+            cx1,
+            cy0,
+            (rect.get_x() + rect.get_width() - cx1).max(0.0),
+            (cy1 - cy0).max(0.0),
+        ),
+    ];
+    for strip in strips {
+        if strip.get_width() > 0.5 && strip.get_height() > 0.5 {
+            list.push(DrawCommand::FillRoundedRect {
+                rect: strip,
+                color: dim,
+                radius: CornerRadius::all(0.0),
+                border: Border::default(),
+            });
+        }
+    }
+    for f in [1.0 / 3.0, 2.0 / 3.0] {
+        let gx: f32 = cx0 + crop_r.get_width() * f;
+        let gy: f32 = cy0 + crop_r.get_height() * f;
+        stroke(
+            list,
+            Point::new(gx, cy0),
+            Point::new(gx, cy1),
+            Color::rgba(241, 245, 249, 120),
+            0.9,
+        );
+        stroke(
+            list,
+            Point::new(cx0, gy),
+            Point::new(cx1, gy),
+            Color::rgba(241, 245, 249, 120),
+            0.9,
+        );
+    }
+    let border_col: Color = Color::hex(0x6ee7d8);
+    for pair in [
+        Point::new(cx0, cy0),
+        Point::new(cx1, cy0),
+        Point::new(cx1, cy1),
+        Point::new(cx0, cy1),
+        Point::new(cx0, cy0),
+    ]
+    .windows(2)
+    {
+        stroke(list, pair[0], pair[1], border_col, 1.8);
+    }
+    let mx: f32 = (cx0 + cx1) * 0.5;
+    let my: f32 = (cy0 + cy1) * 0.5;
+    let handles: [(f32, f32); 8] = [
+        (cx0, cy0),
+        (mx, cy0),
+        (cx1, cy0),
+        (cx1, my),
+        (cx1, cy1),
+        (mx, cy1),
+        (cx0, cy1),
+        (cx0, my),
+    ];
+    for (hx, hy) in handles {
+        list.push(DrawCommand::FillRoundedRect {
+            rect: Rect::new(hx - 4.0, hy - 4.0, 8.0, 8.0),
+            color: Color::hex(0xf8fafc),
+            radius: CornerRadius::all(2.0),
+            border: Border::new(1.2, Color::hex(0x0f172a)),
+        });
+    }
+    list.push(DrawCommand::PopClip);
+}
+
+/// Draw numbered multi-pin `#1..#4` color sampler markers over the photo canvas.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Displayed image rectangle.
+/// - `(u32, u32)` - Image dimensions.
+/// - `&[(u32, u32)]` - Pinned pixel coordinates.
+fn draw_color_pins(list: &mut DisplayList, rect: Rect, dims: (u32, u32), pins: &[(u32, u32)]) {
+    if pins.is_empty() {
+        return;
+    }
+    let (iw, ih): (u32, u32) = dims;
+    list.push(DrawCommand::PushClip(rect));
+    let mut style: TextStyle = TextStyle::default();
+    let _: &mut TextStyle = style
+        .set_font_size(9.0)
+        .set_color(Color::hex(0x0f172a))
+        .set_line_height(1.15)
+        .set_overflow(TextOverflow::Clip);
+    for (idx, &(px, py)) in pins.iter().enumerate() {
+        let sx: f32 = rect.get_x() + (px as f32 + 0.5) / iw.max(1) as f32 * rect.get_width();
+        let sy: f32 = rect.get_y() + (py as f32 + 0.5) / ih.max(1) as f32 * rect.get_height();
+        for (col, w) in [(Color::hex(0x0f172a), 2.6), (Color::hex(0xfacc15), 1.2)] {
+            stroke(
+                list,
+                Point::new(sx - 7.0, sy),
+                Point::new(sx + 7.0, sy),
+                col,
+                w,
+            );
+            stroke(
+                list,
+                Point::new(sx, sy - 7.0),
+                Point::new(sx, sy + 7.0),
+                col,
+                w,
+            );
+        }
+        list.push(DrawCommand::FillRoundedRect {
+            rect: Rect::new(sx + 5.0, sy - 12.0, 14.0, 13.0),
+            color: Color::hex(0xfacc15),
+            radius: CornerRadius::all(3.0),
+            border: Border::new(1.0, Color::hex(0x0f172a)),
+        });
+        list.push(DrawCommand::TextRun {
+            rect: Rect::new(sx + 8.0, sy - 11.0, 10.0, 11.0),
+            text: format!("{}", idx + 1),
+            style,
+        });
+    }
+    list.push(DrawCommand::PopClip);
+}
+
+/// Draw top and left pixel coordinate rulers with live hover cursor ticks.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Canvas bounds.
+/// - `Rect` - Displayed image rectangle.
+/// - `(u32, u32)` - Image pixel dimensions.
+/// - `Option<(f32, f32)>` - Active hover coordinates.
+fn draw_pixel_rulers(
+    list: &mut DisplayList,
+    bounds: Rect,
+    rect: Rect,
+    dims: (u32, u32),
+    hover: Option<(f32, f32)>,
+) {
+    if bounds.get_width() < 80.0 || bounds.get_height() < 80.0 {
+        return;
+    }
+    let (iw, ih): (u32, u32) = dims;
+    let bar_bg: Color = Color::rgba(16, 20, 27, 232);
+    let border_col: Color = Color::rgba(100, 116, 139, 130);
+    let tick_col: Color = Color::rgba(186, 204, 224, 190);
+    let top_bar: Rect = Rect::new(
+        bounds.get_x(),
+        bounds.get_y(),
+        bounds.get_width(),
+        RULER_TOP_H,
+    );
+    let left_bar: Rect = Rect::new(
+        bounds.get_x(),
+        bounds.get_y() + RULER_TOP_H,
+        RULER_LEFT_W,
+        (bounds.get_height() - RULER_TOP_H).max(0.0),
+    );
+    list.push(DrawCommand::FillRoundedRect {
+        rect: top_bar,
+        color: bar_bg,
+        radius: CornerRadius::all(0.0),
+        border: Border::new(1.0, border_col),
+    });
+    list.push(DrawCommand::FillRoundedRect {
+        rect: left_bar,
+        color: bar_bg,
+        radius: CornerRadius::all(0.0),
+        border: Border::new(1.0, border_col),
+    });
+    let mut style: TextStyle = TextStyle::default();
+    let _: &mut TextStyle = style
+        .set_font_size(9.0)
+        .set_color(Color::hex(0xcbd5e1))
+        .set_line_height(1.15)
+        .set_overflow(TextOverflow::Clip);
+    list.push(DrawCommand::TextRun {
+        rect: Rect::new(bounds.get_x() + 4.0, bounds.get_y() + 3.0, 20.0, 12.0),
+        text: RULER_UNIT.to_owned(),
+        style,
+    });
+    let px_per_img_x: f32 = (rect.get_width() / iw.max(1) as f32).max(1e-4);
+    let px_per_img_y: f32 = (rect.get_height() / ih.max(1) as f32).max(1e-4);
+    let pick_step: fn(f32) -> u32 = |scale: f32| -> u32 {
+        for cand in [10u32, 25, 50, 100, 200, 250, 500, 1000] {
+            if cand as f32 * scale >= 48.0 {
+                return cand;
+            }
+        }
+        2000
+    };
+    let step_x: u32 = pick_step(px_per_img_x);
+    let mut ix: u32 = 0;
+    while ix <= iw {
+        let sx: f32 = rect.get_x() + ix as f32 * px_per_img_x;
+        if sx >= bounds.get_x() + RULER_LEFT_W && sx <= bounds.get_x() + bounds.get_width() - 4.0 {
+            stroke(
+                list,
+                Point::new(sx, bounds.get_y() + RULER_TOP_H - 7.0),
+                Point::new(sx, bounds.get_y() + RULER_TOP_H),
+                tick_col,
+                1.0,
+            );
+            list.push(DrawCommand::TextRun {
+                rect: Rect::new(sx + 2.0, bounds.get_y() + 2.0, 36.0, 11.0),
+                text: ix.to_string(),
+                style,
+            });
+        }
+        ix = ix.saturating_add(step_x);
+    }
+    let step_y: u32 = pick_step(px_per_img_y);
+    let mut iy: u32 = 0;
+    while iy <= ih {
+        let sy: f32 = rect.get_y() + iy as f32 * px_per_img_y;
+        if sy >= bounds.get_y() + RULER_TOP_H + 2.0
+            && sy <= bounds.get_y() + bounds.get_height() - 4.0
+        {
+            stroke(
+                list,
+                Point::new(bounds.get_x() + RULER_LEFT_W - 6.0, sy),
+                Point::new(bounds.get_x() + RULER_LEFT_W, sy),
+                tick_col,
+                1.0,
+            );
+            list.push(DrawCommand::TextRun {
+                rect: Rect::new(bounds.get_x() + 2.0, sy + 1.0, 21.0, 11.0),
+                text: iy.to_string(),
+                style,
+            });
+        }
+        iy = iy.saturating_add(step_y);
+    }
+    if let Some((hx, hy)) = hover {
+        let accent: Color = Color::hex(0x6ee7d8);
+        if hx >= bounds.get_x() + RULER_LEFT_W {
+            stroke(
+                list,
+                Point::new(hx, bounds.get_y()),
+                Point::new(hx, bounds.get_y() + RULER_TOP_H),
+                accent,
+                1.5,
+            );
+        }
+        if hy >= bounds.get_y() + RULER_TOP_H {
+            stroke(
+                list,
+                Point::new(bounds.get_x(), hy),
+                Point::new(bounds.get_x() + RULER_LEFT_W, hy),
+                accent,
+                1.5,
+            );
+        }
+    }
+}
+
+/// Draw the floating bottom-right Navigator mini-preview with live viewport indicator box.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Canvas bounds.
+/// - `Rect` - Displayed image rectangle.
+/// - `&ImageBuffer` - Current composite buffer.
+fn draw_navigator_overlay(list: &mut DisplayList, bounds: Rect, rect: Rect, buffer: &ImageBuffer) {
+    if bounds.get_width() < 220.0 || bounds.get_height() < 180.0 {
+        return;
+    }
+    let (outer, thumb): (Rect, Rect) = navigator_rects(bounds, buffer);
+    list.push(DrawCommand::FillRoundedRect {
+        rect: outer,
+        color: Color::rgba(14, 18, 25, 232),
+        radius: CornerRadius::all(6.0),
+        border: Border::new(1.0, Color::rgba(110, 231, 216, 165)),
+    });
+    let mut style: TextStyle = TextStyle::default();
+    let _: &mut TextStyle = style
+        .set_font_size(9.5)
+        .set_color(Color::hex(0x6ee7d8))
+        .set_line_height(1.15)
+        .set_overflow(TextOverflow::Clip);
+    list.push(DrawCommand::TextRun {
+        rect: Rect::new(outer.get_x() + 7.0, outer.get_y() + 3.0, 56.0, 12.0),
+        text: NAV_LABEL.to_owned(),
+        style,
+    });
+    list.push(DrawCommand::Image {
+        rect: thumb,
+        buffer: buffer.clone(),
+        radius: CornerRadius::all(2.0),
+        opacity: 1.0,
+    });
+    if rect.get_width() > 1.0 && rect.get_height() > 1.0 {
+        let u0: f32 = ((bounds.get_x() - rect.get_x()) / rect.get_width()).clamp(0.0, 1.0);
+        let v0: f32 = ((bounds.get_y() - rect.get_y()) / rect.get_height()).clamp(0.0, 1.0);
+        let u1: f32 = ((bounds.get_x() + bounds.get_width() - rect.get_x()) / rect.get_width())
+            .clamp(0.0, 1.0);
+        let v1: f32 = ((bounds.get_y() + bounds.get_height() - rect.get_y()) / rect.get_height())
+            .clamp(0.0, 1.0);
+        let vx0: f32 = thumb.get_x() + u0 * thumb.get_width();
+        let vy0: f32 = thumb.get_y() + v0 * thumb.get_height();
+        let vx1: f32 = thumb.get_x() + u1 * thumb.get_width();
+        let vy1: f32 = thumb.get_y() + v1 * thumb.get_height();
+        let box_col: Color = Color::hex(0x6ee7d8);
+        for pair in [
+            Point::new(vx0, vy0),
+            Point::new(vx1, vy0),
+            Point::new(vx1, vy1),
+            Point::new(vx0, vy1),
+            Point::new(vx0, vy0),
+        ]
+        .windows(2)
+        {
+            stroke(list, pair[0], pair[1], box_col, 1.5);
+        }
+    }
+}
+
+/// Draw a dual-contrast live brush footprint ring at the pointer hover position.
+///
+/// # Arguments
+///
+/// - `&mut DisplayList` - Target display list.
+/// - `Rect` - Displayed image rectangle.
+/// - `(f32, f32)` - Hover position.
+/// - `f32` - Screen-space brush radius.
+fn draw_brush_ring(list: &mut DisplayList, rect: Rect, hover: (f32, f32), radius: f32) {
+    let (hx, hy): (f32, f32) = hover;
+    if hx < rect.get_x()
+        || hx > rect.get_x() + rect.get_width()
+        || hy < rect.get_y()
+        || hy > rect.get_y() + rect.get_height()
+    {
+        return;
+    }
+    list.push(DrawCommand::PushClip(rect));
+    for (col, width) in [
+        (Color::rgba(10, 14, 20, 210), 2.4),
+        (Color::hex(0x6ee7d8), 1.1),
+    ] {
+        let mut prev: Point = Point::new(hx + radius, hy);
+        for i in 1..=36 {
+            let (s, c): (f32, f32) = (TAU * i as f32 / 36.0).sin_cos();
+            let next: Point = Point::new(hx + radius * c, hy + radius * s);
+            stroke(list, prev, next, col, width);
+            prev = next;
+        }
+    }
+    list.push(DrawCommand::PopClip);
 }
 
 /// Append a line segment to the transient overlay.
@@ -381,9 +1189,17 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
         return;
     };
     let comparing: bool = d.compare.get_untracked();
+    let cmp_mode: CompareMode = d.extras.compare_mode.get_untracked();
+    let ab_mode: bool = d.extras.ab_compare.get_untracked();
+    let ref_buf: ImageBuffer =
+        if ab_mode && let Some(ab_snap) = d.extras.ab_snapshot.get_untracked() {
+            ab_snap.buffer.clone()
+        } else {
+            d.before.get_untracked()
+        };
     let data: bool = d.library.get_untracked() == DATA_PAGE;
     let (buffer, warning): (ImageBuffer, Option<ImageBuffer>) = if comparing {
-        (d.before.get_untracked(), None)
+        (ref_buf.clone(), None)
     } else if let Some(draft) = d.draft.get_untracked() {
         (draft, None)
     } else if let Some((_, source)) = d.stack_view.get_untracked() {
@@ -408,23 +1224,207 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
         };
         (image, overlay)
     };
-    let rect: Rect = stage(d, bounds);
+    let diag_tex: Option<ImageBuffer> = if !comparing {
+        d.extras.diag_texture.get_untracked()
+    } else {
+        None
+    };
+    let (left_lbl, right_lbl): (&str, &str) =
+        if ab_mode && d.extras.ab_snapshot.get_untracked().is_some() {
+            (BADGE_SNAP_A, BADGE_SNAP_B)
+        } else {
+            (BADGE_BEFORE, BADGE_AFTER)
+        };
     list.push(DrawCommand::PushClip(bounds));
+    if cmp_mode == CompareMode::SideBySide && !comparing && bounds.get_width() > 160.0 {
+        let half_w: f32 = (bounds.get_width() - 6.0) * 0.5;
+        let left_vp: Rect = Rect::new(bounds.get_x(), bounds.get_y(), half_w, bounds.get_height());
+        let right_vp: Rect = Rect::new(
+            bounds.get_x() + half_w + 6.0,
+            bounds.get_y(),
+            half_w,
+            bounds.get_height(),
+        );
+        let l_rect: Rect = stage_for(d, left_vp, &ref_buf);
+        let r_rect: Rect = stage_for(d, right_vp, &buffer);
+        list.push(DrawCommand::PushClip(left_vp));
+        list.push(DrawCommand::FillRoundedRect {
+            rect: l_rect,
+            color: Color::hex(0x161920),
+            radius: CornerRadius::all(0.0),
+            border: Border::new(1.0, Color::rgba(140, 165, 195, 56)),
+        });
+        list.push(DrawCommand::Image {
+            rect: l_rect,
+            buffer: ref_buf,
+            radius: CornerRadius::all(0.0),
+            opacity: 1.0,
+        });
+        draw_canvas_badge(
+            list,
+            left_vp.get_x() + 10.0,
+            left_vp.get_y() + 10.0,
+            left_lbl,
+            Color::hex(0x94a3b8),
+        );
+        list.push(DrawCommand::PopClip);
+        stroke(
+            list,
+            Point::new(bounds.get_x() + half_w + 3.0, bounds.get_y()),
+            Point::new(
+                bounds.get_x() + half_w + 3.0,
+                bounds.get_y() + bounds.get_height(),
+            ),
+            Color::hex(0x6ee7d8),
+            1.5,
+        );
+        list.push(DrawCommand::PushClip(right_vp));
+        list.push(DrawCommand::FillRoundedRect {
+            rect: r_rect,
+            color: Color::hex(0x161920),
+            radius: CornerRadius::all(0.0),
+            border: Border::new(1.0, Color::rgba(140, 165, 195, 56)),
+        });
+        list.push(DrawCommand::Image {
+            rect: r_rect,
+            buffer: buffer.clone(),
+            radius: CornerRadius::all(0.0),
+            opacity: 1.0,
+        });
+        if let Some(diag) = diag_tex {
+            list.push(DrawCommand::Image {
+                rect: r_rect,
+                buffer: diag,
+                radius: CornerRadius::all(0.0),
+                opacity: 1.0,
+            });
+        }
+        draw_canvas_badge(
+            list,
+            right_vp.get_x() + 10.0,
+            right_vp.get_y() + 10.0,
+            right_lbl,
+            Color::hex(0x6ee7d8),
+        );
+        list.push(DrawCommand::PopClip);
+        list.push(DrawCommand::PopClip);
+        return;
+    }
+    let rect: Rect = stage(d, bounds);
     list.push(DrawCommand::FillRoundedRect {
         rect,
         color: Color::hex(0x161920),
         radius: CornerRadius::all(0.0),
         border: Border::new(1.0, Color::rgba(140, 165, 195, 56)),
     });
-    for buffer in [Some(buffer), warning].into_iter().flatten() {
+    for layer_buf in [Some(buffer.clone()), warning, diag_tex]
+        .into_iter()
+        .flatten()
+    {
         list.push(DrawCommand::Image {
             rect,
-            buffer,
+            buffer: layer_buf,
             radius: CornerRadius::all(0.0),
             opacity: 1.0,
         });
     }
+    if cmp_mode == CompareMode::SplitWipe && !comparing && rect.get_width() > 20.0 {
+        let frac: f32 = d.extras.split_wipe_x.get_untracked().clamp(0.05, 0.95);
+        let wipe_x: f32 = rect.get_x() + rect.get_width() * frac;
+        let left_clip: Rect = Rect::new(
+            rect.get_x(),
+            rect.get_y(),
+            (wipe_x - rect.get_x()).max(0.0),
+            rect.get_height(),
+        );
+        list.push(DrawCommand::PushClip(left_clip));
+        list.push(DrawCommand::Image {
+            rect,
+            buffer: ref_buf,
+            radius: CornerRadius::all(0.0),
+            opacity: 1.0,
+        });
+        list.push(DrawCommand::PopClip);
+        stroke(
+            list,
+            Point::new(wipe_x, rect.get_y()),
+            Point::new(wipe_x, rect.get_y() + rect.get_height()),
+            Color::rgba(10, 14, 20, 220),
+            4.0,
+        );
+        stroke(
+            list,
+            Point::new(wipe_x, rect.get_y()),
+            Point::new(wipe_x, rect.get_y() + rect.get_height()),
+            Color::hex(0x6ee7d8),
+            2.0,
+        );
+        let cy: f32 = rect.get_y() + rect.get_height() * 0.5;
+        list.push(DrawCommand::Circle {
+            center: Point::new(wipe_x, cy),
+            radius: 11.0,
+            color: Color::rgba(12, 16, 23, 235),
+        });
+        list.push(DrawCommand::Circle {
+            center: Point::new(wipe_x, cy),
+            radius: 8.5,
+            color: Color::hex(0x6ee7d8),
+        });
+        list.push(DrawCommand::Circle {
+            center: Point::new(wipe_x, cy),
+            radius: 5.0,
+            color: Color::hex(0x0f172a),
+        });
+        let badge_y: f32 = (rect.get_y() + 8.0).max(bounds.get_y() + RULER_TOP_H + 6.0);
+        draw_canvas_badge(
+            list,
+            (rect.get_x() + 8.0).max(bounds.get_x() + RULER_LEFT_W + 6.0),
+            badge_y,
+            left_lbl,
+            Color::hex(0x94a3b8),
+        );
+        draw_canvas_badge(
+            list,
+            (wipe_x + 10.0).min(rect.get_x() + rect.get_width() - 62.0),
+            badge_y,
+            right_lbl,
+            Color::hex(0x6ee7d8),
+        );
+    }
+    if !comparing {
+        if d.extras.quick_mask.get_untracked() {
+            if let Some(ruby) = &snap.rubylith_texture {
+                list.push(DrawCommand::Image {
+                    rect,
+                    buffer: ruby.clone(),
+                    radius: CornerRadius::all(0.0),
+                    opacity: 1.0,
+                });
+            } else {
+                list.push(DrawCommand::FillRoundedRect {
+                    rect,
+                    color: Color::rgba(220, 38, 38, 42),
+                    radius: CornerRadius::all(0.0),
+                    border: Border::new(1.5, Color::rgba(248, 113, 113, 210)),
+                });
+            }
+        }
+        if !data && let Some(ants) = &snap.ants_texture {
+            list.push(DrawCommand::Image {
+                rect,
+                buffer: ants.clone(),
+                radius: CornerRadius::all(0.0),
+                opacity: 1.0,
+            });
+        }
+    }
     let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
+    draw_guides(list, rect, d.extras.guide_mode.get_untracked(), (w, h));
+    if let Some(cb) = d.extras.crop_box.get_untracked() {
+        draw_crop_overlay(list, rect, cb);
+    }
+    let pins: Vec<(u32, u32)> = d.extras.color_pins.get_untracked();
+    draw_color_pins(list, rect, (w, h), &pins);
     let point: &dyn Fn((f32, f32)) -> Point = &|(x, y): (f32, f32)| {
         Point::new(
             rect.get_x() + x / w as f32 * rect.get_width(),
@@ -528,6 +1528,20 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
             }
         }
     }
+    let hover: Option<(f32, f32)> = d.extras.hover_pos.get_untracked();
+    if let Some(hpos) = hover
+        && is_brush_cursor_tool(d)
+    {
+        let screen_r: f32 =
+            (d.radius.get_untracked() * rect.get_width() / w.max(1) as f32).clamp(3.0, 260.0);
+        draw_brush_ring(list, rect, hpos, screen_r);
+    }
+    if d.extras.show_rulers.get_untracked() {
+        draw_pixel_rulers(list, bounds, rect, (w, h), hover);
+    }
+    if d.extras.show_navigator.get_untracked() {
+        draw_navigator_overlay(list, bounds, rect, &buffer);
+    }
     list.push(DrawCommand::PopClip);
 }
 
@@ -601,6 +1615,133 @@ fn stamp_release(d: Desk, trail: Vec<(f32, f32)>) {
     });
 }
 
+/// Hit-test the 8 resize handles and interior of an active interactive Crop box.
+///
+/// # Arguments
+///
+/// - `Rect` - Displayed image rectangle.
+/// - `[f32; 4]` - Normalized `[x0, y0, x1, y1]` crop bounds.
+/// - `Point` - Pointer position.
+///
+/// # Returns
+///
+/// - `Option<u8>`: Handle index `0..=7` or `8` for interior move.
+fn hit_crop_handle(rect: Rect, cb: [f32; 4], p: Point) -> Option<u8> {
+    let cx0: f32 = rect.get_x() + cb[0].min(cb[2]).clamp(0.0, 1.0) * rect.get_width();
+    let cy0: f32 = rect.get_y() + cb[1].min(cb[3]).clamp(0.0, 1.0) * rect.get_height();
+    let cx1: f32 = rect.get_x() + cb[0].max(cb[2]).clamp(0.0, 1.0) * rect.get_width();
+    let cy1: f32 = rect.get_y() + cb[1].max(cb[3]).clamp(0.0, 1.0) * rect.get_height();
+    let mx: f32 = (cx0 + cx1) * 0.5;
+    let my: f32 = (cy0 + cy1) * 0.5;
+    let handles: [(f32, f32); 8] = [
+        (cx0, cy0),
+        (mx, cy0),
+        (cx1, cy0),
+        (cx1, my),
+        (cx1, cy1),
+        (mx, cy1),
+        (cx0, cy1),
+        (cx0, my),
+    ];
+    for (idx, (hx, hy)) in handles.into_iter().enumerate() {
+        if (p.get_x() - hx).abs() <= 12.0 && (p.get_y() - hy).abs() <= 12.0 {
+            return Some(idx as u8);
+        }
+    }
+    if p.get_x() >= cx0 && p.get_x() <= cx1 && p.get_y() >= cy0 && p.get_y() <= cy1 {
+        return Some(8);
+    }
+    None
+}
+
+/// Update an active Crop box rectangle during a handle or interior drag.
+///
+/// # Arguments
+///
+/// - `u8` - Active handle index (`0..=7` or `8` for move).
+/// - `f32` - Drag start normalized X.
+/// - `f32` - Drag start normalized Y.
+/// - `[f32; 4]` - Crop bounds at drag start.
+/// - `f32` - Current normalized X.
+/// - `f32` - Current normalized Y.
+///
+/// # Returns
+///
+/// - `[f32; 4]`: Updated clamped normalized crop bounds.
+fn drag_crop_box(handle: u8, sx: f32, sy: f32, orig: [f32; 4], nx: f32, ny: f32) -> [f32; 4] {
+    let min_span: f32 = 0.04;
+    let mut x0: f32 = orig[0].min(orig[2]).clamp(0.0, 1.0);
+    let mut y0: f32 = orig[1].min(orig[3]).clamp(0.0, 1.0);
+    let mut x1: f32 = orig[0].max(orig[2]).clamp(0.0, 1.0);
+    let mut y1: f32 = orig[1].max(orig[3]).clamp(0.0, 1.0);
+    let cx: f32 = nx.clamp(0.0, 1.0);
+    let cy: f32 = ny.clamp(0.0, 1.0);
+    match handle {
+        0 => {
+            x0 = cx.min(x1 - min_span);
+            y0 = cy.min(y1 - min_span);
+        }
+        1 => {
+            y0 = cy.min(y1 - min_span);
+        }
+        2 => {
+            x1 = cx.max(x0 + min_span);
+            y0 = cy.min(y1 - min_span);
+        }
+        3 => {
+            x1 = cx.max(x0 + min_span);
+        }
+        4 => {
+            x1 = cx.max(x0 + min_span);
+            y1 = cy.max(y0 + min_span);
+        }
+        5 => {
+            y1 = cy.max(y0 + min_span);
+        }
+        6 => {
+            x0 = cx.min(x1 - min_span);
+            y1 = cy.max(y0 + min_span);
+        }
+        7 => {
+            x0 = cx.min(x1 - min_span);
+        }
+        _ => {
+            let bw: f32 = x1 - x0;
+            let bh: f32 = y1 - y0;
+            let dx: f32 = (nx - sx).clamp(-x0, 1.0 - x1);
+            let dy: f32 = (ny - sy).clamp(-y0, 1.0 - y1);
+            x0 = (x0 + dx).clamp(0.0, 1.0 - bw);
+            y0 = (y0 + dy).clamp(0.0, 1.0 - bh);
+            x1 = x0 + bw;
+            y1 = y0 + bh;
+        }
+    }
+    [x0, y0, x1, y1]
+}
+
+/// Pan the main canvas so the clicked point inside the Navigator thumbnail centers in the viewport.
+///
+/// # Arguments
+///
+/// - `Desk` - Editor signals.
+/// - `Rect` - Canvas bounds.
+/// - `Point` - Pointer position inside the Navigator thumbnail.
+fn pan_from_navigator(d: Desk, bounds: Rect, p: Point) {
+    let Some(snap) = d.shot.try_get_untracked() else {
+        return;
+    };
+    let (_, thumb): (Rect, Rect) = navigator_rects(bounds, &snap.buffer);
+    if thumb.get_width() <= 1.0 || thumb.get_height() <= 1.0 {
+        return;
+    }
+    let u: f32 = ((p.get_x() - thumb.get_x()) / thumb.get_width()).clamp(0.0, 1.0);
+    let v: f32 = ((p.get_y() - thumb.get_y()) / thumb.get_height()).clamp(0.0, 1.0);
+    let rect: Rect = stage(d, bounds);
+    let new_px: f32 = (0.5 - u) * rect.get_width();
+    let new_py: f32 = (0.5 - v) * rect.get_height();
+    d.pan.set((new_px, new_py));
+}
+
 /// Map an input sample into image coordinates or update panning.
 ///
 /// # Arguments
@@ -615,7 +1756,7 @@ fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
         return;
     }
     let tool: usize = d.tool.get_untracked();
-    if d.compare.get_untracked() && tool != 0 {
+    if d.compare.get_untracked() && tool != 0 && !d.extras.space_pan.get_untracked() {
         return;
     }
     let rect: Rect = stage(d, bounds);
@@ -628,6 +1769,23 @@ fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
     let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
     let x: f32 = (p.get_x() - rect.get_x()) / rect.get_width() * w as f32;
     let y: f32 = (p.get_y() - rect.get_y()) / rect.get_height() * h as f32;
+    if d.extras.pin_mode.get_untracked() {
+        if down && (0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y) {
+            let ix: u32 = x as u32;
+            let iy: u32 = y as u32;
+            let mut pins: Vec<(u32, u32)> = d.extras.color_pins.get_untracked();
+            if pins.len() >= 4 {
+                let _: (u32, u32) = pins.remove(0);
+            }
+            pins.push((ix, iy));
+            let count: usize = pins.len();
+            let _: bool = d.extras.color_pins.set(pins);
+            let _: bool = d.probe.set_if_changed(Some((ix, iy)));
+            let _: bool = d.extras.pin_mode.set(false);
+            d.message(&format!("已放置色彩探针 #{count} ({ix}, {iy})"));
+        }
+        return;
+    }
     let data: bool = d.library.get_untracked() == DATA_PAGE;
     if data || d.tool_panel.get_untracked() == ToolPanel::ColorRange {
         if down && (0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y) {
@@ -640,7 +1798,7 @@ fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
     }
     let ramp: bool = d.tool_panel.get_untracked() == ToolPanel::Gradient;
     let stamp: bool = d.tool_panel.get_untracked() == ToolPanel::Stamp;
-    let pan: bool = tool == 0 && !ramp && !stamp;
+    let pan: bool = d.extras.space_pan.get_untracked() || (tool == 0 && !ramp && !stamp);
     if !pan && d.stack_view.get_untracked().is_some() {
         return;
     }
@@ -716,6 +1874,10 @@ fn pointer(d: Desk, bounds: Rect, p: Point, down: bool, up: bool) {
 pub(crate) fn viewport(d: Desk) -> NodeId {
     let bounds: Rc<Cell<Rect>> = Rc::new(Cell::new(Rect::default()));
     let painting: Rc<Cell<Rect>> = bounds.clone();
+    let last_cursor: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
+    let wipe_drag: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let nav_drag: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let crop_drag: CropDragState = Rc::new(Cell::new(None));
     let painter = move |rect: Rect, list: &mut DisplayList| {
         painting.set(rect);
         if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
@@ -741,16 +1903,113 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
             cut::gesture(d, bounds.get(), event);
             return;
         }
+        let b: Rect = bounds.get();
         match event.get_kind() {
-            EventKind::PointerDown(p) => pointer(d, bounds.get(), *p, true, false),
-            EventKind::PointerMove(p) => pointer(d, bounds.get(), *p, false, false),
-            EventKind::PointerUp(p) => pointer(d, bounds.get(), *p, false, true),
-            EventKind::PointerCancel
-            | EventKind::PointerLeave
-            | EventKind::KeyDown(KeyCode::Escape, _) => {
+            EventKind::PointerDown(p) => {
+                last_cursor.set(Some((p.get_x(), p.get_y())));
+                if d.extras.show_navigator.get_untracked()
+                    && let Some(snap) = d.shot.try_get_untracked()
+                {
+                    let (outer, _): (Rect, Rect) = navigator_rects(b, &snap.buffer);
+                    if p.get_x() >= outer.get_x()
+                        && p.get_x() <= outer.get_x() + outer.get_width()
+                        && p.get_y() >= outer.get_y()
+                        && p.get_y() <= outer.get_y() + outer.get_height()
+                    {
+                        nav_drag.set(true);
+                        pan_from_navigator(d, b, *p);
+                        return;
+                    }
+                }
+                let rect: Rect = stage(d, b);
+                if d.extras.compare_mode.get_untracked() == CompareMode::SplitWipe
+                    && rect.get_width() > 20.0
+                {
+                    let frac: f32 = d.extras.split_wipe_x.get_untracked().clamp(0.05, 0.95);
+                    let wipe_x: f32 = rect.get_x() + rect.get_width() * frac;
+                    if (p.get_x() - wipe_x).abs() <= 14.0 {
+                        wipe_drag.set(true);
+                        let next_f: f32 =
+                            ((p.get_x() - rect.get_x()) / rect.get_width()).clamp(0.05, 0.95);
+                        let _: bool = d.extras.split_wipe_x.set_if_changed(next_f);
+                        return;
+                    }
+                }
+                if let Some(cb) = d.extras.crop_box.get_untracked()
+                    && rect.get_width() > 4.0
+                    && rect.get_height() > 4.0
+                    && let Some(h_idx) = hit_crop_handle(rect, cb, *p)
+                {
+                    let sx: f32 = (p.get_x() - rect.get_x()) / rect.get_width();
+                    let sy: f32 = (p.get_y() - rect.get_y()) / rect.get_height();
+                    crop_drag.set(Some((h_idx, sx, sy, cb)));
+                    return;
+                }
+                pointer(d, b, *p, true, false);
+            }
+            EventKind::PointerMove(p) => {
+                last_cursor.set(Some((p.get_x(), p.get_y())));
+                if d.extras.show_rulers.get_untracked() || is_brush_cursor_tool(d) {
+                    let _: bool = d
+                        .extras
+                        .hover_pos
+                        .set_if_changed(Some((p.get_x(), p.get_y())));
+                }
+                if nav_drag.get() {
+                    pan_from_navigator(d, b, *p);
+                    return;
+                }
+                let rect: Rect = stage(d, b);
+                if wipe_drag.get() && rect.get_width() > 4.0 {
+                    let next_f: f32 =
+                        ((p.get_x() - rect.get_x()) / rect.get_width()).clamp(0.05, 0.95);
+                    let _: bool = d.extras.split_wipe_x.set_if_changed(next_f);
+                    return;
+                }
+                if let Some((h_idx, sx, sy, orig)) = crop_drag.get()
+                    && rect.get_width() > 4.0
+                    && rect.get_height() > 4.0
+                {
+                    let nx: f32 = (p.get_x() - rect.get_x()) / rect.get_width();
+                    let ny: f32 = (p.get_y() - rect.get_y()) / rect.get_height();
+                    let updated: [f32; 4] = drag_crop_box(h_idx, sx, sy, orig, nx, ny);
+                    let _: bool = d.extras.crop_box.set(Some(updated));
+                    return;
+                }
+                pointer(d, b, *p, false, false);
+            }
+            EventKind::PointerUp(p) => {
+                if nav_drag.replace(false) || wipe_drag.replace(false) || crop_drag.take().is_some()
+                {
+                    return;
+                }
+                pointer(d, b, *p, false, true);
+            }
+            EventKind::PointerCancel | EventKind::PointerLeave => {
+                nav_drag.set(false);
+                wipe_drag.set(false);
+                crop_drag.set(None);
+                last_cursor.set(None);
+                let _: bool = d.extras.hover_pos.set_if_changed(None);
                 d.trail.set(Vec::new());
             }
-            EventKind::Scroll(delta) => zoom_by(d, (-delta.get_y() * 0.008).clamp(-0.4, 0.4).exp()),
+            EventKind::Scroll(delta) => {
+                let factor: f32 = (-delta.get_y() * 0.008).clamp(-0.4, 0.4).exp();
+                let anchor: Point = if let Some((hx, hy)) = last_cursor.get() {
+                    Point::new(hx, hy)
+                } else {
+                    Point::new(
+                        b.get_x() + b.get_width() * 0.5,
+                        b.get_y() + b.get_height() * 0.5,
+                    )
+                };
+                zoom_at(d, b, anchor, factor);
+            }
+            EventKind::KeyDown(KeyCode::Escape, _)
+            | EventKind::KeyDown(KeyCode::Enter, _)
+            | EventKind::KeyDown(KeyCode::Space, _) => {
+                let _: bool = dispatch_studio_hotkey(d, event);
+            }
             EventKind::KeyDown(KeyCode::Character(ch), mods) => {
                 if dispatch_studio_hotkey(d, event) {
                     return;
@@ -761,6 +2020,9 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
                         d.trail.set(Vec::new());
                         d.stamp_origin.set_if_changed(None);
                         d.tool_panel.set(ToolPanel::Shelf);
+                        if lower != 'c' {
+                            let _: bool = d.extras.crop_box.set_if_changed(None);
+                        }
                     }
                     match lower {
                         'b' => {
@@ -777,6 +2039,7 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
                         }
                         'c' => {
                             d.tool.set(8);
+                            start_crop_box(d);
                         }
                         'v' => {
                             d.tool.set(9);
@@ -824,6 +2087,9 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
     ctx.on_pointer_leave(node, handle.clone());
     ctx.on_scroll(node, handle.clone());
     ctx.on_key(node, handle);
+    ctx.on_context_menu(node, move |_: &Event| {
+        let _: bool = d.extras.ctx_menu_open.set(true);
+    });
     watch(node, move || {
         let ws: WorkspaceMode = d.extras.workspace.get();
         if ws == WorkspaceMode::VideoStudio {
@@ -834,6 +2100,19 @@ pub(crate) fn viewport(d: Desk) -> NodeId {
         }
         let _: Option<Arc<Snapshot>> = d.shot.try_get();
         let _: bool = d.compare.get();
+        let _: CompareMode = d.extras.compare_mode.get();
+        let _: f32 = d.extras.split_wipe_x.get();
+        let _: Option<ImageBuffer> = d.extras.diag_texture.get();
+        let _: CanvasGuideMode = d.extras.guide_mode.get();
+        let _: bool = d.extras.show_rulers.get();
+        let _: bool = d.extras.quick_mask.get();
+        let _: bool = d.extras.show_navigator.get();
+        let _: Option<(f32, f32)> = d.extras.hover_pos.get();
+        let _: Option<[f32; 4]> = d.extras.crop_box.get();
+        let _: Vec<(u32, u32)> = d.extras.color_pins.get();
+        let _: bool = d.extras.ab_compare.get();
+        let _: Option<Arc<Snapshot>> = d.extras.ab_snapshot.get();
+        let _: f32 = d.radius.get();
         let _: Option<ImageBuffer> = d.draft.get();
         let _: Option<ImageBuffer> = d.stretch.get();
         let _: Option<(usize, ImageBuffer)> = d.stack_view.get();

@@ -135,6 +135,30 @@ impl WebStudio {
     /// - `u32` - Contact identifier.
     /// - `bool` - Whether the source is touch.
     pub fn pointer(&mut self, kind: u8, x: f32, y: f32, contact: u32, touch: bool) {
+        self.pointer_ex(kind, x, y, contact, touch, 0, 0);
+    }
+    /// Translate a browser pointer or wheel gesture with mouse button and modifier bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Current browser app.
+    /// - `u8` - Event discriminator (`0=down, 1=move, 2=up, 3=scroll, 4=cancel`).
+    /// - `f32` - Horizontal coordinate or delta.
+    /// - `f32` - Vertical coordinate or delta.
+    /// - `u32` - Contact identifier.
+    /// - `bool` - Whether the source is touch.
+    /// - `i16` - DOM `PointerEvent.button` (`0=Primary, 1=Auxiliary, 2=Secondary`).
+    /// - `u8` - Modifier bitmask (`1=shift, 2=ctrl, 4=alt, 8=meta`).
+    pub fn pointer_ex(
+        &mut self,
+        kind: u8,
+        x: f32,
+        y: f32,
+        contact: u32,
+        touch: bool,
+        button: i16,
+        mods: u8,
+    ) {
         let id: WindowId = self
             .get_mut_studio()
             .get_mut_app()
@@ -146,14 +170,18 @@ impl WebStudio {
         } else {
             PointerDevice::Mouse
         };
-        let e: PointerEvent = PointerEvent::new(
-            contact.into(),
-            device,
-            pos,
-            PointerButton::Primary,
-            1.0,
-            Modifiers::default(),
+        let btn: PointerButton = match button {
+            1 => PointerButton::Auxiliary,
+            2 => PointerButton::Secondary,
+            _ => PointerButton::Primary,
+        };
+        let m: Modifiers = Modifiers::new(
+            (mods & 1) != 0,
+            (mods & 2) != 0,
+            (mods & 4) != 0,
+            (mods & 8) != 0,
         );
+        let e: PointerEvent = PointerEvent::new(contact.into(), device, pos, btn, 1.0, m);
         let event: WindowEvent = match kind {
             0 => WindowEvent::PointerDown(id, e),
             1 => WindowEvent::PointerMove(id, e),
@@ -165,16 +193,26 @@ impl WebStudio {
             .get_mut_app()
             .dispatch_window_event(event);
     }
-    /// Dispatch keyboard events and printable text separately.
+    /// Dispatch a browser key-down or key-up event with full modifier flags.
     ///
     /// # Arguments
     ///
     /// - `&Self` - Current browser app.
     /// - `&str` - Key value.
+    /// - `bool` - True for key down, false for key up.
     /// - `bool` - Shift state.
     /// - `bool` - Control state.
-    /// - `bool` - Command key state.
-    pub fn key(&mut self, key: &str, shift: bool, ctrl: bool, meta: bool) {
+    /// - `bool` - Alt state.
+    /// - `bool` - Meta/Command state.
+    pub fn key_event(
+        &mut self,
+        key: &str,
+        down: bool,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    ) {
         let id: WindowId = self
             .get_mut_studio()
             .get_mut_app()
@@ -185,18 +223,77 @@ impl WebStudio {
         } else {
             KeyCode::from_web_code(key)
         };
-        let event: KeyEvent = KeyEvent::new(code, Modifiers::new(shift, ctrl, false, meta), false);
-        self.get_mut_studio()
-            .get_mut_app()
-            .dispatch_window_event(WindowEvent::KeyDown(id, event));
-        if key.chars().count() == 1 && !ctrl && !meta {
+        let event: KeyEvent = KeyEvent::new(code, Modifiers::new(shift, ctrl, alt, meta), false);
+        if down {
             self.get_mut_studio()
                 .get_mut_app()
-                .dispatch_window_event(WindowEvent::TextInput(id, key.to_owned()));
+                .dispatch_window_event(WindowEvent::KeyDown(id, event));
+            if key.chars().count() == 1 && !ctrl && !meta {
+                self.get_mut_studio()
+                    .get_mut_app()
+                    .dispatch_window_event(WindowEvent::TextInput(id, key.to_owned()));
+            }
+        } else {
+            self.get_mut_studio()
+                .get_mut_app()
+                .dispatch_window_event(WindowEvent::KeyUp(id, event));
         }
+    }
+    /// Inject clipboard text pasted from the browser into the focused studio input.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Current browser app.
+    /// - `&str` - Plain text from `ClipboardEvent.clipboardData`.
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let id: WindowId = self
+            .get_mut_studio()
+            .get_mut_app()
+            .get_window_state()
+            .get_id();
         self.get_mut_studio()
             .get_mut_app()
-            .dispatch_window_event(WindowEvent::KeyUp(id, event));
+            .dispatch_window_event(WindowEvent::TextInput(id, text.to_owned()));
+    }
+    /// Encode the active photo document or `.dvid` video project to bytes for browser download.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Target file extension (`png`, `jpg`, `webp`, `psd`, `darkroom`, `dvid`, ...).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<u8>, String>`: Encoded file bytes ready for `darkroomDownload`.
+    pub fn export_active_bytes(&self, ext: &str) -> Result<Vec<u8>, String> {
+        let desk: Desk = self.get_studio().get_desk();
+        let lower: String = ext.to_ascii_lowercase();
+        if lower == video_studio::VS_EXT_DVID {
+            return desk
+                .extras
+                .video
+                .get_untracked()
+                .get_project()
+                .to_json()
+                .map(|txt: String| txt.into_bytes());
+        }
+        let snap: Arc<Snapshot> = desk.shot.try_get_untracked().ok_or(ABORT)?;
+        serialize(&snap.doc, &lower)
+    }
+    /// Dispatch keyboard events and printable text separately.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Current browser app.
+    /// - `&str` - Key value.
+    /// - `bool` - Shift state.
+    /// - `bool` - Control state.
+    /// - `bool` - Command key state.
+    pub fn key(&mut self, key: &str, shift: bool, ctrl: bool, meta: bool) {
+        self.key_event(key, true, shift, ctrl, false, meta);
+        self.key_event(key, false, shift, ctrl, false, meta);
     }
     /// Return the exact millisecond delay until the next scheduled animation frame or timer (`0` = immediate, `>0` = setTimeout delay, `-1` = idle).
     ///

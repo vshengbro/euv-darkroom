@@ -432,7 +432,7 @@ fn readings(d: Desk, doc: &Document) -> Vec<NodeId> {
                 button(ANALYZE, false, move || measure(d, true)),
                 button(METER, false, move || measure(d, false)),
             ])];
-            nodes.extend(overview(doc));
+            nodes.extend(overview(d, doc));
             return nodes;
         }
     };
@@ -507,16 +507,89 @@ fn readings(d: Desk, doc: &Document) -> Vec<NodeId> {
     nodes
 }
 
+/// Estimate exact linear-float buffer RAM usage for the active document in megabytes.
+///
+/// # Arguments
+///
+/// - `&Document` - Committed document snapshot.
+///
+/// # Returns
+///
+/// - `f64`: Working-set memory in megabytes.
+fn doc_memory_mb(doc: &Document) -> f64 {
+    let (lw, lh): (u32, u32) = doc.active_image().dimensions();
+    let pixels: u64 = u64::from(lw) * u64::from(lh);
+    let mut bytes: u64 = 0;
+    for layer in doc.layers() {
+        bytes = bytes.saturating_add(pixels * 16);
+        if layer.mask().is_some() {
+            bytes = bytes.saturating_add(pixels * 4);
+        }
+    }
+    if let Some(sel) = doc.selection() {
+        bytes = bytes.saturating_add(sel.len() as u64 * 4);
+    }
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Compute signed luminance delta and PSNR between a stored A snapshot and the live composite.
+///
+/// # Arguments
+///
+/// - `&Snapshot` - Stored reference snapshot A.
+/// - `&Snapshot` - Active composite snapshot B.
+///
+/// # Returns
+///
+/// - `String`: Compact delta luminance and PSNR readout.
+fn ab_delta_summary(a: &Snapshot, b: &Snapshot) -> String {
+    let pa: &[u8] = a.buffer.get_pixels();
+    let pb: &[u8] = b.buffer.get_pixels();
+    let count: usize = (pa.len().min(pb.len())) / 4;
+    if count == 0 {
+        return "—".to_owned();
+    }
+    let step: usize = (count / 4096).max(1);
+    let mut mse: f64 = 0.0;
+    let mut dy_sum: f64 = 0.0;
+    let mut samples: usize = 0;
+    let mut idx: usize = 0;
+    while idx < count {
+        let off: usize = idx * 4;
+        let ar: f64 = f64::from(pa[off]) / 255.0;
+        let ag: f64 = f64::from(pa[off + 1]) / 255.0;
+        let ab: f64 = f64::from(pa[off + 2]) / 255.0;
+        let br: f64 = f64::from(pb[off]) / 255.0;
+        let bg: f64 = f64::from(pb[off + 1]) / 255.0;
+        let bb: f64 = f64::from(pb[off + 2]) / 255.0;
+        let ya: f64 = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+        let yb: f64 = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+        dy_sum += yb - ya;
+        mse += ((br - ar).powi(2) + (bg - ag).powi(2) + (bb - ab).powi(2)) / 3.0;
+        samples += 1;
+        idx += step;
+    }
+    let mean_dy: f64 = dy_sum / samples.max(1) as f64;
+    let mean_mse: f64 = mse / samples.max(1) as f64;
+    if mean_mse <= 1e-10 {
+        format!("ΔY {mean_dy:+.3} · ∞ dB")
+    } else {
+        let psnr: f64 = -10.0 * mean_mse.log10();
+        format!("ΔY {mean_dy:+.3} · {psnr:.1} dB")
+    }
+}
+
 /// Inspect the working document without decoding or rendering it again.
 ///
 /// # Arguments
 ///
+/// - `Desk` - Active editor signals.
 /// - `&Document` - Committed snapshot.
 ///
 /// # Returns
 ///
-/// - `Vec<NodeId>` - Canvas and layer measurements.
-fn overview(doc: &Document) -> Vec<NodeId> {
+/// - `Vec<NodeId>` - Canvas, layer and RAM/render-timing telemetry measurements.
+fn overview(d: Desk, doc: &Document) -> Vec<NodeId> {
     let (width, height): (u32, u32) = doc.active_image().dimensions();
     let layers: &[Layer] = doc.layers();
     let active: &Layer = &layers[doc.active()];
@@ -526,6 +599,8 @@ fn overview(doc: &Document) -> Vec<NodeId> {
         (_, true) => ENABLED,
         (_, false) => DISABLED,
     };
+    let ram_mb: f64 = doc_memory_mb(doc);
+    let render_ms: f32 = d.extras.last_render_ms.get();
     vec![
         metric(
             RESOLUTION,
@@ -535,6 +610,8 @@ fn overview(doc: &Document) -> Vec<NodeId> {
             ),
         ),
         metric(PRECISION, LINEAR),
+        metric(TELEMETRY_RAM_LBL, &format!("{ram_mb:.2} MB")),
+        metric(TELEMETRY_TIME_LBL, &format!("{render_ms:.1} ms")),
         metric(VISIBLE_LAYERS, &format!("{visible} / {}", layers.len())),
         metric(ACTIVE_LAYER, active.get_name_ref()),
         metric(
@@ -951,13 +1028,34 @@ pub(crate) fn panel(d: Desk) -> Vec<NodeId> {
                 LEVELS_TAB => distribution(d, &shot),
                 2 => sample_pixel(d, &shot.doc, d.probe.get()),
                 3 => {
+                    let (w, h): (u32, u32) = shot.doc.active_image().dimensions();
+                    let ram_mb: f64 = doc_memory_mb(&shot.doc);
+                    let render_ms: f32 = d.extras.last_render_ms.get();
+                    let (_, hist_count): (usize, usize) = shot.doc.history_position();
+                    let mut rows: Vec<NodeId> = vec![
+                        title(META_DOC_TITLE),
+                        metric(
+                            RESOLUTION,
+                            &format!("{w} × {h} · {:.2} MP", f64::from(w) * f64::from(h) / 1e6),
+                        ),
+                        metric(META_COLOR_LBL, META_COLOR_VAL),
+                        metric(
+                            TELEMETRY_RAM_LBL,
+                            &format!("{ram_mb:.2} MB · {} 层", shot.doc.layers().len()),
+                        ),
+                        metric(
+                            TELEMETRY_TIME_LBL,
+                            &format!("{render_ms:.1} ms · {hist_count} 步"),
+                        ),
+                    ];
                     let info: CameraInfo = d.camera.get();
                     if info.is_empty() {
-                        return vec![label(NO_EXIF)];
-                    }
-                    let mut rows: Vec<NodeId> = vec![title(SOURCE_EXIF)];
-                    for (key, value) in info {
-                        rows.extend([label(&key), title(&value)]);
+                        rows.push(label(NO_EXIF));
+                    } else {
+                        rows.push(title(SOURCE_EXIF));
+                        for (key, value) in info {
+                            rows.extend([label(&key), title(&value)]);
+                        }
                     }
                     rows
                 }
@@ -1014,7 +1112,7 @@ fn balance(d: Desk) {
     preview_reading(d, &[(TEMPERATURE_KEY, temperature), (TINT_KEY, tint)]);
 }
 
-/// Compare the active source pixel and visible composite at original resolution.
+/// Compare the active source pixel, multi-pin samplers, A/B snapshot and telemetry.
 ///
 /// # Arguments
 ///
@@ -1024,10 +1122,97 @@ fn balance(d: Desk) {
 ///
 /// # Returns
 ///
-/// - `Vec<NodeId>` - Raw components, display color and independent weights.
+/// - `Vec<NodeId>` - Multi-pin controls, telemetry card, A/B compare and raw/composite readouts.
 fn sample_pixel(d: Desk, doc: &Document, at: Option<(u32, u32)>) -> Vec<NodeId> {
     let image: &Rgba32FImage = doc.active_image();
-    let mut nodes: Vec<NodeId> = vec![label(PROBE_HINT)];
+    let pin_active: bool = d.extras.pin_mode.get();
+    let pins: Vec<(u32, u32)> = d.extras.color_pins.get();
+    let ab_snap: Option<Arc<Snapshot>> = d.extras.ab_snapshot.get();
+    let ab_on: bool = d.extras.ab_compare.get();
+    let ram_mb: f64 = doc_memory_mb(doc);
+    let render_ms: f32 = d.extras.last_render_ms.get();
+    let (_, hist_count): (usize, usize) = doc.history_position();
+    let mut nodes: Vec<NodeId> = vec![
+        label(PROBE_HINT),
+        equal_row(vec![
+            button(PIN_ADD_BTN, pin_active, move || {
+                let next: bool = !d.extras.pin_mode.get_untracked();
+                let _: bool = d.extras.pin_mode.set(next);
+                d.message(if next { PIN_ACTIVE_MSG } else { DONE });
+            }),
+            button(PIN_CLEAR_BTN, false, move || {
+                let _: bool = d.extras.color_pins.set(Vec::new());
+                let _: bool = d.extras.pin_mode.set(false);
+                d.message(PIN_CLEARED_MSG);
+            }),
+        ]),
+    ];
+    let mut ab_btns: Vec<NodeId> = vec![button(AB_SAVE_BTN, ab_snap.is_some(), move || {
+        if let Some(cur) = d.shot.try_get_untracked() {
+            let _: bool = d.extras.ab_snapshot.set(Some(cur));
+            d.message(AB_SAVED_MSG);
+        }
+    })];
+    if ab_snap.is_some() {
+        ab_btns.push(button(AB_TOGGLE_BTN, ab_on, move || {
+            let next: bool = !d.extras.ab_compare.get_untracked();
+            let _: bool = d.extras.ab_compare.set(next);
+            if next {
+                let _: bool = d.compare.set(false);
+                let _: bool = d.extras.compare_mode.set(CompareMode::SplitWipe);
+                d.message(AB_ON_MSG);
+            } else {
+                let _: bool = d.extras.compare_mode.set(CompareMode::Off);
+                d.message(AB_OFF_MSG);
+            }
+        }));
+    }
+    nodes.push(equal_row(ab_btns));
+    if let (Some(ref_a), Some(live_b)) = (ab_snap.as_ref(), d.shot.try_get_untracked()) {
+        nodes.push(metric(AB_DELTA_LBL, &ab_delta_summary(ref_a, &live_b)));
+    }
+    nodes.extend([
+        title(TELEMETRY_CARD_TITLE),
+        metric(
+            TELEMETRY_RAM_LBL,
+            &format!("{ram_mb:.2} MB · {} 层", doc.layers().len()),
+        ),
+        metric(
+            TELEMETRY_TIME_LBL,
+            &format!("{render_ms:.1} ms · {hist_count} 步"),
+        ),
+    ]);
+    if !pins.is_empty() {
+        nodes.push(title(PIN_TABLE_TITLE));
+        for (idx, (px, py)) in pins.into_iter().enumerate() {
+            let Some(raw) = image.get_pixel_checked(px, py) else {
+                continue;
+            };
+            let rgba: [f32; 4] = doc.sample_composite(px, py).unwrap_or(raw.0);
+            let sample: ColorSample = ColorSample::from_linear(rgba);
+            let [r8, g8, b8, _]: [u8; 4] = sample.get_srgb8();
+            let [ol, oa, ob]: [f32; 3] = sample.get_oklab();
+            let [cc, cm, cy, ck]: [f32; 4] = sample.get_cmyk();
+            let ev: f32 = sample.get_ev_vs_gray().unwrap_or(0.0);
+            nodes.extend([
+                metric(
+                    &format!("#{} ({px}, {py})", idx + 1),
+                    &format!("{} · {:+.2} EV", sample.get_hex(), ev),
+                ),
+                label(&format!(
+                    "Lin {:.3}/{:.3}/{:.3}  sRGB {r8}/{g8}/{b8}  OKL {ol:.2}/{oa:+.2}/{ob:+.2}",
+                    rgba[0], rgba[1], rgba[2]
+                )),
+                label(&format!(
+                    "CMYK {:.0}/{:.0}/{:.0}/{:.0}%",
+                    cc * 100.0,
+                    cm * 100.0,
+                    cy * 100.0,
+                    ck * 100.0
+                )),
+            ]);
+        }
+    }
     let Some((x, y)) = at else {
         return nodes;
     };

@@ -1,0 +1,44 @@
+{
+  "name": "Darkroom Studio — Linear-Light Photo & Video Workstation",
+  "short_name": "Darkroom",
+  "description": "Commercial 32-bit linear-light photo, astronomy, and multi-track video studio powered by Rust + WebAssembly.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#14161a",
+  "theme_color": "#14161a",
+  "orientation": "any",
+  "categories": ["photo", "graphics", "video", "productivity"],
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='24' fill='%2314161a'/%3E%3Ccircle cx='64' cy='64' r='36' fill='none' stroke='%236ee7d8' stroke-width='10'/%3E%3Ccircle cx='64' cy='64' r='12' fill='%236ee7d8'/%3E%3C/svg%3E",
+      "sizes": "128x128",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./index.html",
+      "accept": {
+        "image/*": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp",
+          ".tif",
+          ".tiff",
+          ".hdr",
+          ".exr",
+          ".psd"
+        ],
+        "application/octet-stream": [
+          ".darkroom",
+          ".dvid",
+          ".fits",
+          ".fit",
+          ".ser"
+        ]
+      }
+    }
+  ]
+}

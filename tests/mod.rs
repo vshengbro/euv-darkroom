@@ -9,6 +9,7 @@ mod replace;
 mod source;
 mod studio;
 mod studio_ui_w1;
+mod studio_ui_w2;
 #[cfg(not(target_arch = "wasm32"))]
 mod workflow;
 

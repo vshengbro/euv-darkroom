@@ -13,4 +13,6 @@ pub(crate) struct ScopeTextures {
     pub(crate) vectorscope: ImageBuffer,
     /// 256x64 Ansel Adams 11-zone exposure distribution texture.
     pub(crate) zones: ImageBuffer,
+    /// 160x160 CIE 1931 xy chromaticity gamut diagram with sRGB/P3/Rec.2020 triangles.
+    pub(crate) cie_1931: ImageBuffer,
 }
