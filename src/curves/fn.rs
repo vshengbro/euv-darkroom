@@ -226,6 +226,9 @@ pub(crate) fn curve_panel(d: Desk) -> Vec<NodeId> {
             )
         },
     );
+    Context::current().bind_style(output, move || {
+        label_style(12.0, live_theme().get_palette().get_foreground())
+    });
     vec![
         sync,
         title(CURVE_TITLE),

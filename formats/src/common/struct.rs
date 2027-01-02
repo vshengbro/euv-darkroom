@@ -9,7 +9,11 @@ pub struct ExportOptions {
     /// JPEG encoder quality in `1..=100`.
     #[get(type(copy))]
     pub(crate) jpeg_quality: u8,
-    /// Target bit depth for formats supporting multiple precisions (PNG, TIFF).
+    /// WebP encoder quality in `1..=100` (`100` is exact lossless VP8L).
+    #[get(type(copy))]
+    #[serde(default = "default_webp_quality")]
+    pub(crate) webp_quality: u8,
+    /// Target bit depth for formats supporting multiple precisions (PNG, TIFF, FITS, PSD).
     #[get(type(copy))]
     pub(crate) bit_depth: ExportBitDepth,
     /// Whether to flatten transparent pixels over `matte_rgb` when exporting RGB-only formats.
@@ -44,4 +48,22 @@ pub struct RawDevelopOptions {
     /// Whether to apply camera EXIF orientation during development.
     #[get(type(copy))]
     pub(crate) use_camera_orientation: bool,
+    /// Selected CFA demosaicing algorithm override.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) demosaic: DemosaicAlgorithm,
+    /// Whether to decode at half resolution (2x2 superpixel preview for 4x+ faster RAW load).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) half_size: bool,
+}
+
+/// One timed frame of a multi-frame animation (Animated GIF or APNG).
+#[derive(Clone, Data, Debug, PartialEq)]
+pub struct AnimationFrame {
+    /// Linear straight-alpha RGBA32F pixel buffer for this frame.
+    pub(crate) image: Rgba32FImage,
+    /// Display duration for this frame in milliseconds.
+    #[get(type(copy))]
+    pub(crate) delay_ms: u32,
 }

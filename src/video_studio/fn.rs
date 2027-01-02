@@ -47,11 +47,12 @@ pub(crate) fn rgba32f_to_buffer(frame: &Rgba32FImage) -> ImageBuffer {
     ImageBuffer::new(w, h, bytes)
 }
 
-/// Renders the current playhead frame from `d.extras.video` into `d.extras.video_frame`.
+/// Synchronously renders the initial video frame when opening a `.dvid` session at startup.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
-pub(crate) fn refresh_video_frame(d: Desk) {
+pub(crate) fn refresh_video_frame_sync(d: Desk) {
     let mut vs: VideoSession = d.extras.video.get_untracked();
     let t: f64 = vs.get_project().get_playhead_sec();
     match vs.render_frame_at(t) {
@@ -64,12 +65,41 @@ pub(crate) fn refresh_video_frame(d: Desk) {
     }
 }
 
+/// Renders the current playhead frame asynchronously off the UI thread and updates linked scopes.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+pub(crate) fn refresh_video_frame(d: Desk) {
+    let mut vs: VideoSession = d.extras.video.get_untracked();
+    let t: f64 = vs.get_project().get_playhead_sec();
+    run_background_task(
+        d.extras.video_frame_epoch,
+        move || {
+            let frame: Rgba32FImage = vs.render_frame_at(t)?;
+            let buf: ImageBuffer = rgba32f_to_buffer(&frame);
+            Ok(buf)
+        },
+        move |buf: ImageBuffer| {
+            d.extras.video_frame.set(Some(buf));
+            if d.extras.auto_scopes.get_untracked()
+                && (d.extras.scopes_dock.get_untracked()
+                    || d.extras.workspace.get_untracked() == WorkspaceMode::Scopes)
+            {
+                scopes_ui::refresh_video_scopes(d);
+            }
+        },
+        move |err: String| d.message(&err),
+    );
+}
+
 /// Advances playback smoothly while `d.extras.video_playing` remains enabled.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
 fn schedule_playback_tick(d: Desk) {
-    Context::current().schedule_timeout(VS_PLAYBACK_TICK_MS, move || {
+    let _: u64 = Context::current().schedule_timeout(VS_PLAYBACK_TICK_MS, move || {
         if !d.extras.video_playing.get_untracked()
             || d.extras.workspace.get_untracked() != WorkspaceMode::VideoStudio
         {
@@ -82,10 +112,8 @@ fn schedule_playback_tick(d: Desk) {
         let next_t: f64 = vs.get_project().get_playhead_sec() + 1.0 / fps;
         let wrapped: f64 = if next_t >= dur { 0.0 } else { next_t };
         vs.get_mut_project().set_playhead_sec(wrapped);
-        if let Ok(frame) = vs.render_frame_at(wrapped) {
-            d.extras.video_frame.set(Some(rgba32f_to_buffer(&frame)));
-        }
         d.extras.video.set(vs);
+        refresh_video_frame(d);
         schedule_playback_tick(d);
     });
 }
@@ -160,7 +188,7 @@ pub(crate) fn handle_video_viewport_event(d: Desk, event: &Event) {
 /// `NodeId` - Transport + clickable multi-track timeline strip.
 pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
     let time_label: NodeId =
-        Context::current().reactive_text(label_style(12.0, Color::hex(0x76ddcd)), move || {
+        Context::current().reactive_text(label_style(12.0, accent_fg(theme())), move || {
             let vs: VideoSession = d.extras.video.get();
             let p: &TimelineProject = vs.get_project();
             format!(
@@ -172,6 +200,9 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                 p.get_fps()
             )
         });
+    Context::current().bind_style(time_label, move || {
+        label_style(12.0, accent_fg(live_theme()))
+    });
     let play_btn: NodeId = dynamic(move || {
         let playing: bool = d.extras.video_playing.get();
         vec![button(
@@ -289,9 +320,12 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
         let _: u64 = d.extras.video_clip.get();
     });
     let vzoom_label: NodeId = Context::current()
-        .reactive_text(label_style(12.0, Color::hex(0x96ddcf)), move || {
+        .reactive_text(label_style(12.0, readout_fg(theme())), move || {
             format!("{:.0}%", d.extras.video_zoom.get() * 100.0)
         });
+    Context::current().bind_style(vzoom_label, move || {
+        label_style(12.0, readout_fg(live_theme()))
+    });
     stack_panel(vec![
         row(vec![
             play_btn,
@@ -464,26 +498,27 @@ where
 fn send_frame_to_photo(d: Desk) {
     let mut vs: VideoSession = d.extras.video.get_untracked();
     let t: f64 = vs.get_project().get_playhead_sec();
-    match vs.render_frame_at(t) {
-        Ok(frame) => {
-            d.extras.video.set(vs);
-            match Document::new(frame) {
-                Ok(doc) => {
-                    let snap: Arc<Snapshot> = compose(doc);
-                    d.accept(snap, true);
-                    d.extras.workspace.set(WorkspaceMode::Photo);
-                    d.message(VS_STATUS_SENT_PHOTO);
-                }
-                Err(err) => d.message(&err),
-            }
-        }
-        Err(err) => d.message(&err),
-    }
+    run_cancellable_job(
+        d,
+        VS_TO_PHOTO,
+        move |_cancel: Arc<AtomicBool>| {
+            let frame: Rgba32FImage = vs.render_frame_at(t)?;
+            let doc: Document = Document::new(frame)?;
+            Ok(compose(doc))
+        },
+        move |snap: Arc<Snapshot>| {
+            d.accept(snap, true);
+            d.extras.workspace.set(WorkspaceMode::Photo);
+            d.message(VS_STATUS_SENT_PHOTO);
+            show_toast(d, VS_STATUS_SENT_PHOTO, EuvTone::Success);
+        },
+    );
 }
 
-/// Exports the active multi-track video session to disk using native file dialogs when available.
+/// Exports the active multi-track video session asynchronously with live progress and cancel support.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
 /// - `VideoCodec` - Target export codec.
 /// - `&str` - Suggested extension.
@@ -501,10 +536,16 @@ fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
             let mut opts: VideoExportOptions = VideoExportOptions::default();
             opts.set_codec(codec);
             let path_str: String = path.to_string_lossy().to_string();
-            match VideoIo::export_to_file(&mut vs, &path_str, &opts) {
-                Ok(count) => d.message(&format!("{VS_EXPORT_DONE} ({count} frames)")),
-                Err(err) => d.message(&err),
-            }
+            run_cancellable_job(
+                d,
+                VS_EXPORT_MP4,
+                move |_cancel: Arc<AtomicBool>| VideoIo::export_to_file(&mut vs, &path_str, &opts),
+                move |count: usize| {
+                    let msg: String = format!("{VS_EXPORT_DONE} ({count} frames)");
+                    d.message(&msg);
+                    show_toast(d, &msg, EuvTone::Success);
+                },
+            );
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -513,10 +554,19 @@ fn trigger_video_export(d: Desk, codec: VideoCodec, ext: &str) {
         let _: (VideoCodec, &str) = (codec, ext);
         let mut vs: VideoSession = d.extras.video.get_untracked();
         let opts: VideoExportOptions = VideoExportOptions::default();
-        match VideoIo::render_png_sequence(&mut vs, &opts) {
-            Ok(frames) => d.message(&format!("{VS_EXPORT_DONE} ({} PNG frames)", frames.len())),
-            Err(err) => d.message(&err),
-        }
+        run_cancellable_job(
+            d,
+            VS_EXPORT_PNG,
+            move |_cancel: Arc<AtomicBool>| {
+                VideoIo::render_png_sequence(&mut vs, &opts)
+                    .map(|frames: Vec<Vec<u8>>| frames.len())
+            },
+            move |count: usize| {
+                let msg: String = format!("{VS_EXPORT_DONE} ({count} PNG frames)");
+                d.message(&msg);
+                show_toast(d, &msg, EuvTone::Success);
+            },
+        );
     }
 }
 
@@ -577,53 +627,59 @@ fn import_video_file(d: Desk) {
             return;
         };
         let path_str: String = path.to_string_lossy().to_string();
-        let probe: MediaProbe = match VideoIo::probe_file(&path_str) {
-            Ok(p) => p,
-            Err(err) => {
-                d.message(&err);
-                return;
-            }
-        };
-        let dur: f64 = probe.duration_sec().unwrap_or(5.0).max(0.5);
         let clip_name: String = path
             .file_name()
             .map(|n: &OsStr| n.to_string_lossy().to_string())
             .unwrap_or_else(|| VS_VIDEO_CLIP_NAME.to_owned());
-        let mut vs: VideoSession = d.extras.video.get_untracked();
-        let only_default: bool = vs.get_project().get_video_tracks().len() == 1
-            && vs.get_project().get_video_tracks()[0].get_clips().len() == 1
-            && matches!(
-                vs.get_project().get_video_tracks()[0].get_clips()[0].get_kind(),
-                ClipKind::SolidColor { .. }
-            );
-        if only_default {
-            let max_w: u32 = probe.get_width().clamp(16, 1280) & !1;
-            let scale: f64 = f64::from(max_w) / f64::from(probe.get_width().max(1));
-            let max_h: u32 = ((f64::from(probe.get_height()) * scale).round() as u32).max(16) & !1;
-            let fps: f64 = probe.fps().unwrap_or(24.0).clamp(1.0, 120.0);
-            let proj: TimelineProject = TimelineProject::new(clip_name.clone(), max_w, max_h, fps);
-            vs = VideoSession::new(proj);
-        }
-        let tid: u64 = vs
-            .get_project()
-            .get_video_tracks()
-            .last()
-            .map_or(1, |t: &VideoTrack| t.get_id());
-        let start: f64 = if only_default {
-            0.0
-        } else {
-            vs.get_project().get_playhead_sec()
-        };
-        let clip: VideoClip = VideoClip::from_video(0, clip_name, path_str, start, 0.0, dur);
-        match vs.add_video_clip(tid, clip) {
-            Ok(cid) => {
-                d.extras.video_clip.set(cid);
-                d.extras.video.set(vs);
-                refresh_video_frame(d);
-                d.message(VS_STATUS_READY);
-            }
-            Err(err) => d.message(&err),
-        }
+        run_cancellable_job(
+            d,
+            VS_IMPORT_VIDEO,
+            move |_cancel: Arc<AtomicBool>| {
+                let probe: MediaProbe = VideoIo::probe_file(&path_str)?;
+                Ok((probe, path_str, clip_name))
+            },
+            move |(probe, path_str, clip_name): (MediaProbe, String, String)| {
+                let dur: f64 = probe.duration_sec().unwrap_or(5.0).max(0.5);
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let only_default: bool = vs.get_project().get_video_tracks().len() == 1
+                    && vs.get_project().get_video_tracks()[0].get_clips().len() == 1
+                    && matches!(
+                        vs.get_project().get_video_tracks()[0].get_clips()[0].get_kind(),
+                        ClipKind::SolidColor { .. }
+                    );
+                if only_default {
+                    let max_w: u32 = probe.get_width().clamp(16, 1280) & !1;
+                    let scale: f64 = f64::from(max_w) / f64::from(probe.get_width().max(1));
+                    let max_h: u32 =
+                        ((f64::from(probe.get_height()) * scale).round() as u32).max(16) & !1;
+                    let fps: f64 = probe.fps().unwrap_or(24.0).clamp(1.0, 120.0);
+                    let proj: TimelineProject =
+                        TimelineProject::new(clip_name.clone(), max_w, max_h, fps);
+                    vs = VideoSession::new(proj);
+                }
+                let tid: u64 = vs
+                    .get_project()
+                    .get_video_tracks()
+                    .last()
+                    .map_or(1, |t: &VideoTrack| t.get_id());
+                let start: f64 = if only_default {
+                    0.0
+                } else {
+                    vs.get_project().get_playhead_sec()
+                };
+                let clip: VideoClip =
+                    VideoClip::from_video(0, clip_name, path_str, start, 0.0, dur);
+                match vs.add_video_clip(tid, clip) {
+                    Ok(cid) => {
+                        d.extras.video_clip.set(cid);
+                        d.extras.video.set(vs);
+                        refresh_video_frame(d);
+                        d.message(VS_STATUS_READY);
+                    }
+                    Err(err) => d.message(&err),
+                }
+            },
+        );
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
@@ -648,25 +704,34 @@ fn import_audio_file(d: Desk) {
             return;
         };
         let path_str: String = path.to_string_lossy().to_string();
-        let dur: f64 = VideoIo::probe_file(&path_str)
-            .ok()
-            .and_then(|p: MediaProbe| p.duration_sec())
-            .unwrap_or(5.0)
-            .max(0.5);
         let clip_name: String = path
             .file_name()
             .map(|n: &OsStr| n.to_string_lossy().to_string())
             .unwrap_or_else(|| VS_AUDIO_CLIP_NAME.to_owned());
-        let mut vs: VideoSession = d.extras.video.get_untracked();
-        let start: f64 = vs.get_project().get_playhead_sec();
-        let clip: AudioClip = AudioClip::from_file(0, clip_name, path_str, start, 0.0, dur);
-        match vs.add_audio_clip(0, clip) {
-            Ok(_) => {
-                d.extras.video.set(vs);
-                d.message(DONE);
-            }
-            Err(err) => d.message(&err),
-        }
+        run_cancellable_job(
+            d,
+            VS_IMPORT_AUDIO,
+            move |_cancel: Arc<AtomicBool>| {
+                let dur: f64 = VideoIo::probe_file(&path_str)
+                    .ok()
+                    .and_then(|p: MediaProbe| p.duration_sec())
+                    .unwrap_or(5.0)
+                    .max(0.5);
+                Ok((dur, path_str, clip_name))
+            },
+            move |(dur, path_str, clip_name): (f64, String, String)| {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let start: f64 = vs.get_project().get_playhead_sec();
+                let clip: AudioClip = AudioClip::from_file(0, clip_name, path_str, start, 0.0, dur);
+                match vs.add_audio_clip(0, clip) {
+                    Ok(_) => {
+                        d.extras.video.set(vs);
+                        d.message(DONE);
+                    }
+                    Err(err) => d.message(&err),
+                }
+            },
+        );
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
@@ -751,6 +816,30 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
     let clip_list: NodeId = dynamic(move || {
         let vs: VideoSession = d.extras.video.get();
         let selected: u64 = d.extras.video_clip.get();
+        let active_cid: u64 = if selected != 0 && vs.find_clip(selected).is_some() {
+            selected
+        } else {
+            vs.get_project()
+                .get_video_tracks()
+                .iter()
+                .flat_map(|t: &VideoTrack| t.get_clips().iter())
+                .next()
+                .map_or(0, |c: &VideoClip| c.get_id())
+        };
+        if let Some(clip) = vs.find_clip(active_cid) {
+            let tr: ClipTransform = clip.get_transform();
+            let grade: &VideoPsGrade = clip.get_grade();
+            let adj: &Adjustments = grade.get_adjustments();
+            let _: bool = clip_scale.set_if_changed(tr.get_scale_x());
+            let _: bool = clip_rot.set_if_changed(tr.get_rotation_deg());
+            let _: bool = clip_op.set_if_changed(clip.get_opacity());
+            let _: bool = exp.set_if_changed(adj.get_exposure());
+            let _: bool = con.set_if_changed(adj.get_contrast());
+            let _: bool = sat.set_if_changed(adj.get_saturation());
+            let _: bool = tdn.set_if_changed(grade.get_temporal_denoise());
+            let _: bool = blur.set_if_changed(grade.get_blur_radius());
+            let _: bool = glitch.set_if_changed(grade.get_glitch_amount());
+        }
         let mut rows: Vec<NodeId> = Vec::new();
         for track in vs.get_project().get_video_tracks() {
             for clip in track.get_clips() {
@@ -779,12 +868,8 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
             button(VS_TO_PHOTO, false, move || send_frame_to_photo(d)),
             button(VS_TO_SCOPES, false, move || {
-                let mut vs: VideoSession = d.extras.video.get_untracked();
-                let t: f64 = vs.get_project().get_playhead_sec();
-                if let Ok(scopes) = vs.scopes_at(t) {
-                    d.extras.scopes.set(Some(Arc::new(scopes)));
-                    d.extras.workspace.set(WorkspaceMode::Scopes);
-                }
+                d.extras.workspace.set(WorkspaceMode::Scopes);
+                scopes_ui::refresh_video_scopes(d);
             }),
         ]),
         title(VS_SECTION_TRACKS),
@@ -877,31 +962,37 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 let Some(snap) = d.shot.try_get_untracked() else {
                     return;
                 };
-                let frame: Rgba32FImage = snap.doc.render();
-                let mut vs: VideoSession = d.extras.video.get_untracked();
-                vs.register_memory_source(VS_PHOTO_SRC_ID.to_owned(), vec![frame]);
-                let tid: u64 = vs
-                    .get_project()
-                    .get_video_tracks()
-                    .last()
-                    .map_or(1, |t: &VideoTrack| t.get_id());
-                let start: f64 = vs.get_project().get_playhead_sec();
-                let clip: VideoClip = VideoClip::with_kind(
-                    0,
-                    VS_CLIP_PHOTO_NAME.to_owned(),
-                    ClipKind::MemoryFrames {
-                        source_id: VS_PHOTO_SRC_ID.to_owned(),
-                        fps: 24.0,
+                run_cancellable_job(
+                    d,
+                    VS_ADD_PHOTO_CLIP,
+                    move |_cancel: Arc<AtomicBool>| Ok(snap.doc.render()),
+                    move |frame: Rgba32FImage| {
+                        let mut vs: VideoSession = d.extras.video.get_untracked();
+                        vs.register_memory_source(VS_PHOTO_SRC_ID.to_owned(), vec![frame]);
+                        let tid: u64 = vs
+                            .get_project()
+                            .get_video_tracks()
+                            .last()
+                            .map_or(1, |t: &VideoTrack| t.get_id());
+                        let start: f64 = vs.get_project().get_playhead_sec();
+                        let clip: VideoClip = VideoClip::with_kind(
+                            0,
+                            VS_CLIP_PHOTO_NAME.to_owned(),
+                            ClipKind::MemoryFrames {
+                                source_id: VS_PHOTO_SRC_ID.to_owned(),
+                                fps: 24.0,
+                            },
+                            start,
+                            0.0,
+                            3.0,
+                        );
+                        if let Ok(cid) = vs.add_video_clip(tid, clip) {
+                            d.extras.video_clip.set(cid);
+                            d.extras.video.set(vs);
+                            refresh_video_frame(d);
+                        }
                     },
-                    start,
-                    0.0,
-                    3.0,
                 );
-                if let Ok(cid) = vs.add_video_clip(tid, clip) {
-                    d.extras.video_clip.set(cid);
-                    d.extras.video.set(vs);
-                    refresh_video_frame(d);
-                }
             }),
             button(VS_ADD_GREEN, false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
@@ -1190,32 +1281,39 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     return;
                 }
                 let mut vs: VideoSession = d.extras.video.get_untracked();
-                let frames: Result<Vec<Rgba32FImage>, String> = (0..4)
-                    .map(|i: u32| vs.render_frame_at(f64::from(i) * 0.25))
-                    .collect();
-                let mut patch: TrackPatch = TrackPatch::default();
-                patch
-                    .set_x(0.4)
-                    .set_y(0.4)
-                    .set_width(0.2)
-                    .set_height(0.2)
-                    .set_search_radius(10);
-                match frames.and_then(|seq: Vec<Rgba32FImage>| {
-                    VideoTracker::track_sequence(&seq, 4.0, 0.0, &patch)
-                }) {
-                    Ok(pts) => {
+                run_cancellable_job(
+                    d,
+                    VS_TRACK_NCC,
+                    move |_cancel: Arc<AtomicBool>| {
+                        let frames: Vec<Rgba32FImage> = (0..4)
+                            .map(|i: u32| vs.render_frame_at(f64::from(i) * 0.25))
+                            .collect::<Result<Vec<Rgba32FImage>, String>>()?;
+                        let mut patch: TrackPatch = TrackPatch::default();
+                        patch
+                            .set_x(0.4)
+                            .set_y(0.4)
+                            .set_width(0.2)
+                            .set_height(0.2)
+                            .set_search_radius(10);
+                        let pts: Vec<TrackPoint> =
+                            VideoTracker::track_sequence(&frames, 4.0, 0.0, &patch)?;
                         let kf: Vec<MaskKeyframe> = VideoTracker::to_mask_keyframes(&pts);
+                        Ok((kf, pts.len()))
+                    },
+                    move |(kf, count): (Vec<MaskKeyframe>, usize)| {
+                        let mut latest: VideoSession = d.extras.video.get_untracked();
                         let _: Result<(), String> =
-                            vs.mutate_clip(cid, move |c: &mut VideoClip| {
+                            latest.mutate_clip(cid, move |c: &mut VideoClip| {
                                 if let Some(mask) = c.get_mut_masks().first_mut() {
                                     mask.set_keyframes(kf);
                                 }
                             });
-                        d.extras.video.set(vs);
-                        d.message(&format!("平面跟踪完成 ({} 关键帧)", pts.len()));
-                    }
-                    Err(err) => d.message(&err),
-                }
+                        d.extras.video.set(latest);
+                        let msg: String = format!("平面跟踪完成 ({count} 关键帧)");
+                        d.message(&msg);
+                        show_toast(d, &msg, EuvTone::Success);
+                    },
+                );
             }),
             button(VS_CLEAR_MASKS, false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {

@@ -144,6 +144,7 @@ pub(crate) fn compose_pixels(
             Ok((bins, data)) => (bins, Some(data)),
             Err(_) => (Develop::visible_histogram(&rendered), None),
         };
+    let hist_texture: ImageBuffer = scopes_ui::rasterize_histogram_texture(&hist);
     let buffer: ImageBuffer = canvas_picture(&doc, &rendered);
     let mapped: Option<ImageBuffer> =
         map_screen(&mut rendered, mode).then(|| canvas_picture(&doc, &rendered));
@@ -156,6 +157,7 @@ pub(crate) fn compose_pixels(
         buffer,
         mapped,
         hist,
+        hist_texture,
         range,
         description,
         stack,
@@ -197,8 +199,15 @@ where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     C: FnOnce(T) + 'static,
 {
+    let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let cancel_check: Arc<AtomicBool> = cancel.clone();
     if submit_media(desk, work, move |result: Result<T, String>| {
         desk.busy.set(false);
+        desk.extras.job_progress.set(None);
+        desk.extras.job_cancel.set(None);
+        if cancel_check.load(Ordering::Relaxed) {
+            return;
+        }
         match result {
             Ok(value) => {
                 desk.message(DONE);
@@ -207,8 +216,181 @@ where
             Err(error) => desk.message(&error),
         }
     }) {
+        desk.extras.job_cancel.set(Some(cancel));
+        desk.extras.job_progress.set(Some((
+            i18n::t_untracked(desk, i18n::L_WORKING).to_owned(),
+            0.45,
+        )));
         desk.reserve_editor();
     }
+}
+
+/// Submit a heavy cancellable task with live progress display on native workers or chunked WASM scheduling.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `&str` - Progress banner caption.
+/// - `F` - Background computation receiving a cooperative cancel flag.
+/// - `C` - UI completion callback invoked only when not canceled.
+pub(crate) fn run_cancellable_job<T, F, C>(desk: Desk, label: &str, work: F, success: C)
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
+    C: FnOnce(T) + 'static,
+{
+    let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let work_cancel: Arc<AtomicBool> = cancel.clone();
+    let done_cancel: Arc<AtomicBool> = cancel.clone();
+    let caption: String = label.to_owned();
+    if submit_media(
+        desk,
+        move || work(work_cancel),
+        move |result: Result<T, String>| {
+            desk.busy.set(false);
+            desk.extras.job_progress.set(None);
+            desk.extras.job_cancel.set(None);
+            if done_cancel.load(Ordering::Relaxed) {
+                desk.message(i18n::t_untracked(desk, i18n::L_CANCELED));
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    desk.message(DONE);
+                    success(value);
+                }
+                Err(error) => desk.message(&error),
+            }
+        },
+    ) {
+        desk.extras.job_cancel.set(Some(cancel));
+        desk.extras.job_progress.set(Some((caption, 0.35)));
+        desk.reserve_editor();
+    }
+}
+
+/// Cancel the active cancellable worker job, releasing the editor slot immediately.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+pub(crate) fn cancel_active_job(desk: Desk) {
+    if let Some(flag) = desk.extras.job_cancel.get_untracked() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    let ctx: Option<Context> = desk
+        .pending_job
+        .with_ref(|job: &PendingJob| job.context.clone());
+    desk.pending_job.update(|job: &mut PendingJob| {
+        if let (Some(timer), Some(c)) = (job.timer.take(), ctx.as_ref()) {
+            c.cancel_timeout(timer);
+        }
+        job.poll = None;
+        job.next_proof = None;
+        true
+    });
+    desk.extras.job_cancel.set(None);
+    desk.extras.job_progress.set(None);
+    desk.busy.set(false);
+    let canceled_txt: &str = i18n::t_untracked(desk, i18n::L_CANCELED);
+    desk.message(canceled_txt);
+    show_toast(desk, canceled_txt, EuvTone::Warning);
+}
+
+/// Schedule a non-blocking background computation with epoch superseding without locking `desk.busy`.
+///
+/// # Arguments
+///
+/// - `Signal<u64>` - Generation counter used to discard superseded completions.
+/// - `F` - Background calculation closure.
+/// - `C` - UI completion handler for the latest generation.
+/// - `E` - Error handler.
+pub(crate) fn run_background_task<T, F, C, E>(epoch_sig: Signal<u64>, work: F, apply: C, on_err: E)
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    C: FnOnce(T) + 'static,
+    E: FnOnce(String) + 'static,
+{
+    let generation: u64 = epoch_sig.get_untracked().wrapping_add(1);
+    let _: bool = epoch_sig.set(generation);
+    let ctx: Context = Context::current();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _: u64 = ctx.schedule_timeout(0, move || {
+            if epoch_sig.get_untracked() != generation {
+                return;
+            }
+            match work() {
+                Ok(value) => apply(value),
+                Err(err) => on_err(err),
+            }
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (sender, receiver): Channel<T> = mpsc::sync_channel(1);
+        ResourceIsolationPool::global().submit(ResourcePriority::Media, move || {
+            drop(sender.send(work()));
+        });
+        let state: BgTaskState<T, C, E> = Rc::new(RefCell::new(Some((receiver, apply, on_err))));
+        poll_background_task(ctx, epoch_sig, generation, state);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Poll a non-blocking background task channel without holding any `RefCell` borrow across callbacks.
+///
+/// # Arguments
+///
+/// - `Context` - Scheduling context.
+/// - `Signal<u64>` - Generation counter for superseding stale completions.
+/// - `u64` - Expected generation token.
+/// - `BgTaskState<T, C, E>` - Shared task state.
+fn poll_background_task<T, C, E>(
+    ctx: Context,
+    epoch_sig: Signal<u64>,
+    generation: u64,
+    state: BgTaskState<T, C, E>,
+) where
+    T: Send + 'static,
+    C: FnOnce(T) + 'static,
+    E: FnOnce(String) + 'static,
+{
+    let next_ctx: Context = ctx.clone();
+    let _: u64 = ctx.schedule_timeout(12, move || {
+        if epoch_sig.get_untracked() != generation {
+            if let Ok(mut guard) = state.try_borrow_mut() {
+                *guard = None;
+            }
+            return;
+        }
+        let outcome: Option<Result<T, String>> = match state.try_borrow() {
+            Ok(guard) => match guard.as_ref() {
+                Some((rx, _, _)) => match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(TryRecvError::Disconnected) => Some(Err(ABORT.into())),
+                    Err(TryRecvError::Empty) => None,
+                },
+                None => return,
+            },
+            Err(_) => return,
+        };
+        if let Some(res) = outcome {
+            let taken: BgTaskSlot<T, C, E> = match state.try_borrow_mut() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => None,
+            };
+            if let Some((_, apply, on_err)) = taken {
+                match res {
+                    Ok(val) => apply(val),
+                    Err(err) => on_err(err),
+                }
+            }
+        } else {
+            poll_background_task(next_ctx, epoch_sig, generation, state);
+        }
+    });
 }
 
 /// An explicit edit, seek, save or export supersedes both the active proof's

@@ -74,10 +74,38 @@ impl Darkroom {
     ) -> Result<Studio, String> {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         #[cfg(not(target_env = "ohos"))]
-        if suffix(path) == clip::EXTENSION
-            || movie::INPUT_EXTENSIONS.contains(&suffix(path).as_str())
         {
-            return cut::open_clip(width, height, headless, path);
+            let ext: String = suffix(path);
+            if ext == video_studio::VS_EXT_DVID {
+                let text: String =
+                    fs::read_to_string(path).map_err(|e: io::Error| e.to_string())?;
+                let proj: TimelineProject = TimelineProject::from_json(&text)?;
+                let first_clip: u64 = proj
+                    .get_video_tracks()
+                    .iter()
+                    .flat_map(|t: &VideoTrack| t.get_clips().iter())
+                    .next()
+                    .map_or(0, |c: &VideoClip| c.get_id());
+                let mut vs: VideoSession = VideoSession::new(proj);
+                vs.mark_saved();
+                let placeholder: Document = Document::new(Rgba32FImage::from_pixel(
+                    64,
+                    36,
+                    Rgba([0.05, 0.06, 0.08, 1.0]),
+                ))?;
+                let studio: Studio =
+                    Self::session_with_document(width, height, headless, placeholder)?;
+                let d: Desk = studio.get_desk();
+                let _: bool = d.extras.video_clip.set(first_clip);
+                let _: bool = d.extras.video.set(vs);
+                let _: bool = d.extras.workspace.set(WorkspaceMode::VideoStudio);
+                video_studio::refresh_video_frame_sync(d);
+                d.message(video_studio::VS_STATUS_READY);
+                return Ok(studio);
+            }
+            if ext == clip::EXTENSION || movie::INPUT_EXTENSIONS.contains(&ext.as_str()) {
+                return cut::open_clip(width, height, headless, path);
+            }
         }
         let (doc, camera): (Document, CameraInfo) =
             import_photos([read_source(path.to_owned())].into_iter(), None)?;
@@ -115,9 +143,15 @@ impl Darkroom {
             AppMode::Windowed
         });
         let mut app: App = App::new(cfg).map_err(|e: PlatformError| format!("{e:?}"))?;
+        app.get_mut_renderer()
+            .get_mut_software()
+            .set_font_provider(NativeSystemFont::system());
         let initial: Arc<Snapshot> = compose(document);
         let mut editor: Option<Desk> = None;
         let _: NodeId = app.mount(|| {
+            let theme_state: UiThemeState =
+                UiThemeState::new(DesignScheme::Shadcn, ThemeMode::Dark);
+            UiThemeState::provide(theme_state);
             let ready: &str = if initial.mapped.is_some() {
                 DISPLAY_ONLY
             } else {
@@ -172,7 +206,12 @@ impl Studio {
     /// - `bool` - Whether leaving immediately could discard work.
     pub fn has_unsaved_changes(&self) -> bool {
         let desk: Desk = self.get_desk();
+        let any_tab_dirty: bool = desk
+            .extras
+            .tabs
+            .with_ref(|tabs: &Vec<DocumentTab>| tabs.iter().any(|t: &DocumentTab| t.dirty));
         desk.dirty.get_untracked()
+            || any_tab_dirty
             || desk.busy.get_untracked()
             || desk.draft.get_untracked().is_some()
             || desk.extras.video.get_untracked().is_dirty()

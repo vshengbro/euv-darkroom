@@ -69,7 +69,9 @@ pub(crate) fn apply_homography(
         h,
         filter,
     )?;
-    if let Some(mask) = state.get_layers()[active].mask() {
+    if state.get_layers()[active].get_mask_linked()
+        && let Some(mask) = state.get_layers()[active].mask()
+    {
         let mut mask_rgba: Vec<f32> = vec![0.0; w as usize * h as usize * 4];
         for (i, &m) in mask.iter().enumerate() {
             mask_rgba[i * 4] = m;
@@ -291,6 +293,26 @@ pub(crate) fn apply_canvas_size(
             layer.set_mask(Some(Arc::from(new_mask)));
         }
     }
+    for group in state.get_mut_groups() {
+        if let Some(old_mask) = group.mask() {
+            let mut new_mask: Vec<f32> = vec![1.0; new_w as usize * new_h as usize];
+            for ny in 0..new_h {
+                let oy: i64 = i64::from(ny) - dy;
+                if oy < 0 || oy >= i64::from(old_h) {
+                    continue;
+                }
+                for nx in 0..new_w {
+                    let ox: i64 = i64::from(nx) - dx;
+                    if ox < 0 || ox >= i64::from(old_w) {
+                        continue;
+                    }
+                    new_mask[ny as usize * new_w as usize + nx as usize] =
+                        old_mask[oy as usize * old_w as usize + ox as usize];
+                }
+            }
+            group.set_mask(Some(Arc::from(new_mask)));
+        }
+    }
     state.set_selection(None);
     Ok(())
 }
@@ -337,6 +359,27 @@ pub(crate) fn apply_resize_filtered(
                     .map(|px: &[f32; 4]| px[0].clamp(0.0, 1.0))
                     .collect();
                 layer.set_mask(Some(Arc::from(vals)));
+            }
+        }
+    }
+    for group in state.get_mut_groups() {
+        if let Some(mask) = group.mask() {
+            let mut m_rgba: Vec<f32> = vec![0.0; old_w as usize * old_h as usize * 4];
+            for (i, &v) in mask.iter().enumerate() {
+                m_rgba[i * 4] = v;
+                m_rgba[i * 4 + 3] = 1.0;
+            }
+            if let Some(m_img) = Rgba32FImage::from_raw(old_w, old_h, m_rgba) {
+                let r_mask: Rgba32FImage =
+                    Resampler::resize(&m_img, width, height, ResampleFilter::Bilinear)?;
+                let vals: Vec<f32> = r_mask
+                    .as_raw()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px: &[f32; 4]| px[0].clamp(0.0, 1.0))
+                    .collect();
+                group.set_mask(Some(Arc::from(vals)));
             }
         }
     }

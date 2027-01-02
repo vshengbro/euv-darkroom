@@ -82,17 +82,67 @@ pub(crate) fn dispatch_live_mcp(d: Desk, line: &str) -> Option<String> {
     reply
 }
 
-/// Executes a JSON payload from the interactive Agent Console and updates status/output.
+/// Executes a JSON payload from the interactive Agent Console off the UI thread with cancel support.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active GUI editor signals.
 /// - `String` - JSON request string.
 fn run_console_request(d: Desk, payload: String) {
     d.extras.agent_input.set(payload.clone());
-    let reply: String = dispatch_live_json(d, &payload);
-    let preview: String = reply.chars().take(1200).collect();
-    d.extras.agent_output.set(preview);
-    d.message(AGENT_EXECUTED);
+    let mut engine: AgentEngine = build_live_engine(d);
+    let mode: ScreenMapping = d.screen_mapping();
+    run_cancellable_job(
+        d,
+        AGENT_RUN,
+        move |_cancel: Arc<AtomicBool>| {
+            let reply: String = engine.dispatch_json(&payload);
+            let photo_changed: bool = engine
+                .get_sessions()
+                .get(LIVE_PHOTO_SID)
+                .is_some_and(|e: &SessionEntry| e.get_revision() > 0);
+            let next_snap: Option<Arc<Snapshot>> = if photo_changed {
+                engine
+                    .take_photo(LIVE_PHOTO_SID)
+                    .map(|doc: Document| compose_result(doc, mode, None))
+            } else {
+                None
+            };
+            let video_changed: bool = engine
+                .get_sessions()
+                .get(LIVE_VIDEO_SID)
+                .is_some_and(|e: &SessionEntry| e.get_revision() > 0);
+            let next_video: Option<AgentVideoUpdate> = if video_changed {
+                engine
+                    .take_video(LIVE_VIDEO_SID)
+                    .map(|mut vs: VideoSession| {
+                        let t: f64 = vs.get_project().get_playhead_sec();
+                        let buf: Option<ImageBuffer> = vs
+                            .render_frame_at(t)
+                            .ok()
+                            .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                        (vs, buf)
+                    })
+            } else {
+                None
+            };
+            Ok((reply, next_snap, next_video))
+        },
+        move |(reply, next_snap, next_video): AgentRunOutcome| {
+            if let Some(snap) = next_snap {
+                d.accept(snap, false);
+            }
+            if let Some((vs, buf)) = next_video {
+                if let Some(frame_buf) = buf {
+                    d.extras.video_frame.set(Some(frame_buf));
+                }
+                d.extras.video.set(vs);
+            }
+            let preview: String = reply.chars().take(1200).collect();
+            d.extras.agent_output.set(preview);
+            d.message(AGENT_EXECUTED);
+        },
+    );
 }
 
 /// Renders the interactive AI Agent Console panel inside the Studio inspector.
@@ -125,9 +175,12 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         items
     });
     let output_box: NodeId = Context::current()
-        .reactive_text(label_style(11.5, Color::hex(0x96ddcf)), move || {
+        .reactive_text(label_style(11.5, readout_fg(theme())), move || {
             d.extras.agent_output.get()
         });
+    Context::current().bind_style(output_box, move || {
+        label_style(11.5, readout_fg(live_theme()))
+    });
     vec![
         title(AGENT_TITLE),
         label(AGENT_HINT),

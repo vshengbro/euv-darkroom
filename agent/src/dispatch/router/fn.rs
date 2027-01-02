@@ -1,6 +1,6 @@
 use super::*;
 
-/// Routes a tool name to its domain handler across Photo, Develop, Astro, Video and Inspect.
+/// Routes a tool name to its domain handler across Photo, Develop, Astro, Video, Inspect, Checkpoint, Automation and Planner.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
@@ -29,6 +29,15 @@ pub(crate) fn route_tool(
         return res;
     }
     if let Some(res) = inspect::dispatch_inspect(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = checkpoint::dispatch_checkpoint(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = automation::dispatch_automation(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = planner::dispatch_planner(engine, tool, sid, args) {
         return res;
     }
     Err(format!("{ERR_UNKNOWN_TOOL}: {tool}"))

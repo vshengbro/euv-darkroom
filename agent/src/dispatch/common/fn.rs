@@ -336,43 +336,400 @@ pub(crate) fn parse_aspect(raw: Option<&str>) -> AspectPreset {
     }
 }
 
-/// Reads bytes from a local file path on non-WASM targets.
+/// Reads bytes from a local file path on non-WASM targets after enforcing sandbox rules.
 ///
 /// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy.
 /// - `&str` - Local file path.
 ///
 /// # Returns
-/// `Result<Vec<u8>, String>` - File contents or error.
-pub(crate) fn read_local_file(path: &str) -> Result<Vec<u8>, String> {
+/// `Result<Vec<u8>, String>` - File contents or sandbox/I/O error.
+pub(crate) fn read_sandboxed_file(
+    sandbox: &AgentSandboxConfig,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let resolved: PathBuf = sandbox.validate_read_path(path)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        fs::read(path).map_err(|_| format!("{ERR_IO_READ}: {path}"))
+        fs::read(&resolved).map_err(|_| format!("{ERR_IO_READ}: {path}"))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _: &str = path;
+        let _: PathBuf = resolved;
         Err(ERR_IO_UNAVAILABLE.to_string())
     }
 }
 
-/// Writes bytes to a local file path on non-WASM targets.
+/// Writes bytes to a local file path on non-WASM targets after enforcing sandbox rules.
 ///
 /// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy.
 /// - `&str` - Local file path.
 /// - `&[u8]` - File bytes to write.
 ///
 /// # Returns
-/// `Result<(), String>` - Success or error.
-pub(crate) fn write_local_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+/// `Result<(), String>` - Success or sandbox/I/O error.
+pub(crate) fn write_sandboxed_file(
+    sandbox: &AgentSandboxConfig,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let resolved: PathBuf = sandbox.validate_write_path(path)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        fs::write(path, bytes).map_err(|_| format!("{ERR_IO_WRITE}: {path}"))
+        fs::write(&resolved, bytes).map_err(|_| format!("{ERR_IO_WRITE}: {path}"))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _: (&str, &[u8]) = (path, bytes);
+        let _: (PathBuf, &[u8]) = (resolved, bytes);
         Err(ERR_IO_UNAVAILABLE.to_string())
     }
+}
+
+/// Ensures a directory exists inside the configured sandbox on non-WASM targets.
+///
+/// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy.
+/// - `&str` - Directory path to create.
+///
+/// # Returns
+/// `Result<PathBuf, String>` - Validated directory path or sandbox/I/O error.
+pub(crate) fn ensure_sandboxed_dir(
+    sandbox: &AgentSandboxConfig,
+    path: &str,
+) -> Result<PathBuf, String> {
+    let resolved: PathBuf = sandbox.validate_write_path(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fs::create_dir_all(&resolved).map_err(|_| format!("{ERR_IO_MKDIR}: {path}"))?;
+        Ok(resolved)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _: PathBuf = resolved;
+        Err(ERR_IO_UNAVAILABLE.to_string())
+    }
+}
+
+/// Encodes raw bytes into standard RFC 4648 Base64 without external crate dependencies.
+///
+/// # Arguments
+/// - `&[u8]` - Raw byte slice.
+///
+/// # Returns
+/// `String` - Standard Base64-encoded ASCII string.
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    let mut out: String = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0: u32 = u32::from(chunk[0]);
+        let b1: u32 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2: u32 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple: u32 = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Renders either the live state or a named checkpoint of a photo or video session into an RGBA32F image.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `Option<&str>` - Optional checkpoint name within that session.
+/// - `Option<f64>` - Optional video frame timestamp in seconds.
+///
+/// # Returns
+/// `Result<(String, u64, Rgba32FImage), String>` - Resolved session ID, revision and rendered frame.
+pub(crate) fn render_snapshot_image(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    checkpoint: Option<&str>,
+    time_sec: Option<f64>,
+) -> Result<(String, u64, Rgba32FImage), String> {
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let entry: &mut SessionEntry = engine
+        .get_mut_sessions()
+        .get_mut(&target_sid)
+        .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+    let rev: u64 = entry.get_revision();
+    if let Some(cp_name) = checkpoint {
+        let cp: &mut SessionCheckpoint = entry
+            .get_mut_checkpoints()
+            .get_mut(cp_name)
+            .ok_or_else(|| format!("{ERR_CHECKPOINT_NOT_FOUND}: {cp_name}"))?;
+        let img: Rgba32FImage = match cp.get_mut_payload() {
+            SessionPayload::Photo(doc) => doc.render(),
+            SessionPayload::Video(vs) => {
+                let t: f64 = time_sec.unwrap_or_else(|| vs.get_project().get_playhead_sec());
+                vs.render_frame_at(t)?
+            }
+        };
+        return Ok((target_sid, cp.get_revision(), img));
+    }
+    let img: Rgba32FImage = match entry.get_mut_payload() {
+        SessionPayload::Photo(doc) => doc.render(),
+        SessionPayload::Video(vs) => {
+            let t: f64 = time_sec.unwrap_or_else(|| vs.get_project().get_playhead_sec());
+            vs.render_frame_at(t)?
+        }
+    };
+    Ok((target_sid, rev, img))
+}
+
+/// Downscales an RGBA32F image to fit `max_dim`, optionally appends a visual scopes strip, and encodes PNG/JPEG bytes.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Rendered linear image.
+/// - `u32` - Maximum width or height after downscaling.
+/// - `&str` - Output format (`"png"` or `"jpeg"`).
+/// - `u8` - JPEG quality (`1..=100`).
+/// - `bool` - Whether to append a visual RGB histogram and 11-zone scopes strip.
+///
+/// # Returns
+/// `Result<(u32, u32, Vec<u8>), String>` - Output dimensions and encoded image bytes.
+pub(crate) fn encode_preview_image(
+    source: &Rgba32FImage,
+    max_dim: u32,
+    format: &str,
+    jpeg_quality: u8,
+    include_scopes_overlay: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (src_w, src_h): (u32, u32) = source.dimensions();
+    let max_side: u32 = src_w.max(src_h).max(1);
+    let (dst_w, dst_h): (u32, u32) = if max_side > max_dim {
+        let scale: f64 = f64::from(max_dim) / f64::from(max_side);
+        (
+            ((f64::from(src_w) * scale).round() as u32).max(1),
+            ((f64::from(src_h) * scale).round() as u32).max(1),
+        )
+    } else {
+        (src_w.max(1), src_h.max(1))
+    };
+    let resized: Rgba32FImage = if dst_w != src_w || dst_h != src_h {
+        Resampler::resize(source, dst_w, dst_h, ResampleFilter::Bilinear)?
+    } else {
+        source.clone()
+    };
+    let final_img: Rgba32FImage = if include_scopes_overlay {
+        let scopes: ImageScopes = Develop::compute_scopes(source, 128, 64, 64);
+        compose_preview_with_scopes_strip(&resized, &scopes)
+    } else {
+        resized
+    };
+    let (out_w, out_h): (u32, u32) = final_img.dimensions();
+    let mut opts: ExportOptions = ExportOptions::default();
+    opts.set_bit_depth(ExportBitDepth::Bits8)
+        .set_jpeg_quality(jpeg_quality.clamp(1, 100))
+        .set_flatten_alpha(format == V_JPEG);
+    let bytes: Vec<u8> = Formats::encode_with_options(&final_img, format, &opts)?;
+    Ok((out_w, out_h, bytes))
+}
+
+/// Appends a compact bottom scopes bar (RGB histogram + 11-zone exposure strip) beneath a preview frame.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Downscaled preview image.
+/// - `&ImageScopes` - Computed broadcast scopes of the source frame.
+///
+/// # Returns
+/// `Rgba32FImage` - Combined preview image with visual scopes footer.
+fn compose_preview_with_scopes_strip(preview: &Rgba32FImage, scopes: &ImageScopes) -> Rgba32FImage {
+    let (pw, ph): (u32, u32) = preview.dimensions();
+    let strip_h: u32 = (ph / 3).clamp(32, 96);
+    let zone_h: u32 = 8;
+    let hist_h: u32 = strip_h.saturating_sub(zone_h).max(16);
+    let mut out: Rgba32FImage =
+        Rgba32FImage::from_pixel(pw, ph + strip_h, Rgba([0.04, 0.04, 0.05, 1.0]));
+    for y in 0..ph {
+        for x in 0..pw {
+            out.put_pixel(x, y, *preview.get_pixel(x, y));
+        }
+    }
+    let hists: &[Vec<u32>; 4] = scopes.get_histograms();
+    let peak: f32 = hists
+        .iter()
+        .take(3)
+        .flat_map(|h: &Vec<u32>| h.iter().copied())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    for x in 0..pw {
+        let bin: usize = ((x as usize) * 255 / (pw.max(2) as usize - 1)).min(255);
+        let hr: u32 = ((hists[0][bin] as f32 / peak) * (hist_h as f32)).round() as u32;
+        let hg: u32 = ((hists[1][bin] as f32 / peak) * (hist_h as f32)).round() as u32;
+        let hb: u32 = ((hists[2][bin] as f32 / peak) * (hist_h as f32)).round() as u32;
+        for dy in 0..hist_h {
+            let from_bottom: u32 = hist_h - 1 - dy;
+            let r: f32 = if from_bottom < hr { 0.75 } else { 0.04 };
+            let g: f32 = if from_bottom < hg { 0.75 } else { 0.04 };
+            let b: f32 = if from_bottom < hb { 0.75 } else { 0.05 };
+            out.put_pixel(x, ph + dy, Rgba([r, g, b, 1.0]));
+        }
+    }
+    let zones: [f32; 11] = scopes.get_zones();
+    for x in 0..pw {
+        let zi: usize = ((x as usize) * 11 / pw.max(1) as usize).min(10);
+        let shade: f32 = ColorMath::srgb_to_linear((zi as f32) / 10.0);
+        let fill: u32 = (zones[zi].clamp(0.0, 1.0) * (zone_h as f32)).ceil() as u32;
+        for dy in 0..zone_h {
+            let from_bottom: u32 = zone_h - 1 - dy;
+            let px: [f32; 4] = if from_bottom < fill {
+                [0.2 + 0.7 * shade, 0.4 + 0.5 * shade, 0.9, 1.0]
+            } else {
+                [shade * 0.3, shade * 0.3, shade * 0.3, 1.0]
+            };
+            out.put_pixel(x, ph + hist_h + dy, Rgba(px));
+        }
+    }
+    out
+}
+
+/// Rasterizes a dedicated 512x288 broadcast scopes PNG (Histogram, Waveform, RGB Parade, Vectorscope, 11-Zone bar).
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Rendered source photo or video frame.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Encoded PNG bytes.
+pub(crate) fn render_scopes_png_bytes(source: &Rgba32FImage) -> Result<Vec<u8>, String> {
+    let scopes: ImageScopes = Develop::compute_scopes(source, 256, 128, 128);
+    let mut canvas: Rgba32FImage =
+        Rgba32FImage::from_pixel(512, 288, Rgba([0.03, 0.03, 0.04, 1.0]));
+    let hists: &[Vec<u32>; 4] = scopes.get_histograms();
+    let peak: f32 = hists
+        .iter()
+        .take(3)
+        .flat_map(|h: &Vec<u32>| h.iter().copied())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    for x in 0..256_u32 {
+        let bin: usize = x as usize;
+        let hr: u32 = ((hists[0][bin] as f32 / peak) * 124.0).round() as u32;
+        let hg: u32 = ((hists[1][bin] as f32 / peak) * 124.0).round() as u32;
+        let hb: u32 = ((hists[2][bin] as f32 / peak) * 124.0).round() as u32;
+        for y in 0..128_u32 {
+            let from_bottom: u32 = 127 - y;
+            let r: f32 = if from_bottom < hr { 0.8 } else { 0.03 };
+            let g: f32 = if from_bottom < hg { 0.8 } else { 0.03 };
+            let b: f32 = if from_bottom < hb { 0.8 } else { 0.04 };
+            canvas.put_pixel(x, y, Rgba([r, g, b, 1.0]));
+        }
+    }
+    let wave: &[f32] = scopes.get_waveform();
+    for y in 0..128_u32 {
+        for x in 0..256_u32 {
+            let v: f32 = wave[(y as usize) * 256 + (x as usize)].clamp(0.0, 1.0);
+            if v > 0.001 {
+                canvas.put_pixel(256 + x, y, Rgba([0.1 * v, 0.85 * v, 0.65 * v, 1.0]));
+            }
+        }
+    }
+    let parade: &[Vec<f32>; 3] = scopes.get_parade();
+    for ch in 0..3_usize {
+        let x_off: u32 = (ch as u32) * 85;
+        for y in 0..128_u32 {
+            for dx in 0..85_u32 {
+                let sx: usize = ((dx as usize) * 255 / 84).min(255);
+                let v: f32 = parade[ch][(y as usize) * 256 + sx].clamp(0.0, 1.0);
+                if v > 0.001 {
+                    let mut rgb: [f32; 4] = [0.03, 0.03, 0.04, 1.0];
+                    rgb[ch] = 0.9 * v;
+                    canvas.put_pixel(x_off + dx, 128 + y, Rgba(rgb));
+                }
+            }
+        }
+    }
+    let vec_grid: &[f32] = scopes.get_vectorscope();
+    for y in 0..128_u32 {
+        for x in 0..128_u32 {
+            let v: f32 = vec_grid[(y as usize) * 128 + (x as usize)].clamp(0.0, 1.0);
+            let px: [f32; 4] = if v > 0.001 {
+                [0.2 + 0.7 * v, 0.85 * v, 0.95 * v, 1.0]
+            } else if x == 64 || y == 64 {
+                [0.12, 0.12, 0.14, 1.0]
+            } else {
+                [0.03, 0.03, 0.04, 1.0]
+            };
+            canvas.put_pixel(320 + x, 128 + y, Rgba(px));
+        }
+    }
+    let zones: [f32; 11] = scopes.get_zones();
+    for x in 0..512_u32 {
+        let zi: usize = ((x as usize) * 11 / 512).min(10);
+        let shade: f32 = ColorMath::srgb_to_linear((zi as f32) / 10.0);
+        let bar_h: u32 = (zones[zi].clamp(0.0, 1.0) * 28.0).ceil() as u32;
+        for dy in 0..32_u32 {
+            let from_bottom: u32 = 31 - dy;
+            let px: [f32; 4] = if from_bottom < bar_h {
+                [0.25 + 0.65 * shade, 0.55 + 0.35 * shade, 0.95, 1.0]
+            } else {
+                [shade * 0.25, shade * 0.25, shade * 0.25, 1.0]
+            };
+            canvas.put_pixel(x, 256 + dy, Rgba(px));
+        }
+    }
+    let mut opts: ExportOptions = ExportOptions::default();
+    opts.set_bit_depth(ExportBitDepth::Bits8);
+    Formats::encode_with_options(&canvas, K_PNG_EXT, &opts)
+}
+
+/// Renders a downscaled PNG preview for an open session and returns standard Base64 (used by MCP resources).
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&str` - Session identifier.
+/// - `u32` - Maximum preview dimension.
+///
+/// # Returns
+/// `Result<String, String>` - Base64-encoded PNG bytes.
+pub(crate) fn render_session_preview_png_base64(
+    engine: &mut AgentEngine,
+    sid: &str,
+    max_dim: u32,
+) -> Result<String, String> {
+    let (_, _, img): (String, u64, Rgba32FImage) =
+        render_snapshot_image(engine, Some(sid), None, None)?;
+    let (_, _, bytes): (u32, u32, Vec<u8>) =
+        encode_preview_image(&img, max_dim, K_PNG_EXT, 90, false)?;
+    Ok(encode_base64(&bytes))
+}
+
+/// Renders a broadcast scopes PNG chart for an open session and returns standard Base64 (used by MCP resources).
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&str` - Session identifier.
+///
+/// # Returns
+/// `Result<String, String>` - Base64-encoded PNG bytes.
+pub(crate) fn render_session_scopes_png_base64(
+    engine: &mut AgentEngine,
+    sid: &str,
+) -> Result<String, String> {
+    let (_, _, img): (String, u64, Rgba32FImage) =
+        render_snapshot_image(engine, Some(sid), None, None)?;
+    let bytes: Vec<u8> = render_scopes_png_bytes(&img)?;
+    Ok(encode_base64(&bytes))
 }
 
 /// Executes a closure with mutable access to the resolved photo [`Document`], bumping revision.

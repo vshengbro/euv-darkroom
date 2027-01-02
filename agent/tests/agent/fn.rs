@@ -1,9 +1,9 @@
 use super::*;
 
 #[test]
-fn catalog_lists_92_unique_tools_with_valid_json_schemas() {
+fn catalog_lists_106_unique_tools_with_valid_json_schemas() {
     let defs: Vec<ToolDefinition> = ToolCatalog::all();
-    assert_eq!(defs.len(), 92);
+    assert_eq!(defs.len(), 106);
     let mut names: BTreeSet<String> = BTreeSet::new();
     for def in &defs {
         assert!(!def.get_name().is_empty());
@@ -16,7 +16,7 @@ fn catalog_lists_92_unique_tools_with_valid_json_schemas() {
     }
     let schema_str: String = ToolCatalog::schema_json();
     let parsed: Value = from_str(&schema_str).expect("schema_json must be valid JSON");
-    assert_eq!(parsed.as_array().map(Vec::len), Some(92));
+    assert_eq!(parsed.as_array().map(Vec::len), Some(106));
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn mcp_jsonrpc_handshake_tools_and_resources_lifecycle() {
     let list_json: Value = from_str(&list_line).expect("valid json");
     assert_eq!(
         list_json["result"]["tools"].as_array().map(Vec::len),
-        Some(92)
+        Some(106)
     );
     let call_line: String = McpServer::handle_line(
         &mut engine,

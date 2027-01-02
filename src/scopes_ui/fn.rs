@@ -1,39 +1,497 @@
 use super::*;
 
-/// Computes multi-dimensional scopes for the current photo composite or active video frame.
+/// Blend an RGBA color onto an existing RGBA8 pixel slice with source-over alpha.
 ///
 /// # Arguments
+///
+/// - `&mut [u8]` - Destination RGBA8 buffer.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+/// - `usize` - X pixel coordinate.
+/// - `usize` - Y pixel coordinate.
+/// - `[u8; 4]` - Foreground RGBA color.
+fn blend_pixel(buf: &mut [u8], w: usize, h: usize, x: usize, y: usize, fg: [u8; 4]) {
+    if x >= w || y >= h || fg[3] == 0 {
+        return;
+    }
+    let idx: usize = (y * w + x) * 4;
+    let a: u32 = u32::from(fg[3]);
+    let inv: u32 = 255 - a;
+    buf[idx] = ((u32::from(fg[0]) * a + u32::from(buf[idx]) * inv) / 255) as u8;
+    buf[idx + 1] = ((u32::from(fg[1]) * a + u32::from(buf[idx + 1]) * inv) / 255) as u8;
+    buf[idx + 2] = ((u32::from(fg[2]) * a + u32::from(buf[idx + 2]) * inv) / 255) as u8;
+    buf[idx + 3] = 255;
+}
+
+/// Additively accumulate phosphor energy onto an existing RGBA8 pixel slice.
+///
+/// # Arguments
+///
+/// - `&mut [u8]` - Destination RGBA8 buffer.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+/// - `usize` - X pixel coordinate.
+/// - `usize` - Y pixel coordinate.
+/// - `[u8; 3]` - Additive RGB contribution.
+fn add_pixel(buf: &mut [u8], w: usize, h: usize, x: usize, y: usize, rgb: [u8; 3]) {
+    if x >= w || y >= h {
+        return;
+    }
+    let idx: usize = (y * w + x) * 4;
+    buf[idx] = buf[idx].saturating_add(rgb[0]);
+    buf[idx + 1] = buf[idx + 1].saturating_add(rgb[1]);
+    buf[idx + 2] = buf[idx + 2].saturating_add(rgb[2]);
+    buf[idx + 3] = 255;
+}
+
+/// Draw a crisp Bresenham line into an RGBA8 texture buffer.
+///
+/// # Arguments
+///
+/// - `&mut [u8]` - Destination RGBA8 buffer.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+/// - `(i32, i32)` - Start pixel coordinate.
+/// - `(i32, i32)` - End pixel coordinate.
+/// - `[u8; 4]` - Line RGBA color.
+fn draw_line_px(buf: &mut [u8], w: usize, h: usize, a: (i32, i32), b: (i32, i32), fg: [u8; 4]) {
+    let mut x0: i32 = a.0;
+    let mut y0: i32 = a.1;
+    let dx: i32 = (b.0 - a.0).abs();
+    let dy: i32 = -(b.1 - a.1).abs();
+    let sx: i32 = if a.0 < b.0 { 1 } else { -1 };
+    let sy: i32 = if a.1 < b.1 { 1 } else { -1 };
+    let mut err: i32 = dx + dy;
+    loop {
+        if x0 >= 0 && y0 >= 0 {
+            blend_pixel(buf, w, h, x0 as usize, y0 as usize, fg);
+        }
+        if x0 == b.0 && y0 == b.1 {
+            break;
+        }
+        let e2: i32 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/// Initialize a uniform dark broadcast scope canvas RGBA8 pixel buffer.
+///
+/// # Arguments
+///
+/// - `usize` - Texture width.
+/// - `usize` - Texture height.
+///
+/// # Returns
+///
+/// - `Vec<u8>`: Filled RGBA8 buffer.
+fn dark_scope_surface(w: usize, h: usize) -> Vec<u8> {
+    let mut bytes: Vec<u8> = vec![0; w * h * 4];
+    for px in bytes.as_chunks_mut::<4>().0 {
+        px[0] = 15;
+        px[1] = 18;
+        px[2] = 24;
+        px[3] = 255;
+    }
+    bytes
+}
+
+/// Pre-rasterize a 256x128 RGB + Luma log-scale broadcast histogram into one GPU texture.
+///
+/// # Arguments
+///
+/// - `&[[u32; 256]; 3]` - 256-bin R, G, B counts.
+///
+/// # Returns
+///
+/// - `ImageBuffer`: Ready-to-upload 256x128 RGBA8 histogram texture.
+pub(crate) fn rasterize_histogram_texture(hist: &[[u32; 256]; 3]) -> ImageBuffer {
+    let (w, h): (usize, usize) = (SCOPE_W, SCOPE_H);
+    let mut bytes: Vec<u8> = dark_scope_surface(w, h);
+    let grid: [u8; 4] = [140, 165, 190, 36];
+    for step in 1..4 {
+        let gy: usize = h * step / 4;
+        let gx: usize = w * step / 4;
+        for x in 0..w {
+            blend_pixel(&mut bytes, w, h, x, gy, grid);
+        }
+        for y in 0..h {
+            blend_pixel(&mut bytes, w, h, gx, y, grid);
+        }
+    }
+    let peak: f32 = (*hist.iter().flatten().max().unwrap_or(&1) as f32)
+        .max(1.0)
+        .ln_1p();
+    let tints: [[u8; 3]; 3] = [[210, 56, 52], [44, 196, 118], [52, 128, 225]];
+    let rim: [[u8; 4]; 3] = [
+        [255, 128, 118, 230],
+        [98, 240, 174, 230],
+        [114, 176, 255, 235],
+    ];
+    for x in 0..w {
+        let bin_i: usize = (x * 255) / (w - 1);
+        for (ch, (fill, top)) in tints.into_iter().zip(rim).enumerate() {
+            let count: u32 = hist[ch][bin_i];
+            let frac: f32 = (count as f32).ln_1p() / peak;
+            let bar_h: usize = ((frac * (h.saturating_sub(4)) as f32).round() as usize).min(h - 1);
+            if bar_h > 0 {
+                let y_top: usize = h.saturating_sub(bar_h);
+                for y in y_top..h {
+                    add_pixel(
+                        &mut bytes,
+                        w,
+                        h,
+                        x,
+                        y,
+                        [fill[0] / 2, fill[1] / 2, fill[2] / 2],
+                    );
+                }
+                blend_pixel(&mut bytes, w, h, x, y_top, top);
+            }
+        }
+    }
+    ImageBuffer::new(w as u32, h as u32, bytes)
+}
+
+/// Pre-rasterize a 256x128 IRE Luma Waveform scope into one GPU texture.
+///
+/// # Arguments
+///
+/// - `&ImageScopes` - Computed scope density grids.
+///
+/// # Returns
+///
+/// - `ImageBuffer`: Ready-to-upload 256x128 RGBA8 waveform texture.
+pub(crate) fn rasterize_waveform_texture(scopes: &ImageScopes) -> ImageBuffer {
+    let (w, h): (usize, usize) = (SCOPE_W, SCOPE_H);
+    let mut bytes: Vec<u8> = dark_scope_surface(w, h);
+    let grid: [u8; 4] = [140, 165, 190, 44];
+    for step in 1..4 {
+        let gy: usize = h * step / 4;
+        for x in 0..w {
+            blend_pixel(&mut bytes, w, h, x, gy, grid);
+        }
+    }
+    let sw: usize = scopes.get_scope_width().max(1);
+    let sh: usize = scopes.get_scope_height().max(1);
+    let data: &[f32] = scopes.get_waveform();
+    for y in 0..h {
+        let sy: usize = (y * sh / h).min(sh - 1);
+        let row_off: usize = sy * sw;
+        for x in 0..w {
+            let sx: usize = (x * sw / w).min(sw - 1);
+            let v: f32 = data[row_off + sx];
+            if v > 0.015 {
+                let alpha: u8 = (v.powf(0.55) * 240.0).clamp(24.0, 255.0) as u8;
+                blend_pixel(&mut bytes, w, h, x, y, [104, 240, 204, alpha]);
+            }
+        }
+    }
+    ImageBuffer::new(w as u32, h as u32, bytes)
+}
+
+/// Pre-rasterize a 256x128 3-column RGB Parade scope into one GPU texture.
+///
+/// # Arguments
+///
+/// - `&ImageScopes` - Computed scope density grids.
+///
+/// # Returns
+///
+/// - `ImageBuffer`: Ready-to-upload 256x128 RGBA8 parade texture.
+pub(crate) fn rasterize_parade_texture(scopes: &ImageScopes) -> ImageBuffer {
+    let (w, h): (usize, usize) = (SCOPE_W, SCOPE_H);
+    let mut bytes: Vec<u8> = dark_scope_surface(w, h);
+    let grid: [u8; 4] = [140, 165, 190, 44];
+    for step in 1..4 {
+        let gy: usize = h * step / 4;
+        for x in 0..w {
+            blend_pixel(&mut bytes, w, h, x, gy, grid);
+        }
+    }
+    let sep: [u8; 4] = [140, 165, 190, 72];
+    for k in 1..3 {
+        let sx: usize = w * k / 3;
+        for y in 0..h {
+            blend_pixel(&mut bytes, w, h, sx, y, sep);
+        }
+    }
+    let sw: usize = scopes.get_scope_width().max(1);
+    let sh: usize = scopes.get_scope_height().max(1);
+    let tints: [[u8; 3]; 3] = [[255, 108, 102], [96, 236, 154], [104, 168, 255]];
+    for (ch, tint) in tints.into_iter().enumerate() {
+        let x0: usize = w * ch / 3;
+        let x1: usize = w * (ch + 1) / 3;
+        let span: usize = (x1 - x0).max(1);
+        let data: &[f32] = &scopes.get_parade()[ch];
+        for y in 0..h {
+            let sy: usize = (y * sh / h).min(sh - 1);
+            let row_off: usize = sy * sw;
+            for x in x0..x1 {
+                let sx: usize = ((x - x0) * sw / span).min(sw - 1);
+                let v: f32 = data[row_off + sx];
+                if v > 0.015 {
+                    let alpha: u8 = (v.powf(0.55) * 240.0).clamp(24.0, 255.0) as u8;
+                    blend_pixel(&mut bytes, w, h, x, y, [tint[0], tint[1], tint[2], alpha]);
+                }
+            }
+        }
+    }
+    ImageBuffer::new(w as u32, h as u32, bytes)
+}
+
+/// Pre-rasterize a 128x128 circular Cb/Cr Vectorscope into one GPU texture.
+///
+/// # Arguments
+///
+/// - `&ImageScopes` - Computed scope density grids.
+///
+/// # Returns
+///
+/// - `ImageBuffer`: Ready-to-upload 128x128 RGBA8 vectorscope texture.
+pub(crate) fn rasterize_vectorscope_texture(scopes: &ImageScopes) -> ImageBuffer {
+    let side: usize = SCOPE_VEC;
+    let mut bytes: Vec<u8> = dark_scope_surface(side, side);
+    let half: i32 = (side / 2) as i32;
+    let rad: f32 = (side as f32) * 0.46;
+    let axis: [u8; 4] = [140, 165, 190, 56];
+    draw_line_px(
+        &mut bytes,
+        side,
+        side,
+        (4, half),
+        (side as i32 - 5, half),
+        axis,
+    );
+    draw_line_px(
+        &mut bytes,
+        side,
+        side,
+        (half, 4),
+        (half, side as i32 - 5),
+        axis,
+    );
+    draw_line_px(
+        &mut bytes,
+        side,
+        side,
+        (half, half),
+        (half - (rad * 0.52) as i32, half - (rad * 0.85) as i32),
+        [240, 178, 128, 130],
+    );
+    let ring_r: f32 = rad * 0.75;
+    let ring_col: [u8; 4] = [140, 165, 190, 52];
+    let mut prev: (i32, i32) = (half + ring_r.round() as i32, half);
+    for seg in 1..=64 {
+        let (s, c): (f32, f32) = (TAU * seg as f32 / 64.0).sin_cos();
+        let next: (i32, i32) = (
+            half + (ring_r * c).round() as i32,
+            half + (ring_r * s).round() as i32,
+        );
+        draw_line_px(&mut bytes, side, side, prev, next, ring_col);
+        prev = next;
+    }
+    let targets: [(f32, f32, [u8; 4]); 6] = [
+        (-0.115, 0.500, [255, 96, 96, 190]),
+        (0.385, 0.454, [240, 112, 240, 190]),
+        (0.500, -0.046, [104, 168, 255, 190]),
+        (0.115, -0.500, [96, 232, 232, 190]),
+        (-0.385, -0.454, [96, 236, 154, 190]),
+        (-0.500, 0.046, [246, 224, 96, 190]),
+    ];
+    for (cb_t, cr_t, col) in targets {
+        let tx: i32 = half + (cb_t * side as f32 * 0.72).round() as i32;
+        let ty: i32 = half - (cr_t * side as f32 * 0.72).round() as i32;
+        for d in -2..=2 {
+            if tx + d >= 0 && ty - 2 >= 0 {
+                blend_pixel(
+                    &mut bytes,
+                    side,
+                    side,
+                    (tx + d) as usize,
+                    (ty - 2) as usize,
+                    col,
+                );
+            }
+            if tx + d >= 0 && ty + 2 >= 0 {
+                blend_pixel(
+                    &mut bytes,
+                    side,
+                    side,
+                    (tx + d) as usize,
+                    (ty + 2) as usize,
+                    col,
+                );
+            }
+            if tx - 2 >= 0 && ty + d >= 0 {
+                blend_pixel(
+                    &mut bytes,
+                    side,
+                    side,
+                    (tx - 2) as usize,
+                    (ty + d) as usize,
+                    col,
+                );
+            }
+            if tx + 2 >= 0 && ty + d >= 0 {
+                blend_pixel(
+                    &mut bytes,
+                    side,
+                    side,
+                    (tx + 2) as usize,
+                    (ty + d) as usize,
+                    col,
+                );
+            }
+        }
+    }
+    let sz: usize = scopes.get_vectorscope_size().max(1);
+    let data: &[f32] = scopes.get_vectorscope();
+    for y in 0..side {
+        let sy: usize = (y * sz / side).min(sz - 1);
+        for x in 0..side {
+            let sx: usize = (x * sz / side).min(sz - 1);
+            let v: f32 = data[sy * sz + sx];
+            if v > 0.015 {
+                let cb: f32 = x as f32 / side as f32 - 0.5;
+                let cr: f32 = 0.5 - y as f32 / side as f32;
+                let r_ch: u8 = ((0.65 + cr * 1.4).clamp(0.15, 1.0) * 255.0) as u8;
+                let b_ch: u8 = ((0.65 + cb * 1.7).clamp(0.15, 1.0) * 255.0) as u8;
+                let g_ch: u8 = ((0.65 - 0.34 * cb - 0.71 * cr).clamp(0.15, 1.0) * 255.0) as u8;
+                let alpha: u8 = (v.powf(0.5) * 245.0).clamp(32.0, 255.0) as u8;
+                blend_pixel(&mut bytes, side, side, x, y, [r_ch, g_ch, b_ch, alpha]);
+            }
+        }
+    }
+    ImageBuffer::new(side as u32, side as u32, bytes)
+}
+
+/// Pre-rasterize the 11-zone exposure distribution bar into one GPU texture.
+///
+/// # Arguments
+///
+/// - `&ImageScopes` - Computed scope zone fractions.
+///
+/// # Returns
+///
+/// - `ImageBuffer`: Ready-to-upload 256x64 RGBA8 zones texture.
+pub(crate) fn rasterize_zones_texture(scopes: &ImageScopes) -> ImageBuffer {
+    let (w, h): (usize, usize) = (SCOPE_ZONES_W, SCOPE_ZONES_H);
+    let mut bytes: Vec<u8> = dark_scope_surface(w, h);
+    let zones: [f32; 11] = scopes.get_zones();
+    let peak: f32 = zones.iter().copied().fold(0.01_f32, f32::max);
+    for (i, &frac) in zones.iter().enumerate() {
+        let x0: usize = (i * w / 11) + 2;
+        let x1: usize = (((i + 1) * w) / 11).saturating_sub(2);
+        let bar_h: usize = ((frac / peak * (h.saturating_sub(6)) as f32).round() as usize)
+            .clamp(3, h.saturating_sub(2));
+        let y0: usize = h.saturating_sub(bar_h);
+        let tone: u8 = ((i as f32 / 10.0) * 225.0 + 25.0) as u8;
+        for y in y0..h {
+            for x in x0..x1 {
+                blend_pixel(&mut bytes, w, h, x, y, [tone, tone, tone, 255]);
+            }
+        }
+    }
+    ImageBuffer::new(w as u32, h as u32, bytes)
+}
+
+/// Rasterize all five broadcast scope GPU textures on a background worker thread.
+///
+/// # Arguments
+///
+/// - `&[[u32; 256]; 3]` - RGB histogram bins.
+/// - `&ImageScopes` - Computed broadcast scopes.
+///
+/// # Returns
+///
+/// - `ScopeTextures`: Complete set of pre-rasterized textures.
+pub(crate) fn rasterize_all_scopes(hist: &[[u32; 256]; 3], scopes: &ImageScopes) -> ScopeTextures {
+    ScopeTextures {
+        histogram: rasterize_histogram_texture(hist),
+        waveform: rasterize_waveform_texture(scopes),
+        parade: rasterize_parade_texture(scopes),
+        vectorscope: rasterize_vectorscope_texture(scopes),
+        zones: rasterize_zones_texture(scopes),
+    }
+}
+
+/// Computes multi-dimensional broadcast scopes and GPU textures asynchronously off the UI thread.
+///
+/// # Arguments
+///
 /// - `Desk` - Active editor signals.
 pub(crate) fn refresh_scopes(d: Desk) {
+    if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
+        refresh_video_scopes(d);
+        return;
+    }
     let Some(snap) = d.shot.try_get_untracked() else {
         return;
     };
-    process(
-        d,
+    run_background_task(
+        d.extras.scopes_epoch,
         move || {
             let rendered: Rgba32FImage = snap.doc.render();
-            Ok(Arc::new(Develop::compute_scopes(
-                &rendered, SCOPE_W, SCOPE_H, SCOPE_VEC,
-            )))
+            let scopes: ImageScopes =
+                Develop::compute_scopes(&rendered, SCOPE_W, SCOPE_H, SCOPE_VEC);
+            let textures: ScopeTextures = rasterize_all_scopes(&snap.hist, &scopes);
+            Ok((Arc::new(scopes), Arc::new(textures)))
         },
-        move |scopes: Arc<ImageScopes>| {
+        move |(scopes, textures): (Arc<ImageScopes>, Arc<ScopeTextures>)| {
             d.extras.scopes.set(Some(scopes));
+            d.extras.scope_textures.set(Some(textures));
             d.message(SCOPES_READY);
         },
+        move |err: String| d.message(&err),
     );
 }
 
-/// Runs photometric star FWHM/HFR/eccentricity diagnostics on the active layer.
+/// Computes broadcast scopes and GPU textures for the active Video Studio playhead off the UI thread.
 ///
 /// # Arguments
+///
+/// - `Desk` - Active editor signals.
+pub(crate) fn refresh_video_scopes(d: Desk) {
+    let mut vs: VideoSession = d.extras.video.get_untracked();
+    let t: f64 = vs.get_project().get_playhead_sec();
+    run_background_task(
+        d.extras.scopes_epoch,
+        move || {
+            let frame: Rgba32FImage = vs.render_frame_at(t)?;
+            let hist: [[u32; 256]; 3] = Develop::visible_histogram(&frame);
+            let scopes: ImageScopes = Develop::compute_scopes(&frame, SCOPE_W, SCOPE_H, SCOPE_VEC);
+            let textures: ScopeTextures = rasterize_all_scopes(&hist, &scopes);
+            Ok((Arc::new(scopes), Arc::new(textures)))
+        },
+        move |(scopes, textures): (Arc<ImageScopes>, Arc<ScopeTextures>)| {
+            d.extras.scopes.set(Some(scopes));
+            d.extras.scope_textures.set(Some(textures));
+            d.message(SCOPES_READY);
+        },
+        move |err: String| d.message(&err),
+    );
+}
+
+/// Runs photometric star FWHM/HFR/eccentricity diagnostics on the active layer off the UI thread.
+///
+/// # Arguments
+///
 /// - `Desk` - Active editor signals.
 pub(crate) fn run_star_diagnostics(d: Desk) {
     let Some(snap) = d.shot.try_get_untracked() else {
         return;
     };
-    process(
+    run_cancellable_job(
         d,
-        move || {
+        SCOPES_MEASURE_STARS,
+        move |_cancel: Arc<AtomicBool>| {
             let report: StarFieldReport = Astro::measure_stars(snap.doc.active_image(), 4.5)?;
             Ok(Arc::new(report))
         },
@@ -47,10 +505,12 @@ pub(crate) fn run_star_diagnostics(d: Desk) {
 /// Formats full multi-space color telemetry rows for a [`ColorSample`].
 ///
 /// # Arguments
+///
 /// - `ColorSample` - Sampled color telemetry across all color spaces.
 ///
 /// # Returns
-/// `Vec<NodeId>` - Display rows covering sRGB8/16, HSL, HSV, Lab, OKLab, CMYK and EV.
+///
+/// - `Vec<NodeId>`: Display rows covering sRGB8/16, HSL, HSV, Lab, OKLab, CMYK and EV.
 pub(crate) fn color_sample_rows(sample: ColorSample) -> Vec<NodeId> {
     let [r8, g8, b8, _]: [u8; 4] = sample.get_srgb8();
     let [r16, g16, b16, _]: [u16; 4] = sample.get_srgb16();
@@ -96,12 +556,14 @@ pub(crate) fn color_sample_rows(sample: ColorSample) -> Vec<NodeId> {
 /// Renders the standalone Broadcast Scopes & Multi-Dimensional Telemetry workspace panel.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
 ///
 /// # Returns
-/// `Vec<NodeId>` - Visual scopes, percentiles, 11-zone exposure bar, probe and star diagnostics.
+///
+/// - `Vec<NodeId>`: Visual texture scopes, percentiles, 11-zone bar, probe and star diagnostics.
 pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
-    if d.extras.scopes.get_untracked().is_none() && !d.busy.get_untracked() {
+    if d.extras.scope_textures.get_untracked().is_none() {
         refresh_scopes(d);
     }
     let body: NodeId = dynamic(move || {
@@ -143,13 +605,13 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                     &format!("{} / {} px", lr.get_shadows(), lr.get_highlights()),
                 ),
                 title(WAVEFORM_TITLE),
-                waveform_canvas(d),
+                waveform_canvas(d, 72.0),
                 title(PARADE_TITLE),
-                parade_canvas(d),
+                parade_canvas(d, 72.0),
                 title(VECTORSCOPE_TITLE),
-                vectorscope_canvas(d),
+                vectorscope_canvas(d, 108.0),
                 title(ZONES_TITLE),
-                zones_canvas(d),
+                zones_canvas(d, 44.0),
             ]);
         } else {
             nodes.push(label(SCOPES_EMPTY));
@@ -157,11 +619,13 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
         if let Some((x, y)) = d.probe.get()
             && let Some(snap) = d.shot.try_get()
         {
-            let img: Rgba32FImage = snap.doc.render();
-            if let Some(sample) = Develop::probe_color(&img, x, y, 0) {
-                nodes.push(title(PROBE_MULTI_TITLE));
-                nodes.extend(color_sample_rows(sample));
-            }
+            let pixel: [f32; 4] = snap
+                .doc
+                .sample_composite(x, y)
+                .unwrap_or_else(|| snap.doc.active_image().get_pixel(x, y).0);
+            let sample: ColorSample = ColorSample::from_linear(pixel);
+            nodes.push(title(PROBE_MULTI_TITLE));
+            nodes.extend(color_sample_rows(sample));
         }
         if let Some(stars) = d.extras.stars_report.get() {
             nodes.extend([
@@ -196,300 +660,239 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
             button(SCOPES_REFRESH, true, move || refresh_scopes(d)),
             button(SCOPES_MEASURE_STARS, false, move || run_star_diagnostics(d)),
         ]),
-        graph(d),
+        histogram_canvas(d, 64.0),
         body,
     ]
 }
 
-/// Renders a real clipped Luma Waveform scope canvas from `d.extras.scopes`.
+/// Renders the compact horizontal dockable broadcast scopes drawer beneath the main viewport.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
 ///
 /// # Returns
-/// `NodeId` - Retained canvas node.
-pub(crate) fn waveform_canvas(d: Desk) -> NodeId {
-    let painter = move |b: Rect, list: &mut DisplayList| {
-        if b.get_width() < 4.0 || b.get_height() < 4.0 {
-            return;
-        }
-        list.push(DrawCommand::PushClip(b));
-        let grid_color: Color = Color::rgba(140, 165, 190, 48);
-        for step in 1..4 {
-            let gy: f32 = b.get_y() + b.get_height() * (step as f32 / 4.0);
-            stroke(
-                list,
-                Point::new(b.get_x(), gy),
-                Point::new(b.get_x() + b.get_width(), gy),
-                grid_color,
-                1.0,
-            );
-        }
-        if let Some(scopes) = d.extras.scopes.get_untracked() {
-            let sw: usize = scopes.get_scope_width();
-            let sh: usize = scopes.get_scope_height();
-            let grid: &[f32] = scopes.get_waveform();
-            let cw: f32 = (b.get_width() / sw.max(1) as f32).max(1.0);
-            let ch: f32 = (b.get_height() / sh.max(1) as f32).max(1.0);
-            for row_i in 0..sh {
-                for col_i in 0..sw {
-                    let v: f32 = grid[row_i * sw + col_i];
-                    if v > 0.02 {
-                        let alpha: u8 = (v.powf(0.55) * 235.0).clamp(20.0, 255.0) as u8;
-                        list.push(DrawCommand::FillRoundedRect {
-                            rect: Rect::new(
-                                b.get_x() + col_i as f32 * cw,
-                                b.get_y() + row_i as f32 * ch,
-                                cw + 0.5,
-                                ch + 0.5,
-                            ),
-                            color: Color::rgba(108, 240, 206, alpha),
-                            radius: CornerRadius::all(0.0),
-                            border: Border::default(),
-                        });
-                    }
-                }
-            }
-        }
-        list.push(DrawCommand::PopClip);
+///
+/// - `NodeId`: Dockable multi-scope horizontal strip.
+pub(crate) fn dockable_scopes_drawer(d: Desk) -> NodeId {
+    if d.extras.scope_textures.get_untracked().is_none() {
+        refresh_scopes(d);
+    }
+    let card_style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::Grow(FlexFactor::One)
+        Flex::Basis(Length::Number(0.0))
+        Width::Min(Length::Number(0.0))
+        Space::Gap(Length::Number(3.0))
     };
-    let style: Style = scope_canvas_style(92.0);
-    let node: NodeId = Context::current().canvas(style, painter);
-    canvas::watch(node, move || {
-        let _: Option<Arc<ImageScopes>> = d.extras.scopes.get();
+    let hist_card: NodeId =
+        view! { column{style:card_style {label(DOCK_HIST_LABEL)} {histogram_canvas(d, 88.0)}} };
+    let wave_card: NodeId =
+        view! { column{style:card_style {label(DOCK_WAVE_LABEL)} {waveform_canvas(d, 88.0)}} };
+    let parade_card: NodeId =
+        view! { column{style:card_style {label(DOCK_PARADE_LABEL)} {parade_canvas(d, 88.0)}} };
+    let vec_card: NodeId =
+        view! { column{style:card_style {label(DOCK_VEC_LABEL)} {vectorscope_canvas(d, 88.0)}} };
+    let strip_style: Style = style! {
+        Flex::Direction(FlexDirection::Row)
+        Flex::AlignItems(AlignItems::Stretch)
+        Flex::Shrink(FlexFactor::Number(0.0))
+        Width::Size(Length::Percent(100.0))
+        Space::Gap(Length::Number(6.0))
+        Space::Padding(Edges::all(6.0))
+        Paint::Background(panel_bg(d.extras.studio_theme.get_untracked(), theme()))
+        Paint::Radius(Length::Number(6.0))
+        Layout::Overflow(Overflow::Hidden)
+    };
+    let strip: NodeId =
+        view! { row{style:strip_style {hist_card} {wave_card} {parade_card} {vec_card}} };
+    Context::current().bind_style(strip, move || {
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
+        style! {
+            strip_style
+            Paint::Background(panel_bg(preset, tok))
+            Paint::Border(Border::new(1.0, tok.get_palette().get_border()))
+        }
     });
-    node
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[strip]),
+        (),
+    );
+    strip
 }
 
-/// Renders a real 3-column RGB Parade scope canvas from `d.extras.scopes`.
+/// Mount a single GPU-texture scope canvas reading one field from `ScopeTextures`.
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
+/// - `f32` - Logical canvas height.
+/// - `bool` - True to center a 1:1 square viewport inside the canvas bounds.
+/// - `F` - Texture selector closure.
 ///
 /// # Returns
-/// `NodeId` - Retained canvas node.
-pub(crate) fn parade_canvas(d: Desk) -> NodeId {
+///
+/// - `NodeId`: Single-image retained canvas node.
+fn texture_scope_canvas<F>(d: Desk, height: f32, preserve_square: bool, select: F) -> NodeId
+where
+    F: Fn(&ScopeTextures) -> ImageBuffer + 'static,
+{
     let painter = move |b: Rect, list: &mut DisplayList| {
         if b.get_width() < 4.0 || b.get_height() < 4.0 {
             return;
         }
-        list.push(DrawCommand::PushClip(b));
-        let third: f32 = b.get_width() / 3.0;
-        let sep_color: Color = Color::rgba(140, 165, 190, 64);
-        for k in 1..3 {
-            let sx: f32 = b.get_x() + third * k as f32;
-            stroke(
-                list,
-                Point::new(sx, b.get_y()),
-                Point::new(sx, b.get_y() + b.get_height()),
-                sep_color,
-                1.0,
-            );
-        }
-        if let Some(scopes) = d.extras.scopes.get_untracked() {
-            let sw: usize = scopes.get_scope_width();
-            let sh: usize = scopes.get_scope_height();
-            let cw: f32 = (third / sw.max(1) as f32).max(1.0);
-            let ch: f32 = (b.get_height() / sh.max(1) as f32).max(1.0);
-            let tints: [(u8, u8, u8); 3] = [(255, 108, 102), (96, 236, 154), (104, 168, 255)];
-            for (ch_i, (r, g, bl)) in tints.into_iter().enumerate() {
-                let ox: f32 = b.get_x() + third * ch_i as f32;
-                let grid: &[f32] = &scopes.get_parade()[ch_i];
-                for row_i in 0..sh {
-                    for col_i in 0..sw {
-                        let v: f32 = grid[row_i * sw + col_i];
-                        if v > 0.02 {
-                            let alpha: u8 = (v.powf(0.55) * 235.0).clamp(20.0, 255.0) as u8;
-                            list.push(DrawCommand::FillRoundedRect {
-                                rect: Rect::new(
-                                    ox + col_i as f32 * cw,
-                                    b.get_y() + row_i as f32 * ch,
-                                    cw + 0.5,
-                                    ch + 0.5,
-                                ),
-                                color: Color::rgba(r, g, bl, alpha),
-                                radius: CornerRadius::all(0.0),
-                                border: Border::default(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        list.push(DrawCommand::PopClip);
-    };
-    let style: Style = scope_canvas_style(92.0);
-    let node: NodeId = Context::current().canvas(style, painter);
-    canvas::watch(node, move || {
-        let _: Option<Arc<ImageScopes>> = d.extras.scopes.get();
-    });
-    node
-}
-
-/// Renders a real circular Cb/Cr Vectorscope canvas with skin-tone line from `d.extras.scopes`.
-///
-/// # Arguments
-/// - `Desk` - Active editor signals.
-///
-/// # Returns
-/// `NodeId` - Retained canvas node.
-pub(crate) fn vectorscope_canvas(d: Desk) -> NodeId {
-    let painter = move |b: Rect, list: &mut DisplayList| {
-        if b.get_width() < 4.0 || b.get_height() < 4.0 {
-            return;
-        }
-        list.push(DrawCommand::PushClip(b));
-        let side: f32 = b.get_width().min(b.get_height()) - 8.0;
-        let cx: f32 = b.get_x() + b.get_width() * 0.5;
-        let cy: f32 = b.get_y() + b.get_height() * 0.5;
-        let rad: f32 = side * 0.5;
-        let axis_col: Color = Color::rgba(140, 165, 190, 56);
-        stroke(
-            list,
-            Point::new(cx - rad, cy),
-            Point::new(cx + rad, cy),
-            axis_col,
-            1.0,
-        );
-        stroke(
-            list,
-            Point::new(cx, cy - rad),
-            Point::new(cx, cy + rad),
-            axis_col,
-            1.0,
-        );
-        let skin_col: Color = Color::rgba(240, 178, 128, 120);
-        stroke(
-            list,
-            Point::new(cx, cy),
-            Point::new(cx - rad * 0.52, cy - rad * 0.85),
-            skin_col,
-            1.2,
-        );
-        let ring_r: f32 = rad * 0.75;
-        let ring_col: Color = Color::rgba(140, 165, 190, 44);
-        let mut prev_pt: Point = Point::new(cx + ring_r, cy);
-        for seg in 1..=36 {
-            let (s, c): (f32, f32) = (TAU * seg as f32 / 36.0).sin_cos();
-            let next_pt: Point = Point::new(cx + ring_r * c, cy + ring_r * s);
-            stroke(list, prev_pt, next_pt, ring_col, 1.0);
-            prev_pt = next_pt;
-        }
-        let targets: [(f32, f32, Color); 6] = [
-            (-0.115, 0.500, Color::rgba(255, 96, 96, 170)),
-            (0.385, 0.454, Color::rgba(240, 112, 240, 170)),
-            (0.500, -0.046, Color::rgba(104, 168, 255, 170)),
-            (0.115, -0.500, Color::rgba(96, 232, 232, 170)),
-            (-0.385, -0.454, Color::rgba(96, 236, 154, 170)),
-            (-0.500, 0.046, Color::rgba(246, 224, 96, 170)),
-        ];
-        for (cb_t, cr_t, col) in targets {
-            let tx: f32 = cx + cb_t * side * 0.75;
-            let ty: f32 = cy - cr_t * side * 0.75;
-            list.push(DrawCommand::FillRoundedRect {
-                rect: Rect::new(tx - 3.0, ty - 3.0, 6.0, 6.0),
-                color: Color::rgba(0, 0, 0, 0),
-                radius: CornerRadius::all(1.0),
-                border: Border::new(1.0, col),
+        if let Some(textures) = d.extras.scope_textures.get_untracked() {
+            let buffer: ImageBuffer = select(&textures);
+            let target: Rect = if preserve_square {
+                let side: f32 = b.get_width().min(b.get_height());
+                Rect::new(
+                    b.get_x() + (b.get_width() - side) * 0.5,
+                    b.get_y() + (b.get_height() - side) * 0.5,
+                    side,
+                    side,
+                )
+            } else {
+                b
+            };
+            list.push(DrawCommand::PushClip(b));
+            list.push(DrawCommand::Image {
+                rect: target,
+                buffer,
+                radius: CornerRadius::all(3.0),
+                opacity: 1.0,
             });
+            list.push(DrawCommand::PopClip);
         }
-        if let Some(scopes) = d.extras.scopes.get_untracked() {
-            let sz: usize = scopes.get_vectorscope_size();
-            let grid: &[f32] = scopes.get_vectorscope();
-            let cell: f32 = (side / sz.max(1) as f32).max(1.0);
-            let ox: f32 = cx - rad;
-            let oy: f32 = cy - rad;
-            for row_i in 0..sz {
-                for col_i in 0..sz {
-                    let v: f32 = grid[row_i * sz + col_i];
-                    if v > 0.02 {
-                        let cb: f32 = col_i as f32 / sz.max(1) as f32 - 0.5;
-                        let cr: f32 = 0.5 - row_i as f32 / sz.max(1) as f32;
-                        let r_ch: u8 = ((0.65 + cr * 1.4).clamp(0.15, 1.0) * 255.0) as u8;
-                        let b_ch: u8 = ((0.65 + cb * 1.7).clamp(0.15, 1.0) * 255.0) as u8;
-                        let g_ch: u8 =
-                            ((0.65 - 0.34 * cb - 0.71 * cr).clamp(0.15, 1.0) * 255.0) as u8;
-                        let alpha: u8 = (v.powf(0.5) * 240.0).clamp(32.0, 255.0) as u8;
-                        list.push(DrawCommand::FillRoundedRect {
-                            rect: Rect::new(
-                                ox + col_i as f32 * cell,
-                                oy + row_i as f32 * cell,
-                                cell + 0.5,
-                                cell + 0.5,
-                            ),
-                            color: Color::rgba(r_ch, g_ch, b_ch, alpha),
-                            radius: CornerRadius::all(0.0),
-                            border: Border::default(),
-                        });
-                    }
-                }
-            }
-        }
-        list.push(DrawCommand::PopClip);
     };
-    let style: Style = scope_canvas_style(124.0);
+    let style: Style = scope_canvas_style(height);
     let node: NodeId = Context::current().canvas(style, painter);
     canvas::watch(node, move || {
-        let _: Option<Arc<ImageScopes>> = d.extras.scopes.get();
+        let _: Option<Arc<ScopeTextures>> = d.extras.scope_textures.get();
     });
     node
 }
 
-/// Renders the 11-Zone Exposure Distribution Bar (Zone 0..=X).
+/// Renders the texture-backed RGB Histogram scope canvas (1 `DrawCommand::Image`).
 ///
 /// # Arguments
+///
 /// - `Desk` - Active editor signals.
+/// - `f32` - Height in logical pixels.
 ///
 /// # Returns
-/// `NodeId` - Retained canvas node.
-pub(crate) fn zones_canvas(d: Desk) -> NodeId {
+///
+/// - `NodeId`: Retained canvas node.
+pub(crate) fn histogram_canvas(d: Desk, height: f32) -> NodeId {
     let painter = move |b: Rect, list: &mut DisplayList| {
         if b.get_width() < 4.0 || b.get_height() < 4.0 {
             return;
         }
-        list.push(DrawCommand::PushClip(b));
-        if let Some(scopes) = d.extras.scopes.get_untracked() {
-            let zones: [f32; 11] = scopes.get_zones();
-            let peak: f32 = zones.iter().copied().fold(0.01_f32, f32::max);
-            let slot_w: f32 = b.get_width() / 11.0;
-            for (i, &frac) in zones.iter().enumerate() {
-                let h: f32 = (frac / peak * (b.get_height() - 6.0)).max(2.0);
-                let tone: u8 = ((i as f32 / 10.0) * 225.0 + 25.0) as u8;
-                list.push(DrawCommand::FillRoundedRect {
-                    rect: Rect::new(
-                        b.get_x() + i as f32 * slot_w + 1.5,
-                        b.get_y() + b.get_height() - h,
-                        (slot_w - 3.0).max(1.0),
-                        h,
-                    ),
-                    color: Color::rgb(tone, tone, tone),
-                    radius: CornerRadius::all(1.5),
-                    border: Border::default(),
-                });
-            }
+        let buffer: Option<ImageBuffer> = d
+            .extras
+            .scope_textures
+            .get_untracked()
+            .map(|t: Arc<ScopeTextures>| t.get_histogram().clone())
+            .or_else(|| {
+                d.shot
+                    .try_get_untracked()
+                    .map(|s: Arc<Snapshot>| s.hist_texture.clone())
+            });
+        if let Some(buffer) = buffer {
+            list.push(DrawCommand::PushClip(b));
+            list.push(DrawCommand::Image {
+                rect: b,
+                buffer,
+                radius: CornerRadius::all(3.0),
+                opacity: 1.0,
+            });
+            list.push(DrawCommand::PopClip);
         }
-        list.push(DrawCommand::PopClip);
     };
-    let style: Style = scope_canvas_style(56.0);
+    let style: Style = scope_canvas_style(height);
     let node: NodeId = Context::current().canvas(style, painter);
     canvas::watch(node, move || {
-        let _: Option<Arc<ImageScopes>> = d.extras.scopes.get();
+        let _: Option<Arc<ScopeTextures>> = d.extras.scope_textures.get();
+        let _: Option<Arc<Snapshot>> = d.shot.try_get();
     });
     node
+}
+
+/// Renders the texture-backed Luma Waveform scope canvas (1 `DrawCommand::Image`).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `f32` - Height in logical pixels.
+///
+/// # Returns
+///
+/// - `NodeId`: Retained canvas node.
+pub(crate) fn waveform_canvas(d: Desk, height: f32) -> NodeId {
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| {
+        t.get_waveform().clone()
+    })
+}
+
+/// Renders the texture-backed 3-column RGB Parade scope canvas (1 `DrawCommand::Image`).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `f32` - Height in logical pixels.
+///
+/// # Returns
+///
+/// - `NodeId`: Retained canvas node.
+pub(crate) fn parade_canvas(d: Desk, height: f32) -> NodeId {
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| t.get_parade().clone())
+}
+
+/// Renders the texture-backed circular Cb/Cr Vectorscope canvas (1 `DrawCommand::Image`).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `f32` - Height in logical pixels.
+///
+/// # Returns
+///
+/// - `NodeId`: Retained canvas node.
+pub(crate) fn vectorscope_canvas(d: Desk, height: f32) -> NodeId {
+    texture_scope_canvas(d, height, true, |t: &ScopeTextures| {
+        t.get_vectorscope().clone()
+    })
+}
+
+/// Renders the texture-backed 11-Zone Exposure Distribution Bar (1 `DrawCommand::Image`).
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+/// - `f32` - Height in logical pixels.
+///
+/// # Returns
+///
+/// - `NodeId`: Retained canvas node.
+pub(crate) fn zones_canvas(d: Desk, height: f32) -> NodeId {
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| t.get_zones().clone())
 }
 
 /// Builds consistent flat-bordered dark canvas styling for scope widgets.
 ///
 /// # Arguments
+///
 /// - `f32` - Canvas height in logical pixels.
 ///
 /// # Returns
-/// `Style` - Clipped flat scope container style.
+///
+/// - `Style`: Clipped flat scope container style.
 fn scope_canvas_style(height: f32) -> Style {
     style! {
         Width::Size(Length::Percent(100.0))
         Height::Size(Length::Number(height))
         Paint::Background(Color::hex(0x0f1217))
+        Paint::Radius(Length::Number(3.0))
         Layout::Overflow(Overflow::Hidden)
     }
 }
@@ -497,11 +900,13 @@ fn scope_canvas_style(height: f32) -> Style {
 /// Formats one key-value telemetry row for scopes panels.
 ///
 /// # Arguments
+///
 /// - `&str` - Metric label.
 /// - `&str` - Formatted value.
 ///
 /// # Returns
-/// `NodeId` - Aligned row node.
+///
+/// - `NodeId`: Aligned row node.
 fn scope_metric(key: &str, value: &str) -> NodeId {
     row(vec![label(key), spacer(), title(value)])
 }

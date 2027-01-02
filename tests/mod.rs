@@ -8,6 +8,7 @@ mod replace;
 #[cfg(not(target_arch = "wasm32"))]
 mod source;
 mod studio;
+mod studio_ui_w1;
 #[cfg(not(target_arch = "wasm32"))]
 mod workflow;
 
@@ -15,6 +16,7 @@ mod workflow;
 use {
     darkroom_document::{Blend, Document, Edit, GradientShape, Layer, SelectionOp},
     darkroom_formats::{Formats, PsdBlend, PsdLayer},
+    darkroom_video::{ClipKind, TimelineProject, VideoClip, VideoSession},
     image::{ColorType, DynamicImage, ImageBuffer, ImageError, Rgba, Rgba32FImage, open},
     std::{
         fs,
@@ -24,11 +26,16 @@ use {
     tempfile::{TempDir, tempdir},
 };
 use {
-    euv::{App, SystemEvent, WindowEvent, WindowId},
-    euv_automation::{AutomationError, UiAutomator, UiSelector},
+    euv::{App, DrawCommand, KeyCode, KeyEvent, Modifiers, SystemEvent, WindowEvent, WindowId},
+    euv_automation::{
+        AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator, UiSelector,
+    },
     euv_darkroom::{Darkroom, Studio},
     serde_json::{Value, from_str, json},
-    std::{thread::sleep, time::Duration},
+    std::{
+        thread::sleep,
+        time::{Duration, Instant},
+    },
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]

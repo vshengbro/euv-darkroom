@@ -6,14 +6,16 @@ mod catalog;
 mod dispatch;
 mod engine;
 mod protocol;
+mod sandbox;
+mod validation;
 
-pub use {catalog::*, engine::*, protocol::*};
+pub use {catalog::*, engine::*, protocol::*, sandbox::*};
 
 use darkroom_astro::{
     Astro, Combine, CometOptions, DeconvolveOptions, DerotationOptions, DrizzleOptions,
     FrameDecision, MasterKind, Offset, Registration, StackOptions, StackResult, StarFieldReport,
 };
-use darkroom_core::{BlendMode, ColorSample, ResampleFilter};
+use darkroom_core::{BlendMode, ColorMath, ColorSample, ResampleFilter, Resampler};
 use darkroom_develop::{
     Adjustments, ColorGrade, CubeLut, DenoiseProfile, Develop, ImageScopes, LensCorrection,
     UnsharpMask,
@@ -24,7 +26,7 @@ use darkroom_document::{
     PaintTool, RetouchBrush, SelectionOp,
 };
 use darkroom_formats::{
-    ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
+    ExportBitDepth, ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
 };
 use darkroom_video::{
     AspectPreset, AudioClip, AudioTrack, ClipKind, ClipTransform, ClipTransition, CropRect,
@@ -33,11 +35,16 @@ use darkroom_video::{
 };
 use image::{Rgba, Rgba32FImage};
 use lombok_macros::Data;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, from_value, to_string, to_value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, Error, Stdin, Stdout, Write, stdin, stdout},
 };

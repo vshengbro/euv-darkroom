@@ -6,15 +6,31 @@ mod psd;
 mod raw;
 mod roundtrip;
 mod ser;
+mod wave1;
 
 use darkroom_formats::{
-    ExportBitDepth, ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
-    RawHighlightMode, RawWhiteBalance, SerWindow, WorkingColorSpace,
+    AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, MediaMetadata,
+    PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
+    SerWindow, WorkingColorSpace, XmpSidecar,
 };
-use image::{DynamicImage, ImageFormat, Rgba, Rgba32FImage, RgbaImage};
+use flate2::read::ZlibDecoder;
+use image::{
+    AnimationDecoder, DynamicImage, ImageFormat, Rgba, Rgba32FImage, RgbaImage,
+    codecs::png::{ApngDecoder, PngDecoder},
+    metadata::LoopCount,
+};
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    path::Path,
 };
-use std::{env, fs, io::Cursor, slice::from_ref};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{Cursor, Read},
+    num::NonZeroU32,
+    slice::from_ref,
+    str,
+    time::Instant,
+};

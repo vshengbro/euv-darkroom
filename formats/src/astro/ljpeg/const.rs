@@ -1,0 +1,14 @@
+pub(crate) const LJPEG_ERROR_MARKER: &str = "invalid Lossless JPEG SOF3 marker stream";
+pub(crate) const LJPEG_ERROR_TABLE: &str = "invalid Lossless JPEG Huffman table";
+pub(crate) const LJPEG_ERROR_PARAMS: &str = "unsupported Lossless JPEG SOF3 parameters";
+pub(crate) const LJPEG_ERROR_DATA: &str = "truncated or corrupt Lossless JPEG scan data";
+pub(crate) const LJPEG_MARKER_SOI: u8 = 0xD8;
+pub(crate) const LJPEG_MARKER_EOI: u8 = 0xD9;
+pub(crate) const LJPEG_MARKER_SOF3: u8 = 0xC3;
+pub(crate) const LJPEG_MARKER_DHT: u8 = 0xC4;
+pub(crate) const LJPEG_MARKER_DRI: u8 = 0xDD;
+pub(crate) const LJPEG_MARKER_SOS: u8 = 0xDA;
+pub(crate) const LJPEG_MARKER_RST0: u8 = 0xD0;
+pub(crate) const LJPEG_MARKER_RST7: u8 = 0xD7;
+pub(crate) const LJPEG_FAST_BITS: u32 = 8;
+pub(crate) const LJPEG_FAST_SIZE: usize = 1 << LJPEG_FAST_BITS;

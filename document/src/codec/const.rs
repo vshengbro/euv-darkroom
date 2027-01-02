@@ -1,5 +1,6 @@
 pub(crate) const PROJECT_VERSION_V1: u32 = 1;
 pub(crate) const PROJECT_VERSION_V2: u32 = 2;
+pub(crate) const V4_GROUPS_MAGIC: &[u8; 4] = b"GRPS";
 pub(crate) const CURVE_CHANNELS: usize = 4;
 pub(crate) const CURVE_POINTS: usize = 5;
 pub(crate) const CURVE_SAMPLES: usize = CURVE_CHANNELS * CURVE_POINTS;

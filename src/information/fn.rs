@@ -765,11 +765,12 @@ fn warning_button(d: Desk) -> NodeId {
         _ => EuvButtonVariant::Secondary,
     };
     ctx.bind_style(node, move || {
+        let live: ThemeTokens = live_theme();
         let mut style: Style = base;
         let _: Color = EuvButton::apply_state_paint(
             style.get_mut_paint(),
             variant(),
-            tokens,
+            live,
             hovered.get(),
             pressed.get(),
         );
@@ -793,8 +794,9 @@ fn warning_button(d: Desk) -> NodeId {
         name.to_owned()
     });
     ctx.bind_style(caption, move || {
+        let live: ThemeTokens = live_theme();
         let (_, color, _): (Option<Color>, Color, Option<Color>) =
-            EuvButton::state_colors(variant(), tokens.get_palette(), false, false);
+            EuvButton::state_colors(variant(), live.get_palette(), false, false);
         let label: Style = label_style(base.get_text().get_font_size(), color);
         style! {
             label

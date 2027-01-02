@@ -1,148 +1,677 @@
 use super::*;
 
-/// Handles one incoming MCP JSON-RPC 2.0 request or notification line.
+/// Handles one incoming MCP 2025 JSON-RPC 2.0 message line and returns outbound notifications plus reply.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Active stateful agent engine.
 /// - `&str` - Raw JSON-RPC line.
 ///
 /// # Returns
-/// `Option<String>` - Serialized JSON-RPC response, or `None` for notifications.
-pub(crate) fn handle_mcp_line(engine: &mut AgentEngine, line: &str) -> Option<String> {
+/// `(Vec<String>, Option<String>)` - Queued server notifications and optional JSON-RPC response.
+pub(crate) fn handle_mcp_line_with_notifications(
+    engine: &mut AgentEngine,
+    line: &str,
+) -> (Vec<String>, Option<String>) {
     let parsed: Value = match from_str(line) {
         Ok(v) => v,
         Err(_) => {
-            return Some(rpc_error(Value::Null, ERR_RPC_PARSE_CODE, ERR_JSON_PARSE));
+            return (
+                Vec::new(),
+                Some(rpc_error(Value::Null, ERR_RPC_PARSE_CODE, ERR_JSON_PARSE)),
+            );
         }
     };
     let id: Option<Value> = parsed.get("id").cloned();
     let method: &str = parsed.get(KEY_METHOD).and_then(Value::as_str).unwrap_or("");
     let params: Value = parsed.get(KEY_PARAMS).cloned().unwrap_or(Value::Null);
+    if method == METHOD_CANCELLED {
+        if let Some(cancel_id) = params.get(KEY_REQUEST_ID) {
+            engine.cancel_request(canonical_id_key(cancel_id));
+        }
+        return (Vec::new(), None);
+    }
     if id.is_none() || method == METHOD_INITIALIZED {
-        return None;
+        return (Vec::new(), None);
     }
     let req_id: Value = id.unwrap_or(Value::Null);
+    let req_id_key: String = canonical_id_key(&req_id);
+    if engine.take_cancelled(&req_id_key) {
+        return (
+            Vec::new(),
+            Some(rpc_error(
+                req_id,
+                ERR_RPC_CANCELLED_CODE,
+                ERR_REQUEST_CANCELLED,
+            )),
+        );
+    }
+    let _: Vec<String> = engine.drain_notifications();
     let reply: String = match method {
-        METHOD_INITIALIZE => {
-            let result: Value = build_initialize_result();
-            rpc_ok(req_id, result)
-        }
+        METHOD_INITIALIZE => rpc_ok(req_id, build_initialize_result()),
         METHOD_PING => rpc_ok(req_id, Value::Object(Map::new())),
-        METHOD_TOOLS_LIST => {
-            let tools: Vec<Value> = ToolCatalog::all()
-                .into_iter()
-                .map(|def: ToolDefinition| {
-                    let mut obj: Map<String, Value> = Map::new();
-                    obj.insert(KEY_NAME.to_string(), Value::String(def.get_name().clone()));
-                    obj.insert(
-                        KEY_DESCRIPTION.to_string(),
-                        Value::String(def.get_description().clone()),
-                    );
-                    obj.insert(KEY_INPUT_SCHEMA.to_string(), def.get_input_schema().clone());
-                    Value::Object(obj)
-                })
-                .collect();
-            let mut res: Map<String, Value> = Map::new();
-            res.insert(KEY_TOOLS.to_string(), Value::Array(tools));
-            rpc_ok(req_id, Value::Object(res))
-        }
-        METHOD_TOOLS_CALL => {
-            let name: String = match params.get(KEY_NAME).and_then(Value::as_str) {
-                Some(n) => n.to_string(),
-                None => {
-                    return Some(rpc_error(
-                        req_id,
-                        ERR_RPC_PARAMS_CODE,
-                        ERR_MISSING_TOOL_NAME,
-                    ));
-                }
-            };
-            let args: Value = params
-                .get(KEY_ARGUMENTS)
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            let session_id: Option<String> = args
-                .get(KEY_SESSION_ID)
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let resp: AgentResponse = engine.call(AgentRequest::new(name, session_id, args));
-            let text: String = to_string(&resp).unwrap_or_default();
-            let mut item: Map<String, Value> = Map::new();
-            item.insert(KEY_TYPE.to_string(), Value::String(KEY_TEXT.to_string()));
-            item.insert(KEY_TEXT.to_string(), Value::String(text));
-            let mut res: Map<String, Value> = Map::new();
-            res.insert(
-                KEY_CONTENT.to_string(),
-                Value::Array(vec![Value::Object(item)]),
-            );
-            res.insert(KEY_IS_ERROR.to_string(), Value::Bool(!resp.get_ok()));
-            rpc_ok(req_id, Value::Object(res))
-        }
-        METHOD_RESOURCES_LIST => {
-            let resources: Vec<Value> = engine
-                .session_ids()
-                .into_iter()
-                .map(|sid: String| {
-                    let uri: String = format!("{RESOURCE_URI_PREFIX}{sid}");
-                    let mut obj: Map<String, Value> = Map::new();
-                    obj.insert("uri".to_string(), Value::String(uri));
-                    obj.insert(KEY_NAME.to_string(), Value::String(sid));
-                    obj.insert(
-                        KEY_MIME_TYPE.to_string(),
-                        Value::String(MIME_APPLICATION_JSON.to_string()),
-                    );
-                    Value::Object(obj)
-                })
-                .collect();
-            let mut res: Map<String, Value> = Map::new();
-            res.insert(KEY_RESOURCES.to_string(), Value::Array(resources));
-            rpc_ok(req_id, Value::Object(res))
-        }
-        METHOD_RESOURCES_READ => {
-            let uri: &str = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            let Some(sid) = uri.strip_prefix(RESOURCE_URI_PREFIX) else {
-                return Some(rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_UNKNOWN_RESOURCE));
-            };
-            let resp: AgentResponse = engine.call(AgentRequest::new(
-                TOOL_INSPECT_SUMMARY.to_string(),
-                Some(sid.to_string()),
-                Value::Object(Map::new()),
-            ));
-            if !resp.get_ok() {
-                return Some(rpc_error(
-                    req_id,
-                    ERR_RPC_PARAMS_CODE,
-                    resp.error().unwrap_or(ERR_UNKNOWN_RESOURCE),
-                ));
-            }
-            let text: String = to_string(resp.get_result()).unwrap_or_default();
-            let mut item: Map<String, Value> = Map::new();
-            item.insert("uri".to_string(), Value::String(uri.to_string()));
-            item.insert(
-                KEY_MIME_TYPE.to_string(),
-                Value::String(MIME_APPLICATION_JSON.to_string()),
-            );
-            item.insert(KEY_TEXT.to_string(), Value::String(text));
-            let mut res: Map<String, Value> = Map::new();
-            res.insert(
-                KEY_CONTENTS.to_string(),
-                Value::Array(vec![Value::Object(item)]),
-            );
-            rpc_ok(req_id, Value::Object(res))
-        }
+        METHOD_TOOLS_LIST => handle_tools_list(req_id),
+        METHOD_TOOLS_CALL => handle_tools_call(engine, req_id, &params),
+        METHOD_RESOURCES_LIST => handle_resources_list(engine, req_id),
+        METHOD_RESOURCES_TEMPLATES_LIST => handle_resource_templates_list(req_id),
+        METHOD_RESOURCES_READ => handle_resources_read(engine, req_id, &params),
+        METHOD_PROMPTS_LIST => handle_prompts_list(req_id),
+        METHOD_PROMPTS_GET => handle_prompts_get(req_id, &params),
+        METHOD_LOGGING_SET_LEVEL => handle_logging_set_level(engine, req_id, &params),
         _ => rpc_error(req_id, ERR_RPC_METHOD_CODE, ERR_METHOD_UNKNOWN),
     };
-    Some(reply)
+    let notifs: Vec<String> = engine.drain_notifications();
+    (notifs, Some(reply))
 }
 
-/// Builds the MCP `initialize` result JSON object.
+/// Formats a structured MCP `notifications/progress` JSON-RPC notification line.
+///
+/// # Arguments
+/// - `Value` - Client-supplied progress token.
+/// - `usize` - Completed progress units.
+/// - `usize` - Total expected units.
+/// - `&str` - Progress step description.
+///
+/// # Returns
+/// `String` - Compact JSON-RPC 2.0 notification line.
+pub(crate) fn format_progress_notification(
+    token: Value,
+    progress: usize,
+    total: usize,
+    message: &str,
+) -> String {
+    let mut params: Map<String, Value> = Map::new();
+    params.insert(KEY_PROGRESS_TOKEN.to_string(), token);
+    params.insert(KEY_PROGRESS.to_string(), Value::from(progress));
+    params.insert(KEY_TOTAL.to_string(), Value::from(total));
+    params.insert(KEY_MESSAGE.to_string(), Value::String(message.to_string()));
+    let mut obj: Map<String, Value> = Map::new();
+    obj.insert(
+        KEY_JSONRPC.to_string(),
+        Value::String(JSONRPC_VERSION.to_string()),
+    );
+    obj.insert(
+        KEY_METHOD.to_string(),
+        Value::String(METHOD_PROGRESS.to_string()),
+    );
+    obj.insert(KEY_PARAMS.to_string(), Value::Object(params));
+    to_string(&Value::Object(obj)).unwrap_or_default()
+}
+
+/// Handles MCP `tools/list` by emitting every registered tool and its full nested inputSchema.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_tools_list(req_id: Value) -> String {
+    let tools: Vec<Value> = ToolCatalog::all()
+        .into_iter()
+        .map(|def: ToolDefinition| {
+            let mut obj: Map<String, Value> = Map::new();
+            obj.insert(KEY_NAME.to_string(), Value::String(def.get_name().clone()));
+            obj.insert(
+                KEY_DESCRIPTION.to_string(),
+                Value::String(def.get_description().clone()),
+            );
+            obj.insert(KEY_INPUT_SCHEMA.to_string(), def.get_input_schema().clone());
+            Value::Object(obj)
+        })
+        .collect();
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_TOOLS.to_string(), Value::Array(tools));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `tools/call` with multimodal image content blocks and progress-token propagation.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Value` - Request ID.
+/// - `&Value` - MCP call params (`name`, `arguments`, optional `_meta.progressToken`).
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_tools_call(engine: &mut AgentEngine, req_id: Value, params: &Value) -> String {
+    let name: String = match params.get(KEY_NAME).and_then(Value::as_str) {
+        Some(n) => n.to_string(),
+        None => {
+            return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_MISSING_TOOL_NAME);
+        }
+    };
+    let args: Value = params
+        .get(KEY_ARGUMENTS)
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let session_id: Option<String> = args
+        .get(KEY_SESSION_ID)
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let progress_token: Option<Value> = params
+        .get(KEY_META)
+        .and_then(|meta: &Value| meta.get(KEY_PROGRESS_TOKEN))
+        .cloned();
+    engine.set_active_progress_token(progress_token);
+    let resp: AgentResponse = engine.call(AgentRequest::new(name, session_id, args));
+    engine.set_active_progress_token(None);
+    let text: String = to_string(&resp).unwrap_or_default();
+    let mut text_item: Map<String, Value> = Map::new();
+    text_item.insert(KEY_TYPE.to_string(), Value::String(KEY_TEXT.to_string()));
+    text_item.insert(KEY_TEXT.to_string(), Value::String(text));
+    let mut content: Vec<Value> = vec![Value::Object(text_item)];
+    if resp.get_ok()
+        && let Some(b64) = resp
+            .get_result()
+            .get(KEY_DATA_BASE64)
+            .and_then(Value::as_str)
+        && let Some(mime) = resp
+            .get_result()
+            .get(KEY_MIME_TYPE_SNAKE)
+            .and_then(Value::as_str)
+    {
+        let mut img_item: Map<String, Value> = Map::new();
+        img_item.insert(KEY_TYPE.to_string(), Value::String(KEY_IMAGE.to_string()));
+        img_item.insert(KEY_DATA.to_string(), Value::String(b64.to_string()));
+        img_item.insert(KEY_MIME_TYPE.to_string(), Value::String(mime.to_string()));
+        content.push(Value::Object(img_item));
+    }
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_CONTENT.to_string(), Value::Array(content));
+    res.insert(KEY_IS_ERROR.to_string(), Value::Bool(!resp.get_ok()));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `resources/list` emitting JSON summary, preview.png and scopes.png per open session.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Value` - Request ID.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_resources_list(engine: &AgentEngine, req_id: Value) -> String {
+    let mut resources: Vec<Value> = Vec::new();
+    for sid in engine.session_ids() {
+        let mut summary_obj: Map<String, Value> = Map::new();
+        summary_obj.insert(
+            "uri".to_string(),
+            Value::String(format!("{RESOURCE_URI_PREFIX}{sid}")),
+        );
+        summary_obj.insert(KEY_NAME.to_string(), Value::String(sid.clone()));
+        summary_obj.insert(
+            KEY_MIME_TYPE.to_string(),
+            Value::String(MIME_APPLICATION_JSON.to_string()),
+        );
+        resources.push(Value::Object(summary_obj));
+        let mut preview_obj: Map<String, Value> = Map::new();
+        preview_obj.insert(
+            "uri".to_string(),
+            Value::String(format!(
+                "{RESOURCE_URI_PREFIX}{sid}{RESOURCE_SUFFIX_PREVIEW}"
+            )),
+        );
+        preview_obj.insert(
+            KEY_NAME.to_string(),
+            Value::String(format!("{sid}{RESOURCE_SUFFIX_PREVIEW}")),
+        );
+        preview_obj.insert(
+            KEY_MIME_TYPE.to_string(),
+            Value::String(MIME_IMAGE_PNG.to_string()),
+        );
+        resources.push(Value::Object(preview_obj));
+        let mut scopes_obj: Map<String, Value> = Map::new();
+        scopes_obj.insert(
+            "uri".to_string(),
+            Value::String(format!(
+                "{RESOURCE_URI_PREFIX}{sid}{RESOURCE_SUFFIX_SCOPES}"
+            )),
+        );
+        scopes_obj.insert(
+            KEY_NAME.to_string(),
+            Value::String(format!("{sid}{RESOURCE_SUFFIX_SCOPES}")),
+        );
+        scopes_obj.insert(
+            KEY_MIME_TYPE.to_string(),
+            Value::String(MIME_IMAGE_PNG.to_string()),
+        );
+        resources.push(Value::Object(scopes_obj));
+    }
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_RESOURCES.to_string(), Value::Array(resources));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `resources/templates/list` exposing session JSON, preview.png and scopes.png templates.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_resource_templates_list(req_id: Value) -> String {
+    let entries: [(&str, &str, &str, &str); 3] = [
+        (
+            RESOURCE_TEMPLATE_SUMMARY,
+            RESOURCE_NAME_SUMMARY,
+            RESOURCE_DESC_SUMMARY,
+            MIME_APPLICATION_JSON,
+        ),
+        (
+            RESOURCE_TEMPLATE_PREVIEW,
+            RESOURCE_NAME_PREVIEW,
+            RESOURCE_DESC_PREVIEW,
+            MIME_IMAGE_PNG,
+        ),
+        (
+            RESOURCE_TEMPLATE_SCOPES,
+            RESOURCE_NAME_SCOPES,
+            RESOURCE_DESC_SCOPES,
+            MIME_IMAGE_PNG,
+        ),
+    ];
+    let templates: Vec<Value> = entries
+        .iter()
+        .map(|&(uri_tpl, name, desc, mime): &(&str, &str, &str, &str)| {
+            let mut m: Map<String, Value> = Map::new();
+            m.insert(
+                KEY_URI_TEMPLATE.to_string(),
+                Value::String(uri_tpl.to_string()),
+            );
+            m.insert(KEY_NAME.to_string(), Value::String(name.to_string()));
+            m.insert(KEY_DESCRIPTION.to_string(), Value::String(desc.to_string()));
+            m.insert(KEY_MIME_TYPE.to_string(), Value::String(mime.to_string()));
+            Value::Object(m)
+        })
+        .collect();
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_RESOURCE_TEMPLATES.to_string(), Value::Array(templates));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `resources/read` for session JSON summaries and binary PNG preview/scopes blobs.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Value` - Request ID.
+/// - `&Value` - Params containing `uri`.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_resources_read(engine: &mut AgentEngine, req_id: Value, params: &Value) -> String {
+    let uri: &str = params.get("uri").and_then(Value::as_str).unwrap_or("");
+    let Some(rest) = uri.strip_prefix(RESOURCE_URI_PREFIX) else {
+        return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_UNKNOWN_RESOURCE);
+    };
+    if let Some(sid) = rest.strip_suffix(RESOURCE_SUFFIX_PREVIEW) {
+        let blob: String = match dispatch::render_session_preview_png_base64(engine, sid, 512) {
+            Ok(b) => b,
+            Err(err) => return rpc_error(req_id, ERR_RPC_PARAMS_CODE, &err),
+        };
+        return rpc_blob_resource(req_id, uri, MIME_IMAGE_PNG, blob);
+    }
+    if let Some(sid) = rest.strip_suffix(RESOURCE_SUFFIX_SCOPES) {
+        let blob: String = match dispatch::render_session_scopes_png_base64(engine, sid) {
+            Ok(b) => b,
+            Err(err) => return rpc_error(req_id, ERR_RPC_PARAMS_CODE, &err),
+        };
+        return rpc_blob_resource(req_id, uri, MIME_IMAGE_PNG, blob);
+    }
+    if rest.contains('/') {
+        return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_UNKNOWN_RESOURCE);
+    }
+    let resp: AgentResponse = engine.call(AgentRequest::new(
+        TOOL_INSPECT_SUMMARY.to_string(),
+        Some(rest.to_string()),
+        Value::Object(Map::new()),
+    ));
+    if !resp.get_ok() {
+        return rpc_error(
+            req_id,
+            ERR_RPC_PARAMS_CODE,
+            resp.error().unwrap_or(ERR_UNKNOWN_RESOURCE),
+        );
+    }
+    let text: String = to_string(resp.get_result()).unwrap_or_default();
+    let mut item: Map<String, Value> = Map::new();
+    item.insert("uri".to_string(), Value::String(uri.to_string()));
+    item.insert(
+        KEY_MIME_TYPE.to_string(),
+        Value::String(MIME_APPLICATION_JSON.to_string()),
+    );
+    item.insert(KEY_TEXT.to_string(), Value::String(text));
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(
+        KEY_CONTENTS.to_string(),
+        Value::Array(vec![Value::Object(item)]),
+    );
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Formats an MCP `resources/read` binary blob response payload.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+/// - `&str` - Resource URI.
+/// - `&str` - MIME type.
+/// - `String` - Base64-encoded binary content.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn rpc_blob_resource(req_id: Value, uri: &str, mime: &str, blob: String) -> String {
+    let mut item: Map<String, Value> = Map::new();
+    item.insert("uri".to_string(), Value::String(uri.to_string()));
+    item.insert(KEY_MIME_TYPE.to_string(), Value::String(mime.to_string()));
+    item.insert(KEY_BLOB.to_string(), Value::String(blob));
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(
+        KEY_CONTENTS.to_string(),
+        Value::Array(vec![Value::Object(item)]),
+    );
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `prompts/list` returning all 5 built-in commercial workflow prompt definitions.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_prompts_list(req_id: Value) -> String {
+    let prompts: Vec<Value> = vec![
+        build_prompt_meta(
+            PROMPT_RAW_PORTRAIT,
+            PROMPT_DESC_RAW_PORTRAIT,
+            &[
+                (ARG_PATH, DESC_ARG_PATH, true),
+                (ARG_SKIN_SMOOTH, DESC_ARG_SKIN_SMOOTH, false),
+                (ARG_WARMTH, DESC_ARG_WARMTH, false),
+            ],
+        ),
+        build_prompt_meta(
+            PROMPT_ASTRO_STACK,
+            PROMPT_DESC_ASTRO_STACK,
+            &[
+                (KEY_SESSION_ID, DESC_ARG_SESSION, false),
+                (ARG_STRETCH, DESC_ARG_STRETCH, false),
+                (ARG_WAVELET, DESC_ARG_WAVELET, false),
+            ],
+        ),
+        build_prompt_meta(
+            PROMPT_VIDEO_GRADE,
+            PROMPT_DESC_VIDEO_GRADE,
+            &[
+                (KEY_SESSION_ID, DESC_ARG_SESSION, false),
+                (ARG_LOOK, DESC_ARG_LOOK, false),
+                (ARG_ASPECT, DESC_ARG_ASPECT, false),
+            ],
+        ),
+        build_prompt_meta(
+            PROMPT_ECOMMERCE,
+            PROMPT_DESC_ECOMMERCE,
+            &[
+                (ARG_PATH, DESC_ARG_PATH, true),
+                (ARG_OUTPUT_PATH, DESC_ARG_OUTPUT_PATH, false),
+            ],
+        ),
+        build_prompt_meta(
+            PROMPT_HDR_LANDSCAPE,
+            PROMPT_DESC_HDR_LANDSCAPE,
+            &[
+                (KEY_SESSION_ID, DESC_ARG_SESSION, false),
+                (ARG_TONE_MAP, DESC_ARG_TONE_MAP, false),
+                (ARG_VIBRANCE, DESC_ARG_VIBRANCE, false),
+            ],
+        ),
+    ];
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_PROMPTS.to_string(), Value::Array(prompts));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Builds one MCP prompt descriptor JSON object.
+///
+/// # Arguments
+/// - `&str` - Prompt identifier.
+/// - `&str` - Prompt description.
+/// - `&[(&str, &str, bool)]` - Prompt arguments `(name, description, required)`.
+///
+/// # Returns
+/// `Value` - Serialized prompt descriptor.
+fn build_prompt_meta(name: &str, description: &str, args: &[(&str, &str, bool)]) -> Value {
+    let arg_vals: Vec<Value> = args
+        .iter()
+        .map(|&(aname, adesc, req): &(&str, &str, bool)| {
+            let mut m: Map<String, Value> = Map::new();
+            m.insert(KEY_NAME.to_string(), Value::String(aname.to_string()));
+            m.insert(
+                KEY_DESCRIPTION.to_string(),
+                Value::String(adesc.to_string()),
+            );
+            m.insert(KEY_REQUIRED.to_string(), Value::Bool(req));
+            Value::Object(m)
+        })
+        .collect();
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(KEY_NAME.to_string(), Value::String(name.to_string()));
+    out.insert(
+        KEY_DESCRIPTION.to_string(),
+        Value::String(description.to_string()),
+    );
+    out.insert(KEY_ARGUMENTS.to_string(), Value::Array(arg_vals));
+    Value::Object(out)
+}
+
+/// Extracts a stringified argument value from MCP `prompts/get` arguments map.
+///
+/// # Arguments
+/// - `&Value` - Prompt arguments JSON object.
+/// - `&str` - Argument key name.
+///
+/// # Returns
+/// `Option<String>` - Stringified value when present.
+fn prompt_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(|v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    })
+}
+
+/// Handles MCP `prompts/get` interpolating arguments into actionable Darkroom tool workflows.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+/// - `&Value` - Params containing `name` and optional `arguments`.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_prompts_get(req_id: Value, params: &Value) -> String {
+    let name: &str = params.get(KEY_NAME).and_then(Value::as_str).unwrap_or("");
+    let args: &Value = params.get(KEY_ARGUMENTS).unwrap_or(&Value::Null);
+    let (description, body): (&str, String) = match name {
+        PROMPT_RAW_PORTRAIT => {
+            let Some(path) = prompt_arg(args, ARG_PATH) else {
+                return rpc_error(
+                    req_id,
+                    ERR_RPC_PARAMS_CODE,
+                    &format!("{ERR_MISSING_PROMPT_ARG}: {ARG_PATH}"),
+                );
+            };
+            let smooth: String =
+                prompt_arg(args, ARG_SKIN_SMOOTH).unwrap_or_else(|| DEFAULT_SMOOTH_VAL.to_string());
+            let warmth: String =
+                prompt_arg(args, ARG_WARMTH).unwrap_or_else(|| DEFAULT_WARMTH_VAL.to_string());
+            (
+                PROMPT_DESC_RAW_PORTRAIT,
+                format!(
+                    "Execute RAW portrait retouch workflow on '{path}':\n\
+                     1. Call `develop.raw_open` with path='{path}', white_balance='AsShot', highlight_mode='Reconstruct'.\n\
+                     2. Call `checkpoint.save` with name='raw_base' and inspect telemetry via `inspect.scopes` and `inspect.preview_image`.\n\
+                     3. Call `develop.adjust` with temperature={warmth}, subtle highlights recovery (-0.2), shadows lift (+0.15).\n\
+                     4. Call `layer.frequency_separation` (radius=6) and `develop.denoise` (guided_filter, luma_strength={smooth}) on the low-frequency layer.\n\
+                     5. Compare against 'raw_base' with `inspect.compare_snapshots` and inspect final `inspect.preview_image`."
+                ),
+            )
+        }
+        PROMPT_ASTRO_STACK => {
+            let sid: String = prompt_arg(args, KEY_SESSION_ID)
+                .unwrap_or_else(|| DEFAULT_ACTIVE_LABEL.to_string());
+            let stretch: String =
+                prompt_arg(args, ARG_STRETCH).unwrap_or_else(|| DEFAULT_STRETCH_VAL.to_string());
+            let wav: String =
+                prompt_arg(args, ARG_WAVELET).unwrap_or_else(|| DEFAULT_WAVELET_VAL.to_string());
+            (
+                PROMPT_DESC_ASTRO_STACK,
+                format!(
+                    "Execute deep-sky astrophotography workflow on session '{sid}':\n\
+                     1. Call `astro.analyze` to inspect per-frame sharpness and registration offsets.\n\
+                     2. Call `astro.stack` with registration='Stars', combine='Winsorized', sky_norm='Additive', resample='lanczos3'.\n\
+                     3. Call `checkpoint.save` with name='stacked_linear', then `develop.extract_background` (degree=2, subtract=true).\n\
+                     4. Call `develop.adjust` with stretch={stretch} and `astro.star_mask` (sigma=5.0) to protect compact stars.\n\
+                     5. Call `astro.wavelets` (mode='oklab', gains=[{wav}, 0.15, 0.08, 0.0, 0.0, 0.0]), measure FWHM via `astro.measure_stars`, and review `inspect.preview_image`."
+                ),
+            )
+        }
+        PROMPT_VIDEO_GRADE => {
+            let sid: String = prompt_arg(args, KEY_SESSION_ID)
+                .unwrap_or_else(|| DEFAULT_ACTIVE_LABEL.to_string());
+            let look: String =
+                prompt_arg(args, ARG_LOOK).unwrap_or_else(|| DEFAULT_LOOK_VAL.to_string());
+            let aspect: String =
+                prompt_arg(args, ARG_ASPECT).unwrap_or_else(|| DEFAULT_ASPECT_VAL.to_string());
+            (
+                PROMPT_DESC_VIDEO_GRADE,
+                format!(
+                    "Execute multi-track video edit and '{look}' grade on session '{sid}' (aspect {aspect}):\n\
+                     1. Call `inspect.summary` and `checkpoint.save` with name='cut_base'.\n\
+                     2. Reframe clips with `video.set_clip_props` using aspect='{aspect}' and smooth crossfade transitions.\n\
+                     3. Apply `video.set_clip_grade` with filmic tone_map='aces', balanced 3-way color wheels for '{look}', and mild temporal_denoise=0.2.\n\
+                     4. Inspect rendered timeline frames with `inspect.preview_image` (include_scopes_overlay=true) and `inspect.scopes` before `video.export`."
+                ),
+            )
+        }
+        PROMPT_ECOMMERCE => {
+            let Some(path) = prompt_arg(args, ARG_PATH) else {
+                return rpc_error(
+                    req_id,
+                    ERR_RPC_PARAMS_CODE,
+                    &format!("{ERR_MISSING_PROMPT_ARG}: {ARG_PATH}"),
+                );
+            };
+            let out_path: String =
+                prompt_arg(args, ARG_OUTPUT_PATH).unwrap_or_else(|| DEFAULT_OUTPUT_VAL.to_string());
+            (
+                PROMPT_DESC_ECOMMERCE,
+                format!(
+                    "Execute e-commerce product cleanup on '{path}' -> '{out_path}':\n\
+                     1. Call `session.open_file` with path='{path}' and save checkpoint 'original'.\n\
+                     2. Sample background color with `inspect.probe_color` and isolate backdrop via `selection.magic_wand` + `selection.refine` (edge_refine).\n\
+                     3. Normalize tone with `develop.adjust` (auto_levels=true) and crisp edge polish via `develop.sharpen` (mode='unsharp', amount=0.8).\n\
+                     4. Verify ΔE color fidelity with `inspect.compare_snapshots` and export sRGB PNG/JPEG to '{out_path}' via `session.export_image`."
+                ),
+            )
+        }
+        PROMPT_HDR_LANDSCAPE => {
+            let sid: String = prompt_arg(args, KEY_SESSION_ID)
+                .unwrap_or_else(|| DEFAULT_ACTIVE_LABEL.to_string());
+            let tm: String =
+                prompt_arg(args, ARG_TONE_MAP).unwrap_or_else(|| DEFAULT_TONE_MAP_VAL.to_string());
+            let vib: String =
+                prompt_arg(args, ARG_VIBRANCE).unwrap_or_else(|| DEFAULT_VIBRANCE_VAL.to_string());
+            (
+                PROMPT_DESC_HDR_LANDSCAPE,
+                format!(
+                    "Execute HDR landscape merge on session '{sid}':\n\
+                     1. Call `checkpoint.save` with name='brackets' and run `develop.hdr_merge` (fusion=true or explicit ev_offsets).\n\
+                     2. Inspect dynamic range via `inspect.scopes` and apply `develop.color_grade` with tone_map='{tm}'.\n\
+                     3. Apply `develop.adjust` with vibrance={vib}, clarity=0.2, dehaze=0.15, and check clipping via `inspect.preview_image` (include_scopes_overlay=true)."
+                ),
+            )
+        }
+        _ => {
+            return rpc_error(
+                req_id,
+                ERR_RPC_PARAMS_CODE,
+                &format!("{ERR_UNKNOWN_PROMPT}: {name}"),
+            );
+        }
+    };
+    let mut content: Map<String, Value> = Map::new();
+    content.insert(KEY_TYPE.to_string(), Value::String(KEY_TEXT.to_string()));
+    content.insert(KEY_TEXT.to_string(), Value::String(body));
+    let mut msg: Map<String, Value> = Map::new();
+    msg.insert(KEY_ROLE.to_string(), Value::String(KEY_USER.to_string()));
+    msg.insert(KEY_CONTENT.to_string(), Value::Object(content));
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(
+        KEY_DESCRIPTION.to_string(),
+        Value::String(description.to_string()),
+    );
+    res.insert(
+        KEY_MESSAGES.to_string(),
+        Value::Array(vec![Value::Object(msg)]),
+    );
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Handles MCP `logging/setLevel` validating RFC 5424 severity level names.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Value` - Request ID.
+/// - `&Value` - Params containing `level`.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+fn handle_logging_set_level(engine: &mut AgentEngine, req_id: Value, params: &Value) -> String {
+    let Some(level) = params.get(KEY_LEVEL).and_then(Value::as_str) else {
+        return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_INVALID_LOG_LEVEL);
+    };
+    let normalized: String = level.to_ascii_lowercase();
+    if !VALID_LOG_LEVELS.contains(&normalized.as_str()) {
+        return rpc_error(
+            req_id,
+            ERR_RPC_PARAMS_CODE,
+            &format!("{ERR_INVALID_LOG_LEVEL}: {level}"),
+        );
+    }
+    engine.set_mcp_log_level(normalized);
+    rpc_ok(req_id, Value::Object(Map::new()))
+}
+
+/// Converts a JSON-RPC request ID (`string` or `number`) into a canonical deduplication key.
+///
+/// # Arguments
+/// - `&Value` - JSON-RPC ID value.
+///
+/// # Returns
+/// `String` - Canonical key string.
+fn canonical_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Builds the MCP 2025 `initialize` result JSON object.
 ///
 /// # Returns
 /// `Value` - MCP protocol version, capabilities and serverInfo object.
 fn build_initialize_result() -> Value {
+    let mut tools_cap: Map<String, Value> = Map::new();
+    tools_cap.insert(KEY_LIST_CHANGED.to_string(), Value::Bool(false));
+    let mut res_cap: Map<String, Value> = Map::new();
+    res_cap.insert(KEY_SUBSCRIBE.to_string(), Value::Bool(false));
+    res_cap.insert(KEY_LIST_CHANGED.to_string(), Value::Bool(false));
+    let mut prompts_cap: Map<String, Value> = Map::new();
+    prompts_cap.insert(KEY_LIST_CHANGED.to_string(), Value::Bool(false));
     let mut caps: Map<String, Value> = Map::new();
-    caps.insert(KEY_TOOLS.to_string(), Value::Object(Map::new()));
-    caps.insert(KEY_RESOURCES.to_string(), Value::Object(Map::new()));
+    caps.insert(KEY_TOOLS.to_string(), Value::Object(tools_cap));
+    caps.insert(KEY_RESOURCES.to_string(), Value::Object(res_cap));
+    caps.insert(KEY_PROMPTS.to_string(), Value::Object(prompts_cap));
+    caps.insert(KEY_LOGGING.to_string(), Value::Object(Map::new()));
     let mut info: Map<String, Value> = Map::new();
     info.insert(
         KEY_NAME.to_string(),

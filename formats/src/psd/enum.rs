@@ -58,3 +58,17 @@ pub enum PsdBlend {
     /// Preserve destination hue and saturation with source luminance.
     Luminosity,
 }
+
+/// Photoshop layer folder group section divider marker from the `lsct` block.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PsdSectionDivider {
+    /// Regular pixel layer rather than a folder divider.
+    #[default]
+    Normal,
+    /// Open layer group folder header.
+    OpenFolder,
+    /// Closed layer group folder header.
+    ClosedFolder,
+    /// Hidden bounding divider marking the bottom end of a layer group.
+    BoundingSectionDivider,
+}

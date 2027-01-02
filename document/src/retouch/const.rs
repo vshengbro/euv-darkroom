@@ -20,3 +20,14 @@ pub(crate) const LAYER_FREQ_LOW: &str = "Freq Low";
 pub(crate) const LAYER_FREQ_HIGH: &str = "Freq High";
 /// Error reported when frequency separation would exceed the maximum layer limit.
 pub(crate) const ERROR_FREQ_LAYER_LIMIT: &str = "layer limit exceeded";
+/// Error reported when Content-Aware Fill is invoked without a valid partial selection.
+pub(crate) const ERROR_CAF_SELECTION: &str =
+    "content-aware fill requires a non-empty selection with surrounding source pixels";
+/// Maximum SOR iterations per pyramid level for harmonic Poisson seamless cloning.
+pub(crate) const POISSON_MAX_ITERS: usize = 96;
+/// Convergence tolerance for Red-Black SOR harmonic Poisson solver.
+pub(crate) const POISSON_TOLERANCE: f32 = 1.0e-5;
+/// Threshold above which a selection weight is treated as part of the Content-Aware Fill hole.
+pub(crate) const CAF_HOLE_THRESHOLD: f32 = 0.05;
+/// Deterministic initial seed for PatchMatch randomized search.
+pub(crate) const PATCHMATCH_SEED: u64 = 0x517c_c1b7_2722_0a95;

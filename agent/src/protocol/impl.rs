@@ -102,13 +102,30 @@ impl McpServer {
     /// # Returns
     /// `Option<String>` - Serialized JSON-RPC response line, or `None` for notifications.
     pub fn handle_line(engine: &mut AgentEngine, line: &str) -> Option<String> {
-        handle_mcp_line(engine, line)
+        let (_, reply): (Vec<String>, Option<String>) =
+            handle_mcp_line_with_notifications(engine, line);
+        reply
+    }
+
+    /// Processes a single JSON-RPC 2.0 MCP message line, returning emitted server notifications and reply.
+    ///
+    /// # Arguments
+    /// - `&mut AgentEngine` - Stateful engine hosting photo and video sessions.
+    /// - `&str` - Incoming JSON-RPC line.
+    ///
+    /// # Returns
+    /// `(Vec<String>, Option<String>)` - Emitted progress/server notifications followed by optional reply.
+    pub fn handle_line_with_notifications(
+        engine: &mut AgentEngine,
+        line: &str,
+    ) -> (Vec<String>, Option<String>) {
+        handle_mcp_line_with_notifications(engine, line)
     }
 
     /// Runs a blocking newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
     ///
     /// # Arguments
-    /// - `&mut AgentEngine` - Engine serving tool and resource requests.
+    /// - `&mut AgentEngine` - Engine serving tool, prompt and resource requests.
     ///
     /// # Returns
     /// `Result<(), String>` - Clean EOF exit or I/O error.
@@ -121,10 +138,15 @@ impl McpServer {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Some(reply) = handle_mcp_line(engine, &line) {
-                writeln!(output, "{reply}").map_err(|e: Error| e.to_string())?;
-                output.flush().map_err(|e: Error| e.to_string())?;
+            let (notifs, reply_opt): (Vec<String>, Option<String>) =
+                handle_mcp_line_with_notifications(engine, &line);
+            for notif in notifs {
+                writeln!(output, "{notif}").map_err(|e: Error| e.to_string())?;
             }
+            if let Some(reply) = reply_opt {
+                writeln!(output, "{reply}").map_err(|e: Error| e.to_string())?;
+            }
+            output.flush().map_err(|e: Error| e.to_string())?;
         }
         Ok(())
     }

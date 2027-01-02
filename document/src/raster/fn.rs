@@ -154,30 +154,53 @@ pub(crate) fn blur_pass(
 ) {
     let width: usize = dims.0 as usize;
     let height: usize = dims.1 as usize;
-    for y in 0..height {
-        for x in 0..width {
-            let mut sum: f32 = 0.0;
-            let mut total: f32 = 0.0;
-            for (index, weight) in weights.iter().enumerate() {
-                let offset: i32 = index as i32 - extent;
-                let px: i32 = if vertical {
-                    x as i32
-                } else {
-                    x as i32 + offset
-                };
-                let py: i32 = if vertical {
-                    y as i32 + offset
-                } else {
-                    y as i32
-                };
-                if px >= 0 && py >= 0 && px < width as i32 && py < height as i32 {
-                    sum += source[py as usize * width + px as usize] * weight;
-                    total += weight;
+    output
+        .par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            if !vertical {
+                let srow: &[f32] = &source[y * width..(y + 1) * width];
+                for (x, slot) in out_row.iter_mut().enumerate() {
+                    let mut sum: f32 = 0.0;
+                    let mut total: f32 = 0.0;
+                    let lo: i32 = (x as i32 - extent).max(0);
+                    let hi: i32 = (x as i32 + extent).min(width as i32 - 1);
+                    for px in lo..=hi {
+                        let w: f32 = weights[(px - x as i32 + extent) as usize];
+                        sum += srow[px as usize] * w;
+                        total += w;
+                    }
+                    *slot = if total > 0.0 {
+                        (sum / total).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            } else {
+                let lo: i32 = (y as i32 - extent).max(0);
+                let hi: i32 = (y as i32 + extent).min(height as i32 - 1);
+                let mut total: f32 = 0.0;
+                for py in lo..=hi {
+                    total += weights[(py - y as i32 + extent) as usize];
+                }
+                if total <= 0.0 {
+                    out_row.fill(0.0);
+                    return;
+                }
+                out_row.fill(0.0);
+                for py in lo..=hi {
+                    let w: f32 = weights[(py - y as i32 + extent) as usize];
+                    let srow: &[f32] = &source[py as usize * width..(py as usize + 1) * width];
+                    for (slot, &sample) in out_row.iter_mut().zip(srow.iter()) {
+                        *slot += sample * w;
+                    }
+                }
+                let inv_total: f32 = 1.0 / total;
+                for slot in out_row.iter_mut() {
+                    *slot = (*slot * inv_total).clamp(0.0, 1.0);
                 }
             }
-            output[y * width + x] = if total > 0.0 { sum / total } else { 0.0 };
-        }
-    }
+        });
 }
 /// Integrate the exact source area of a reduced pixel using integer boundaries.
 ///
@@ -290,7 +313,8 @@ where
 {
     let source: (u32, u32) = layer.get_image().dimensions();
     let area: f64 = f64::from(source.0) * f64::from(source.1);
-    let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
+    let mask_owned: Option<Vec<f32>> = layer.effective_mask_plane(source);
+    let mask: Option<&[f32]> = mask_owned.as_deref();
     let raw: &[f32] = layer.get_image().as_raw();
     let mut output: Rgba32FImage = Rgba32FImage::new(target.0, target.1);
     let pixels: &mut [f32] = output.as_mut();

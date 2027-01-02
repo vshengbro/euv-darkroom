@@ -45,4 +45,26 @@ pub enum RawHighlightMode {
     Blend,
     /// Reconstruct clipped channel luminance from unclipped companion channels.
     Reconstruct,
+    /// Smooth hue-preserving shoulder compression for extended highlight headroom.
+    Compress,
+}
+
+/// Demosaicing algorithm selected for Bayer and X-Trans RAW sensor interpolation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DemosaicAlgorithm {
+    /// Automatic high-quality default (Malvar-He-Cutler for pure DNG, PPG/Markesteijn for rawler).
+    #[default]
+    Auto,
+    /// Patterned Pixel Grouping (fast, high-quality Bayer demosaicing).
+    Ppg,
+    /// Adaptive Homogeneity-Directed edge-preserving demosaicing.
+    Ahd,
+    /// Variable Number of Gradients demosaicing.
+    Vng,
+    /// Ratio Corrected Demosaicing minimizing edge overshoot.
+    Rcd,
+    /// Fast bilinear interpolation.
+    Bilinear,
+    /// Half-size 2x2 superpixel preview (4x+ faster RAW preview decoding).
+    HalfSize,
 }

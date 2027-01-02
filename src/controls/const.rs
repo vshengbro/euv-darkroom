@@ -1,9 +1,5 @@
 use super::*;
 
-pub(crate) const TOOLS: &str = "工具";
-pub(crate) const LAYERS: &str = "图层";
-pub(crate) const DETAIL: &str = "细节";
-pub(crate) const FILE: &str = "文件";
 pub(crate) const GRADE: &str = "试调";
 pub(crate) const APPLY: &str = "应用";
 pub(crate) const RESTORE: &str = "复原";

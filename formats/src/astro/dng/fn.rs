@@ -7,11 +7,11 @@ use super::*;
 /// - `&RawDevelopOptions` - Requested RAW development adjustments.
 ///
 /// # Returns
-/// `Result<(), String>` - Success or an invalid-options error.
+/// `Result<bool, String>` - Whether the image was modified, or an invalid-options error.
 pub(crate) fn apply_raw_develop_options(
     image: &mut Rgba32FImage,
     options: &RawDevelopOptions,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let ev: f32 = options.get_exposure_ev();
     if !ev.is_finite() || !(-5.0..=5.0).contains(&ev) {
         return Err(DNG_ERROR_OPTIONS.to_string());
@@ -20,15 +20,25 @@ pub(crate) fn apply_raw_develop_options(
     if !denoise.is_finite() || !(0.0..=1.0).contains(&denoise) {
         return Err(DNG_ERROR_OPTIONS.to_string());
     }
-    let wb_gain: [f32; 3] = compute_wb_gain(image, options.get_white_balance())?;
-    let exposure_scale: f32 = 2.0_f32.powf(ev);
+    let wb_mode: RawWhiteBalance = options.get_white_balance();
     let hl_mode: RawHighlightMode = options.get_highlight_mode();
     let target_space: WorkingColorSpace = options.get_output_space();
+    if wb_mode == RawWhiteBalance::AsShot
+        && ev == 0.0
+        && hl_mode == RawHighlightMode::Clip
+        && target_space == WorkingColorSpace::LinearSrgb
+        && denoise == 0.0
+    {
+        return Ok(false);
+    }
+    let wb_gain: [f32; 3] = compute_wb_gain(image, wb_mode)?;
+    let exposure_scale: f32 = 2.0_f32.powf(ev);
     image
         .as_mut()
         .as_chunks_mut::<4>()
         .0
         .par_iter_mut()
+        .with_min_len(4096)
         .for_each(|px: &mut [f32; 4]| {
             if px[3] <= 0.0 {
                 return;
@@ -42,6 +52,7 @@ pub(crate) fn apply_raw_develop_options(
                 RawHighlightMode::Reconstruct => {
                     recover_highlight_reconstruct([raw_r, raw_g, raw_b])
                 }
+                RawHighlightMode::Compress => recover_highlight_compress([raw_r, raw_g, raw_b]),
             };
             let scaled: [f32; 3] = [
                 recovered[0] * exposure_scale,
@@ -56,10 +67,10 @@ pub(crate) fn apply_raw_develop_options(
     if denoise > 0.0 {
         mild_chroma_denoise(image, denoise);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Decodes uncompressed TIFF-EP / DNG (CFA Bayer or linear RGB) in pure Rust across all platforms.
+/// Decodes uncompressed or Lossless-JPEG stripped/tiled TIFF-EP / DNG in pure Rust across all platforms.
 ///
 /// # Arguments
 /// - `&[u8]` - Encoded DNG file bytes.
@@ -93,21 +104,22 @@ pub(crate) fn decode_dng_pure(
             if let Ok(sub_tags) = parse_ifd_raw(bytes, sub_off as usize, little) {
                 let photo: u32 =
                     read_u32_first(bytes, &sub_tags, DNG_TAG_PHOTOMETRIC, little).unwrap_or(0);
-                if photo == DNG_PHOTO_CFA || photo == DNG_PHOTO_RGB {
+                if photo == DNG_PHOTO_CFA || photo == DNG_PHOTO_RGB || photo == DNG_PHOTO_LINEAR_RAW
+                {
                     img_tags = sub_tags;
                     break;
                 }
             }
         }
     }
-    let width: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_WIDTH, little)
+    let full_width: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_WIDTH, little)
         .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-    let height: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_HEIGHT, little)
+    let full_height: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_HEIGHT, little)
         .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-    validate_dimensions(width, height)?;
-    let compression: u32 =
-        read_u32_first(bytes, &img_tags, DNG_TAG_COMPRESSION, little).unwrap_or(1);
-    if compression != 1 {
+    validate_dimensions(full_width, full_height)?;
+    let compression: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_COMPRESSION, little)
+        .unwrap_or(DNG_COMPRESSION_NONE);
+    if compression != DNG_COMPRESSION_NONE && compression != DNG_COMPRESSION_JPEG {
         return Err(DNG_ERROR_COMPRESSION.to_string());
     }
     let bits: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_BITS, little).unwrap_or(16);
@@ -117,12 +129,369 @@ pub(crate) fn decode_dng_pure(
     let photometric: u32 =
         read_u32_first(bytes, &img_tags, DNG_TAG_PHOTOMETRIC, little).unwrap_or(DNG_PHOTO_CFA);
     let spp: u32 = read_u32_first(bytes, &img_tags, DNG_TAG_SAMPLES_PER_PIXEL, little).unwrap_or(1);
-    let offsets: Vec<u32> = read_u32_list(bytes, &img_tags, DNG_TAG_STRIP_OFFSETS, little)
+    let raw_samples: Vec<u16> = read_dng_samples(
+        bytes,
+        &img_tags,
+        (full_width, full_height),
+        spp,
+        bits,
+        compression,
+        little,
+    )?;
+    let lin_table: Option<Vec<u16>> =
+        read_u16_list(bytes, &img_tags, DNG_TAG_LINEARIZATION_TABLE, little)
+            .or_else(|| read_u16_list(bytes, &root_tags, DNG_TAG_LINEARIZATION_TABLE, little));
+    let black: f32 = read_f32_first(bytes, &img_tags, DNG_TAG_BLACK_LEVEL, little)
+        .or_else(|| read_f32_first(bytes, &root_tags, DNG_TAG_BLACK_LEVEL, little))
+        .unwrap_or(0.0);
+    let default_white: f32 = ((1_u32 << bits) - 1) as f32;
+    let white: f32 = read_f32_first(bytes, &img_tags, DNG_TAG_WHITE_LEVEL, little)
+        .or_else(|| read_f32_first(bytes, &root_tags, DNG_TAG_WHITE_LEVEL, little))
+        .unwrap_or(default_white);
+    let scale: f32 = (white - black).max(1.0);
+    let neutral: [f32; 3] = read_as_shot_neutral(bytes, &root_tags, little)
+        .or_else(|| read_as_shot_neutral(bytes, &img_tags, little))
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let color_matrix: Option<[[f32; 3]; 3]> =
+        resolve_dng_color_matrix(bytes, &root_tags, &img_tags, neutral, little, options);
+    let (crop_top, crop_left, crop_bottom, crop_right): (u32, u32, u32, u32) = parse_active_area(
+        bytes,
+        &img_tags,
+        &root_tags,
+        full_width,
+        full_height,
+        little,
+    );
+    let width: u32 = crop_right - crop_left;
+    let height: u32 = crop_bottom - crop_top;
+    validate_dimensions(width, height)?;
+    let pixels: usize = width as usize * height as usize;
+    let lin_slice: Option<&[u16]> = lin_table.as_deref();
+    let mut image: Rgba32FImage = if photometric == DNG_PHOTO_CFA && spp == 1 {
+        let mut mono: Vec<f32> = Vec::with_capacity(pixels);
+        let fw: usize = full_width as usize;
+        for y in crop_top as usize..crop_bottom as usize {
+            let row_off: usize = y * fw;
+            for x in crop_left as usize..crop_right as usize {
+                mono.push(linearize_dng_sample(
+                    raw_samples[row_off + x],
+                    lin_slice,
+                    black,
+                    scale,
+                ));
+            }
+        }
+        let mut img: Rgba32FImage = if let Some(xtrans) =
+            parse_cfa_xtrans(bytes, &img_tags, little, crop_left, crop_top)
+        {
+            let full_x: Rgba32FImage = demosaic_xtrans_rows(&mono, width, height, &xtrans)
+                .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+            if options.get_half_size() || options.get_demosaic() == DemosaicAlgorithm::HalfSize {
+                downsample_half_linear(&full_x)
+            } else {
+                full_x
+            }
+        } else {
+            let tile: [usize; 4] =
+                parse_cfa_bayer_tile(bytes, &img_tags, crop_left, crop_top).unwrap_or([0, 1, 1, 2]);
+            let alg: DemosaicAlgorithm = if options.get_half_size() {
+                DemosaicAlgorithm::HalfSize
+            } else {
+                options.get_demosaic()
+            };
+            match alg {
+                DemosaicAlgorithm::HalfSize => {
+                    demosaic_bayer_half_size_rows(&mono, width, height, tile)
+                }
+                DemosaicAlgorithm::Bilinear => {
+                    demosaic_bayer_bilinear_rows(&mono, width, height, tile)
+                }
+                _ => demosaic_bayer_mhc_rows(&mono, width, height, tile),
+            }
+            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?
+        };
+        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
+            reconstruct_sensor_highlights(&mut img);
+        }
+        apply_camera_color_calibration(&mut img, color_matrix, neutral, options);
+        img
+    } else if (photometric == DNG_PHOTO_RGB || photometric == DNG_PHOTO_LINEAR_RAW)
+        && (spp == 1 || spp == 3 || spp == 4)
+    {
+        let fw: usize = full_width as usize;
+        let channels: usize = spp as usize;
+        let mut rgba: Vec<f32> = Vec::with_capacity(pixels * 4);
+        for y in crop_top as usize..crop_bottom as usize {
+            for x in crop_left as usize..crop_right as usize {
+                let base: usize = (y * fw + x) * channels;
+                if channels == 1 {
+                    let v: f32 = linearize_dng_sample(raw_samples[base], lin_slice, black, scale);
+                    rgba.extend_from_slice(&[v, v, v, 1.0]);
+                } else {
+                    let r: f32 = linearize_dng_sample(raw_samples[base], lin_slice, black, scale);
+                    let g: f32 =
+                        linearize_dng_sample(raw_samples[base + 1], lin_slice, black, scale);
+                    let b: f32 =
+                        linearize_dng_sample(raw_samples[base + 2], lin_slice, black, scale);
+                    rgba.extend_from_slice(&[r, g, b, 1.0]);
+                }
+            }
+        }
+        let mut img: Rgba32FImage = Rgba32FImage::from_raw(width, height, rgba)
+            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
+            reconstruct_sensor_highlights(&mut img);
+        }
+        if channels >= 3 {
+            apply_camera_color_calibration(&mut img, color_matrix, neutral, options);
+        }
+        if options.get_half_size() || options.get_demosaic() == DemosaicAlgorithm::HalfSize {
+            img = downsample_half_linear(&img);
+        }
+        img
+    } else {
+        return Err(DNG_ERROR_LAYOUT.to_string());
+    };
+    if options.get_use_camera_orientation() {
+        let orient: u32 = read_u32_first(bytes, &root_tags, DNG_TAG_ORIENTATION, little)
+            .or_else(|| read_u32_first(bytes, &img_tags, DNG_TAG_ORIENTATION, little))
+            .unwrap_or(1);
+        image = apply_exif_orientation(image, orient);
+    }
+    let _: bool = apply_raw_develop_options(&mut image, options)?;
+    validate_image(&image)?;
+    Ok(image)
+}
+
+/// Apply optional DNG `LinearizationTable`, black subtraction, and white-level scaling to one sample.
+///
+/// # Arguments
+/// - `u16` - Raw integer sensor code.
+/// - `Option<&[u16]>` - Optional DNG linearization lookup table.
+/// - `f32` - Black level offset.
+/// - `f32` - Positive `(white - black)` normalization scale.
+///
+/// # Returns
+/// `f32` - Non-negative linear normalized sensor sample.
+fn linearize_dng_sample(raw_val: u16, lin_table: Option<&[u16]>, black: f32, scale: f32) -> f32 {
+    let mapped: u16 = match lin_table {
+        Some(tbl) if !tbl.is_empty() => tbl[usize::from(raw_val).min(tbl.len() - 1)],
+        _ => raw_val,
+    };
+    ((f32::from(mapped) - black) / scale).max(0.0)
+}
+
+/// Apply either calibrated DNG ColorMatrix or AsShot white-balance gains in parallel.
+///
+/// # Arguments
+/// - `&mut Rgba32FImage` - Sensor-linear RGBA image updated in place.
+/// - `Option<[[f32; 3]; 3]>` - Optional camera-to-linear-sRGB 3x3 calibration matrix.
+/// - `[f32; 3]` - DNG `AsShotNeutral` triplet.
+/// - `&RawDevelopOptions` - Requested white balance policy.
+fn apply_camera_color_calibration(
+    image: &mut Rgba32FImage,
+    color_matrix: Option<[[f32; 3]; 3]>,
+    neutral: [f32; 3],
+    options: &RawDevelopOptions,
+) {
+    if let Some(mat) = color_matrix {
+        image
+            .as_mut()
+            .par_chunks_exact_mut(4)
+            .with_min_len(4096)
+            .for_each(|px: &mut [f32]| {
+                let r: f32 = mat[0][0] * px[0] + mat[0][1] * px[1] + mat[0][2] * px[2];
+                let g: f32 = mat[1][0] * px[0] + mat[1][1] * px[1] + mat[1][2] * px[2];
+                let b: f32 = mat[2][0] * px[0] + mat[2][1] * px[1] + mat[2][2] * px[2];
+                px[0] = r.max(0.0);
+                px[1] = g.max(0.0);
+                px[2] = b.max(0.0);
+            });
+        return;
+    }
+    if options.get_white_balance() == RawWhiteBalance::AsShot {
+        let wb_cam: [f32; 3] = [
+            if neutral[0] > 1.0e-5 {
+                neutral[1] / neutral[0]
+            } else {
+                1.0
+            },
+            1.0,
+            if neutral[2] > 1.0e-5 {
+                neutral[1] / neutral[2]
+            } else {
+                1.0
+            },
+        ];
+        if (wb_cam[0] - 1.0).abs() > 1.0e-6 || (wb_cam[2] - 1.0).abs() > 1.0e-6 {
+            image
+                .as_mut()
+                .par_chunks_exact_mut(4)
+                .with_min_len(4096)
+                .for_each(|px: &mut [f32]| {
+                    px[0] *= wb_cam[0];
+                    px[1] *= wb_cam[1];
+                    px[2] *= wb_cam[2];
+                });
+        }
+    }
+}
+
+/// Downsample a linear RGBA32F image by 2x via 2x2 box averaging for half-size previews.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Full-resolution linear image.
+///
+/// # Returns
+/// `Rgba32FImage` - Half-resolution linear image.
+fn downsample_half_linear(image: &Rgba32FImage) -> Rgba32FImage {
+    let (w, h): (u32, u32) = image.dimensions();
+    if w < 2 || h < 2 {
+        return image.clone();
+    }
+    let out_w: usize = (w / 2) as usize;
+    let out_h: usize = (h / 2) as usize;
+    let src_w: usize = w as usize;
+    let src: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let mut out: Vec<f32> = vec![0.0; out_w * out_h * 4];
+    out.par_chunks_exact_mut(out_w * 4)
+        .enumerate()
+        .for_each(|(oy, row): (usize, &mut [f32])| {
+            let r0: &[[f32; 4]] = &src[(oy * 2) * src_w..(oy * 2 + 1) * src_w];
+            let r1: &[[f32; 4]] = &src[(oy * 2 + 1) * src_w..(oy * 2 + 2) * src_w];
+            for ox in 0..out_w {
+                let sx: usize = ox * 2;
+                let a: [f32; 4] = r0[sx];
+                let b: [f32; 4] = r0[sx + 1];
+                let c: [f32; 4] = r1[sx];
+                let d: [f32; 4] = r1[sx + 1];
+                let base: usize = ox * 4;
+                row[base] = 0.25 * (a[0] + b[0] + c[0] + d[0]);
+                row[base + 1] = 0.25 * (a[1] + b[1] + c[1] + d[1]);
+                row[base + 2] = 0.25 * (a[2] + b[2] + c[2] + d[2]);
+                row[base + 3] = 0.25 * (a[3] + b[3] + c[3] + d[3]);
+            }
+        });
+    Rgba32FImage::from_raw(out_w as u32, out_h as u32, out).unwrap_or_else(|| image.clone())
+}
+
+/// Read all sensor integer samples from either tiled or stripped DNG layouts with optional Lossless JPEG SOF3 decompression.
+///
+/// # Arguments
+/// - `&[u8]` - Complete DNG buffer.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Image IFD tags.
+/// - `(u32, u32)` - Full sensor `(width, height)`.
+/// - `u32` - Samples per pixel.
+/// - `u32` - Bits per sample.
+/// - `u32` - TIFF compression code (`1` uncompressed or `7` Lossless JPEG).
+/// - `bool` - True for little-endian TIFF.
+///
+/// # Returns
+/// `Result<Vec<u16>, String>` - Row-major interleaved integer sensor samples.
+fn read_dng_samples(
+    bytes: &[u8],
+    img_tags: &BTreeMap<u16, (u16, u32, usize)>,
+    dims: (u32, u32),
+    spp: u32,
+    bits: u32,
+    compression: u32,
+    little: bool,
+) -> Result<Vec<u16>, String> {
+    let (width, height): (u32, u32) = dims;
+    let total_samples: usize = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v: usize| v.checked_mul(spp as usize))
         .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-    let counts: Vec<u32> = read_u32_list(bytes, &img_tags, DNG_TAG_STRIP_COUNTS, little)
+    if let (Some(tile_w), Some(tile_h), Some(tile_offsets), Some(tile_counts)) = (
+        read_u32_first(bytes, img_tags, DNG_TAG_TILE_WIDTH, little),
+        read_u32_first(bytes, img_tags, DNG_TAG_TILE_LENGTH, little),
+        read_u32_list(bytes, img_tags, DNG_TAG_TILE_OFFSETS, little),
+        read_u32_list(bytes, img_tags, DNG_TAG_TILE_COUNTS, little),
+    ) {
+        if tile_w == 0 || tile_h == 0 || tile_offsets.len() != tile_counts.len() {
+            return Err(DNG_ERROR_LAYOUT.to_string());
+        }
+        let tiles_x: usize = width.div_ceil(tile_w) as usize;
+        let tiles_y: usize = height.div_ceil(tile_h) as usize;
+        let expected_tiles: usize = tiles_x
+            .checked_mul(tiles_y)
+            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+        if tile_offsets.len() < expected_tiles {
+            return Err(DNG_ERROR_LAYOUT.to_string());
+        }
+        let tile_samples_expected: usize = (tile_w as usize)
+            .checked_mul(tile_h as usize)
+            .and_then(|v: usize| v.checked_mul(spp as usize))
+            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+        let decoded_tiles: Result<Vec<Vec<u16>>, String> = (0..expected_tiles)
+            .into_par_iter()
+            .map(|tile_idx: usize| -> Result<Vec<u16>, String> {
+                let start: usize = tile_offsets[tile_idx] as usize;
+                let end: usize = start
+                    .checked_add(tile_counts[tile_idx] as usize)
+                    .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+                let slice: &[u8] = bytes
+                    .get(start..end)
+                    .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+                decode_dng_chunk(slice, tile_samples_expected, bits, compression, little)
+            })
+            .collect();
+        let tiles: Vec<Vec<u16>> = decoded_tiles?;
+        let mut out: Vec<u16> = vec![0; total_samples];
+        let w: usize = width as usize;
+        let h: usize = height as usize;
+        let tw: usize = tile_w as usize;
+        let th: usize = tile_h as usize;
+        let ch: usize = spp as usize;
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let tile: &[u16] = &tiles[ty * tiles_x + tx];
+                let y_start: usize = ty * th;
+                let x_start: usize = tx * tw;
+                let copy_h: usize = th.min(h - y_start);
+                let copy_w: usize = tw.min(w - x_start);
+                for ly in 0..copy_h {
+                    let src_off: usize = ly * tw * ch;
+                    let dst_off: usize = ((y_start + ly) * w + x_start) * ch;
+                    let count: usize = copy_w * ch;
+                    out[dst_off..dst_off + count].copy_from_slice(&tile[src_off..src_off + count]);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let offsets: Vec<u32> = read_u32_list(bytes, img_tags, DNG_TAG_STRIP_OFFSETS, little)
+        .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+    let counts: Vec<u32> = read_u32_list(bytes, img_tags, DNG_TAG_STRIP_COUNTS, little)
         .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
     if offsets.is_empty() || offsets.len() != counts.len() {
         return Err(DNG_ERROR_LAYOUT.to_string());
+    }
+    if compression == DNG_COMPRESSION_JPEG {
+        let mut out: Vec<u16> = Vec::with_capacity(total_samples);
+        for (&off, &cnt) in offsets.iter().zip(counts.iter()) {
+            let start: usize = off as usize;
+            let end: usize = start
+                .checked_add(cnt as usize)
+                .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+            let slice: &[u8] = bytes
+                .get(start..end)
+                .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+            let frame: LjpegFrame = decode_ljpeg_sof3(slice)?;
+            if frame.width == 0
+                || frame.height == 0
+                || frame.components == 0
+                || frame.precision == 0
+            {
+                return Err(DNG_ERROR_LAYOUT.to_string());
+            }
+            out.extend_from_slice(&frame.samples);
+        }
+        if out.len() < total_samples {
+            return Err(DNG_ERROR_LAYOUT.to_string());
+        }
+        out.truncate(total_samples);
+        return Ok(out);
     }
     let mut raw_bytes: Vec<u8> = Vec::new();
     for (&off, &cnt) in offsets.iter().zip(counts.iter()) {
@@ -135,102 +504,319 @@ pub(crate) fn decode_dng_pure(
             .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
         raw_bytes.extend_from_slice(slice);
     }
-    let black: f32 = read_f32_first(bytes, &img_tags, DNG_TAG_BLACK_LEVEL, little)
-        .or_else(|| read_f32_first(bytes, &root_tags, DNG_TAG_BLACK_LEVEL, little))
-        .unwrap_or(0.0);
-    let default_white: f32 = ((1_u32 << bits) - 1) as f32;
-    let white: f32 = read_f32_first(bytes, &img_tags, DNG_TAG_WHITE_LEVEL, little)
-        .or_else(|| read_f32_first(bytes, &root_tags, DNG_TAG_WHITE_LEVEL, little))
-        .unwrap_or(default_white);
-    let scale: f32 = (white - black).max(1.0);
-    let neutral: [f32; 3] = read_as_shot_neutral(bytes, &root_tags, little)
-        .or_else(|| read_as_shot_neutral(bytes, &img_tags, little))
-        .unwrap_or([1.0, 1.0, 1.0]);
-    let wb_cam: [f32; 3] = [
-        if neutral[0] > 1.0e-5 {
-            neutral[1] / neutral[0]
-        } else {
-            1.0
-        },
-        1.0,
-        if neutral[2] > 1.0e-5 {
-            neutral[1] / neutral[2]
-        } else {
-            1.0
-        },
-    ];
-    let pixels: usize = width as usize * height as usize;
-    let mut image: Rgba32FImage = if photometric == DNG_PHOTO_CFA && spp == 1 {
-        let mut mono: Vec<f32> = Vec::with_capacity(pixels);
-        let bytes_per_sample: usize = if bits <= 8 { 1 } else { 2 };
-        if raw_bytes.len() < pixels * bytes_per_sample {
+    decode_dng_chunk(&raw_bytes, total_samples, bits, compression, little)
+}
+
+/// Decode one uncompressed or Lossless-JPEG DNG tile or strip payload into `u16` samples.
+///
+/// # Arguments
+/// - `&[u8]` - Compressed or raw byte slice.
+/// - `usize` - Expected number of integer samples.
+/// - `u32` - Declared `BitsPerSample`.
+/// - `u32` - TIFF compression code.
+/// - `bool` - True for little-endian TIFF.
+///
+/// # Returns
+/// `Result<Vec<u16>, String>` - Decoded 16-bit integer samples.
+fn decode_dng_chunk(
+    slice: &[u8],
+    expected_samples: usize,
+    bits: u32,
+    compression: u32,
+    little: bool,
+) -> Result<Vec<u16>, String> {
+    if compression == DNG_COMPRESSION_JPEG {
+        let frame: LjpegFrame = decode_ljpeg_sof3(slice)?;
+        if frame.samples.len() < expected_samples {
             return Err(DNG_ERROR_LAYOUT.to_string());
         }
-        for i in 0..pixels {
-            let v: f32 = if bytes_per_sample == 1 {
-                f32::from(raw_bytes[i])
-            } else {
-                f32::from(read_u16_e(&raw_bytes, i * 2, little)?)
-            };
-            mono.push(((v - black) / scale).max(0.0));
-        }
-        let bayer_id: u32 = parse_cfa_bayer_id(bytes, &img_tags).unwrap_or(8);
-        let mut img: Rgba32FImage = expand_mono(&mono, width, height, bayer_id)
-            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
-            reconstruct_sensor_highlights(&mut img);
-        }
-        if options.get_white_balance() == RawWhiteBalance::AsShot {
-            img.as_mut()
-                .par_chunks_exact_mut(4)
-                .with_min_len(4096)
-                .for_each(|px: &mut [f32]| {
-                    px[0] *= wb_cam[0];
-                    px[1] *= wb_cam[1];
-                    px[2] *= wb_cam[2];
-                });
-        }
-        img
-    } else if photometric == DNG_PHOTO_RGB && (spp == 3 || spp == 4) {
-        let bytes_per_sample: usize = if bits <= 8 { 1 } else { 2 };
-        let stride: usize = spp as usize * bytes_per_sample;
-        if raw_bytes.len() < pixels * stride {
-            return Err(DNG_ERROR_LAYOUT.to_string());
-        }
-        let apply_cam_wb: bool = options.get_white_balance() == RawWhiteBalance::AsShot;
-        let mut rgba: Vec<f32> = Vec::with_capacity(pixels * 4);
-        for i in 0..pixels {
-            let base: usize = i * stride;
-            let mut rgb: [f32; 3] = [0.0; 3];
-            for ch in 0..3 {
-                let v: f32 = if bytes_per_sample == 1 {
-                    f32::from(raw_bytes[base + ch])
-                } else {
-                    f32::from(read_u16_e(&raw_bytes, base + ch * 2, little)?)
-                };
-                let gain: f32 = if apply_cam_wb { wb_cam[ch] } else { 1.0 };
-                rgb[ch] = ((v - black) / scale).max(0.0) * gain;
-            }
-            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
-        }
-        let mut img: Rgba32FImage = Rgba32FImage::from_raw(width, height, rgba)
-            .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
-        if options.get_highlight_mode() == RawHighlightMode::Reconstruct {
-            reconstruct_sensor_highlights(&mut img);
-        }
-        img
-    } else {
-        return Err(DNG_ERROR_LAYOUT.to_string());
-    };
-    if options.get_use_camera_orientation() {
-        let orient: u32 = read_u32_first(bytes, &root_tags, DNG_TAG_ORIENTATION, little)
-            .or_else(|| read_u32_first(bytes, &img_tags, DNG_TAG_ORIENTATION, little))
-            .unwrap_or(1);
-        image = apply_exif_orientation(image, orient);
+        return Ok(frame.samples[..expected_samples].to_vec());
     }
-    apply_raw_develop_options(&mut image, options)?;
-    validate_image(&image)?;
-    Ok(image)
+    if bits == 8 {
+        if slice.len() < expected_samples {
+            return Err(DNG_ERROR_LAYOUT.to_string());
+        }
+        return Ok(slice[..expected_samples]
+            .iter()
+            .map(|&b: &u8| u16::from(b))
+            .collect());
+    }
+    let word_bytes: usize = expected_samples
+        .checked_mul(2)
+        .ok_or_else(|| DNG_ERROR_LAYOUT.to_string())?;
+    if slice.len() >= word_bytes {
+        let mut out: Vec<u16> = Vec::with_capacity(expected_samples);
+        for chunk in slice[..word_bytes].as_chunks::<2>().0 {
+            out.push(if little {
+                u16::from_le_bytes(*chunk)
+            } else {
+                u16::from_be_bytes(*chunk)
+            });
+        }
+        return Ok(out);
+    }
+    let packed_bytes: usize = (expected_samples * bits as usize).div_ceil(8);
+    if (bits == 12 || bits == 14) && slice.len() >= packed_bytes {
+        let mut out: Vec<u16> = Vec::with_capacity(expected_samples);
+        let mut bit_buf: u64 = 0;
+        let mut bit_cnt: u32 = 0;
+        let mut idx: usize = 0;
+        let mask: u64 = (1_u64 << bits) - 1;
+        for _ in 0..expected_samples {
+            while bit_cnt < bits && idx < slice.len() {
+                bit_buf = (bit_buf << 8) | u64::from(slice[idx]);
+                bit_cnt += 8;
+                idx += 1;
+            }
+            if bit_cnt < bits {
+                return Err(DNG_ERROR_LAYOUT.to_string());
+            }
+            bit_cnt -= bits;
+            out.push(((bit_buf >> bit_cnt) & mask) as u16);
+        }
+        return Ok(out);
+    }
+    Err(DNG_ERROR_LAYOUT.to_string())
+}
+
+/// Resolve and invert DNG `ColorMatrix1`/`ColorMatrix2` into a camera-to-Linear-sRGB 3x3 matrix.
+///
+/// # Arguments
+/// - `&[u8]` - Complete DNG bytes.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Root IFD tags.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Image IFD tags.
+/// - `[f32; 3]` - DNG `AsShotNeutral` triplet.
+/// - `bool` - True for little-endian TIFF.
+/// - `&RawDevelopOptions` - Development options controlling As-Shot white balance.
+///
+/// # Returns
+/// `Option<[[f32; 3]; 3]>` - Camera-to-Linear-sRGB matrix when valid DNG color matrices are present.
+fn resolve_dng_color_matrix(
+    bytes: &[u8],
+    root_tags: &BTreeMap<u16, (u16, u32, usize)>,
+    img_tags: &BTreeMap<u16, (u16, u32, usize)>,
+    neutral: [f32; 3],
+    little: bool,
+    options: &RawDevelopOptions,
+) -> Option<[[f32; 3]; 3]> {
+    let cm1: Option<[[f32; 3]; 3]> =
+        read_color_matrix(bytes, root_tags, DNG_TAG_COLOR_MATRIX_1, little)
+            .or_else(|| read_color_matrix(bytes, img_tags, DNG_TAG_COLOR_MATRIX_1, little));
+    let cm2: Option<[[f32; 3]; 3]> =
+        read_color_matrix(bytes, root_tags, DNG_TAG_COLOR_MATRIX_2, little)
+            .or_else(|| read_color_matrix(bytes, img_tags, DNG_TAG_COLOR_MATRIX_2, little));
+    let xyz_to_cam: [[f32; 3]; 3] = match (cm1, cm2) {
+        (Some(m1), Some(m2)) => {
+            let t1: f32 = illuminant_kelvin(
+                read_u32_first(bytes, root_tags, DNG_TAG_CALIBRATION_ILLUM_1, little)
+                    .or_else(|| {
+                        read_u32_first(bytes, img_tags, DNG_TAG_CALIBRATION_ILLUM_1, little)
+                    })
+                    .unwrap_or(17),
+            );
+            let t2: f32 = illuminant_kelvin(
+                read_u32_first(bytes, root_tags, DNG_TAG_CALIBRATION_ILLUM_2, little)
+                    .or_else(|| {
+                        read_u32_first(bytes, img_tags, DNG_TAG_CALIBRATION_ILLUM_2, little)
+                    })
+                    .unwrap_or(21),
+            );
+            let target_k: f32 = match options.get_white_balance() {
+                RawWhiteBalance::Tungsten => 3200.0,
+                RawWhiteBalance::Daylight => 5500.0,
+                RawWhiteBalance::Cloudy => 6500.0,
+                RawWhiteBalance::Custom { kelvin, .. } => kelvin,
+                _ => 5500.0,
+            };
+            let inv_t1: f32 = 1.0 / t1.max(1000.0);
+            let inv_t2: f32 = 1.0 / t2.max(1000.0);
+            let inv_target: f32 = 1.0 / target_k.max(1000.0);
+            let span: f32 = inv_t2 - inv_t1;
+            let alpha: f32 = if span.abs() > 1.0e-7 {
+                ((inv_target - inv_t1) / span).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let mut blended: [[f32; 3]; 3] = [[0.0; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    blended[r][c] = m1[r][c] * (1.0 - alpha) + m2[r][c] * alpha;
+                }
+            }
+            blended
+        }
+        (Some(m1), None) => m1,
+        (None, Some(m2)) => m2,
+        (None, None) => return None,
+    };
+    let cam_to_xyz_d50: [[f32; 3]; 3] = invert_mat3(xyz_to_cam)?;
+    let neutral_xyz: [f32; 3] = if options.get_white_balance() == RawWhiteBalance::AsShot {
+        let xyz: [f32; 3] = dng_mat3_mul(cam_to_xyz_d50, neutral);
+        if xyz[0] > 1.0e-4 && xyz[1] > 1.0e-4 && xyz[2] > 1.0e-4 {
+            [xyz[0] / xyz[1], 1.0, xyz[2] / xyz[1]]
+        } else {
+            ICC_D50_XYZ
+        }
+    } else {
+        ICC_D50_XYZ
+    };
+    let adapt: [[f32; 3]; 3] = ColorMath::bradford_adaptation_matrix(neutral_xyz, ICC_D65_XYZ);
+    let mut cam_to_srgb: [[f32; 3]; 3] =
+        dng_mat3_mul_mat3(ICC_XYZ_TO_SRGB, dng_mat3_mul_mat3(adapt, cam_to_xyz_d50));
+    let ref_cam: [f32; 3] = if options.get_white_balance() == RawWhiteBalance::AsShot {
+        neutral
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let ref_out: [f32; 3] = dng_mat3_mul(cam_to_srgb, ref_cam);
+    let ref_scale: f32 = if ref_out[1] > 1.0e-5 {
+        ref_cam[1] / ref_out[1]
+    } else {
+        1.0
+    };
+    for row in &mut cam_to_srgb {
+        for cell in row.iter_mut() {
+            *cell *= ref_scale;
+        }
+    }
+    if !cam_to_srgb.iter().flatten().all(|v: &f32| v.is_finite()) {
+        return None;
+    }
+    Some(cam_to_srgb)
+}
+
+/// Map a DNG EXIF LightSource illuminant code to approximate Kelvin temperature.
+///
+/// # Arguments
+/// - `u32` - EXIF LightSource tag value.
+///
+/// # Returns
+/// `f32` - Approximate correlated color temperature in Kelvin.
+fn illuminant_kelvin(code: u32) -> f32 {
+    match code {
+        17 => 2856.0,
+        18 => 4874.0,
+        19 => 6774.0,
+        20 => 5500.0,
+        21 => 6504.0,
+        22 => 7500.0,
+        23 => 5003.0,
+        _ => 5500.0,
+    }
+}
+
+/// Multiply a 3x3 matrix by a 3-vector.
+///
+/// # Arguments
+/// - `[[f32; 3]; 3]` - Row-major 3x3 matrix.
+/// - `[f32; 3]` - Input vector.
+///
+/// # Returns
+/// `[f32; 3]` - Product vector.
+fn dng_mat3_mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Multiply two 3x3 row-major matrices.
+///
+/// # Arguments
+/// - `[[f32; 3]; 3]` - Left matrix.
+/// - `[[f32; 3]; 3]` - Right matrix.
+///
+/// # Returns
+/// `[[f32; 3]; 3]` - Matrix product.
+fn dng_mat3_mul_mat3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out: [[f32; 3]; 3] = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+/// Invert a 3x3 matrix using double precision cofactors.
+///
+/// # Arguments
+/// - `[[f32; 3]; 3]` - Input 3x3 matrix.
+///
+/// # Returns
+/// `Option<[[f32; 3]; 3]>` - Inverse matrix if non-singular.
+fn invert_mat3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let a: f64 = f64::from(m[0][0]);
+    let b: f64 = f64::from(m[0][1]);
+    let c: f64 = f64::from(m[0][2]);
+    let d: f64 = f64::from(m[1][0]);
+    let e: f64 = f64::from(m[1][1]);
+    let f: f64 = f64::from(m[1][2]);
+    let g: f64 = f64::from(m[2][0]);
+    let h: f64 = f64::from(m[2][1]);
+    let i: f64 = f64::from(m[2][2]);
+    let c00: f64 = e * i - f * h;
+    let c01: f64 = -(d * i - f * g);
+    let c02: f64 = d * h - e * g;
+    let det: f64 = a * c00 + b * c01 + c * c02;
+    if det.abs() < 1.0e-10 || !det.is_finite() {
+        return None;
+    }
+    let inv_det: f64 = 1.0 / det;
+    Some([
+        [
+            (c00 * inv_det) as f32,
+            (-(b * i - c * h) * inv_det) as f32,
+            ((b * f - c * e) * inv_det) as f32,
+        ],
+        [
+            (c01 * inv_det) as f32,
+            ((a * i - c * g) * inv_det) as f32,
+            (-(a * f - c * d) * inv_det) as f32,
+        ],
+        [
+            (c02 * inv_det) as f32,
+            (-(a * h - b * g) * inv_det) as f32,
+            ((a * e - b * d) * inv_det) as f32,
+        ],
+    ])
+}
+
+/// Parse the DNG `ActiveArea` `[top, left, bottom, right]` tag clamped to full dimensions.
+///
+/// # Arguments
+/// - `&[u8]` - Complete DNG bytes.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Image IFD tags.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Root IFD tags.
+/// - `u32` - Full sensor width.
+/// - `u32` - Full sensor height.
+/// - `bool` - True for little-endian TIFF.
+///
+/// # Returns
+/// `(u32, u32, u32, u32)` - Validated `(top, left, bottom, right)` active rectangle.
+fn parse_active_area(
+    bytes: &[u8],
+    img_tags: &BTreeMap<u16, (u16, u32, usize)>,
+    root_tags: &BTreeMap<u16, (u16, u32, usize)>,
+    full_w: u32,
+    full_h: u32,
+    little: bool,
+) -> (u32, u32, u32, u32) {
+    let list: Option<Vec<u32>> = read_u32_list(bytes, img_tags, DNG_TAG_ACTIVE_AREA, little)
+        .or_else(|| read_u32_list(bytes, root_tags, DNG_TAG_ACTIVE_AREA, little));
+    if let Some(area) = list
+        && area.len() >= 4
+    {
+        let top: u32 = area[0];
+        let left: u32 = area[1];
+        let bottom: u32 = area[2];
+        let right: u32 = area[3];
+        if top < bottom && left < right && bottom <= full_h && right <= full_w {
+            return (top, left, bottom, right);
+        }
+    }
+    (0, 0, full_h, full_w)
 }
 
 /// Computes RGB white-balance channel multipliers for the selected mode.
@@ -420,6 +1006,50 @@ fn recover_highlight_reconstruct(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Smoothly roll off one scalar linear highlight sample above the compression knee.
+///
+/// # Arguments
+/// - `f32` - Linear channel intensity.
+///
+/// # Returns
+/// `f32` - Soft-compressed intensity asymptotically approaching `1.0`.
+fn compress_highlight_scalar(value: f32) -> f32 {
+    if value <= DNG_HIGHLIGHT_KNEE {
+        value
+    } else {
+        let range: f32 = 1.0 - DNG_HIGHLIGHT_KNEE;
+        let excess: f32 = value - DNG_HIGHLIGHT_KNEE;
+        DNG_HIGHLIGHT_KNEE + range * excess / (range + excess)
+    }
+}
+
+/// Apply hue-preserving smooth shoulder compression to linear values above the highlight knee.
+///
+/// # Arguments
+/// - `[f32; 3]` - Linear RGB channels.
+///
+/// # Returns
+/// `[f32; 3]` - Smoothly compressed RGB preserving channel hue order.
+fn recover_highlight_compress(rgb: [f32; 3]) -> [f32; 3] {
+    let peak: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
+    if peak <= DNG_HIGHLIGHT_KNEE {
+        return rgb;
+    }
+    let min_c: f32 = rgb[0].min(rgb[1]).min(rgb[2]);
+    let mapped_max: f32 = compress_highlight_scalar(peak);
+    let mapped_min: f32 = compress_highlight_scalar(min_c);
+    let span: f32 = peak - min_c;
+    if span <= 1.0e-6 {
+        return [mapped_max, mapped_max, mapped_max];
+    }
+    let scale: f32 = (mapped_max - mapped_min) / span;
+    [
+        mapped_min + (rgb[0] - min_c) * scale,
+        mapped_min + (rgb[1] - min_c) * scale,
+        mapped_min + (rgb[2] - min_c) * scale,
+    ]
+}
+
 /// Applies mild edge-preserving OKLab chroma smoothing to suppress raw color noise.
 ///
 /// # Arguments
@@ -543,6 +1173,19 @@ fn read_u32_e(bytes: &[u8], offset: usize, little: bool) -> Result<u32, String> 
     })
 }
 
+/// Reads a big- or little-endian signed i32 from a byte slice.
+///
+/// # Arguments
+/// - `&[u8]` - Source bytes.
+/// - `usize` - Byte offset.
+/// - `bool` - True for little-endian.
+///
+/// # Returns
+/// `Result<i32, String>` - Decoded signed integer or header error.
+fn read_i32_e(bytes: &[u8], offset: usize, little: bool) -> Result<i32, String> {
+    read_u32_e(bytes, offset, little).map(|v: u32| v as i32)
+}
+
 /// Parses one TIFF IFD into a map of `tag -> (field_type, count, value_or_offset_pos)`.
 ///
 /// # Arguments
@@ -607,7 +1250,7 @@ fn tag_data_offset(
     }
 }
 
-/// Reads the first integer value of a SHORT or LONG TIFF tag.
+/// Reads the first integer value of a BYTE, SHORT or LONG TIFF tag.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete buffer.
@@ -666,6 +1309,34 @@ fn read_u32_list(
     Some(out)
 }
 
+/// Reads a vector of SHORT (`u16`) values for a TIFF tag such as `LinearizationTable`.
+///
+/// # Arguments
+/// - `&[u8]` - Complete buffer.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Parsed IFD map.
+/// - `u16` - Tag identifier.
+/// - `bool` - True for little-endian.
+///
+/// # Returns
+/// `Option<Vec<u16>>` - Decoded table entries if present.
+fn read_u16_list(
+    bytes: &[u8],
+    tags: &BTreeMap<u16, (u16, u32, usize)>,
+    tag: u16,
+    little: bool,
+) -> Option<Vec<u16>> {
+    let &(ftype, count, pos): &(u16, u32, usize) = tags.get(&tag)?;
+    if ftype != 3 || count == 0 || count > 65_536 {
+        return None;
+    }
+    let off: usize = tag_data_offset(bytes, ftype, count, pos, little)?;
+    let mut out: Vec<u16> = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        out.push(read_u16_e(bytes, off + i * 2, little).ok()?);
+    }
+    Some(out)
+}
+
 /// Reads the first numeric value of a SHORT, LONG or RATIONAL tag as f32.
 ///
 /// # Arguments
@@ -703,7 +1374,57 @@ fn read_f32_first(
     }
 }
 
-/// Reads the 3-element DNG AsShotNeutral rational triplet.
+/// Reads a 9-element DNG `ColorMatrix` tag (`SRATIONAL` or `RATIONAL`) as a 3x3 matrix.
+///
+/// # Arguments
+/// - `&[u8]` - Complete buffer.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Parsed IFD map.
+/// - `u16` - Matrix tag identifier (`0xC621` or `0xC622`).
+/// - `bool` - True for little-endian.
+///
+/// # Returns
+/// `Option<[[f32; 3]; 3]>` - Row-major 3x3 color matrix when valid.
+fn read_color_matrix(
+    bytes: &[u8],
+    tags: &BTreeMap<u16, (u16, u32, usize)>,
+    tag: u16,
+    little: bool,
+) -> Option<[[f32; 3]; 3]> {
+    let &(ftype, count, pos): &(u16, u32, usize) = tags.get(&tag)?;
+    if (ftype != 5 && ftype != 10) || count < 9 {
+        return None;
+    }
+    let off: usize = tag_data_offset(bytes, ftype, count, pos, little)?;
+    let mut vals: [f32; 9] = [0.0; 9];
+    for (i, slot) in vals.iter_mut().enumerate() {
+        let v: f32 = if ftype == 10 {
+            let num: i32 = read_i32_e(bytes, off + i * 8, little).ok()?;
+            let den: i32 = read_i32_e(bytes, off + i * 8 + 4, little).ok()?;
+            if den == 0 {
+                return None;
+            }
+            num as f32 / den as f32
+        } else {
+            let num: u32 = read_u32_e(bytes, off + i * 8, little).ok()?;
+            let den: u32 = read_u32_e(bytes, off + i * 8 + 4, little).ok()?;
+            if den == 0 {
+                return None;
+            }
+            num as f32 / den as f32
+        };
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    Some([
+        [vals[0], vals[1], vals[2]],
+        [vals[3], vals[4], vals[5]],
+        [vals[6], vals[7], vals[8]],
+    ])
+}
+
+/// Reads the 3-element DNG `AsShotNeutral` rational triplet.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete buffer.
@@ -734,25 +1455,78 @@ fn read_as_shot_neutral(
     Some(out)
 }
 
-/// Maps the 4-byte TIFF-EP CFAPattern tag to the internal Bayer pattern ID (`8..=11`).
+/// Maps the 4-byte TIFF-EP `CFAPattern` tag to a phase-shifted 2x2 Bayer tile.
 ///
 /// # Arguments
 /// - `&[u8]` - Complete buffer.
 /// - `&BTreeMap<u16, (u16, u32, usize)>` - Parsed IFD map.
+/// - `u32` - Active-area left crop offset.
+/// - `u32` - Active-area top crop offset.
 ///
 /// # Returns
-/// `Option<u32>` - Bayer ID (`8=RGGB, 9=GRBG, 10=GBRG, 11=BGGR`).
-fn parse_cfa_bayer_id(bytes: &[u8], tags: &BTreeMap<u16, (u16, u32, usize)>) -> Option<u32> {
+/// `Option<[usize; 4]>` - Shifted 2x2 Bayer channel tile (`0=R, 1=G, 2=B`).
+fn parse_cfa_bayer_tile(
+    bytes: &[u8],
+    tags: &BTreeMap<u16, (u16, u32, usize)>,
+    crop_left: u32,
+    crop_top: u32,
+) -> Option<[usize; 4]> {
     let &(_ftype, count, pos): &(u16, u32, usize) = tags.get(&DNG_TAG_CFA_PATTERN)?;
     if count != 4 {
         return None;
     }
     let pat: &[u8] = bytes.get(pos..pos + 4)?;
-    match pat {
-        [0, 1, 1, 2] => Some(8),
-        [1, 0, 2, 1] => Some(9),
-        [1, 2, 0, 1] => Some(10),
-        [2, 1, 1, 0] => Some(11),
-        _ => None,
+    if pat.iter().any(|&c: &u8| c > 2) {
+        return None;
     }
+    let dx: usize = (crop_left % 2) as usize;
+    let dy: usize = (crop_top % 2) as usize;
+    Some([
+        usize::from(pat[(dy % 2) * 2 + (dx % 2)]),
+        usize::from(pat[(dy % 2) * 2 + ((dx + 1) % 2)]),
+        usize::from(pat[((dy + 1) % 2) * 2 + (dx % 2)]),
+        usize::from(pat[((dy + 1) % 2) * 2 + ((dx + 1) % 2)]),
+    ])
+}
+
+/// Parse a 6x6 Fuji X-Trans `CFAPattern` tag with phase shift for `ActiveArea`.
+///
+/// # Arguments
+/// - `&[u8]` - Complete buffer.
+/// - `&BTreeMap<u16, (u16, u32, usize)>` - Parsed IFD map.
+/// - `bool` - True for little-endian TIFF.
+/// - `u32` - Active-area left crop offset.
+/// - `u32` - Active-area top crop offset.
+///
+/// # Returns
+/// `Option<[u8; 36]>` - Shifted 6x6 X-Trans pattern when present.
+fn parse_cfa_xtrans(
+    bytes: &[u8],
+    tags: &BTreeMap<u16, (u16, u32, usize)>,
+    little: bool,
+    crop_left: u32,
+    crop_top: u32,
+) -> Option<[u8; 36]> {
+    let dims: Vec<u32> = read_u32_list(bytes, tags, DNG_TAG_CFA_REPEAT_DIM, little)?;
+    if dims.len() < 2 || dims[0] != 6 || dims[1] != 6 {
+        return None;
+    }
+    let &(ftype, count, pos): &(u16, u32, usize) = tags.get(&DNG_TAG_CFA_PATTERN)?;
+    if count != 36 {
+        return None;
+    }
+    let off: usize = tag_data_offset(bytes, ftype, count, pos, little)?;
+    let raw: &[u8] = bytes.get(off..off + 36)?;
+    if raw.iter().any(|&c: &u8| c > 2) {
+        return None;
+    }
+    let mut shifted: [u8; 36] = [0; 36];
+    let dx: usize = (crop_left % 6) as usize;
+    let dy: usize = (crop_top % 6) as usize;
+    for r in 0..6 {
+        for c in 0..6 {
+            shifted[r * 6 + c] = raw[((r + dy) % 6) * 6 + ((c + dx) % 6)];
+        }
+    }
+    Some(shifted)
 }

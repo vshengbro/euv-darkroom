@@ -1,5 +1,28 @@
 use super::*;
 
+/// Extract the inner body of a FITS single-quoted string preserving escaped `''` pairs.
+///
+/// # Arguments
+/// - `&str` - Trimmed card value starting with a single quote.
+///
+/// # Returns
+/// `&str` - Raw inner string before `''` unescaping with trailing spaces trimmed.
+fn parse_fits_quoted(raw: &str) -> &str {
+    let bytes: &[u8] = raw.as_bytes();
+    let mut pos: usize = 1;
+    while pos < bytes.len() {
+        if bytes[pos] == FITS_BYTE_QUOTE {
+            if pos + 1 < bytes.len() && bytes[pos + 1] == FITS_BYTE_QUOTE {
+                pos += 2;
+                continue;
+            }
+            return raw[1..pos].trim_end();
+        }
+        pos += 1;
+    }
+    raw
+}
+
 /// Parse one 80-byte FITS card.
 ///
 /// # Arguments
@@ -14,9 +37,7 @@ fn parse_card(card: &[u8]) -> Result<(&str, Option<&str>), String> {
     let value: Option<&str> = text.get(10..).map(|raw: &str| {
         let raw: &str = raw.trim();
         if raw.starts_with('\'') {
-            raw.get(1..)
-                .and_then(|s: &str| s.split_once('\''))
-                .map_or(raw, |(v, _): (&str, &str)| v.trim_end())
+            parse_fits_quoted(raw)
         } else {
             raw.split('/').next().unwrap_or(raw).trim()
         }
@@ -43,7 +64,7 @@ fn read_header(bytes: &[u8], start: usize) -> Result<(BTreeMap<String, String>, 
             .get(offset..end)
             .ok_or_else(|| FITS_ERROR_TRUNCATED.to_string())?;
         let (keyword, value): (&str, Option<&str>) = parse_card(card)?;
-        if keyword == "END" {
+        if keyword == FITS_KEY_END {
             let data_offset: usize = start
                 .checked_add(
                     (offset - start)
@@ -140,49 +161,157 @@ fn padded(data_size: usize) -> Result<usize, String> {
 /// # Returns
 /// `Result<f64, String>` - Sample value or an error.
 fn read_sample(data: &[u8], index: usize, bitpix: i32) -> Result<f64, String> {
-    let byte_index: usize = index
-        .checked_mul((bitpix.unsigned_abs() as usize) / 8)
-        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
     let width: usize = (bitpix.unsigned_abs() as usize) / 8;
+    let byte_index: usize = index
+        .checked_mul(width)
+        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
     let raw: &[u8] = data
         .get(byte_index..byte_index + width)
         .ok_or_else(|| FITS_ERROR_TRUNCATED.to_string())?;
-    let mut array: [u8; 8] = [0; 8];
-    array[..width].copy_from_slice(raw);
     Ok(match bitpix {
-        8 => f64::from(array[0]),
-        16 => f64::from(i16::from_be_bytes([array[0], array[1]])),
-        32 => f64::from(i32::from_be_bytes(
-            array[..4]
-                .try_into()
-                .map_err(|_| FITS_ERROR_SIZE.to_string())?,
-        )),
-        64 => i64::from_be_bytes(array) as f64,
-        -32 => f64::from(f32::from_be_bytes(
-            array[..4]
-                .try_into()
-                .map_err(|_| FITS_ERROR_SIZE.to_string())?,
-        )),
-        -64 => f64::from_be_bytes(array),
+        8 => f64::from(raw[0]),
+        16 => f64::from(i16::from_be_bytes([raw[0], raw[1]])),
+        32 => f64::from(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        64 => i64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]) as f64,
+        -32 => f64::from(f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        -64 => f64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]),
         _ => return Err(FITS_ERROR_BITPIX.to_string()),
     })
 }
 
-/// Maps a FITS BAYERPAT keyword value to the internal Bayer pattern code (`8..=11`).
+/// Maps a FITS BAYERPAT keyword value to the internal Bayer pattern tile (`0=R, 1=G, 2=B`).
 ///
 /// # Arguments
 /// - `&BTreeMap<String, String>` - Parsed FITS header map.
 ///
 /// # Returns
-/// `Option<u32>` - Bayer ID when a supported pattern is declared.
-fn fits_bayer_id(header: &BTreeMap<String, String>) -> Option<u32> {
+/// `Option<[usize; 4]>` - Bayer tile when a supported pattern is declared.
+fn fits_bayer_tile(header: &BTreeMap<String, String>) -> Option<[usize; 4]> {
     let pat: String = header.get(FITS_KEY_BAYERPAT)?.trim().to_ascii_uppercase();
     match pat.as_str() {
-        FITS_BAYER_RGGB => Some(8),
-        FITS_BAYER_GRBG => Some(9),
-        FITS_BAYER_GBRG => Some(10),
-        FITS_BAYER_BGGR => Some(11),
+        FITS_BAYER_RGGB => Some([0, 1, 1, 2]),
+        FITS_BAYER_GRBG => Some([1, 0, 2, 1]),
+        FITS_BAYER_GBRG => Some([1, 2, 0, 1]),
+        FITS_BAYER_BGGR => Some([2, 1, 1, 0]),
         _ => None,
+    }
+}
+
+/// Decode one planar FITS channel into an interleaved RGBA32F slice using specialized parallel loops.
+///
+/// # Arguments
+/// - `&[u8]` - Planar channel bytes.
+/// - `&mut [f32]` - Interleaved RGBA32F destination buffer.
+/// - `usize` - Channel index (`0..channels`).
+/// - `usize` - Total channel count (`1`, `3`, or `4`).
+/// - `i32` - FITS BITPIX code.
+/// - `f64` - FITS BSCALE multiplier.
+/// - `f64` - FITS BZERO offset.
+///
+/// # Returns
+/// `Result<(), String>` - Success or an invalid-sample error.
+fn decode_fits_channel_fast(
+    plane: &[u8],
+    pixels: &mut [f32],
+    channel: usize,
+    channels: usize,
+    bitpix: i32,
+    scale: f64,
+    zero: f64,
+) -> Result<(), String> {
+    let identity: bool = scale == 1.0 && zero == 0.0;
+    match bitpix {
+        -32 => pixels
+            .par_chunks_exact_mut(4)
+            .zip(plane.par_chunks_exact(4))
+            .with_min_len(8192)
+            .try_for_each(|(px, raw): (&mut [f32], &[u8])| -> Result<(), String> {
+                let raw_f: f32 = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if raw_f.is_nan() {
+                    px.copy_from_slice(&[0.0; 4]);
+                    return Ok(());
+                }
+                let value: f32 = if identity {
+                    raw_f
+                } else {
+                    (f64::from(raw_f) * scale + zero) as f32
+                };
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.to_string());
+                }
+                if channels == 1 {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                } else {
+                    px[channel] = value;
+                }
+                Ok(())
+            }),
+        16 => pixels
+            .par_chunks_exact_mut(4)
+            .zip(plane.par_chunks_exact(2))
+            .with_min_len(8192)
+            .try_for_each(|(px, raw): (&mut [f32], &[u8])| -> Result<(), String> {
+                let raw_i: i16 = i16::from_be_bytes([raw[0], raw[1]]);
+                let value: f32 = (f64::from(raw_i) * scale + zero) as f32;
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.to_string());
+                }
+                if channels == 1 {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                } else {
+                    px[channel] = value;
+                }
+                Ok(())
+            }),
+        8 => pixels
+            .par_chunks_exact_mut(4)
+            .zip(plane.par_iter())
+            .with_min_len(8192)
+            .try_for_each(|(px, &raw_u): (&mut [f32], &u8)| -> Result<(), String> {
+                let value: f32 = (f64::from(raw_u) * scale + zero) as f32;
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.to_string());
+                }
+                if channels == 1 {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                } else {
+                    px[channel] = value;
+                }
+                Ok(())
+            }),
+        _ => pixels
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .with_min_len(4096)
+            .try_for_each(|(index, px): (usize, &mut [f32])| -> Result<(), String> {
+                let raw_val: f64 = read_sample(plane, index, bitpix)?;
+                if raw_val.is_nan() && bitpix < 0 {
+                    px.copy_from_slice(&[0.0; 4]);
+                    return Ok(());
+                }
+                let value: f32 = (raw_val * scale + zero) as f32;
+                if !value.is_finite() {
+                    return Err(FITS_ERROR_SAMPLE.to_string());
+                }
+                if channels == 1 {
+                    px[0] = value;
+                    px[1] = value;
+                    px[2] = value;
+                } else {
+                    px[channel] = value;
+                }
+                Ok(())
+            }),
     }
 }
 
@@ -259,12 +388,15 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
     if ![8, 16, 32, 64, -32, -64].contains(&bitpix) {
         return Err(FITS_ERROR_BITPIX.into());
     }
-    let samples: usize = (width as usize)
+    let elem_bytes: usize = (bitpix.unsigned_abs() as usize) / 8;
+    let pixel_count: usize = (width as usize)
         .checked_mul(height as usize)
-        .and_then(|value: usize| value.checked_mul(channels))
         .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
-    let data_size: usize = samples
-        .checked_mul((bitpix.unsigned_abs() as usize) / 8)
+    let plane_bytes: usize = pixel_count
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
+    let data_size: usize = plane_bytes
+        .checked_mul(channels)
         .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
     let data_end: usize = data_offset
         .checked_add(data_size)
@@ -274,18 +406,15 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
         .ok_or_else(|| FITS_ERROR_TRUNCATED.to_string())?;
     let scale: f64 = real(&header, FITS_KEY_BSCALE, 1.0)?;
     let zero: f64 = real(&header, FITS_KEY_BZERO, 0.0)?;
-    let pixel_count: usize = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
     let bottom_up: bool = header
         .get(FITS_KEY_ROWORDER)
         .is_some_and(|v: &String| v.trim().eq_ignore_ascii_case(FITS_ROWORDER_BOTTOM_UP));
-    let bayer: Option<u32> = if channels == 1 && width >= 2 && height >= 2 {
-        fits_bayer_id(&header)
+    let bayer: Option<[usize; 4]> = if channels == 1 && width >= 2 && height >= 2 {
+        fits_bayer_tile(&header)
     } else {
         None
     };
-    let mut image: Rgba32FImage = if let Some(bayer_id) = bayer {
+    let mut image: Rgba32FImage = if let Some(bayer_tile) = bayer {
         let mut mono: Vec<f32> = vec![0.0; pixel_count];
         let mut valid_mask: Vec<bool> = vec![true; pixel_count];
         for index in 0..pixel_count {
@@ -301,7 +430,7 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
                 mono[index] = value;
             }
         }
-        let mut img: Rgba32FImage = expand_mono(&mono, width, height, bayer_id)
+        let mut img: Rgba32FImage = demosaic_bayer_mhc_rows(&mono, width, height, bayer_tile)
             .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
         for (idx, px) in img.as_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if !valid_mask[idx] {
@@ -312,30 +441,8 @@ fn decode_hdu(bytes: &[u8], start: usize) -> Result<(Option<Rgba32FImage>, usize
     } else {
         let mut pixels: Vec<f32> = vec![1.0; pixel_count * 4];
         for channel in 0..channels {
-            pixels
-                .par_chunks_exact_mut(4)
-                .enumerate()
-                .with_min_len(4096)
-                .try_for_each(
-                    |(index, pixel): (usize, &mut [f32])| -> Result<(), String> {
-                        let raw_val: f64 =
-                            read_sample(data, channel * pixel_count + index, bitpix)?;
-                        if raw_val.is_nan() && bitpix < 0 {
-                            pixel.copy_from_slice(&[0.0; 4]);
-                            return Ok(());
-                        }
-                        let value: f32 = (raw_val * scale + zero) as f32;
-                        if !value.is_finite() {
-                            return Err(FITS_ERROR_SAMPLE.into());
-                        }
-                        if channels == 1 {
-                            pixel[..3].fill(value);
-                        } else {
-                            pixel[channel] = value;
-                        }
-                        Ok(())
-                    },
-                )?;
+            let plane: &[u8] = &data[channel * plane_bytes..(channel + 1) * plane_bytes];
+            decode_fits_channel_fast(plane, &mut pixels, channel, channels, bitpix, scale, zero)?;
         }
         Rgba32FImage::from_raw(width, height, pixels).ok_or_else(|| FITS_ERROR_SIZE.to_string())?
     };
@@ -385,7 +492,7 @@ pub(crate) fn decode_fits(bytes: &[u8]) -> Result<Vec<Rgba32FImage>, String> {
     Ok(frames)
 }
 
-/// Append one formatted FITS header card.
+/// Append one formatted numeric or boolean FITS header card.
 ///
 /// # Arguments
 /// - `&mut Vec<u8>` - Output byte buffer.
@@ -396,7 +503,72 @@ fn push_card(output: &mut Vec<u8>, keyword: &str, value: &str) {
     let card: &str = card.get(..FITS_CARD_SIZE).unwrap_or(&card);
     output.extend_from_slice(card.as_bytes());
     if card.len() < FITS_CARD_SIZE {
-        output.resize(output.len() + FITS_CARD_SIZE - card.len(), b' ');
+        output.resize(output.len() + FITS_CARD_SIZE - card.len(), FITS_BYTE_SPACE);
+    }
+}
+
+/// Append one sanitized custom FITS header card (numeric, boolean, or single-quoted string).
+///
+/// # Arguments
+/// - `&mut Vec<u8>` - Output byte buffer.
+/// - `&str` - User-provided keyword.
+/// - `&str` - User-provided value string.
+fn push_custom_card(output: &mut Vec<u8>, raw_key: &str, raw_value: &str) {
+    let key: String = raw_key
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c: &char| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(8)
+        .collect();
+    if key.is_empty()
+        || [
+            FITS_KEY_SIMPLE,
+            FITS_KEY_BITPIX,
+            FITS_KEY_NAXIS,
+            FITS_KEY_NAXIS1,
+            FITS_KEY_NAXIS2,
+            FITS_KEY_NAXIS3,
+            FITS_KEY_BSCALE,
+            FITS_KEY_BZERO,
+            FITS_KEY_END,
+            FITS_KEY_XTENSION,
+            FITS_KEY_EXTEND,
+            FITS_KEY_PCOUNT,
+            FITS_KEY_GCOUNT,
+        ]
+        .contains(&key.as_str())
+    {
+        return;
+    }
+    let val: &str = raw_value.trim();
+    let is_numeric: bool = val.parse::<i64>().is_ok() || val.parse::<f64>().is_ok();
+    let is_bool: bool = val == "T" || val == "F";
+    if is_numeric || is_bool {
+        push_card(output, &key, val);
+    } else {
+        let mut clipped: String = String::with_capacity(66);
+        for ch in val.chars() {
+            if !(32..=126).contains(&(ch as u32)) {
+                continue;
+            }
+            let need: usize = if ch == '\'' { 2 } else { 1 };
+            if clipped.len() + need > 66 {
+                break;
+            }
+            if ch == '\'' {
+                clipped.push('\'');
+                clipped.push('\'');
+            } else {
+                clipped.push(ch);
+            }
+        }
+        let formatted: String = format!("{key:<8}= '{clipped:<8}'");
+        let slice: &str = formatted.get(..FITS_CARD_SIZE).unwrap_or(&formatted);
+        output.extend_from_slice(slice.as_bytes());
+        if slice.len() < FITS_CARD_SIZE {
+            output.resize(output.len() + FITS_CARD_SIZE - slice.len(), FITS_BYTE_SPACE);
+        }
     }
 }
 
@@ -408,18 +580,32 @@ fn push_card(output: &mut Vec<u8>, keyword: &str, value: &str) {
 /// # Returns
 /// `Result<Vec<u8>, String>` - FITS bytes or an error.
 pub(crate) fn encode_fits(image: &Rgba32FImage) -> Result<Vec<u8>, String> {
+    encode_fits_with_options(image, ExportBitDepth::Float32, &BTreeMap::new())
+}
+
+/// Encode a linear RGBA32F image as FITS (8-bit, lossless 16-bit integer, or 32-bit float) with custom header keywords.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear input image.
+/// - `ExportBitDepth` - Requested sample precision (`Bits8`, `Bits16`, or `Float32`).
+/// - `&BTreeMap<String, String>` - Custom FITS header keywords preserved in the primary header.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Encoded FITS bytes or an error.
+pub(crate) fn encode_fits_with_options(
+    image: &Rgba32FImage,
+    bit_depth: ExportBitDepth,
+    custom_headers: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
     validate_image(image)?;
-    let opaque: bool = image
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
+    let pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let opaque: bool = pixels
+        .par_iter()
+        .with_min_len(8192)
         .all(|pixel: &[f32; 4]| pixel[3] == 1.0);
-    let grayscale: bool = image
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
+    let grayscale: bool = pixels
+        .par_iter()
+        .with_min_len(8192)
         .all(|pixel: &[f32; 4]| pixel[0] == pixel[1] && pixel[1] == pixel[2]);
     let channels: usize = if grayscale && opaque {
         1
@@ -429,26 +615,84 @@ pub(crate) fn encode_fits(image: &Rgba32FImage) -> Result<Vec<u8>, String> {
         4
     };
     let naxis: usize = if channels == 1 { 2 } else { 3 };
+    let (bitpix_str, bscale_str, bzero_str, elem_bytes): (&str, &str, &str, usize) = match bit_depth
+    {
+        ExportBitDepth::Bits8 => (FITS_BITPIX_U8, FITS_BSCALE_U8, FITS_ZERO, 1),
+        ExportBitDepth::Bits16 => (FITS_BITPIX_I16, FITS_BSCALE_U16, FITS_BZERO_U16, 2),
+        ExportBitDepth::Float32 => (FITS_BITPIX_F32, FITS_ONE, FITS_ZERO, 4),
+    };
     let mut output: Vec<u8> = Vec::new();
     output.extend_from_slice(FITS_SIMPLE_CARD);
-    output.resize(output.len() + FITS_CARD_SIZE - FITS_SIMPLE_CARD.len(), b' ');
-    push_card(&mut output, FITS_KEY_BITPIX, FITS_BITPIX_F32);
+    output.resize(
+        output.len() + FITS_CARD_SIZE - FITS_SIMPLE_CARD.len(),
+        FITS_BYTE_SPACE,
+    );
+    push_card(&mut output, FITS_KEY_BITPIX, bitpix_str);
     push_card(&mut output, FITS_KEY_NAXIS, &naxis.to_string());
     push_card(&mut output, FITS_KEY_NAXIS1, &image.width().to_string());
     push_card(&mut output, FITS_KEY_NAXIS2, &image.height().to_string());
     if naxis == 3 {
         push_card(&mut output, FITS_KEY_NAXIS3, &channels.to_string());
     }
-    push_card(&mut output, FITS_KEY_BSCALE, FITS_ONE);
-    push_card(&mut output, FITS_KEY_BZERO, FITS_ZERO);
-    output.extend_from_slice(FITS_END);
-    output.resize(output.len() + FITS_CARD_SIZE - FITS_END.len(), b' ');
-    output.resize(padded(output.len())?, b' ');
-    for channel in 0..channels {
-        for pixel in image.pixels() {
-            output.extend_from_slice(&pixel[channel].to_be_bytes());
-        }
+    push_card(&mut output, FITS_KEY_BSCALE, bscale_str);
+    push_card(&mut output, FITS_KEY_BZERO, bzero_str);
+    for (key, value) in custom_headers {
+        push_custom_card(&mut output, key, value);
     }
-    output.resize(padded(output.len())?, 0);
+    output.extend_from_slice(FITS_END);
+    output.resize(
+        output.len() + FITS_CARD_SIZE - FITS_END.len(),
+        FITS_BYTE_SPACE,
+    );
+    let header_len: usize = padded(output.len())?;
+    output.resize(header_len, FITS_BYTE_SPACE);
+    let plane_bytes: usize = pixels
+        .len()
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
+    let payload_bytes: usize = plane_bytes
+        .checked_mul(channels)
+        .ok_or_else(|| FITS_ERROR_SIZE.to_string())?;
+    let total_len: usize = padded(
+        header_len
+            .checked_add(payload_bytes)
+            .ok_or_else(|| FITS_ERROR_SIZE.to_string())?,
+    )?;
+    output.resize(total_len, 0);
+    let data_slice: &mut [u8] = &mut output[header_len..header_len + payload_bytes];
+    data_slice
+        .par_chunks_exact_mut(plane_bytes)
+        .enumerate()
+        .for_each(|(channel, dst_plane): (usize, &mut [u8])| match bit_depth {
+            ExportBitDepth::Float32 => {
+                dst_plane
+                    .par_chunks_exact_mut(4)
+                    .zip(pixels.par_iter())
+                    .with_min_len(8192)
+                    .for_each(|(dst, px): (&mut [u8], &[f32; 4])| {
+                        dst.copy_from_slice(&px[channel].to_be_bytes());
+                    });
+            }
+            ExportBitDepth::Bits16 => {
+                dst_plane
+                    .par_chunks_exact_mut(2)
+                    .zip(pixels.par_iter())
+                    .with_min_len(8192)
+                    .for_each(|(dst, px): (&mut [u8], &[f32; 4])| {
+                        let code: i32 = (px[channel].clamp(0.0, 1.0) * 65_535.0 + 0.5) as i32;
+                        let signed: i16 = (code - 32_768) as i16;
+                        dst.copy_from_slice(&signed.to_be_bytes());
+                    });
+            }
+            ExportBitDepth::Bits8 => {
+                dst_plane
+                    .par_iter_mut()
+                    .zip(pixels.par_iter())
+                    .with_min_len(8192)
+                    .for_each(|(dst, px): (&mut u8, &[f32; 4])| {
+                        *dst = (px[channel].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    });
+            }
+        });
     Ok(output)
 }

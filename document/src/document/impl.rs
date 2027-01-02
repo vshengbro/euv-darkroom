@@ -2,13 +2,22 @@ use super::*;
 
 /// Inherent helpers for [`Blend`], bridging all 27 Photoshop modes to `darkroom-core`.
 impl Blend {
-    /// Return all 27 Photoshop blend modes in canonical UI order.
+    /// Return all 27 Photoshop layer blend modes in canonical UI order.
     ///
     /// # Returns
     ///
     /// - `&'static [Blend]` - Complete ordered slice of blend modes.
     pub fn all() -> &'static [Blend] {
         &ALL_BLENDS
+    }
+
+    /// Return all 28 group blend modes including `PassThrough`.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static [Blend]` - Complete ordered slice of group blend modes.
+    pub fn all_group_modes() -> &'static [Blend] {
+        &ALL_GROUP_BLENDS
     }
 
     /// Convert this document blend mode to its `darkroom-core` equivalent.
@@ -45,6 +54,7 @@ impl Blend {
             Self::Saturation => BlendMode::Saturation,
             Self::Color => BlendMode::Color,
             Self::Luminosity => BlendMode::Luminosity,
+            Self::PassThrough => BlendMode::PassThrough,
         }
     }
 
@@ -86,7 +96,7 @@ impl Blend {
             BlendMode::Saturation => Self::Saturation,
             BlendMode::Color => Self::Color,
             BlendMode::Luminosity => Self::Luminosity,
-            BlendMode::PassThrough => Self::Normal,
+            BlendMode::PassThrough => Self::PassThrough,
         }
     }
 
@@ -110,6 +120,129 @@ impl Blend {
     /// - `Option<Blend>` - Parsed blend mode when recognized.
     pub fn from_key(name: &str) -> Option<Blend> {
         BlendMode::from_key(name).map(Self::from_core_mode)
+    }
+}
+
+/// Default identity ramp (`[0, 0, 1, 1]`) for a single Blend-If channel.
+impl Default for BlendIfChannel {
+    /// Returns an identity Blend-If channel whose ramps evaluate to `1.0` everywhere.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Identity source and underlying ramps.
+    fn default() -> Self {
+        Self {
+            this_layer: [0.0, 0.0, 1.0, 1.0],
+            underlying_layer: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Inherent helpers and validation for [`BlendIfConfig`].
+impl BlendIfConfig {
+    /// Construct a Blend-If configuration with only the Gray this-layer ramp configured.
+    ///
+    /// # Arguments
+    ///
+    /// - `[f32; 4]` - Ordered luminance stops `[black_lo, black_hi, white_lo, white_hi]`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Configuration matching legacy luminance Blend-If.
+    pub fn from_gray_this_layer(stops: [f32; 4]) -> Self {
+        let mut cfg: Self = Self::default();
+        cfg.set_gray(BlendIfChannel {
+            this_layer: stops,
+            underlying_layer: [0.0, 0.0, 1.0, 1.0],
+        });
+        cfg
+    }
+
+    /// Check whether every source and underlying ramp across Gray/R/G/B is identity.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when this configuration has no knockout effect.
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Validate that every ramp in Gray, Red, Green, and Blue is finite, ordered, and in `0..=1`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when valid or a Blend-If validation error.
+    pub fn validate(&self) -> Result<(), String> {
+        let channels: [BlendIfChannel; 4] = [
+            self.get_gray(),
+            self.get_red(),
+            self.get_green(),
+            self.get_blue(),
+        ];
+        let ok: bool = channels.iter().all(|ch: &BlendIfChannel| {
+            validate_blend_if_ramp(ch.get_this_layer())
+                && validate_blend_if_ramp(ch.get_underlying_layer())
+        });
+        if !ok {
+            return Err(ERROR_BLEND_IF.into());
+        }
+        Ok(())
+    }
+}
+
+/// Inherent accessors for [`GroupProps`].
+impl GroupProps {
+    /// Returns the optional group rename target by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&String>` - Borrowed replacement name if specified.
+    pub fn get_name(&self) -> Option<&String> {
+        self.name.as_ref()
+    }
+}
+
+/// Inherent accessors and geometry transforms for [`LayerGroup`].
+impl LayerGroup {
+    /// Returns the group name without cloning it.
+    ///
+    /// # Returns
+    ///
+    /// - `&String` - Stored UTF-8 group name.
+    pub fn get_name_ref(&self) -> &String {
+        &self.name
+    }
+
+    /// Returns the group's independent coverage mask even when bypassed.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&[f32]>` - Row-major group coverage weights.
+    pub fn mask(&self) -> Option<&[f32]> {
+        let Self { mask, .. } = self;
+        mask.as_deref()
+    }
+
+    /// Resample the optional group mask using a document-wide geometry mapping function.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u32, u32)` - Prior document dimensions `(width, height)`.
+    /// - `F` - Geometry transform operating on the borrowed mask plane.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or mask dimension validation error.
+    pub(crate) fn map_mask<F>(&mut self, dims: (u32, u32), op: F) -> Result<(), String>
+    where
+        F: FnOnce(&ImageBuffer<Luma<f32>, &[f32]>) -> ImageBuffer<Luma<f32>, Vec<f32>>,
+    {
+        if let Some(values) = self.mask() {
+            let plane: ImageBuffer<Luma<f32>, &[f32]> =
+                ImageBuffer::from_raw(dims.0, dims.1, values).ok_or(MASK_INVALID)?;
+            self.set_mask(Some(op(&plane).into_raw().into()));
+        }
+        Ok(())
     }
 }
 
@@ -204,12 +337,16 @@ impl Document {
                 clipped: false,
                 mask: None,
                 mask_enabled: true,
+                mask_density: 1.0,
+                mask_feather: 0.0,
+                mask_linked: true,
                 curves: IDENTITY_CURVES,
                 image: Arc::new(image),
                 fill_opacity: 1.0,
                 lock_alpha: false,
                 lock_pixels: false,
                 blend_if: None,
+                blend_if_config: None,
                 group_id: None,
                 adjustment: None,
                 style: None,
@@ -217,6 +354,7 @@ impl Document {
             active: 0,
             selection: None,
             channels: BTreeMap::new(),
+            groups: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -248,12 +386,14 @@ impl Document {
             active,
             selection: None,
             channels: BTreeMap::new(),
+            groups: Vec::new(),
         });
         let previous: State = State {
             layers: Vec::new(),
             active: 0,
             selection: None,
             channels: BTreeMap::new(),
+            groups: Vec::new(),
         };
         for layer in state.get_layers() {
             validate_name(layer.get_name_ref())?;
@@ -283,6 +423,59 @@ impl Document {
     /// - `Rgba32FImage` - The rendered straight-alpha linear HDR image.
     pub fn render(&self) -> Rgba32FImage {
         self.get_state().render_all()
+    }
+
+    /// Composites only the requested dirty rectangle `(x, y, width, height)` in global coordinates.
+    ///
+    /// Evaluates feathered masks and layer styles strictly over the minimally padded working region
+    /// and composites plain stacks in an L1-cached single pass, avoiding full-frame work during
+    /// interactive brushing and slider drags.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Dirty rectangle left column.
+    /// - `u32` - Dirty rectangle top row.
+    /// - `u32` - Dirty rectangle width in pixels.
+    /// - `u32` - Dirty rectangle height in pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Rendered straight-alpha linear HDR tile or bounds error.
+    pub fn render_region(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Rgba32FImage, String> {
+        let dims: (u32, u32) = self.get_state().dimensions();
+        let _: (u32, u32) = rect_bounds(x, y, width, height, dims)?;
+        Ok(self.get_state().render_region_inner(x, y, width, height))
+    }
+
+    /// Returns all hierarchical layer groups defined in this document.
+    ///
+    /// # Returns
+    ///
+    /// - `&[LayerGroup]` - Slice of all layer groups.
+    pub fn groups(&self) -> &[LayerGroup] {
+        self.get_state().get_groups()
+    }
+
+    /// Looks up a hierarchical layer group by its unique identifier.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Group identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&LayerGroup>` - Matching group when present.
+    pub fn group(&self, id: u32) -> Option<&LayerGroup> {
+        self.get_state()
+            .get_groups()
+            .iter()
+            .find(|group: &&LayerGroup| group.get_id() == id)
     }
 
     /// Sample the visible composite without allocating a canvas or changing history.
@@ -346,12 +539,10 @@ impl Document {
         let mask: Option<&[f32]> = self.selection();
         let (width, _): (u32, u32) = self.active_image().dimensions();
         let size: usize = self.active_image().as_raw().len() / 4;
-        let tables: Vec<Option<[Tone; 4]>> = self
-            .get_state()
-            .get_layers()
-            .iter()
-            .map(Layer::tone_table)
-            .collect();
+        let state: &State = self.get_state();
+        let tables: Vec<Option<[Tone; 4]>> =
+            state.get_layers().iter().map(Layer::tone_table).collect();
+        let tree: Vec<RenderNode> = build_render_tree(state.get_layers(), state.get_groups());
         let blocks: Vec<[LightStats; 2]> = (0..size.div_ceil(METER_BLOCK))
             .into_par_iter()
             .map(|n: usize| {
@@ -359,7 +550,7 @@ impl Document {
                 let mut full: LightStats = LightStats::default();
                 let mut selected: LightStats = LightStats::default();
                 for i in start..size.min(start + METER_BLOCK) {
-                    let pixel: [f32; 4] = self.get_state().composite_at_cached(i, width, &tables);
+                    let pixel: [f32; 4] = state.composite_at_cached(i, width, &tables, &tree);
                     let Some(y) = linear_luminance(&pixel) else {
                         continue;
                     };
@@ -459,9 +650,25 @@ impl Document {
                     .get(k)
                     .is_some_and(|old: &Arc<[f32]>| Arc::ptr_eq(v, old) || v == old)
             });
+        let groups_eq: bool = next.groups.len() == previous.groups.len()
+            && next.groups.iter().zip(&previous.groups).all(
+                |(a, b): (&LayerGroup, &LayerGroup)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.parent_group_id == b.parent_group_id
+                        && a.visible == b.visible
+                        && a.expanded == b.expanded
+                        && a.opacity.to_bits() == b.opacity.to_bits()
+                        && a.blend == b.blend
+                        && a.clipped == b.clipped
+                        && a.mask_enabled == b.mask_enabled
+                        && coverage_eq(&a.mask, &b.mask)
+                },
+            );
         if next.get_active() == previous.get_active()
             && coverage_eq(&next.selection, &previous.selection)
             && channels_eq
+            && groups_eq
             && next.layers.len() == previous.layers.len()
             && next
                 .layers
@@ -475,9 +682,13 @@ impl Document {
                         && a.blend == b.blend
                         && a.clipped == b.clipped
                         && a.mask_enabled == b.mask_enabled
+                        && a.mask_density.to_bits() == b.mask_density.to_bits()
+                        && a.mask_feather.to_bits() == b.mask_feather.to_bits()
+                        && a.mask_linked == b.mask_linked
                         && a.lock_alpha == b.lock_alpha
                         && a.lock_pixels == b.lock_pixels
                         && a.blend_if == b.blend_if
+                        && a.blend_if_config == b.blend_if_config
                         && a.group_id == b.group_id
                         && a.adjustment == b.adjustment
                         && a.style == b.style
@@ -616,11 +827,15 @@ impl Layer {
             image: Arc::new(image),
             mask: None,
             mask_enabled: true,
+            mask_density: 1.0,
+            mask_feather: 0.0,
+            mask_linked: true,
             curves: IDENTITY_CURVES,
             fill_opacity: 1.0,
             lock_alpha: false,
             lock_pixels: false,
             blend_if: None,
+            blend_if_config: None,
             group_id: None,
             adjustment: None,
             style: None,
@@ -723,9 +938,10 @@ impl Layer {
     /// - `Rgba32FImage` - Independent straight-alpha linear HDR pixels.
     pub fn baked_image(&self) -> Rgba32FImage {
         let source: &Rgba32FImage = self.get_image();
-        let mut output: Rgba32FImage = Rgba32FImage::new(source.width(), source.height());
+        let dims: (u32, u32) = source.dimensions();
+        let mut output: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
         let curves: Option<[Tone; 4]> = self.tone_table();
-        let mask: Option<&[f32]> = self.mask().filter(|_: &&[f32]| self.get_mask_enabled());
+        let eff_mask: Option<Vec<f32>> = self.effective_mask_plane(dims);
         output
             .as_mut()
             .par_chunks_exact_mut(4)
@@ -734,10 +950,51 @@ impl Layer {
             .with_min_len(4096)
             .for_each(|(index, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
                 let [red, green, blue]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
-                let alpha: f32 = pixel[3] * mask.map_or(1.0, |values: &[f32]| values[index]);
+                let alpha: f32 = pixel[3]
+                    * eff_mask
+                        .as_ref()
+                        .map_or(1.0, |values: &Vec<f32>| values[index]);
                 out.copy_from_slice(&[red, green, blue, alpha]);
             });
         output
+    }
+
+    /// Resolve the active Blend-If configuration, upgrading legacy luminance ramps when present.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BlendIfConfig>` - Resolved full Blend-If config or `None`.
+    pub(crate) fn resolved_blend_if(&self) -> Option<BlendIfConfig> {
+        if let Some(cfg) = self.get_blend_if_config() {
+            return Some(cfg);
+        }
+        self.get_blend_if().map(BlendIfConfig::from_gray_this_layer)
+    }
+
+    /// Compute the effective full-canvas mask plane including non-destructive feather and density.
+    ///
+    /// # Arguments
+    ///
+    /// - `(u32, u32)` - Layer dimensions `(width, height)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<f32>>` - Effective mask weights when an enabled mask exists.
+    pub(crate) fn effective_mask_plane(&self, dims: (u32, u32)) -> Option<Vec<f32>> {
+        let raw: &[f32] = self.mask().filter(|_: &&[f32]| self.get_mask_enabled())?;
+        let feather: f32 = self.get_mask_feather();
+        let density: f32 = self.get_mask_density();
+        let mut plane: Vec<f32> = if feather > 0.0 {
+            fast_blur_plane(raw, dims, feather)
+        } else {
+            raw.to_vec()
+        };
+        if density != 1.0 {
+            plane
+                .par_iter_mut()
+                .for_each(|v: &mut f32| *v = apply_mask_density(*v, density));
+        }
+        Some(plane)
     }
 
     /// Returns the layer name without cloning it.
@@ -748,137 +1005,73 @@ impl Layer {
     pub fn get_name_ref(&self) -> &String {
         &self.name
     }
+
+    /// Returns the optional non-destructive adjustment layer descriptor by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&LayerAdjustment>` - Borrowed adjustment descriptor.
+    pub fn get_adjustment(&self) -> Option<&LayerAdjustment> {
+        self.adjustment.as_ref()
+    }
+
+    /// Returns the optional non-destructive layer style stack by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&LayerStyle>` - Borrowed layer style stack.
+    pub fn get_style(&self) -> Option<&LayerStyle> {
+        self.style.as_ref()
+    }
 }
 
 /// Validates and mutates individual document snapshots.
 impl State {
-    /// Render all visible layers including non-destructive adjustments, layer styles, and 27 blend modes.
+    /// Render all visible layers including hierarchical groups, non-destructive adjustments, layer styles, and 27 blend modes.
     ///
     /// # Returns
     ///
     /// - `Rgba32FImage` - Rendered straight-alpha linear HDR image.
     pub(crate) fn render_all(&self) -> Rgba32FImage {
-        let layers: &[Layer] = self.get_layers();
-        let (width, height): (u32, u32) = layers[0].get_image().dimensions();
-        let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
-        let pixels: &mut [f32] = output.as_mut();
-        let pixel_count: usize = width as usize * height as usize;
-        let mut previous_clip: Vec<f32> = if layers.iter().any(|layer: &Layer| layer.get_clipped())
-        {
-            vec![1.0; pixel_count]
-        } else {
-            Vec::new()
-        };
-        let mut prev_valid: bool = false;
-        let width_usize: usize = width as usize;
-        for layer in layers {
-            if !layer.get_visible() {
-                prev_valid = false;
-                continue;
-            }
-            let clipped: bool = layer.get_clipped() && prev_valid;
-            let opacity: f32 = layer.get_opacity();
-            if opacity == 0.0 {
-                if layer.get_adjustment().is_none() {
-                    if !previous_clip.is_empty() {
-                        previous_clip.fill(0.0);
-                    }
-                    prev_valid = true;
-                } else if !clipped {
-                    prev_valid = false;
-                }
-                continue;
-            }
-            let blend: Blend = layer.get_blend();
-            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
-            let fill_opacity: f32 = layer.get_fill_opacity();
-            let blend_if: Option<[f32; 4]> = layer.get_blend_if();
-            if let Some(adjustment) = layer.get_adjustment() {
-                let clip_ref: Option<&[f32]> = clipped.then_some(previous_clip.as_slice());
-                pixels
-                    .par_chunks_exact_mut(4)
-                    .enumerate()
-                    .with_min_len(4096)
-                    .for_each(|(i, out): (usize, &mut [f32])| {
-                        let clip: f32 = clip_ref.map_or(1.0, |v: &[f32]| v[i]);
-                        let m: f32 = mask.map_or(1.0, |v: &[f32]| v[i]);
-                        let eff: f32 = opacity * fill_opacity * m * clip;
-                        if eff <= 0.0 || out[3] <= 0.0 {
-                            return;
-                        }
-                        let orig: [f32; 3] = [out[0], out[1], out[2]];
-                        let adj: [f32; 3] = apply_adjustment_rgb(adjustment, orig);
-                        let blended: [f32; 3] = blend.to_core_mode().blend_rgb(orig, adj);
-                        let bif: f32 = blend_if_weight(blend_if, orig);
-                        let w: f32 = (eff * bif).clamp(0.0, 1.0);
-                        for c in 0..3 {
-                            out[c] = orig[c] + (blended[c] - orig[c]) * w;
-                        }
-                    });
-                prev_valid = clipped;
-                continue;
-            }
-            if let Some(style) = layer.get_style()
-                && style.is_active()
-            {
-                let raw: &[f32] = layer.get_image().as_raw();
-                let clip_ref: Option<&[f32]> = clipped.then_some(previous_clip.as_slice());
-                let eff_alpha: Vec<f32> = (0..pixel_count)
-                    .into_par_iter()
-                    .map(|i: usize| {
-                        layer_alpha(raw[i * 4 + 3], mask, i, opacity)
-                            * clip_ref.map_or(1.0, |v: &[f32]| v[i])
-                    })
-                    .collect();
-                render_layer_style(pixels, &eff_alpha, (width, height), style);
-            }
-            let curves: Option<[Tone; 4]> = layer.tone_table();
-            if !previous_clip.is_empty() {
-                pixels
-                    .par_chunks_exact_mut(4)
-                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
-                    .enumerate()
-                    .zip(previous_clip.par_iter_mut())
-                    .with_min_len(4096)
-                    .for_each(|((i, (out, pixel)), inherited): ClippedPixel<'_, '_>| {
-                        let clip: f32 = if clipped { *inherited } else { 1.0 };
-                        let own_alpha: f32 = layer_alpha(pixel[3], mask, i, opacity) * clip;
-                        *inherited = own_alpha;
-                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
-                        let bif: f32 = blend_if_weight(blend_if, [r, g, b]);
-                        let alpha: f32 = own_alpha * fill_opacity * bif;
-                        if alpha <= 0.0 {
-                            return;
-                        }
-                        let x: u32 = (i % width_usize) as u32;
-                        let y: u32 = (i / width_usize) as u32;
-                        composite_xy(out, [r, g, b, alpha], blend, x, y);
-                    });
-            } else {
-                let eff_opacity: f32 = opacity * fill_opacity;
-                pixels
-                    .par_chunks_exact_mut(4)
-                    .zip(layer.get_image().as_raw().par_chunks_exact(4))
-                    .enumerate()
-                    .with_min_len(4096)
-                    .for_each(|(i, (out, pixel)): (usize, (&mut [f32], &[f32]))| {
-                        let [r, g, b]: [f32; 3] = Tone::rgb(curves.as_ref(), pixel);
-                        let bif: f32 = blend_if_weight(blend_if, [r, g, b]);
-                        let alpha: f32 = layer_alpha(pixel[3], mask, i, eff_opacity) * bif;
-                        if alpha <= 0.0 {
-                            return;
-                        }
-                        let x: u32 = (i % width_usize) as u32;
-                        let y: u32 = (i / width_usize) as u32;
-                        composite_xy(out, [r, g, b, alpha], blend, x, y);
-                    });
-            }
-            prev_valid = true;
-        }
-        output
+        let (width, height): (u32, u32) = self.dimensions();
+        self.render_region_inner(0, 0, width, height)
     }
 
-    /// Composite one validated pixel index without coordinate conversion.
+    /// Render a validated dirty rectangle `(rx, ry, rw, rh)` using L1-cached tiled compositing.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Region left column.
+    /// - `u32` - Region top row.
+    /// - `u32` - Region width.
+    /// - `u32` - Region height.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Rendered straight-alpha linear HDR tile.
+    pub(crate) fn render_region_inner(&self, rx: u32, ry: u32, rw: u32, rh: u32) -> Rgba32FImage {
+        let dims: (u32, u32) = self.dimensions();
+        let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
+        let pad: u32 = max_render_halo(&tree, self);
+        let wx: u32 = rx.saturating_sub(pad);
+        let wy: u32 = ry.saturating_sub(pad);
+        let wx2: u32 = rx.saturating_add(rw).saturating_add(pad).min(dims.0);
+        let wy2: u32 = ry.saturating_add(rh).saturating_add(pad).min(dims.1);
+        let work: RenderRect = RenderRect {
+            x: wx,
+            y: wy,
+            w: wx2 - wx,
+            h: wy2 - wy,
+        };
+        let prepared: Vec<PreparedLayer> = prepare_layers_for_rect(self, work, dims);
+        let rendered: Rgba32FImage = render_tree_for_rect(&tree, self, &prepared, work, dims);
+        if wx == rx && wy == ry && work.get_w() == rw && work.get_h() == rh {
+            return rendered;
+        }
+        crop_imm(&rendered, rx - wx, ry - wy, rw, rh).to_image()
+    }
+
+    /// Composite one validated pixel index without rendering the full document.
     ///
     /// # Arguments
     ///
@@ -888,31 +1081,27 @@ impl State {
     ///
     /// - `[f32; 4]` - Linear, straight-alpha pixel.
     fn composite_at(&self, index: usize) -> [f32; 4] {
-        let has_styles: bool = self.get_layers().iter().any(|layer: &Layer| {
-            layer.get_visible()
-                && layer
-                    .get_style()
-                    .is_some_and(|style: LayerStyle| style.is_active())
-        });
-        if has_styles {
-            let rendered: Rgba32FImage = self.render_all();
-            let raw: &[f32] = rendered.as_raw();
-            let base: usize = index * 4;
-            return [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+        let dims: (u32, u32) = self.dimensions();
+        let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
+        if tree_has_active_styles(&tree, self) || tree_has_feathered_masks(&tree, self) {
+            let x: u32 = (index % dims.0 as usize) as u32;
+            let y: u32 = (index / dims.0 as usize) as u32;
+            let tile: Rgba32FImage = self.render_region_inner(x, y, 1, 1);
+            return tile.get_pixel(0, 0).0;
         }
-        let width: u32 = self.dimensions().0;
         let tables: Vec<Option<[Tone; 4]>> =
             self.get_layers().iter().map(Layer::tone_table).collect();
-        self.composite_at_cached(index, width, &tables)
+        self.composite_at_cached(index, dims.0, &tables, &tree)
     }
 
-    /// Composite one validated pixel index using precomputed tone tables.
+    /// Composite one validated pixel index using precomputed tone tables and render tree.
     ///
     /// # Arguments
     ///
     /// - `usize` - Row-major pixel offset.
     /// - `u32` - Document width for spatial blend modes.
     /// - `&[Option<[Tone; 4]>]` - Precomputed per-layer tone tables.
+    /// - `&[RenderNode]` - Precomputed hierarchical render tree.
     ///
     /// # Returns
     ///
@@ -922,48 +1111,22 @@ impl State {
         index: usize,
         width: u32,
         tables: &[Option<[Tone; 4]>],
+        tree: &[RenderNode],
     ) -> [f32; 4] {
         let mut result: [f32; 4] = [0.0; 4];
         let mut previous: f32 = 1.0;
         let mut prev_valid: bool = false;
         let x: u32 = (index % width as usize) as u32;
         let y: u32 = (index / width as usize) as u32;
-        for (layer, table) in self.get_layers().iter().zip(tables.iter()) {
-            if !layer.get_visible() {
-                previous = 1.0;
-                prev_valid = false;
-                continue;
-            }
-            let clipped: bool = layer.get_clipped() && prev_valid;
-            let mask: Option<&[f32]> = layer.mask().filter(|_: &&[f32]| layer.get_mask_enabled());
-            let clip: f32 = if clipped { previous } else { 1.0 };
-            if let Some(adjustment) = layer.get_adjustment() {
-                let m: f32 = mask.map_or(1.0, |v: &[f32]| v[index]);
-                let eff: f32 = layer.get_opacity() * layer.get_fill_opacity() * m * clip;
-                if eff > 0.0 && result[3] > 0.0 {
-                    let orig: [f32; 3] = [result[0], result[1], result[2]];
-                    let adj: [f32; 3] = apply_adjustment_rgb(adjustment, orig);
-                    let blended: [f32; 3] = layer.get_blend().to_core_mode().blend_rgb(orig, adj);
-                    let bif: f32 = blend_if_weight(layer.get_blend_if(), orig);
-                    let w: f32 = (eff * bif).clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        result[c] = orig[c] + (blended[c] - orig[c]) * w;
-                    }
-                }
-                previous = clip;
-                prev_valid = clipped;
-                continue;
-            }
-            let pixel: &[f32] = &layer.get_image().as_raw()[index * 4..index * 4 + 4];
-            let [r, g, b]: [f32; 3] = Tone::rgb(table.as_ref(), pixel);
-            let bif: f32 = blend_if_weight(layer.get_blend_if(), [r, g, b]);
-            previous = layer_alpha(pixel[3], mask, index, layer.get_opacity()) * clip;
-            prev_valid = true;
-            let eff: f32 = previous * layer.get_fill_opacity() * bif;
-            if eff > 0.0 {
-                composite_xy(&mut result, [r, g, b, eff], layer.get_blend(), x, y);
-            }
-        }
+        let ctx: PixelContext<'_> = PixelContext {
+            state: self,
+            tables,
+            index,
+            x,
+            y,
+            doc_dims: self.dimensions(),
+        };
+        composite_nodes_at_pixel(tree, &ctx, &mut result, &mut previous, &mut prev_valid);
         result
     }
 
@@ -1050,18 +1213,35 @@ impl State {
                 return Err("invalid selection".into());
             }
         }
+        validate_group_hierarchy(self.get_groups())?;
+        for group in self.get_groups() {
+            if let Some(mask) = group.mask() {
+                if mask.len() != dimensions.0 as usize * dimensions.1 as usize {
+                    return Err(MASK_INVALID.into());
+                }
+                if mask.iter().any(|value: &f32| !(0.0..=1.0).contains(value)) {
+                    return Err(MASK_INVALID.into());
+                }
+            }
+        }
         Ok(())
     }
 
     /// Dispatches an edit to the corresponding snapshot operation.
-    ///
-    /// # Arguments
     ///
     /// - `Edit` - The edit to apply.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success or a validation error.
+    ///
+    /// # Arguments
+    ///
+    /// - `Edit` - A `Edit` parameter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
     fn apply(&mut self, edit: Edit) -> Result<(), String> {
         match edit {
             Edit::Add(name, image) => self.add(&name, image)?,
@@ -1215,11 +1395,15 @@ impl State {
                     image: Arc::new(blank),
                     mask: None,
                     mask_enabled: true,
+                    mask_density: 1.0,
+                    mask_feather: 0.0,
+                    mask_linked: true,
                     curves: IDENTITY_CURVES,
                     fill_opacity: 1.0,
                     lock_alpha: false,
                     lock_pixels: false,
                     blend_if: None,
+                    blend_if_config: None,
                     group_id: None,
                     adjustment: Some(adjustment),
                     style: None,
@@ -1228,14 +1412,14 @@ impl State {
                 self.set_active(active);
             }
             Edit::SetAdjustment(adjustment) => {
-                if let Some(adj) = adjustment {
+                if let Some(adj) = adjustment.as_ref() {
                     adj.validate()?;
                 }
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].set_adjustment(adjustment);
             }
             Edit::SetLayerStyle(style) => {
-                if let Some(st) = style {
+                if let Some(st) = style.as_ref() {
                     st.validate()?;
                 }
                 let active: usize = self.get_active();
@@ -1257,20 +1441,53 @@ impl State {
                 self.get_mut_layers()[active].set_fill_opacity(opacity);
             }
             Edit::SetBlendIf(stops) => {
-                if let Some([b0, b1, w0, w1]) = stops {
-                    let ok: bool = [b0, b1, w0, w1]
-                        .iter()
-                        .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
-                        && b0 <= b1
-                        && b1 <= w0
-                        && w0 <= w1;
-                    if !ok {
-                        return Err(ERROR_BLEND_IF.into());
-                    }
+                if let Some(ramp) = stops
+                    && !validate_blend_if_ramp(ramp)
+                {
+                    return Err(ERROR_BLEND_IF.into());
                 }
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].set_blend_if(stops);
+                self.get_mut_layers()[active]
+                    .set_blend_if_config(stops.map(BlendIfConfig::from_gray_this_layer));
             }
+            Edit::SetBlendIfConfig(config) => {
+                if let Some(cfg) = config {
+                    cfg.validate()?;
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_blend_if_config(config);
+                let gray_this: Option<[f32; 4]> = config.and_then(|cfg: BlendIfConfig| {
+                    let r: [f32; 4] = cfg.get_gray().get_this_layer();
+                    (r != [0.0, 0.0, 1.0, 1.0]).then_some(r)
+                });
+                self.get_mut_layers()[active].set_blend_if(gray_this);
+            }
+            Edit::SetMaskDensity(density) => {
+                if !density.is_finite() || !(0.0..=1.0).contains(&density) {
+                    return Err(ERROR_MASK_DENSITY.into());
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_mask_density(density);
+            }
+            Edit::SetMaskFeather(radius) => {
+                if !radius.is_finite() || !(0.0..=MAX_FEATHER_RADIUS).contains(&radius) {
+                    return Err(ERROR_FEATHER_RADIUS.into());
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_mask_feather(radius);
+            }
+            Edit::SetMaskLinked(linked) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_mask_linked(linked);
+            }
+            Edit::CreateGroup(name, layer_indices, parent_group_id) => {
+                self.create_group(name, &layer_indices, parent_group_id)?;
+            }
+            Edit::Ungroup(group_id) => self.ungroup(group_id)?,
+            Edit::SetGroupProps(group_id, props) => self.set_group_props(group_id, props)?,
+            Edit::ToggleGroupExpanded(group_id) => self.toggle_group_expanded(group_id)?,
+            Edit::GroupMaskAction(group_id, op) => self.group_mask_action(group_id, op)?,
             Edit::SetGroup(group_id) => {
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].set_group_id(group_id);
@@ -1349,6 +1566,7 @@ impl State {
             Edit::EdgeRefineSelection(radius, eps) => {
                 apply_edge_refine_selection(self, radius, eps)?
             }
+            Edit::ContentAwareFill => apply_content_aware_fill(self)?,
         }
         Ok(())
     }
@@ -1380,18 +1598,258 @@ impl State {
             clipped: false,
             mask: None,
             mask_enabled: true,
+            mask_density: 1.0,
+            mask_feather: 0.0,
+            mask_linked: true,
             curves: IDENTITY_CURVES,
             image: Arc::new(image),
             fill_opacity: 1.0,
             lock_alpha: false,
             lock_pixels: false,
             blend_if: None,
+            blend_if_config: None,
             group_id: None,
             adjustment: None,
             style: None,
         });
         let active: usize = self.get_layers().len() - 1;
         self.set_active(active);
+        Ok(())
+    }
+
+    /// Creates a new hierarchical layer group and assigns the requested layer indices to it.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Human-readable group name.
+    /// - `&[usize]` - Layer indices to place directly inside the new group.
+    /// - `Option<u32>` - Optional parent group identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or validation error.
+    fn create_group(
+        &mut self,
+        name: String,
+        layer_indices: &[usize],
+        parent_group_id: Option<u32>,
+    ) -> Result<(), String> {
+        validate_name(&name)?;
+        if self.get_groups().len() >= MAX_LAYERS {
+            return Err(ERROR_LAYER_LIMIT.into());
+        }
+        if let Some(pid) = parent_group_id
+            && !self
+                .get_groups()
+                .iter()
+                .any(|g: &LayerGroup| g.get_id() == pid)
+        {
+            return Err(ERROR_GROUP_MISSING.into());
+        }
+        let layer_count: usize = self.get_layers().len();
+        if layer_indices.iter().any(|idx: &usize| *idx >= layer_count) {
+            return Err(ERROR_GROUP_LAYER_BOUNDS.into());
+        }
+        let next_id: u32 = self
+            .get_groups()
+            .iter()
+            .map(LayerGroup::get_id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| ERROR_LAYER_LIMIT.to_owned())?;
+        self.get_mut_groups().push(LayerGroup {
+            id: next_id,
+            name,
+            parent_group_id,
+            visible: true,
+            expanded: true,
+            opacity: 1.0,
+            blend: Blend::PassThrough,
+            clipped: false,
+            mask: None,
+            mask_enabled: true,
+        });
+        for &idx in layer_indices {
+            self.get_mut_layers()[idx].set_group_id(Some(next_id));
+        }
+        Ok(())
+    }
+
+    /// Dissolves an existing group and reparents its direct child layers and child groups to its parent.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Identifier of the group to dissolve.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or missing-group error.
+    fn ungroup(&mut self, group_id: u32) -> Result<(), String> {
+        let Some(pos) = self
+            .get_groups()
+            .iter()
+            .position(|g: &LayerGroup| g.get_id() == group_id)
+        else {
+            return Err(ERROR_GROUP_MISSING.into());
+        };
+        let parent_id: Option<u32> = self.get_groups()[pos].get_parent_group_id();
+        for layer in self.get_mut_layers() {
+            if layer.get_group_id() == Some(group_id) {
+                layer.set_group_id(parent_id);
+            }
+        }
+        for group in self.get_mut_groups() {
+            if group.get_parent_group_id() == Some(group_id) {
+                group.set_parent_group_id(parent_id);
+            }
+        }
+        self.get_mut_groups().remove(pos);
+        Ok(())
+    }
+
+    /// Applies an atomic partial property update to an existing layer group.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Target group identifier.
+    /// - `GroupProps` - Properties to update.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or validation error.
+    fn set_group_props(&mut self, group_id: u32, props: GroupProps) -> Result<(), String> {
+        let Some(pos) = self
+            .get_groups()
+            .iter()
+            .position(|g: &LayerGroup| g.get_id() == group_id)
+        else {
+            return Err(ERROR_GROUP_MISSING.into());
+        };
+        if let Some(name) = props.get_name() {
+            validate_name(name)?;
+            self.get_mut_groups()[pos].set_name(name.clone());
+        }
+        if let Some(visible) = props.get_visible() {
+            self.get_mut_groups()[pos].set_visible(visible);
+        }
+        if let Some(opacity) = props.get_opacity() {
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(ERROR_OPACITY_RANGE.into());
+            }
+            self.get_mut_groups()[pos].set_opacity(opacity);
+        }
+        if let Some(blend) = props.get_blend() {
+            self.get_mut_groups()[pos].set_blend(blend);
+        }
+        if let Some(clipped) = props.get_clipped() {
+            self.get_mut_groups()[pos].set_clipped(clipped);
+        }
+        if let Some(parent_opt) = props.get_parent_group_id() {
+            self.get_mut_groups()[pos].set_parent_group_id(parent_opt);
+            validate_group_hierarchy(self.get_groups())?;
+        }
+        Ok(())
+    }
+
+    /// Toggles the UI expanded disclosure state of an existing layer group.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Target group identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or missing-group error.
+    fn toggle_group_expanded(&mut self, group_id: u32) -> Result<(), String> {
+        let Some(pos) = self
+            .get_groups()
+            .iter()
+            .position(|g: &LayerGroup| g.get_id() == group_id)
+        else {
+            return Err(ERROR_GROUP_MISSING.into());
+        };
+        let expanded: bool = self.get_groups()[pos].get_expanded();
+        self.get_mut_groups()[pos].set_expanded(!expanded);
+        Ok(())
+    }
+
+    /// Creates, toggles, inverts, or removes a coverage mask on an existing layer group.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Target group identifier.
+    /// - `GroupMaskOp` - Group mask operation.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - Success or validation error.
+    fn group_mask_action(&mut self, group_id: u32, op: GroupMaskOp) -> Result<(), String> {
+        let Some(pos) = self
+            .get_groups()
+            .iter()
+            .position(|g: &LayerGroup| g.get_id() == group_id)
+        else {
+            return Err(ERROR_GROUP_MISSING.into());
+        };
+        let dims: (u32, u32) = self.dimensions();
+        let count: usize = dims.0 as usize * dims.1 as usize;
+        match op {
+            GroupMaskOp::RevealAll => {
+                self.get_mut_groups()[pos].set_mask(Some(vec![1.0; count].into()));
+                self.get_mut_groups()[pos].set_mask_enabled(true);
+            }
+            GroupMaskOp::HideAll => {
+                self.get_mut_groups()[pos].set_mask(Some(vec![0.0; count].into()));
+                self.get_mut_groups()[pos].set_mask_enabled(true);
+            }
+            GroupMaskOp::RevealSelection => {
+                let Some(sel) = self.get_selection_arc() else {
+                    return Err(ERROR_REVEAL_SELECTION.into());
+                };
+                self.get_mut_groups()[pos].set_mask(Some(sel));
+                self.get_mut_groups()[pos].set_mask_enabled(true);
+                self.set_selection(None);
+            }
+            GroupMaskOp::HideSelection => {
+                let Some(sel) = self.get_selection_arc() else {
+                    return Err(ERROR_REVEAL_SELECTION.into());
+                };
+                let inv: Arc<[f32]> = sel
+                    .par_iter()
+                    .map(|v: &f32| 1.0 - v)
+                    .collect::<Vec<f32>>()
+                    .into();
+                self.get_mut_groups()[pos].set_mask(Some(inv));
+                self.get_mut_groups()[pos].set_mask_enabled(true);
+                self.set_selection(None);
+            }
+            GroupMaskOp::Toggle => {
+                if self.get_groups()[pos].mask().is_none() {
+                    return Err(MASK_MISSING.into());
+                }
+                let enabled: bool = self.get_groups()[pos].get_mask_enabled();
+                self.get_mut_groups()[pos].set_mask_enabled(!enabled);
+            }
+            GroupMaskOp::Invert => {
+                let Some(mask) = self.get_groups()[pos].mask() else {
+                    return Err(MASK_MISSING.into());
+                };
+                let inv: Arc<[f32]> = mask
+                    .par_iter()
+                    .map(|v: &f32| 1.0 - v)
+                    .collect::<Vec<f32>>()
+                    .into();
+                self.get_mut_groups()[pos].set_mask(Some(inv));
+            }
+            GroupMaskOp::Remove => {
+                if self.get_groups()[pos].mask().is_none() {
+                    return Err(MASK_MISSING.into());
+                }
+                self.get_mut_groups()[pos].set_mask(None);
+                self.get_mut_groups()[pos].set_mask_enabled(true);
+            }
+        }
         Ok(())
     }
 
@@ -1655,16 +2113,21 @@ impl State {
             clipped: false,
             mask: None,
             mask_enabled: true,
+            mask_density: 1.0,
+            mask_feather: 0.0,
+            mask_linked: true,
             curves: IDENTITY_CURVES,
             image: Arc::new(image),
             fill_opacity: 1.0,
             lock_alpha: false,
             lock_pixels: false,
             blend_if: None,
+            blend_if_config: None,
             group_id: None,
             adjustment: None,
             style: None,
         }]);
+        self.set_groups(Vec::new());
         self.set_active(0);
         self.set_selection(
             selection.filter(|selection: &Arc<[f32]>| {
@@ -1691,6 +2154,7 @@ impl State {
                 active: 1,
                 selection: None,
                 channels: BTreeMap::new(),
+                groups: Vec::new(),
             }),
             history: Arc::new(History::default()),
         };
@@ -1703,8 +2167,12 @@ impl State {
         below.set_blend(Blend::Normal);
         below.set_fill_opacity(1.0);
         below.set_blend_if(None);
+        below.set_blend_if_config(None);
         below.set_adjustment(None);
         below.set_style(None);
+        below.set_mask_density(1.0);
+        below.set_mask_feather(0.0);
+        below.set_mask_linked(true);
         below.mask = None;
         below.mask_enabled = true;
         below.curves = IDENTITY_CURVES;
@@ -1762,6 +2230,11 @@ impl State {
         self.map_channels(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
             rotate90(plane)
         })?;
+        for group in self.get_mut_groups() {
+            group.map_mask(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                rotate90(plane)
+            })?;
+        }
         self.set_selection(None);
         Ok(())
     }
@@ -1783,13 +2256,15 @@ impl State {
         } else {
             flip_vertical(self.get_layers()[active].get_image().as_ref())
         };
-        self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
-            if horizontal {
-                flip_horizontal(plane)
-            } else {
-                flip_vertical(plane)
-            }
-        })?;
+        if self.get_layers()[active].get_mask_linked() {
+            self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                if horizontal {
+                    flip_horizontal(plane)
+                } else {
+                    flip_vertical(plane)
+                }
+            })?;
+        }
         self.get_mut_layers()[active].set_image(Arc::new(image));
         self.set_selection(None);
         Ok(())
@@ -1823,6 +2298,11 @@ impl State {
         self.map_channels(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
             resize(plane, width, height, FilterType::Triangle)
         })?;
+        for group in self.get_mut_groups() {
+            group.map_mask(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                resize(plane, width, height, FilterType::Triangle)
+            })?;
+        }
         self.set_selection(None);
         Ok(())
     }
@@ -1862,6 +2342,13 @@ impl State {
                 *plane.get_pixel(x + i, y + j)
             })
         })?;
+        for group in self.get_mut_groups() {
+            group.map_mask(dims, |plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                ImageBuffer::from_fn(width, height, |i: u32, j: u32| {
+                    *plane.get_pixel(x + i, y + j)
+                })
+            })?;
+        }
         self.set_selection(None);
         Ok(())
     }
@@ -1968,8 +2455,9 @@ impl State {
         }
         let tables: Vec<Option<[Tone; 4]>> =
             self.get_layers().iter().map(Layer::tone_table).collect();
+        let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
         let seed: usize = y as usize * width as usize + x as usize;
-        let sample: [f32; 4] = self.composite_at_cached(seed, width, &tables);
+        let sample: [f32; 4] = self.composite_at_cached(seed, width, &tables, &tree);
         if !visible_color(&sample) {
             return Err(COLOR_SAMPLE.into());
         }
@@ -1982,7 +2470,7 @@ impl State {
             .enumerate()
             .with_min_len(8192)
             .for_each(|(i, weight): (usize, &mut f32)| {
-                let pixel: [f32; 4] = self.composite_at_cached(i, width, &tables);
+                let pixel: [f32; 4] = self.composite_at_cached(i, width, &tables, &tree);
                 if visible_color(&pixel) {
                     let distance: f64 = (f64::from(pixel[0]) - r)
                         .abs()
@@ -2375,17 +2863,20 @@ impl State {
                 }
             }
         }
-        self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
-            ImageBuffer::from_fn(dims.0, dims.1, |x: u32, y: u32| {
-                let sx: i64 = i64::from(x) - i64::from(dx);
-                let sy: i64 = i64::from(y) - i64::from(dy);
-                if (0..i64::from(dims.0)).contains(&sx) && (0..i64::from(dims.1)).contains(&sy) {
-                    *plane.get_pixel(sx as u32, sy as u32)
-                } else {
-                    Luma([1.0])
-                }
-            })
-        })?;
+        if self.get_layers()[active].get_mask_linked() {
+            self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
+                ImageBuffer::from_fn(dims.0, dims.1, |x: u32, y: u32| {
+                    let sx: i64 = i64::from(x) - i64::from(dx);
+                    let sy: i64 = i64::from(y) - i64::from(dy);
+                    if (0..i64::from(dims.0)).contains(&sx) && (0..i64::from(dims.1)).contains(&sy)
+                    {
+                        *plane.get_pixel(sx as u32, sy as u32)
+                    } else {
+                        Luma([1.0])
+                    }
+                })
+            })?;
+        }
         self.get_mut_layers()[active].set_image(Arc::new(output));
         Ok(())
     }
@@ -2419,6 +2910,9 @@ impl State {
             layer.mask_enabled = true;
             return Ok(());
         }
+        let dims: (u32, u32) = layer.get_image().dimensions();
+        let feather: f32 = layer.get_mask_feather();
+        let density: f32 = layer.get_mask_density();
         let Some(mask) = layer.mask.as_mut() else {
             return Err(MASK_MISSING.into());
         };
@@ -2429,14 +2923,26 @@ impl State {
                 .for_each(|value: &mut f32| *value = 1.0 - *value),
             Edit::ApplyMask | Edit::RemoveMask => {
                 if matches!(edit, Edit::ApplyMask) {
+                    let mut eff: Vec<f32> = if feather > 0.0 {
+                        fast_blur_plane(mask, dims, feather)
+                    } else {
+                        mask.to_vec()
+                    };
+                    if density != 1.0 {
+                        eff.par_iter_mut()
+                            .for_each(|v: &mut f32| *v = apply_mask_density(*v, density));
+                    }
                     let pixels: &mut [f32] = Arc::make_mut(&mut layer.image).as_mut();
                     pixels
                         .par_chunks_exact_mut(4)
-                        .zip(mask.par_iter())
+                        .zip(eff.par_iter())
                         .for_each(|(p, m): (&mut [f32], &f32)| p[3] *= m);
                 }
                 layer.mask = None;
                 layer.mask_enabled = true;
+                layer.mask_density = 1.0;
+                layer.mask_feather = 0.0;
+                layer.mask_linked = true;
             }
             _ => unreachable!(),
         }

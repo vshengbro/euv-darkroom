@@ -170,6 +170,7 @@ impl Document {
         let budget: u32 = (PROXY_PIXELS / layers.len() as u32).isqrt();
         let edge: u32 = max_side.min(budget);
         let mut selection: Option<Arc<[f32]>> = self.get_state().get_selection_arc();
+        let mut groups: Vec<LayerGroup> = self.get_state().get_groups().clone();
         if edge < side {
             let target: (u32, u32) = proxy_dimensions(source, edge);
             for (index, layer) in layers.iter_mut().enumerate() {
@@ -186,9 +187,24 @@ impl Document {
                     image: Arc::new(image),
                     mask: None,
                     mask_enabled: true,
+                    mask_density: 1.0,
+                    mask_feather: 0.0,
                     curves: IDENTITY_CURVES,
                     ..layer.clone()
                 };
+            }
+            for group in &mut groups {
+                if let Some(values) = group.mask() {
+                    let mut reduced: Vec<f32> = vec![0.0; target.0 as usize * target.1 as usize];
+                    reduced
+                        .par_iter_mut()
+                        .enumerate()
+                        .with_min_len(4096)
+                        .for_each(|(index, value): (usize, &mut f32)| {
+                            *value = coverage_mean(values, 1, index, source, target) as f32;
+                        });
+                    group.set_mask(Some(reduced.into()));
+                }
             }
             if let Some(values) = selection.as_ref() {
                 let mut reduced: Vec<f32> = vec![0.0; target.0 as usize * target.1 as usize];
@@ -207,6 +223,7 @@ impl Document {
             active,
             selection,
             channels: BTreeMap::new(),
+            groups,
         })
     }
 

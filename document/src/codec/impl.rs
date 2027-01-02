@@ -103,29 +103,63 @@ impl Document {
                 lock_pixels: layer.get_lock_pixels(),
                 blend_if: layer.get_blend_if(),
                 group_id: layer.get_group_id(),
-                adjustment: layer.get_adjustment(),
-                style: layer.get_style(),
+                adjustment: layer.get_adjustment().cloned(),
+                style: layer.get_style().cloned(),
+                mask_density: layer.get_mask_density(),
+                mask_feather: layer.get_mask_feather(),
+                mask_linked: layer.get_mask_linked(),
+                blend_if_config: layer.get_blend_if_config(),
             };
             let meta_json: Vec<u8> =
                 serde_json::to_vec(&meta).map_err(|_| ERROR_V4_METADATA.to_owned())?;
             push_u32(&mut raw, meta_json.len() as u32);
             raw.extend_from_slice(&meta_json);
-            for pixel in layer.get_image().pixels() {
-                for value in pixel.0 {
-                    push_f32(&mut raw, value);
-                }
+            let raw_floats: &[f32] = layer.get_image().as_raw();
+            raw.reserve(raw_floats.len() * 4);
+            for &value in raw_floats {
+                raw.extend_from_slice(&value.to_bits().to_le_bytes());
             }
         }
         if let Some(selection) = state.get_selection_ref() {
-            for value in selection.iter() {
-                push_f32(&mut raw, *value);
+            raw.reserve(selection.len() * 4);
+            for &value in selection.iter() {
+                raw.extend_from_slice(&value.to_bits().to_le_bytes());
             }
         }
         push_u32(&mut raw, state.get_channels().len() as u32);
         for (name, plane) in state.get_channels() {
             push_string(&mut raw, name)?;
-            for value in plane.iter() {
-                push_f32(&mut raw, *value);
+            raw.reserve(plane.len() * 4);
+            for &value in plane.iter() {
+                raw.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+        }
+        if !state.get_groups().is_empty() {
+            raw.extend_from_slice(V4_GROUPS_MAGIC);
+            push_u32(&mut raw, state.get_groups().len() as u32);
+            for group in state.get_groups() {
+                let gmeta: V4GroupMeta = V4GroupMeta {
+                    id: group.get_id(),
+                    name: group.get_name_ref().clone(),
+                    parent_group_id: group.get_parent_group_id(),
+                    visible: group.get_visible(),
+                    expanded: group.get_expanded(),
+                    opacity: group.get_opacity(),
+                    blend: group.get_blend(),
+                    clipped: group.get_clipped(),
+                    mask_enabled: group.get_mask_enabled(),
+                    has_mask: group.mask().is_some(),
+                };
+                let gjson: Vec<u8> =
+                    serde_json::to_vec(&gmeta).map_err(|_| ERROR_V4_METADATA.to_owned())?;
+                push_u32(&mut raw, gjson.len() as u32);
+                raw.extend_from_slice(&gjson);
+                if let Some(mask) = group.mask() {
+                    raw.reserve(mask.len() * 4);
+                    for &value in mask {
+                        raw.extend_from_slice(&value.to_bits().to_le_bytes());
+                    }
+                }
             }
         }
         let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -218,6 +252,12 @@ impl Document {
             if !meta.fill_opacity.is_finite() || !(0.0..=1.0).contains(&meta.fill_opacity) {
                 return Err(ERROR_V4_METADATA.into());
             }
+            if !meta.mask_density.is_finite() || !(0.0..=1.0).contains(&meta.mask_density) {
+                return Err(ERROR_MASK_DENSITY.into());
+            }
+            if !meta.mask_feather.is_finite() || !(0.0..=512.0).contains(&meta.mask_feather) {
+                return Err(ERROR_V4_METADATA.into());
+            }
             if let Some([b0, b1, w0, w1]) = meta.blend_if {
                 let ok: bool = [b0, b1, w0, w1]
                     .iter()
@@ -229,18 +269,22 @@ impl Document {
                     return Err(ERROR_V4_METADATA.into());
                 }
             }
-            if let Some(adj) = meta.adjustment {
+            if let Some(cfg) = meta.blend_if_config {
+                cfg.validate()?;
+            }
+            if let Some(adj) = meta.adjustment.as_ref() {
                 adj.validate()?;
             }
-            if let Some(style) = meta.style {
+            if let Some(style) = meta.style.as_ref() {
                 style.validate()?;
             }
             if pixel_count > reader.remaining() / 16 {
                 return Err(ERROR_TRUNCATED.into());
             }
-            let mut samples: Vec<f32> = vec![0.0; pixel_count * 4];
-            for sample in &mut samples {
-                *sample = reader.f32()?;
+            let raw_bytes: &[u8] = reader.take(pixel_count * 16)?;
+            let mut samples: Vec<f32> = Vec::with_capacity(pixel_count * 4);
+            for chunk in raw_bytes.as_chunks::<4>().0 {
+                samples.push(f32::from_bits(u32::from_le_bytes(*chunk)));
             }
             let image: Rgba32FImage = Rgba32FImage::from_raw(width, height, samples)
                 .ok_or_else(|| ERROR_IMAGE_PAYLOAD.to_string())?;
@@ -254,11 +298,15 @@ impl Document {
                 image: Arc::new(image),
                 mask,
                 mask_enabled,
+                mask_density: meta.mask_density,
+                mask_feather: meta.mask_feather,
+                mask_linked: meta.mask_linked,
                 curves,
                 fill_opacity: meta.fill_opacity,
                 lock_alpha: meta.lock_alpha,
                 lock_pixels: meta.lock_pixels,
                 blend_if: meta.blend_if,
+                blend_if_config: meta.blend_if_config,
                 group_id: meta.group_id,
                 adjustment: meta.adjustment,
                 style: meta.style,
@@ -284,6 +332,46 @@ impl Document {
             let ch_vals: Vec<f32> = read_samples(&mut reader, pixel_count, ERROR_MASK_SAMPLE)?;
             channels.insert(ch_name, Arc::from(ch_vals));
         }
+        let mut groups: Vec<LayerGroup> = Vec::new();
+        if reader.remaining() >= V4_GROUPS_MAGIC.len()
+            && &reader.get_bytes()[reader.get_offset()..reader.get_offset() + V4_GROUPS_MAGIC.len()]
+                == V4_GROUPS_MAGIC
+        {
+            let _: &[u8] = reader.take(V4_GROUPS_MAGIC.len())?;
+            let group_count: usize = reader.u32()? as usize;
+            if group_count > MAX_LAYERS {
+                return Err(ERROR_V4_METADATA.into());
+            }
+            groups.reserve(group_count);
+            for _ in 0..group_count {
+                let gmeta_len: usize = reader.u32()? as usize;
+                let gmeta_bytes: &[u8] = reader.take(gmeta_len)?;
+                let gmeta: V4GroupMeta = serde_json::from_slice(gmeta_bytes)
+                    .map_err(|_| ERROR_V4_METADATA.to_owned())?;
+                let gmask: Option<Arc<[f32]>> = if gmeta.has_mask {
+                    Some(Arc::from(read_samples(
+                        &mut reader,
+                        pixel_count,
+                        ERROR_MASK_SAMPLE,
+                    )?))
+                } else {
+                    None
+                };
+                groups.push(LayerGroup {
+                    id: gmeta.id,
+                    name: gmeta.name,
+                    parent_group_id: gmeta.parent_group_id,
+                    visible: gmeta.visible,
+                    expanded: gmeta.expanded,
+                    opacity: gmeta.opacity,
+                    blend: gmeta.blend,
+                    clipped: gmeta.clipped,
+                    mask: gmask,
+                    mask_enabled: gmeta.mask_enabled,
+                });
+            }
+            validate_group_hierarchy(&groups)?;
+        }
         if reader.remaining() != 0 {
             return Err(ERROR_TRAILING_DATA.into());
         }
@@ -292,6 +380,7 @@ impl Document {
             active: active as usize,
             selection,
             channels,
+            groups,
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -430,11 +519,15 @@ impl Document {
                 image: Arc::new(image),
                 mask,
                 mask_enabled,
+                mask_density: 1.0,
+                mask_feather: 0.0,
+                mask_linked: true,
                 curves,
                 fill_opacity: 1.0,
                 lock_alpha: false,
                 lock_pixels: false,
                 blend_if: None,
+                blend_if_config: None,
                 group_id: None,
                 adjustment: None,
                 style: None,
@@ -457,6 +550,7 @@ impl Document {
             active: active as usize,
             selection,
             channels: BTreeMap::new(),
+            groups: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],

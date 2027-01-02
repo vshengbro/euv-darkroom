@@ -22,7 +22,206 @@ pub(crate) fn brush_falloff(dist_norm: f32, hardness: f32) -> f32 {
     1.0 - t * t * (3.0 - 2.0 * t)
 }
 
-/// Apply a gradient-domain seamless healing stroke from `source` to `path` on the active layer.
+/// Solve the discrete 2D Laplace equation `Delta u = 0` inside `interior` with Dirichlet boundary values.
+///
+/// Uses a recursive coarse-to-fine 2x pyramid for O(N) low-frequency convergence followed by
+/// Red-Black Successive Over-Relaxation (SOR) with optimal relaxation factor.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Row-major interior domain mask (`true` = unknown solved pixel, `false` = fixed boundary).
+/// - `&[[f32; 3]]` - Row-major boundary offset values `f* - g` (used where `interior` is `false`).
+/// - `usize` - Grid width.
+/// - `usize` - Grid height.
+///
+/// # Returns
+///
+/// - `Vec<[f32; 3]>` - Solved harmonic offset field `u` over the `w x h` domain.
+pub(crate) fn solve_harmonic_poisson(
+    interior: &[bool],
+    boundary: &[[f32; 3]],
+    w: usize,
+    h: usize,
+) -> Vec<[f32; 3]> {
+    let n: usize = w * h;
+    if n == 0 || !interior.iter().any(|&v: &bool| v) {
+        return boundary.to_vec();
+    }
+    if interior.iter().all(|&v: &bool| v) {
+        return vec![[0.0; 3]; n];
+    }
+    let mut u: Vec<[f32; 3]> = boundary.to_vec();
+    if w.max(h) > 24 && w >= 4 && h >= 4 {
+        let cw: usize = w.div_ceil(2);
+        let ch: usize = h.div_ceil(2);
+        let mut c_int: Vec<bool> = vec![true; cw * ch];
+        let mut c_bnd: Vec<[f32; 3]> = vec![[0.0; 3]; cw * ch];
+        for cy in 0..ch {
+            let fy0: usize = cy * 2;
+            let fy1: usize = (fy0 + 1).min(h - 1);
+            for cx in 0..cw {
+                let fx0: usize = cx * 2;
+                let fx1: usize = (fx0 + 1).min(w - 1);
+                let mut all_in: bool = true;
+                let mut bsum: [f32; 3] = [0.0; 3];
+                let mut bcnt: f32 = 0.0;
+                for fy in [fy0, fy1] {
+                    for fx in [fx0, fx1] {
+                        let idx: usize = fy * w + fx;
+                        if !interior[idx] {
+                            all_in = false;
+                            for c in 0..3 {
+                                bsum[c] += boundary[idx][c];
+                            }
+                            bcnt += 1.0;
+                        }
+                    }
+                }
+                let cidx: usize = cy * cw + cx;
+                c_int[cidx] = all_in;
+                if bcnt > 0.0 {
+                    c_bnd[cidx] = [bsum[0] / bcnt, bsum[1] / bcnt, bsum[2] / bcnt];
+                }
+            }
+        }
+        let coarse_u: Vec<[f32; 3]> = solve_harmonic_poisson(&c_int, &c_bnd, cw, ch);
+        for y in 0..h {
+            let fy: f32 = (y as f32 * 0.5).min((ch - 1) as f32);
+            let cy0: usize = (fy.floor() as usize).min(ch - 1);
+            let cy1: usize = (cy0 + 1).min(ch - 1);
+            let ty: f32 = fy - cy0 as f32;
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                if !interior[idx] {
+                    continue;
+                }
+                let fx: f32 = (x as f32 * 0.5).min((cw - 1) as f32);
+                let cx0: usize = (fx.floor() as usize).min(cw - 1);
+                let cx1: usize = (cx0 + 1).min(cw - 1);
+                let tx: f32 = fx - cx0 as f32;
+                let p00: [f32; 3] = coarse_u[cy0 * cw + cx0];
+                let p10: [f32; 3] = coarse_u[cy0 * cw + cx1];
+                let p01: [f32; 3] = coarse_u[cy1 * cw + cx0];
+                let p11: [f32; 3] = coarse_u[cy1 * cw + cx1];
+                let w00: f32 = (1.0 - tx) * (1.0 - ty);
+                let w10: f32 = tx * (1.0 - ty);
+                let w01: f32 = (1.0 - tx) * ty;
+                let w11: f32 = tx * ty;
+                for c in 0..3 {
+                    u[idx][c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                }
+            }
+        }
+    } else {
+        let mut sum: [f64; 3] = [0.0; 3];
+        let mut cnt: f64 = 0.0;
+        for y in 0..h {
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                if interior[idx] {
+                    continue;
+                }
+                let touches: bool = (x > 0 && interior[idx - 1])
+                    || (x + 1 < w && interior[idx + 1])
+                    || (y > 0 && interior[idx - w])
+                    || (y + 1 < h && interior[idx + w]);
+                if touches {
+                    for c in 0..3 {
+                        sum[c] += f64::from(boundary[idx][c]);
+                    }
+                    cnt += 1.0;
+                }
+            }
+        }
+        let mean: [f32; 3] = if cnt > 0.0 {
+            [
+                (sum[0] / cnt) as f32,
+                (sum[1] / cnt) as f32,
+                (sum[2] / cnt) as f32,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        for i in 0..n {
+            if interior[i] {
+                u[i] = mean;
+            }
+        }
+    }
+    let dim: f32 = w.max(h).max(2) as f32;
+    let omega: f32 = (2.0 / (1.0 + (PI / dim).sin())).clamp(1.45, 1.90);
+    let mut interior_coords: Vec<(usize, usize)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            if interior[y * w + x] {
+                interior_coords.push((x, y));
+            }
+        }
+    }
+    for _ in 0..POISSON_MAX_ITERS {
+        let mut max_diff: f32 = 0.0;
+        for parity in 0..2 {
+            for &(x, y) in &interior_coords {
+                if (x + y) % 2 != parity {
+                    continue;
+                }
+                let idx: usize = y * w + x;
+                let mut acc: [f32; 3] = [0.0; 3];
+                let mut deg: f32 = 0.0;
+                if x > 0 {
+                    let nb: [f32; 3] = u[idx - 1];
+                    acc[0] += nb[0];
+                    acc[1] += nb[1];
+                    acc[2] += nb[2];
+                    deg += 1.0;
+                }
+                if x + 1 < w {
+                    let nb: [f32; 3] = u[idx + 1];
+                    acc[0] += nb[0];
+                    acc[1] += nb[1];
+                    acc[2] += nb[2];
+                    deg += 1.0;
+                }
+                if y > 0 {
+                    let nb: [f32; 3] = u[idx - w];
+                    acc[0] += nb[0];
+                    acc[1] += nb[1];
+                    acc[2] += nb[2];
+                    deg += 1.0;
+                }
+                if y + 1 < h {
+                    let nb: [f32; 3] = u[idx + w];
+                    acc[0] += nb[0];
+                    acc[1] += nb[1];
+                    acc[2] += nb[2];
+                    deg += 1.0;
+                }
+                if deg <= 0.0 {
+                    continue;
+                }
+                let inv_deg: f32 = 1.0 / deg;
+                let cur: [f32; 3] = u[idx];
+                let mut next: [f32; 3] = cur;
+                for c in 0..3 {
+                    let target: f32 = acc[c] * inv_deg;
+                    let delta: f32 = (target - cur[c]) * omega;
+                    next[c] = cur[c] + delta;
+                    let ad: f32 = delta.abs();
+                    if ad > max_diff {
+                        max_diff = ad;
+                    }
+                }
+                u[idx] = next;
+            }
+        }
+        if max_diff < POISSON_TOLERANCE {
+            break;
+        }
+    }
+    u
+}
+
+/// Apply a true gradient-domain Poisson seamless healing stroke from `source` to `path` on the active layer.
 ///
 /// # Arguments
 ///
@@ -101,8 +300,8 @@ pub(crate) fn apply_heal_brush(
     let bw: usize = (max_x - min_x) as usize;
     let bh: usize = (max_y - min_y) as usize;
     let mut weight_map: Vec<f32> = vec![0.0; bw * bh];
-    let mut diff_sum: [f64; 3] = [0.0; 3];
-    let mut ring_weight: f64 = 0.0;
+    let mut interior: Vec<bool> = vec![false; bw * bh];
+    let mut boundary: Vec<[f32; 3]> = vec![[0.0; 3]; bw * bh];
     for by in 0..bh {
         let y: i32 = min_y + by as i32;
         for bx in 0..bw {
@@ -121,46 +320,38 @@ pub(crate) fn apply_heal_brush(
                     min_d = d;
                 }
             }
-            let norm: f32 = min_d / radius;
-            let w_val: f32 = brush_falloff(norm, hardness);
-            weight_map[by * bw + bx] = w_val;
-            if (0.7..=1.25).contains(&norm) {
-                let sx: i32 = x + dx_off;
-                let sy: i32 = y + dy_off;
-                if (0..w as i32).contains(&sx) && (0..h as i32).contains(&sy) {
-                    let s_px: [f32; 4] = sample_img.get_pixel(sx as u32, sy as u32).0;
-                    let d_px: [f32; 4] = orig_dst.get_pixel(x as u32, y as u32).0;
-                    let rw: f64 = f64::from(s_px[3] * d_px[3]);
-                    if rw > 0.0 {
-                        for c in 0..3 {
-                            diff_sum[c] += (f64::from(d_px[c]) - f64::from(s_px[c])) * rw;
-                        }
-                        ring_weight += rw;
-                    }
-                }
+            let raw_w: f32 = brush_falloff(min_d / radius, hardness);
+            let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| {
+                s[y as usize * w as usize + x as usize]
+            });
+            let idx: usize = by * bw + bx;
+            weight_map[idx] = raw_w;
+            let sx: i32 = (x + dx_off).clamp(0, w as i32 - 1);
+            let sy: i32 = (y + dy_off).clamp(0, h as i32 - 1);
+            let s_px: [f32; 4] = sample_img.get_pixel(sx as u32, sy as u32).0;
+            let d_px: [f32; 4] = orig_dst.get_pixel(x as u32, y as u32).0;
+            let in_src: bool =
+                (0..w as i32).contains(&(x + dx_off)) && (0..h as i32).contains(&(y + dy_off));
+            if raw_w > 0.0 && sel > 0.0 && in_src && s_px[3] > 0.0 {
+                interior[idx] = true;
+            } else if s_px[3] > 0.0 && d_px[3] > 0.0 {
+                boundary[idx] = [d_px[0] - s_px[0], d_px[1] - s_px[1], d_px[2] - s_px[2]];
             }
         }
     }
-    let color_shift: [f32; 3] = if ring_weight > 1.0e-6 {
-        [
-            (diff_sum[0] / ring_weight) as f32,
-            (diff_sum[1] / ring_weight) as f32,
-            (diff_sum[2] / ring_weight) as f32,
-        ]
-    } else {
-        [0.0; 3]
-    };
+    let offset_field: Vec<[f32; 3]> = solve_harmonic_poisson(&interior, &boundary, bw, bh);
     let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
     let target_img: &mut Rgba32FImage =
         Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
     for by in 0..bh {
         let y: u32 = (min_y + by as i32) as u32;
         for bx in 0..bw {
-            let x: u32 = (min_x + bx as i32) as u32;
-            let raw_w: f32 = weight_map[by * bw + bx];
-            if raw_w <= 0.0 {
+            let idx: usize = by * bw + bx;
+            if !interior[idx] {
                 continue;
             }
+            let x: u32 = (min_x + bx as i32) as u32;
+            let raw_w: f32 = weight_map[idx];
             let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| {
                 s[y as usize * w as usize + x as usize]
             });
@@ -177,10 +368,11 @@ pub(crate) fn apply_heal_brush(
             if s_px[3] <= 0.0 {
                 continue;
             }
+            let u: [f32; 3] = offset_field[idx];
             let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(x, y).0;
             let blend_w: f32 = eff * s_px[3];
             for c in 0..3 {
-                let healed: f32 = s_px[c] + color_shift[c];
+                let healed: f32 = s_px[c] + u[c];
                 dst[c] = dst[c] + (healed - dst[c]) * blend_w;
             }
             if !lock_alpha && dst[3] < s_px[3] {
@@ -191,7 +383,7 @@ pub(crate) fn apply_heal_brush(
     Ok(())
 }
 
-/// Automatically spot-heal a blemish by sampling the cleanest ring patch outside the spot.
+/// Automatically spot-heal a blemish using multi-ring annular boundary matching and Poisson seamless cloning.
 ///
 /// # Arguments
 ///
@@ -213,38 +405,76 @@ pub(crate) fn apply_spot_heal(
     if center.0 >= w || center.1 >= h {
         return Err(ERROR_HEAL_BOUNDS.to_owned());
     }
-    let step: i32 = (radius * 2.1).ceil().max(2.0) as i32;
-    let candidates: [(i32, i32); 8] = [
-        (step, 0),
-        (-step, 0),
-        (0, step),
-        (0, -step),
-        (step, step),
-        (-step, step),
-        (step, -step),
-        (-step, -step),
-    ];
     let img: &Rgba32FImage = state.get_layers()[state.get_active()].source_image();
-    let mut best: (u32, u32) = center;
-    let mut best_var: f64 = f64::MAX;
-    for (dx, dy) in candidates {
-        let cx: i32 = center.0 as i32 + dx;
-        let cy: i32 = center.1 as i32 + dy;
-        if !(0..w as i32).contains(&cx) || !(0..h as i32).contains(&cy) {
-            continue;
+    let ring_r: f32 = (radius * 1.15).max(1.5);
+    let mut ring_offsets: [(i32, i32); 12] = [(0, 0); 12];
+    for (k, slot) in ring_offsets.iter_mut().enumerate() {
+        let ang: f32 = (k as f32) * (TAU / 12.0);
+        *slot = (
+            (ang.cos() * ring_r).round() as i32,
+            (ang.sin() * ring_r).round() as i32,
+        );
+    }
+    let mut dst_ring: [Option<[f32; 3]>; 12] = [None; 12];
+    for (k, &(ox, oy)) in ring_offsets.iter().enumerate() {
+        let rx: i32 = center.0 as i32 + ox;
+        let ry: i32 = center.1 as i32 + oy;
+        if (0..w as i32).contains(&rx) && (0..h as i32).contains(&ry) {
+            let p: [f32; 4] = img.get_pixel(rx as u32, ry as u32).0;
+            if p[3] > 0.0 {
+                dst_ring[k] = Some([p[0], p[1], p[2]]);
+            }
         }
-        let px: [f32; 4] = img.get_pixel(cx as u32, cy as u32).0;
-        let lum: f64 = f64::from(ColorMath::luminance([px[0], px[1], px[2]]));
-        let nx: u32 = (cx + 1).min(w as i32 - 1) as u32;
-        let ny: u32 = (cy + 1).min(h as i32 - 1) as u32;
-        let px_x: [f32; 4] = img.get_pixel(nx, cy as u32).0;
-        let px_y: [f32; 4] = img.get_pixel(cx as u32, ny).0;
-        let lx: f64 = f64::from(ColorMath::luminance([px_x[0], px_x[1], px_x[2]]));
-        let ly: f64 = f64::from(ColorMath::luminance([px_y[0], px_y[1], px_y[2]]));
-        let score: f64 = (lx - lum).abs() + (ly - lum).abs();
-        if score < best_var {
-            best_var = score;
-            best = (cx as u32, cy as u32);
+    }
+    let dists: [f32; 2] = [
+        (radius * 2.15).ceil().max(3.0),
+        (radius * 3.15).ceil().max(5.0),
+    ];
+    let mut best: (u32, u32) = center;
+    let mut best_score: f64 = f64::MAX;
+    for &dist in &dists {
+        for a_idx in 0..12 {
+            let ang: f32 = (a_idx as f32) * (TAU / 12.0);
+            let cx: i32 = center.0 as i32 + (ang.cos() * dist).round() as i32;
+            let cy: i32 = center.1 as i32 + (ang.sin() * dist).round() as i32;
+            if !(0..w as i32).contains(&cx) || !(0..h as i32).contains(&cy) {
+                continue;
+            }
+            let cpx: [f32; 4] = img.get_pixel(cx as u32, cy as u32).0;
+            if cpx[3] <= 0.0 {
+                continue;
+            }
+            let mut ssd: f64 = 0.0;
+            let mut samples: f64 = 0.0;
+            let mut inner_var: f64 = 0.0;
+            for (k, &(ox, oy)) in ring_offsets.iter().enumerate() {
+                let Some(d_rgb) = dst_ring[k] else {
+                    continue;
+                };
+                let sx: i32 = cx + ox;
+                let sy: i32 = cy + oy;
+                if !(0..w as i32).contains(&sx) || !(0..h as i32).contains(&sy) {
+                    continue;
+                }
+                let s_px: [f32; 4] = img.get_pixel(sx as u32, sy as u32).0;
+                if s_px[3] <= 0.0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    let diff: f64 = f64::from(s_px[c] - d_rgb[c]);
+                    ssd += diff * diff;
+                    let cdiff: f64 = f64::from(s_px[c] - cpx[c]);
+                    inner_var += cdiff * cdiff;
+                }
+                samples += 1.0;
+            }
+            if samples > 0.0 {
+                let score: f64 = (ssd / samples) + 0.15 * (inner_var / samples);
+                if score < best_score {
+                    best_score = score;
+                    best = (cx as u32, cy as u32);
+                }
+            }
         }
     }
     apply_heal_brush(state, best, &[center], radius, hardness, 1.0, false)
@@ -818,5 +1048,648 @@ pub(crate) fn apply_frequency_separation(state: &mut State, radius: u32) -> Resu
     state.get_mut_layers().insert(insert_at, low_layer);
     state.get_mut_layers().insert(insert_at + 1, high_layer);
     state.set_active(insert_at + 1);
+    Ok(())
+}
+
+/// Deterministic SplitMix64 step used for reproducible PatchMatch random search.
+///
+/// # Arguments
+///
+/// - `&mut u64` - Mutable PRNG state.
+///
+/// # Returns
+///
+/// - `u64` - Next pseudorandom 64-bit integer.
+fn patchmatch_next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z: u64 = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Compute weighted squared patch distance between target `(x, y)` and source `(sx, sy)` with early exit.
+///
+/// # Arguments
+///
+/// - `&PatchGrid` - Working pyramid level grid.
+/// - `(usize, usize)` - Target patch center `(x, y)`.
+/// - `(usize, usize)` - Source patch center `(sx, sy)`.
+/// - `f32` - Current best distance threshold for early termination.
+///
+/// # Returns
+///
+/// - `f32` - Weighted squared RGB distance (or `>= best` when aborted early).
+fn patch_ssd(grid: &PatchGrid, dst: (usize, usize), src: (usize, usize), best: f32) -> f32 {
+    let pr: isize = grid.pr as isize;
+    let w_i: isize = grid.w as isize;
+    let h_i: isize = grid.h as isize;
+    let mut acc: f32 = 0.0;
+    for dy in -pr..=pr {
+        let ty: usize = (dst.1 as isize + dy).clamp(0, h_i - 1) as usize;
+        let sy: usize = (src.1 as isize + dy).clamp(0, h_i - 1) as usize;
+        let trow: usize = ty * grid.w;
+        let srow: usize = sy * grid.w;
+        for dx in -pr..=pr {
+            let tx: usize = (dst.0 as isize + dx).clamp(0, w_i - 1) as usize;
+            let sx: usize = (src.0 as isize + dx).clamp(0, w_i - 1) as usize;
+            let ti: usize = trow + tx;
+            let si: usize = srow + sx;
+            let w: f32 = if grid.hole[ti] { 1.0 } else { 2.0 };
+            let a: [f32; 3] = grid.rgb[ti];
+            let b: [f32; 3] = grid.rgb[si];
+            let dr: f32 = a[0] - b[0];
+            let dg: f32 = a[1] - b[1];
+            let db: f32 = a[2] - b[2];
+            acc += (dr * dr + dg * dg + db * db) * w;
+            if acc >= best {
+                return acc;
+            }
+        }
+    }
+    acc
+}
+
+/// Build a [`PatchGrid`] by identifying all source patch centers whose patch footprint avoids the hole.
+///
+/// # Arguments
+///
+/// - `usize` - Grid width.
+/// - `usize` - Grid height.
+/// - `Vec<[f32; 3]>` - Initial RGB pixels.
+/// - `Vec<bool>` - Hole mask.
+///
+/// # Returns
+///
+/// - `PatchGrid` - Ready-to-run PatchMatch level grid.
+fn build_patch_grid(w: usize, h: usize, rgb: Vec<[f32; 3]>, hole: Vec<bool>) -> PatchGrid {
+    let pr: usize = if w.min(h) >= 24 { 3 } else { 2 };
+    let n: usize = w * h;
+    let mut valid_src: Vec<bool> = vec![false; n];
+    let mut src_list: Vec<(usize, usize)> = Vec::new();
+    for y in pr..h.saturating_sub(pr) {
+        for x in pr..w.saturating_sub(pr) {
+            let mut clean: bool = true;
+            'check: for dy in (y - pr)..=(y + pr) {
+                for dx in (x - pr)..=(x + pr) {
+                    if hole[dy * w + dx] {
+                        clean = false;
+                        break 'check;
+                    }
+                }
+            }
+            if clean {
+                valid_src[y * w + x] = true;
+                src_list.push((x, y));
+            }
+        }
+    }
+    if src_list.is_empty() {
+        for y in 0..h {
+            for x in 0..w {
+                if !hole[y * w + x] {
+                    valid_src[y * w + x] = true;
+                    src_list.push((x, y));
+                }
+            }
+        }
+    }
+    PatchGrid {
+        w,
+        h,
+        pr,
+        rgb,
+        hole,
+        valid_src,
+        src_list,
+    }
+}
+
+/// Run PatchMatch propagation + random search + EM patch voting at one pyramid level.
+///
+/// # Arguments
+///
+/// - `&mut PatchGrid` - Target pyramid level grid whose hole RGB values are updated in place.
+/// - `Option<(&PatchNnf, usize, usize)>` - Optional coarser NNF `(nnf, coarse_w, coarse_h)` to upsample.
+/// - `usize` - Number of EM search-and-vote iterations at this level.
+///
+/// # Returns
+///
+/// - `PatchNnf` - Converged nearest-neighbor field for this level.
+fn run_patchmatch_level(
+    grid: &mut PatchGrid,
+    coarse_nnf: Option<(&PatchNnf, usize, usize)>,
+    em_iters: usize,
+) -> PatchNnf {
+    let w: usize = grid.w;
+    let h: usize = grid.h;
+    let pr: usize = grid.pr;
+    let n: usize = w * h;
+    let mut nnf: PatchNnf = PatchNnf {
+        sx: vec![0; n],
+        sy: vec![0; n],
+        dist: vec![f32::MAX; n],
+    };
+    if grid.src_list.is_empty() {
+        return nnf;
+    }
+    let mut rng: u64 = PATCHMATCH_SEED ^ ((w as u64) << 16) ^ (h as u64);
+    let mut active_zone: Vec<bool> = vec![false; n];
+    for y in 0..h {
+        for x in 0..w {
+            if !grid.hole[y * w + x] {
+                continue;
+            }
+            let y0: usize = y.saturating_sub(pr);
+            let y1: usize = (y + pr).min(h - 1);
+            let x0: usize = x.saturating_sub(pr);
+            let x1: usize = (x + pr).min(w - 1);
+            for ay in y0..=y1 {
+                for ax in x0..=x1 {
+                    active_zone[ay * w + ax] = true;
+                }
+            }
+        }
+    }
+    let src_len: usize = grid.src_list.len();
+    for y in 0..h {
+        for x in 0..w {
+            let idx: usize = y * w + x;
+            if !active_zone[idx] {
+                continue;
+            }
+            let mut chosen: (usize, usize) =
+                grid.src_list[(patchmatch_next_u64(&mut rng) as usize) % src_len];
+            if let Some((cnnf, cw, ch)) = coarse_nnf {
+                let cx: usize = (x / 2).min(cw - 1);
+                let cy: usize = (y / 2).min(ch - 1);
+                let cidx: usize = cy * cw + cx;
+                let ux: usize = (cnnf.sx[cidx] * 2 + (x & 1)).min(w - 1);
+                let uy: usize = (cnnf.sy[cidx] * 2 + (y & 1)).min(h - 1);
+                if grid.valid_src[uy * w + ux] {
+                    chosen = (ux, uy);
+                }
+            }
+            nnf.sx[idx] = chosen.0;
+            nnf.sy[idx] = chosen.1;
+            nnf.dist[idx] = patch_ssd(grid, (x, y), chosen, f32::MAX);
+        }
+    }
+    let max_rad: usize = w.max(h) / 2;
+    for _ in 0..em_iters {
+        for y in 0..h {
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                if active_zone[idx] {
+                    nnf.dist[idx] = patch_ssd(grid, (x, y), (nnf.sx[idx], nnf.sy[idx]), f32::MAX);
+                }
+            }
+        }
+        for pass in 0..4 {
+            let reverse: bool = pass % 2 == 1;
+            for yi in 0..h {
+                let y: usize = if reverse { h - 1 - yi } else { yi };
+                for xi in 0..w {
+                    let x: usize = if reverse { w - 1 - xi } else { xi };
+                    let idx: usize = y * w + x;
+                    if !active_zone[idx] {
+                        continue;
+                    }
+                    let mut bx: usize = nnf.sx[idx];
+                    let mut by: usize = nnf.sy[idx];
+                    let mut bd: f32 = nnf.dist[idx];
+                    if !reverse {
+                        if x > 0 && active_zone[idx - 1] {
+                            let cx: usize = nnf.sx[idx - 1] + 1;
+                            let cy: usize = nnf.sy[idx - 1];
+                            if cx < w && grid.valid_src[cy * w + cx] {
+                                let d: f32 = patch_ssd(grid, (x, y), (cx, cy), bd);
+                                if d < bd {
+                                    bx = cx;
+                                    by = cy;
+                                    bd = d;
+                                }
+                            }
+                        }
+                        if y > 0 && active_zone[idx - w] {
+                            let cx: usize = nnf.sx[idx - w];
+                            let cy: usize = nnf.sy[idx - w] + 1;
+                            if cy < h && grid.valid_src[cy * w + cx] {
+                                let d: f32 = patch_ssd(grid, (x, y), (cx, cy), bd);
+                                if d < bd {
+                                    bx = cx;
+                                    by = cy;
+                                    bd = d;
+                                }
+                            }
+                        }
+                    } else {
+                        if x + 1 < w && active_zone[idx + 1] && nnf.sx[idx + 1] > 0 {
+                            let cx: usize = nnf.sx[idx + 1] - 1;
+                            let cy: usize = nnf.sy[idx + 1];
+                            if grid.valid_src[cy * w + cx] {
+                                let d: f32 = patch_ssd(grid, (x, y), (cx, cy), bd);
+                                if d < bd {
+                                    bx = cx;
+                                    by = cy;
+                                    bd = d;
+                                }
+                            }
+                        }
+                        if y + 1 < h && active_zone[idx + w] && nnf.sy[idx + w] > 0 {
+                            let cx: usize = nnf.sx[idx + w];
+                            let cy: usize = nnf.sy[idx + w] - 1;
+                            if grid.valid_src[cy * w + cx] {
+                                let d: f32 = patch_ssd(grid, (x, y), (cx, cy), bd);
+                                if d < bd {
+                                    bx = cx;
+                                    by = cy;
+                                    bd = d;
+                                }
+                            }
+                        }
+                    }
+                    let mut rad: usize = max_rad.max(1);
+                    while rad >= 1 {
+                        let lo_x: usize = bx.saturating_sub(rad);
+                        let hi_x: usize = (bx + rad).min(w - 1);
+                        let lo_y: usize = by.saturating_sub(rad);
+                        let hi_y: usize = (by + rad).min(h - 1);
+                        let span_x: usize = (hi_x - lo_x + 1).max(1);
+                        let span_y: usize = (hi_y - lo_y + 1).max(1);
+                        let cx: usize = lo_x + (patchmatch_next_u64(&mut rng) as usize % span_x);
+                        let cy: usize = lo_y + (patchmatch_next_u64(&mut rng) as usize % span_y);
+                        if grid.valid_src[cy * w + cx] {
+                            let d: f32 = patch_ssd(grid, (x, y), (cx, cy), bd);
+                            if d < bd {
+                                bx = cx;
+                                by = cy;
+                                bd = d;
+                            }
+                        }
+                        rad /= 2;
+                    }
+                    nnf.sx[idx] = bx;
+                    nnf.sy[idx] = by;
+                    nnf.dist[idx] = bd;
+                }
+            }
+        }
+        let mut vote_rgb: Vec<[f64; 3]> = vec![[0.0; 3]; n];
+        let mut vote_w: Vec<f64> = vec![0.0; n];
+        let pr_i: isize = pr as isize;
+        let w_i: isize = w as isize;
+        let h_i: isize = h as isize;
+        for qy in 0..h {
+            for qx in 0..w {
+                let qidx: usize = qy * w + qx;
+                if !active_zone[qidx] {
+                    continue;
+                }
+                let weight: f64 = 1.0 / (f64::from(nnf.dist[qidx]) + 1.0e-4);
+                let sx: isize = nnf.sx[qidx] as isize;
+                let sy: isize = nnf.sy[qidx] as isize;
+                for dy in -pr_i..=pr_i {
+                    let ty: isize = qy as isize + dy;
+                    let py: isize = sy + dy;
+                    if !(0..h_i).contains(&ty) || !(0..h_i).contains(&py) {
+                        continue;
+                    }
+                    for dx in -pr_i..=pr_i {
+                        let tx: isize = qx as isize + dx;
+                        let px: isize = sx + dx;
+                        if !(0..w_i).contains(&tx) || !(0..w_i).contains(&px) {
+                            continue;
+                        }
+                        let ti: usize = ty as usize * w + tx as usize;
+                        if !grid.hole[ti] {
+                            continue;
+                        }
+                        let sample: [f32; 3] = grid.rgb[py as usize * w + px as usize];
+                        vote_rgb[ti][0] += f64::from(sample[0]) * weight;
+                        vote_rgb[ti][1] += f64::from(sample[1]) * weight;
+                        vote_rgb[ti][2] += f64::from(sample[2]) * weight;
+                        vote_w[ti] += weight;
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if grid.hole[i] && vote_w[i] > 0.0 {
+                grid.rgb[i] = [
+                    (vote_rgb[i][0] / vote_w[i]) as f32,
+                    (vote_rgb[i][1] / vote_w[i]) as f32,
+                    (vote_rgb[i][2] / vote_w[i]) as f32,
+                ];
+            }
+        }
+    }
+    nnf
+}
+
+/// Recursively synthesize hole pixels coarse-to-fine via PatchMatch and return synthesized RGB.
+///
+/// # Arguments
+///
+/// - `usize` - ROI width.
+/// - `usize` - ROI height.
+/// - `Vec<[f32; 3]>` - Initial ROI RGB pixels.
+/// - `Vec<bool>` - ROI hole mask.
+/// - `usize` - Remaining maximum pyramid depth.
+///
+/// # Returns
+///
+/// - `(Vec<[f32; 3]>, PatchNnf)` - Synthesized RGB pixels and converged NNF at this level.
+fn synthesize_patchmatch_pyramid(
+    w: usize,
+    h: usize,
+    mut rgb: Vec<[f32; 3]>,
+    hole: Vec<bool>,
+    depth: usize,
+) -> (Vec<[f32; 3]>, PatchNnf) {
+    let mut hole_count: usize = 0;
+    for &in_hole in &hole {
+        if in_hole {
+            hole_count += 1;
+        }
+    }
+    let coarse_opt: Option<(PatchNnf, usize, usize)> =
+        if depth > 0 && w >= 24 && h >= 24 && hole_count > 64 {
+            let cw: usize = w.div_ceil(2);
+            let ch: usize = h.div_ceil(2);
+            let mut c_rgb: Vec<[f32; 3]> = vec![[0.0; 3]; cw * ch];
+            let mut c_hole: Vec<bool> = vec![false; cw * ch];
+            for cy in 0..ch {
+                let fy0: usize = cy * 2;
+                let fy1: usize = (fy0 + 1).min(h - 1);
+                for cx in 0..cw {
+                    let fx0: usize = cx * 2;
+                    let fx1: usize = (fx0 + 1).min(w - 1);
+                    let mut sum_known: [f32; 3] = [0.0; 3];
+                    let mut cnt_known: f32 = 0.0;
+                    let mut sum_all: [f32; 3] = [0.0; 3];
+                    let mut all_hole: bool = true;
+                    for fy in [fy0, fy1] {
+                        for fx in [fx0, fx1] {
+                            let idx: usize = fy * w + fx;
+                            for c in 0..3 {
+                                sum_all[c] += rgb[idx][c];
+                            }
+                            if !hole[idx] {
+                                all_hole = false;
+                                for c in 0..3 {
+                                    sum_known[c] += rgb[idx][c];
+                                }
+                                cnt_known += 1.0;
+                            }
+                        }
+                    }
+                    let ci: usize = cy * cw + cx;
+                    c_hole[ci] = all_hole;
+                    c_rgb[ci] = if cnt_known > 0.0 {
+                        [
+                            sum_known[0] / cnt_known,
+                            sum_known[1] / cnt_known,
+                            sum_known[2] / cnt_known,
+                        ]
+                    } else {
+                        [sum_all[0] * 0.25, sum_all[1] * 0.25, sum_all[2] * 0.25]
+                    };
+                }
+            }
+            let (c_synth, c_nnf): (Vec<[f32; 3]>, PatchNnf) =
+                synthesize_patchmatch_pyramid(cw, ch, c_rgb, c_hole, depth - 1);
+            for y in 0..h {
+                let cy: usize = (y / 2).min(ch - 1);
+                for x in 0..w {
+                    let idx: usize = y * w + x;
+                    if hole[idx] {
+                        let cx: usize = (x / 2).min(cw - 1);
+                        rgb[idx] = c_synth[cy * cw + cx];
+                    }
+                }
+            }
+            Some((c_nnf, cw, ch))
+        } else {
+            let diffused: Vec<[f32; 3]> = solve_harmonic_poisson(&hole, &rgb, w, h);
+            for i in 0..(w * h) {
+                if hole[i] {
+                    rgb[i] = diffused[i];
+                }
+            }
+            None
+        };
+    let mut grid: PatchGrid = build_patch_grid(w, h, rgb, hole);
+    let em_iters: usize = if coarse_opt.is_some() { 2 } else { 3 };
+    let nnf: PatchNnf = run_patchmatch_level(
+        &mut grid,
+        coarse_opt
+            .as_ref()
+            .map(|(n, cw, ch): &(PatchNnf, usize, usize)| (n, *cw, *ch)),
+        em_iters,
+    );
+    (grid.rgb, nnf)
+}
+
+/// Fill the active selection on the active layer using PatchMatch texture synthesis and Poisson seamless blending.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_content_aware_fill(state: &mut State) -> Result<(), String> {
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let Some(selection) = state.get_selection_arc() else {
+        return Err(ERROR_CAF_SELECTION.to_owned());
+    };
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let mut hx0: usize = w;
+    let mut hx1: usize = 0;
+    let mut hy0: usize = h;
+    let mut hy1: usize = 0;
+    let mut hole_count: usize = 0;
+    for y in 0..h {
+        let row_off: usize = y * w;
+        for x in 0..w {
+            if selection[row_off + x] > CAF_HOLE_THRESHOLD {
+                hole_count += 1;
+                hx0 = hx0.min(x);
+                hx1 = hx1.max(x + 1);
+                hy0 = hy0.min(y);
+                hy1 = hy1.max(y + 1);
+            }
+        }
+    }
+    if hole_count == 0 || hole_count >= w * h {
+        return Err(ERROR_CAF_SELECTION.to_owned());
+    }
+    let hole_span: usize = (hx1 - hx0).max(hy1 - hy0);
+    let pad: usize = (hole_span * 3).max(64);
+    let rx0: usize = hx0.saturating_sub(pad);
+    let ry0: usize = hy0.saturating_sub(pad);
+    let rx1: usize = (hx1 + pad).min(w);
+    let ry1: usize = (hy1 + pad).min(h);
+    let rw: usize = rx1 - rx0;
+    let rh: usize = ry1 - ry0;
+    let orig: Rgba32FImage = state.get_layers()[active].source_image().clone();
+    let mut roi_rgb: Vec<[f32; 3]> = Vec::with_capacity(rw * rh);
+    let mut roi_hole: Vec<bool> = Vec::with_capacity(rw * rh);
+    for y in ry0..ry1 {
+        let row_off: usize = y * w;
+        for x in rx0..rx1 {
+            let p: [f32; 4] = orig.get_pixel(x as u32, y as u32).0;
+            roi_rgb.push([p[0], p[1], p[2]]);
+            roi_hole.push(selection[row_off + x] > CAF_HOLE_THRESHOLD);
+        }
+    }
+    let (synth_rgb, _): (Vec<[f32; 3]>, PatchNnf) =
+        synthesize_patchmatch_pyramid(rw, rh, roi_rgb, roi_hole.clone(), 2);
+    let bx0: usize = (hx0 - rx0).saturating_sub(1);
+    let by0: usize = (hy0 - ry0).saturating_sub(1);
+    let bx1: usize = (hx1 - rx0 + 1).min(rw);
+    let by1: usize = (hy1 - ry0 + 1).min(rh);
+    let bw: usize = bx1 - bx0;
+    let bh: usize = by1 - by0;
+    let mut p_int: Vec<bool> = vec![false; bw * bh];
+    for ly in 0..bh {
+        let ry: usize = by0 + ly;
+        for lx in 0..bw {
+            let rx: usize = bx0 + lx;
+            p_int[ly * bw + lx] = roi_hole[ry * rw + rx];
+        }
+    }
+    let mut p_bnd: Vec<[f32; 3]> = vec![[0.0; 3]; bw * bh];
+    let mut has_bnd: Vec<bool> = vec![false; bw * bh];
+    let mut bnd_sum: [f64; 3] = [0.0; 3];
+    let mut bnd_cnt: f64 = 0.0;
+    for ly in 0..bh {
+        let ry: usize = by0 + ly;
+        for lx in 0..bw {
+            let pidx: usize = ly * bw + lx;
+            if p_int[pidx] {
+                continue;
+            }
+            let rx: usize = bx0 + lx;
+            let mut g_sum: [f32; 3] = [0.0; 3];
+            let mut g_cnt: f32 = 0.0;
+            if lx > 0 && p_int[pidx - 1] {
+                let nb: [f32; 3] = synth_rgb[ry * rw + rx - 1];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if lx + 1 < bw && p_int[pidx + 1] {
+                let nb: [f32; 3] = synth_rgb[ry * rw + rx + 1];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if ly > 0 && p_int[pidx - bw] {
+                let nb: [f32; 3] = synth_rgb[(ry - 1) * rw + rx];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if ly + 1 < bh && p_int[pidx + bw] {
+                let nb: [f32; 3] = synth_rgb[(ry + 1) * rw + rx];
+                for c in 0..3 {
+                    g_sum[c] += nb[c];
+                }
+                g_cnt += 1.0;
+            }
+            if g_cnt > 0.0 {
+                let d: [f32; 4] = orig.get_pixel((rx0 + rx) as u32, (ry0 + ry) as u32).0;
+                let diff: [f32; 3] = [
+                    d[0] - g_sum[0] / g_cnt,
+                    d[1] - g_sum[1] / g_cnt,
+                    d[2] - g_sum[2] / g_cnt,
+                ];
+                p_bnd[pidx] = diff;
+                has_bnd[pidx] = true;
+                for c in 0..3 {
+                    bnd_sum[c] += f64::from(diff[c]);
+                }
+                bnd_cnt += 1.0;
+            }
+        }
+    }
+    let global_bnd: [f32; 3] = if bnd_cnt > 0.0 {
+        [
+            (bnd_sum[0] / bnd_cnt) as f32,
+            (bnd_sum[1] / bnd_cnt) as f32,
+            (bnd_sum[2] / bnd_cnt) as f32,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    for ly in 0..bh {
+        for lx in 0..bw {
+            let pidx: usize = ly * bw + lx;
+            if p_int[pidx] || has_bnd[pidx] {
+                continue;
+            }
+            let mut n_sum: [f32; 3] = [0.0; 3];
+            let mut n_cnt: f32 = 0.0;
+            let y0: usize = ly.saturating_sub(1);
+            let y1: usize = (ly + 1).min(bh - 1);
+            let x0: usize = lx.saturating_sub(1);
+            let x1: usize = (lx + 1).min(bw - 1);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let ni: usize = ny * bw + nx;
+                    if has_bnd[ni] {
+                        for c in 0..3 {
+                            n_sum[c] += p_bnd[ni][c];
+                        }
+                        n_cnt += 1.0;
+                    }
+                }
+            }
+            p_bnd[pidx] = if n_cnt > 0.0 {
+                [n_sum[0] / n_cnt, n_sum[1] / n_cnt, n_sum[2] / n_cnt]
+            } else {
+                global_bnd
+            };
+        }
+    }
+    let offset_field: Vec<[f32; 3]> = solve_harmonic_poisson(&p_int, &p_bnd, bw, bh);
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let target_img: &mut Rgba32FImage =
+        Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    for ly in 0..bh {
+        let ry: usize = by0 + ly;
+        let gy: usize = ry0 + ry;
+        for lx in 0..bw {
+            let rx: usize = bx0 + lx;
+            let gx: usize = rx0 + rx;
+            let sel: f32 = selection[gy * w + gx];
+            if sel <= 0.0 {
+                continue;
+            }
+            let ridx: usize = ry * rw + rx;
+            let pidx: usize = ly * bw + lx;
+            let g: [f32; 3] = synth_rgb[ridx];
+            let u: [f32; 3] = offset_field[pidx];
+            let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(gx as u32, gy as u32).0;
+            for c in 0..3 {
+                let blended: f32 = g[c] + u[c];
+                dst[c] = dst[c] + (blended - dst[c]) * sel;
+            }
+            if !lock_alpha && dst[3] < 1.0 {
+                dst[3] = (dst[3] + (1.0 - dst[3]) * sel).clamp(0.0, 1.0);
+            }
+        }
+    }
     Ok(())
 }

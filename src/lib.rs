@@ -20,6 +20,7 @@ mod curves;
 mod cut;
 mod files;
 mod filmstrip;
+mod i18n;
 mod information;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
@@ -29,6 +30,7 @@ mod scopes_ui;
 mod shell;
 #[cfg(not(target_arch = "wasm32"))]
 mod source;
+mod studio_modals;
 mod video_studio;
 mod widgets;
 
@@ -68,21 +70,24 @@ use {
     darkroom_formats::{Formats, PsdBlend, PsdLayer, SerWindow},
     darkroom_video::{
         AspectPreset, AudioTrack, ClipKind, ClipTransform, ClipTransition, MaskKeyframe, MaskShape,
-        TimelineProject, TrackPatch, TransitionKind, VideoClip, VideoCodec, VideoExportOptions,
-        VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack, VideoTracker,
+        TimelineProject, TrackPatch, TrackPoint, TransitionKind, VideoClip, VideoCodec,
+        VideoExportOptions, VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack,
+        VideoTracker,
     },
     euv::*,
     euv_ui::*,
     files::*,
+    i18n::StudioLocale,
     image::{
         Delay, Frame, ImageError, Rgba, Rgba32FImage, RgbaImage,
         codecs::gif::{GifEncoder, Repeat},
     },
-    lombok_macros::Data,
+    lombok_macros::{Data, Getter},
     rayon::prelude::{
         IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
         ParallelIterator, ParallelSliceMut,
     },
+    scopes_ui::ScopeTextures,
     shell::*,
     std::{
         array::from_fn,
@@ -96,6 +101,7 @@ use {
         rc::Rc,
         sync::{
             Arc,
+            atomic::{AtomicBool, Ordering},
             mpsc::{self, Receiver, SyncSender, TryRecvError},
         },
         vec::IntoIter,
@@ -111,6 +117,7 @@ use {
 #[cfg(target_arch = "wasm32")]
 use {
     js_sys::{Array, Float32Array, Function, Promise, Uint8Array},
+    std::string::FromUtf8Error,
     wasm_bindgen::{JsCast, prelude::*},
     wasm_bindgen_futures::{JsFuture, spawn_local},
     web_sys::{
@@ -132,6 +139,7 @@ type WebEvent = web_sys::Event;
 use {
     rayon::current_num_threads,
     std::{
+        cell::RefCell,
         fs::{self, File},
         hint::black_box,
         io::{self, Read, Seek, SeekFrom},

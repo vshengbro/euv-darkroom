@@ -1,10 +1,26 @@
 mod agent;
+mod wave1;
 
 use darkroom_agent::{
-    AgentEngine, AgentRequest, AgentResponse, McpServer, ToolCatalog, ToolDefinition,
+    AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, McpServer, ToolCatalog,
+    ToolDefinition,
 };
-use darkroom_video::{ClipKind, TimelineProject, VideoClip, VideoSession};
-use image::{Rgba, Rgba32FImage};
-use serde_json::{Value, from_str, json};
-use std::collections::BTreeSet;
-use tempfile::tempdir;
+use darkroom_astro::{CometOptions, DeconvolveOptions, DrizzleOptions, StackOptions};
+use darkroom_core::ColorMath;
+use darkroom_develop::{Adjustments, ColorGrade, DenoiseProfile, LensCorrection};
+use darkroom_document::{Document, Edit, LayerAdjustment, LayerStyle};
+use darkroom_formats::{ExportOptions, RawDevelopOptions};
+use darkroom_video::{
+    AudioClip, ClipKind, ClipTransform, ClipTransition, CropRect, TimelineProject, TrackPatch,
+    VideoClip, VideoExportOptions, VideoPsGrade, VideoSession,
+};
+use image::{DynamicImage, GenericImageView, Rgba, Rgba32FImage, load_from_memory};
+use serde_json::{Value, from_str, json, to_value};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+use tempfile::{TempDir, tempdir};
