@@ -154,3 +154,17 @@ pub(crate) const DCUT_ESC_PIPE: &str = "%7C";
 pub(crate) const DCUT_ESC_LF: &str = "%0A";
 /// Percent-escape token for `\r` in `.dcut` delimited fields.
 pub(crate) const DCUT_ESC_CR: &str = "%0D";
+/// ASCII percent byte prefix starting `.dcut` hex escapes.
+pub(crate) const DCUT_ESC_BYTE: u8 = b'%';
+/// ASCII `'0'` byte lower bound for `.dcut` hex nibble decoding.
+pub(crate) const DCUT_HEX_ZERO: u8 = b'0';
+/// ASCII `'9'` byte upper bound for `.dcut` hex nibble decoding.
+pub(crate) const DCUT_HEX_NINE: u8 = b'9';
+/// ASCII `'a'` byte lower bound for `.dcut` lowercase hex nibble decoding.
+pub(crate) const DCUT_HEX_LOWER_A: u8 = b'a';
+/// ASCII `'f'` byte upper bound for `.dcut` lowercase hex nibble decoding.
+pub(crate) const DCUT_HEX_LOWER_F: u8 = b'f';
+/// ASCII `'A'` byte lower bound for `.dcut` uppercase hex nibble decoding.
+pub(crate) const DCUT_HEX_UPPER_A: u8 = b'A';
+/// ASCII `'F'` byte upper bound for `.dcut` uppercase hex nibble decoding.
+pub(crate) const DCUT_HEX_UPPER_F: u8 = b'F';

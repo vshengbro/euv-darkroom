@@ -927,9 +927,9 @@ fn escape_dcut_field(raw: &str) -> String {
 /// - `Option<u8>` - Decoded nibble in `0..=15` when valid.
 fn decode_hex_nibble(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        DCUT_HEX_ZERO..=DCUT_HEX_NINE => Some(b - DCUT_HEX_ZERO),
+        DCUT_HEX_LOWER_A..=DCUT_HEX_LOWER_F => Some(b - DCUT_HEX_LOWER_A + 10),
+        DCUT_HEX_UPPER_A..=DCUT_HEX_UPPER_F => Some(b - DCUT_HEX_UPPER_A + 10),
         _ => None,
     }
 }
@@ -946,7 +946,7 @@ fn unescape_dcut_field(raw: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i: usize = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
+        if bytes[i] == DCUT_ESC_BYTE
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (
                 decode_hex_nibble(bytes[i + 1]),
