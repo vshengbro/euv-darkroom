@@ -10,12 +10,10 @@ fn subtitle_srt_vtt_ass_parse_serialize_and_cross_convert() {
     assert!((cues[0].get_end_sec() - 3.75).abs() < 1.0e-5);
     assert_eq!(cues[0].get_text(), "Hello World\n你好世界");
     assert_eq!(cues[1].get_text(), "Second Cue!");
-
     let srt_out: String = SubtitleIo::serialize(&cues, SubtitleFormat::Srt);
     let srt_rt: Vec<SubtitleCue> = SubtitleIo::parse(&srt_out, SubtitleFormat::Srt).unwrap();
     assert_eq!(srt_rt.len(), 2);
     assert_eq!(srt_rt[0].get_text(), cues[0].get_text());
-
     let vtt_src: &str = "WEBVTT\n\nNOTE ignore this comment\n\n00:01.500 --> 00:03.250 align:center\nLine A\nLine B\n\n00:00:05.000 --> 00:00:07.125\nFinal\n";
     assert_eq!(SubtitleIo::detect_format(vtt_src), SubtitleFormat::Vtt);
     let vtt_cues: Vec<SubtitleCue> = SubtitleIo::parse(vtt_src, SubtitleFormat::Vtt).unwrap();
@@ -27,7 +25,6 @@ fn subtitle_srt_vtt_ass_parse_serialize_and_cross_convert() {
     let vtt_rt: Vec<SubtitleCue> = SubtitleIo::parse(&vtt_out, SubtitleFormat::Vtt).unwrap();
     assert_eq!(vtt_rt.len(), 2);
     assert_eq!(vtt_rt[1].get_text(), "Final");
-
     let ass_out: String = SubtitleIo::serialize(&cues, SubtitleFormat::Ass);
     assert_eq!(SubtitleIo::detect_format(&ass_out), SubtitleFormat::Ass);
     assert!(ass_out.contains("[Events]"));
@@ -66,7 +63,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         .export_subtitles(sub_tid, SubtitleFormat::Vtt)
         .unwrap();
     assert!(exported.contains("HELLO 中文字幕"));
-
     let before: Rgba32FImage = session.render_frame_at(0.5).unwrap();
     let during: Rgba32FImage = session.render_frame_at(2.0).unwrap();
     let after: Rgba32FImage = session.render_frame_at(3.5).unwrap();
@@ -78,7 +74,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
     assert_eq!(bright_count(&before), 0);
     assert!(bright_count(&during) > 20);
     assert_eq!(bright_count(&after), 0);
-
     let mut aa_sess: VideoSession =
         VideoSession::new(TimelineProject::new("AA".to_string(), 160, 100, 20.0));
     let t_aa: u64 = aa_sess.get_project().get_video_tracks()[0].get_id();
@@ -113,7 +108,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         mid_tones > 0,
         "supersampled anti-aliasing must produce smooth edge coverage"
     );
-
     let mut sh_sess: VideoSession =
         VideoSession::new(TimelineProject::new("Shadow".to_string(), 160, 100, 20.0));
     let t_bg: u64 = sh_sess.get_project().get_video_tracks()[0].get_id();
@@ -168,7 +162,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         dark_shadow > 10,
         "drop shadow must darken background pixels"
     );
-
     let render_bounds = |style: TextStyle| -> (u32, u32) {
         let mut s: VideoSession =
             VideoSession::new(TimelineProject::new("B".to_string(), 240, 160, 20.0));
@@ -202,7 +195,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         }
         (max_x.saturating_sub(min_x), max_y.saturating_sub(min_y))
     };
-
     let mut tight: TextStyle = TextStyle::default();
     tight
         .set_text("AB".to_string())
@@ -220,7 +212,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         wide_w >= tight_w + 10,
         "letter spacing must widen text: tight={tight_w} wide={wide_w}"
     );
-
     let mut one_line: TextStyle = TextStyle::default();
     one_line
         .set_text("SHORT".to_string())
@@ -238,7 +229,6 @@ fn subtitle_burn_in_and_aa_text_shadow_wrap_spacing_and_cjk_render() {
         wrap_h > one_h + 12,
         "wrapping must span multiple lines: one_h={one_h} wrap_h={wrap_h}"
     );
-
     let render_cjk = |ch: &str| -> Vec<f32> {
         let mut s: VideoSession =
             VideoSession::new(TimelineProject::new("CJK".to_string(), 64, 64, 20.0));

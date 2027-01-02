@@ -36,7 +36,6 @@ fn ebu_r128_loudness_true_peak_and_waveform_peaks_match_oracles() {
     );
     assert!((report.get_short_term_max_lufs() - report.get_integrated_lufs()).abs() < 0.5);
     assert!((report.get_momentary_max_lufs() - report.get_integrated_lufs()).abs() < 0.5);
-
     let half_sqrt2: f32 = 0.5_f32.sqrt();
     let mut inter_sample: Vec<f32> = Vec::with_capacity(sr as usize);
     for n in 0..sr as usize {
@@ -51,12 +50,10 @@ fn ebu_r128_loudness_true_peak_and_waveform_peaks_match_oracles() {
         isp.get_true_peak_dbtp(),
         isp.get_sample_peak_dbfs()
     );
-
     let silence: Vec<f32> = vec![0.0; 48_000];
     let silent_report: LoudnessReport = AudioIo::measure_loudness_pcm(&silence, 1, sr).unwrap();
     assert!(silent_report.get_integrated_lufs() <= -100.0);
     assert!(silent_report.get_rms_dbfs() <= -100.0);
-
     let mut split_sig: Vec<f32> = vec![0.0; sr as usize * 2];
     for (n, slot) in split_sig.iter_mut().enumerate().skip(sr as usize) {
         *slot = 0.8 * (2.0 * PI * 440.0 * n as f32 / sr as f32).sin();
@@ -116,7 +113,6 @@ fn audio_clip_split_trim_remove_ripple_and_undo_redo_work() {
     assert!((right.get_fade_out_sec() - 0.5).abs() < 1.0e-5);
     assert!((left.effective_gain_at(3.0) - 0.6).abs() < 1.0e-4);
     assert!((right.effective_gain_at(3.0) - 0.6).abs() < 1.0e-4);
-
     session.trim_audio_clip(right_id, 3.5, 5.5).unwrap();
     assert!(
         (session
@@ -127,7 +123,6 @@ fn audio_clip_split_trim_remove_ripple_and_undo_redo_work() {
             .abs()
             < 1.0e-5
     );
-
     session.remove_audio_clip(left_id, true).unwrap();
     assert!(session.find_audio_clip(left_id).is_none());
     assert!(
@@ -183,7 +178,6 @@ fn audio_dsp_eq_compressor_limiter_gate_and_sidechain_ducking_export_cleanly() {
         .status()
         .unwrap();
     assert!(s1.success() && s2.success());
-
     let mut session: VideoSession =
         VideoSession::new(TimelineProject::new("DSP".to_string(), 64, 36, 10.0));
     let voice_track: u64 = session.get_project().get_audio_tracks()[0].get_id();
@@ -235,11 +229,9 @@ fn audio_dsp_eq_compressor_limiter_gate_and_sidechain_ducking_export_cleanly() {
         .set_enabled(true)
         .set_threshold_db(-50.0);
     session.add_audio_clip(music_track, music_clip).unwrap();
-
     let mut opts: VideoExportOptions = VideoExportOptions::default();
     opts.set_codec(VideoCodec::AudioWav).set_include_audio(true);
     VideoIo::export_to_file(&mut session, out_dry_path.to_str().unwrap(), &opts).unwrap();
-
     session
         .mutate_audio_track(music_track, |t: &mut AudioTrack| {
             t.get_mut_effects()
@@ -259,7 +251,6 @@ fn audio_dsp_eq_compressor_limiter_gate_and_sidechain_ducking_export_cleanly() {
     assert!(graph.contains("agate="));
     assert!(graph.contains("sidechaincompress="));
     VideoIo::export_to_file(&mut session, out_duck_path.to_str().unwrap(), &opts).unwrap();
-
     let dry_loud: LoudnessReport =
         AudioIo::measure_loudness(out_dry_path.to_str().unwrap()).unwrap();
     let duck_loud: LoudnessReport =
@@ -275,7 +266,6 @@ fn audio_dsp_eq_compressor_limiter_gate_and_sidechain_ducking_export_cleanly() {
     assert_eq!(pyramid.len(), 2);
     assert_eq!(pyramid[0].get_max_peaks().len(), 64);
     assert_eq!(pyramid[1].get_max_peaks().len(), 16);
-
     for p in [&voice_path, &music_path, &out_duck_path, &out_dry_path] {
         let _: Result<(), Error> = fs::remove_file(p);
     }

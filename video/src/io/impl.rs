@@ -307,7 +307,6 @@ impl StreamingDecoderPool {
 /// Inherent implementation of [`AudioMixItem`].
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
-/// Inherent implementation of [`AudioMixItem`].
 impl AudioMixItem {
     /// Returns the optional owning audio track ID for sidechain routing.
     ///

@@ -41,7 +41,6 @@ fn bezier_keyframe_track_evaluates_exact_knots_hold_linear_smooth_and_overshoot(
     let expected_sm_q1: f32 = 10.0 + 4.0 * (0.25_f32 * 0.25 * (3.0 - 2.0 * 0.25));
     assert!((sm_q1 - expected_sm_q1).abs() < 1.0e-5);
     assert_eq!(track.evaluate(5.0, 99.0).to_bits(), 14.0_f32.to_bits());
-
     let mut bounce: KeyframeTrack = KeyframeTrack::new();
     bounce.set_keyframe(ScalarKeyframe::new(
         0.0,
@@ -57,7 +56,6 @@ fn bezier_keyframe_track_evaluates_exact_knots_hold_linear_smooth_and_overshoot(
     assert!(bounce.evaluate(0.5, 0.0) > 1.1);
     assert_eq!(bounce.evaluate(0.0, 9.0).to_bits(), 0.0_f32.to_bits());
     assert_eq!(bounce.evaluate(1.0, 9.0).to_bits(), 1.0_f32.to_bits());
-
     let (left, right): (KeyframeTrack, KeyframeTrack) = track.split_at(2.5);
     assert!((left.evaluate(2.5, 0.0) - right.evaluate(2.5, 0.0)).abs() < 1.0e-5);
     assert!((left.evaluate(2.5, 0.0) - mid).abs() < 1.0e-5);
@@ -140,7 +138,6 @@ fn render_timeline_frame_applies_animated_transform_crop_opacity_grade_and_split
         ScalarKeyframe::new(2.0, 1.0, KeyframeInterp::Linear),
     );
     let cid: u64 = session.add_video_clip(tid, clip).unwrap();
-
     let f0: Rgba32FImage = session.render_frame_at(0.0).unwrap();
     let f1: Rgba32FImage = session.render_frame_at(1.0).unwrap();
     let f2: Rgba32FImage = session.render_frame_at(1.99).unwrap();
@@ -148,11 +145,9 @@ fn render_timeline_frame_applies_animated_transform_crop_opacity_grade_and_split
     assert!(f1.get_pixel(40, 8).0[0] > f0.get_pixel(40, 8).0[0]);
     assert!(f2.get_pixel(48, 16).0[0] > 0.7);
     assert!((session.find_clip(cid).unwrap().effective_volume_at(1.0) - 0.625).abs() < 1.0e-4);
-
     let json: String = session.get_project().to_json().unwrap();
     let parsed: TimelineProject = TimelineProject::from_json(&json).unwrap();
     assert_eq!(&parsed, session.get_project());
-
     let (left_id, right_id): (u64, u64) = session.split_clip_at(cid, 1.0).unwrap();
     let left_op: f32 = session
         .find_clip(left_id)
@@ -164,7 +159,6 @@ fn render_timeline_frame_applies_animated_transform_crop_opacity_grade_and_split
         .effective_opacity_at(1.0);
     assert!((left_op - 0.6).abs() < 1.0e-4);
     assert!((right_op - 0.6).abs() < 1.0e-4);
-
     let mut aclip: AudioClip = AudioClip::from_file(
         0,
         "Voice".to_string(),

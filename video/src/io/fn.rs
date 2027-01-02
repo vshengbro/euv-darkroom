@@ -1525,6 +1525,21 @@ where
     Ok(1)
 }
 
+/// Terminates an in-flight FFmpeg export process, reaps it and removes partial output files.
+///
+/// # Arguments
+/// - `ChildStdin` - Open stdin pipe to close before terminating the child.
+/// - `&mut Child` - Spawned FFmpeg child process handle.
+/// - `&str` - Destination file path to clean up.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn abort_export_child(stdin: ChildStdin, child: &mut Child, output_path: &str) {
+    drop(stdin);
+    let _: Result<(), Error> = child.kill();
+    let _: Result<ExitStatus, Error> = child.wait();
+    let _: Result<(), Error> = fs::remove_file(output_path);
+}
+
 /// Runs one desktop FFmpeg video export pass using the specified concrete video encoder.
 ///
 /// # Arguments
@@ -1620,20 +1635,37 @@ where
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
-    let mut stdin: ChildStdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ERR_FFMPEG_EXEC.to_string())?;
+    let mut stdin: ChildStdin = match child.stdin.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _: Result<(), Error> = child.kill();
+            let _: Result<ExitStatus, Error> = child.wait();
+            let _: Result<(), Error> = fs::remove_file(output_path);
+            return Err(ERR_FFMPEG_EXEC.to_string());
+        }
+    };
     for idx in 0..frame_count {
         let t: f64 = start + idx as f64 / fps;
-        let rendered: Rgba32FImage = session.render_frame_at(t)?;
+        let rendered: Rgba32FImage = match session.render_frame_at(t) {
+            Ok(img) => img,
+            Err(err) => {
+                abort_export_child(stdin, &mut child, output_path);
+                return Err(err);
+            }
+        };
         let sized: Rgba32FImage = if rendered.dimensions() == (out_w, out_h) {
             rendered
         } else {
-            Resampler::resize(&rendered, out_w, out_h, ResampleFilter::Bilinear)?
+            match Resampler::resize(&rendered, out_w, out_h, ResampleFilter::Bilinear) {
+                Ok(img) => img,
+                Err(err) => {
+                    abort_export_child(stdin, &mut child, output_path);
+                    return Err(err);
+                }
+            }
         };
         let bytes: Vec<u8> = if use_16bit_pipe {
             linear_image_to_rgb48le_impl(&sized, hdr_pq)
@@ -1641,10 +1673,7 @@ where
             linear_image_to_rgba_u8_impl(&sized)
         };
         if stdin.write_all(&bytes).is_err() {
-            drop(stdin);
-            let _: Result<(), Error> = child.kill();
-            let _: Result<ExitStatus, Error> = child.wait();
-            let _: Result<(), Error> = fs::remove_file(output_path);
+            abort_export_child(stdin, &mut child, output_path);
             return Err(ERR_FFMPEG_ENCODE.to_string());
         }
         let done: usize = idx + 1;
@@ -1655,18 +1684,13 @@ where
             elapsed_sec: t0.elapsed().as_secs_f64(),
         });
         if !keep_going {
-            drop(stdin);
-            let _: Result<(), Error> = child.kill();
-            let _: Result<ExitStatus, Error> = child.wait();
-            let _: Result<(), Error> = fs::remove_file(output_path);
+            abort_export_child(stdin, &mut child, output_path);
             return Err(ERR_EXPORT_CANCELLED.to_string());
         }
     }
     drop(stdin);
-    let output: Output = child
-        .wait_with_output()
-        .map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
-    if !output.status.success() {
+    let status: ExitStatus = child.wait().map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
+    if !status.success() {
         let _: Result<(), Error> = fs::remove_file(output_path);
         return Err(ERR_FFMPEG_ENCODE.to_string());
     }

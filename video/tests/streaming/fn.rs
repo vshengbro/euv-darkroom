@@ -204,7 +204,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
     let clip: VideoClip =
         VideoClip::from_video(0, "Src".to_string(), src_str.to_string(), 0.0, 0.0, 0.6);
     session.add_video_clip(vt, clip).unwrap();
-
     let hw_path: PathBuf = env::temp_dir().join("darkroom_r48_hw.mp4");
     let mut hw_opts: VideoExportOptions = VideoExportOptions::default();
     hw_opts
@@ -232,7 +231,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
             .unwrap()
             .get_has_audio()
     );
-
     let cancel_path: PathBuf = env::temp_dir().join("darkroom_r48_cancel.mp4");
     let cancel_res: Result<usize, String> = VideoIo::export_to_file_with_progress(
         &mut session,
@@ -242,7 +240,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
     );
     assert!(cancel_res.is_err());
     assert!(!cancel_path.exists());
-
     let fallback_path: PathBuf = env::temp_dir().join("darkroom_r48_nvenc_fb.mp4");
     let mut fb_opts: VideoExportOptions = VideoExportOptions::default();
     fb_opts
@@ -253,7 +250,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
         VideoIo::export_to_file(&mut session, fallback_path.to_str().unwrap(), &fb_opts).unwrap();
     assert_eq!(fb_count, 6);
     assert!(fallback_path.exists());
-
     let hdr_path: PathBuf = env::temp_dir().join("darkroom_r48_hdr10.mp4");
     let mut hdr_opts: VideoExportOptions = VideoExportOptions::default();
     hdr_opts
@@ -273,7 +269,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
         probe_stderr.contains("yuv420p10le"),
         "expected 10-bit pixel format in HDR export: {probe_stderr}"
     );
-
     let av1_path: PathBuf = env::temp_dir().join("darkroom_r48_av1.mp4");
     let mut av1_opts: VideoExportOptions = VideoExportOptions::default();
     av1_opts
@@ -290,7 +285,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
             .get_width(),
         256
     );
-
     let dnx_path: PathBuf = env::temp_dir().join("darkroom_r48_dnxhr.mov");
     let mut dnx_opts: VideoExportOptions = VideoExportOptions::default();
     dnx_opts
@@ -306,7 +300,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
             .get_width(),
         256
     );
-
     let wav_path: PathBuf = env::temp_dir().join("darkroom_r48_out.wav");
     let aac_path: PathBuf = env::temp_dir().join("darkroom_r48_out.m4a");
     let flac_path: PathBuf = env::temp_dir().join("darkroom_r48_out.flac");
@@ -325,7 +318,6 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
         let loud: LoudnessReport = AudioIo::measure_loudness(path.to_str().unwrap()).unwrap();
         assert!(loud.get_rms_dbfs() > -30.0);
     }
-
     for p in [
         &src_path,
         &hw_path,
@@ -340,4 +332,52 @@ fn pro_export_10bit_hdr_av1_dnxhr_hwaccel_audio_only_and_cancel() {
     ] {
         let _: Result<(), Error> = fs::remove_file(p);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[test]
+fn export_render_error_reaps_child_and_removes_partial_output() {
+    let mut session: VideoSession =
+        VideoSession::new(TimelineProject::new("ErrCleanup".to_string(), 64, 48, 10.0));
+    let vt: u64 = session.get_project().get_video_tracks()[0].get_id();
+    session
+        .add_video_clip(
+            vt,
+            VideoClip::with_kind(
+                0,
+                "Good".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.2, 0.4, 0.6, 1.0],
+                },
+                0.0,
+                0.0,
+                0.2,
+            ),
+        )
+        .unwrap();
+    session
+        .add_video_clip(
+            vt,
+            VideoClip::with_kind(
+                0,
+                "Missing".to_string(),
+                ClipKind::MemoryFrames {
+                    source_id: "does_not_exist".to_string(),
+                    fps: 10.0,
+                },
+                0.2,
+                0.0,
+                0.3,
+            ),
+        )
+        .unwrap();
+    let out_path: PathBuf = env::temp_dir().join("darkroom_r48_mid_err.mp4");
+    let _: Result<(), Error> = fs::remove_file(&out_path);
+    let mut opts: VideoExportOptions = VideoExportOptions::default();
+    opts.set_codec(VideoCodec::H264).set_include_audio(false);
+    let res: Result<usize, String> =
+        VideoIo::export_to_file(&mut session, out_path.to_str().unwrap(), &opts);
+    assert!(res.is_err());
+    assert!(!out_path.exists());
 }

@@ -15,7 +15,6 @@ fn speed_ramp_exact_piecewise_linear_integration_and_duration_inversion() {
     assert!((ramp.timeline_duration_for_span(1.5, 1.0) - 1.0).abs() < 1.0e-9);
     assert!((ramp.timeline_duration_for_span(4.0, 1.0) - 2.0).abs() < 1.0e-9);
     assert!((ramp.timeline_duration_for_span(7.0, 1.0) - 3.0).abs() < 1.0e-9);
-
     let mut session: VideoSession =
         VideoSession::new(TimelineProject::new("Ramp".to_string(), 32, 32, 30.0));
     let tid: u64 = session.get_project().get_video_tracks()[0].get_id();
@@ -35,7 +34,6 @@ fn speed_ramp_exact_piecewise_linear_integration_and_duration_inversion() {
     assert!((stored.timeline_duration_sec() - 2.0).abs() < 1.0e-9);
     assert!((stored.timeline_end_sec() - 3.0).abs() < 1.0e-9);
     assert!((stored.source_time_at(2.0).unwrap() - 3.5).abs() < 1.0e-9);
-
     let (left_id, right_id): (u64, u64) = session.split_clip_at(cid, 2.0).unwrap();
     let left: &VideoClip = session.find_clip(left_id).unwrap();
     let right: &VideoClip = session.find_clip(right_id).unwrap();
@@ -62,7 +60,6 @@ fn retiming_nearest_frame_blend_and_optical_flow_motion_compensation() {
             Rgba([0.0, 0.0, 0.0, 1.0])
         }
     });
-
     let run_mode = |mode: RetimingMode| -> Rgba32FImage {
         let mut session: VideoSession =
             VideoSession::new(TimelineProject::new("Retime".to_string(), 64, 64, 20.0));
@@ -83,11 +80,9 @@ fn retiming_nearest_frame_blend_and_optical_flow_motion_compensation() {
         session.add_video_clip(tid, clip).unwrap();
         session.render_frame_at(0.1).unwrap()
     };
-
     let nearest: Rgba32FImage = run_mode(RetimingMode::Nearest);
     let blend: Rgba32FImage = run_mode(RetimingMode::FrameBlend);
     let flow: Rgba32FImage = run_mode(RetimingMode::OpticalFlow);
-
     assert!(nearest.get_pixel(24, 32).0[0] < 0.05);
     assert!(
         blend.get_pixel(24, 32).0[0] < 0.05,
