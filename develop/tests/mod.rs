@@ -1,13 +1,16 @@
 mod adjustments;
+mod auto_hdr;
 mod calibration;
 mod calibration_r24;
 mod commercial;
 mod develop;
+mod diagnostics_lut;
 mod filmic;
 mod histogram;
 mod levels;
 mod masking;
 mod operations;
+mod panorama;
 mod perf;
 
 use darkroom_develop::*;

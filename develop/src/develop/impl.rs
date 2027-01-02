@@ -101,23 +101,47 @@ impl Develop {
     ///
     /// - `Rgba32FImage` - A newly allocated image with its original alpha channel.
     pub fn develop(image: &Rgba32FImage, settings: &Adjustments) -> Rgba32FImage {
-        let mut output: Rgba32FImage = image.clone();
         let repair: f32 = bounded(settings.get_hot_pixel(), 0.0, UNIT_MAX);
-        if repair > 0.0 {
-            repair_hot_pixels(image, &mut output, repair);
-        }
         if grade_is_neutral(settings) {
+            let mut output: Rgba32FImage = image.clone();
+            if repair > 0.0 {
+                repair_hot_pixels(image, &mut output, repair);
+            }
             return output;
         }
-        let exposure_gain: f32 =
-            bounded(settings.get_exposure(), MIN_EXPOSURE_EV, MAX_EXPOSURE_EV).exp2();
-        output
-            .as_mut()
-            .par_chunks_exact_mut(4)
-            .for_each(|pixel: &mut [f32]| develop_global_pixel(pixel, settings, exposure_gain));
-        if image.width() == 0 || image.height() == 0 {
-            return output;
+        let (w, h): (u32, u32) = image.dimensions();
+        if w == 0 || h == 0 {
+            return image.clone();
         }
+        let params: GlobalDevelopParams = build_global_params(settings);
+        let mut output: Rgba32FImage = if repair > 0.0 {
+            let mut repaired: Rgba32FImage = image.clone();
+            repair_hot_pixels(image, &mut repaired, repair);
+            repaired
+                .as_mut()
+                .par_chunks_mut(4096 * 4)
+                .for_each(|chunk: &mut [f32]| {
+                    for pixel in chunk.as_chunks_mut::<4>().0 {
+                        let copy: [f32; 4] = *pixel;
+                        develop_global_pixel_into(&copy, pixel, &params);
+                    }
+                });
+            repaired
+        } else {
+            let src_raw: &[f32] = image.as_raw();
+            let mut dst_raw: Vec<f32> = vec![0.0; src_raw.len()];
+            dst_raw
+                .par_chunks_mut(4096 * 4)
+                .zip(src_raw.par_chunks(4096 * 4))
+                .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
+                    let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+                    let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
+                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                        develop_global_pixel_into(src, dst, &params);
+                    }
+                });
+            Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
+        };
         if settings.get_texture() != 0.0 {
             output = apply_texture(
                 &output,
