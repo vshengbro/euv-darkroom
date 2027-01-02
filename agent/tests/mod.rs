@@ -11,8 +11,8 @@ use darkroom_develop::{Adjustments, ColorGrade, DenoiseProfile, LensCorrection};
 use darkroom_document::{Document, Edit, LayerAdjustment, LayerStyle};
 use darkroom_formats::{ExportOptions, RawDevelopOptions};
 use darkroom_video::{
-    ClipKind, ClipTransform, ClipTransition, CropRect, TimelineProject, TrackPatch, VideoClip,
-    VideoExportOptions, VideoPsGrade, VideoSession,
+    AudioClip, ClipKind, ClipTransform, ClipTransition, CropRect, TimelineProject, TrackPatch,
+    VideoClip, VideoExportOptions, VideoPsGrade, VideoSession,
 };
 use image::{DynamicImage, GenericImageView, Rgba, Rgba32FImage, load_from_memory};
 use serde_json::{Value, from_str, json, to_value};

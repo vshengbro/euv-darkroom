@@ -115,6 +115,7 @@ fn video_open_project(
     } else {
         TimelineProject::from_json(&text)?
     };
+    sandbox::validate_timeline_project_paths(engine.get_sandbox(), &proj)?;
     let w: u32 = proj.get_width();
     let h: u32 = proj.get_height();
     let dur: f64 = proj.duration_sec();

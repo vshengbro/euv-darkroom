@@ -45,6 +45,6 @@ use std::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, Error, Stdin, Stdout, Write, stdin, stdout},
 };

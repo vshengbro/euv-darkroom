@@ -42,7 +42,7 @@ pub(crate) fn validate_sandbox_path(
     Err(format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {raw}"))
 }
 
-/// Resolves a candidate path into canonical form for sandbox prefix comparison.
+/// Resolves a candidate path into canonical form for sandbox prefix comparison, following dangling symlinks.
 ///
 /// # Arguments
 /// - `&Path` - Candidate path already verified free of `..` components.
@@ -57,38 +57,108 @@ fn resolve_path_for_sandbox(path: &Path, for_write: bool) -> Result<PathBuf, Str
             return fs::canonicalize(path)
                 .map_err(|_| format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()));
         }
-        if path.exists() {
-            return fs::canonicalize(path)
-                .map_err(|_| format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()));
-        }
-        let mut tail: Vec<PathBuf> = Vec::new();
-        let mut cursor: &Path = path;
-        while !cursor.exists() {
-            let Some(name) = cursor.file_name() else {
-                return Err(format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()));
-            };
-            tail.push(PathBuf::from(name));
-            let Some(parent) = cursor.parent() else {
-                return Err(format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()));
-            };
-            if parent.as_os_str().is_empty() {
-                cursor = Path::new(".");
-                break;
-            }
-            cursor = parent;
-        }
-        let mut base: PathBuf = fs::canonicalize(cursor)
-            .map_err(|_| format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()))?;
-        for seg in tail.into_iter().rev() {
-            base.push(seg);
-        }
-        Ok(base)
+        resolve_write_path_following_symlinks(path)
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _: bool = for_write;
         Ok(path.to_path_buf())
     }
+}
+
+/// Resolves a write target component-by-component using `symlink_metadata` and `read_link` to catch dangling symlink escapes.
+///
+/// # Arguments
+/// - `&Path` - Candidate write path.
+///
+/// # Returns
+/// `Result<PathBuf, String>` - Fully symlink-resolved normalized absolute path.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_write_path_following_symlinks(path: &Path) -> Result<PathBuf, String> {
+    let mut current: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|_| format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display()))?
+            .join(path)
+    };
+    let mut hops: usize = 0;
+    loop {
+        let components: Vec<Component<'_>> = current.components().collect();
+        let mut resolved: PathBuf = PathBuf::new();
+        let mut restarted: Option<PathBuf> = None;
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::Prefix(p) => resolved.push(p.as_os_str()),
+                Component::RootDir => resolved.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let _: bool = resolved.pop();
+                }
+                Component::Normal(seg) => {
+                    resolved.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&resolved)
+                        && meta.file_type().is_symlink()
+                    {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!("{ERR_SANDBOX_SYMLINK_LOOP}: {}", path.display()));
+                        }
+                        let link_target: PathBuf = fs::read_link(&resolved).map_err(|_| {
+                            format!("{ERR_SANDBOX_OUTSIDE_ROOTS}: {}", path.display())
+                        })?;
+                        let mut next_path: PathBuf = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            let base: &Path = resolved.parent().unwrap_or_else(|| Path::new("/"));
+                            base.join(link_target)
+                        };
+                        for tail_comp in &components[idx + 1..] {
+                            next_path.push(tail_comp.as_os_str());
+                        }
+                        restarted = Some(next_path);
+                        break;
+                    }
+                }
+            }
+        }
+        match restarted {
+            Some(next_path) => current = next_path,
+            None => return Ok(resolved),
+        }
+    }
+}
+
+/// Validates every embedded media file path inside a [`TimelineProject`] against the sandbox read allowlist.
+///
+/// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy.
+/// - `&TimelineProject` - Parsed `.dvid` or `.dcut` video project.
+///
+/// # Returns
+/// `Result<(), String>` - `Ok(())` when all referenced video, image and audio clip paths are permitted.
+pub(crate) fn validate_timeline_project_paths(
+    sandbox: &AgentSandboxConfig,
+    proj: &TimelineProject,
+) -> Result<(), String> {
+    for track in proj.get_video_tracks() {
+        for clip in track.get_clips() {
+            match clip.get_kind() {
+                ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
+                    let _: PathBuf = sandbox.validate_read_path(path)?;
+                }
+                ClipKind::MemoryFrames { .. }
+                | ClipKind::SolidColor { .. }
+                | ClipKind::TextOverlay(_) => {}
+            }
+        }
+    }
+    for track in proj.get_audio_tracks() {
+        for clip in track.get_clips() {
+            let _: PathBuf = sandbox.validate_read_path(clip.get_source_path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalizes a configured sandbox root when possible, falling back to the raw root path.

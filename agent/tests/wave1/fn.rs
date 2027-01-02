@@ -1237,3 +1237,262 @@ fn r53_r54_r56_r58_video_preview_all_prompts_video_checkpoints_p95_and_dry_run_d
     let de_p95: f64 = r_p95.get_result()["ciede2000_p95"].as_f64().expect("p95");
     assert!(de_p95 > de_mean && de_p95 > 10.0);
 }
+
+#[cfg(unix)]
+#[test]
+fn r59_dangling_symlink_write_escape_is_blocked() {
+    let dir: TempDir = tempdir().expect("tempdir");
+    let allowed: PathBuf = dir.path().join("allowed");
+    let outside: PathBuf = dir.path().join("outside");
+    fs::create_dir_all(&allowed).expect("mkdir allowed");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let pwned_abs: PathBuf = outside.join("pwned.png");
+    let dangling_abs: PathBuf = allowed.join("dangling.png");
+    symlink(&pwned_abs, &dangling_abs).expect("symlink abs");
+    let pwned_rel: PathBuf = outside.join("rel_pwned.darkroom");
+    let dangling_rel: PathBuf = allowed.join("rel_dangling.darkroom");
+    symlink("../outside/rel_pwned.darkroom", &dangling_rel).expect("symlink rel");
+    let dir_link: PathBuf = allowed.join("sub_escape");
+    symlink(&outside, &dir_link).expect("symlink dir");
+    let nested_escape: PathBuf = dir_link.join("nested_new").join("escape.png");
+    let cfg: AgentSandboxConfig =
+        AgentSandboxConfig::new(Some(vec![allowed.clone()]), 8, 4_000_000);
+    let mut engine: AgentEngine = AgentEngine::with_sandbox(cfg);
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "session.create_photo".to_string(),
+                Some("sec".to_string()),
+                json!({"width": 8, "height": 8, "fill_rgba": [0.5, 0.2, 0.1, 1.0]}),
+            ))
+            .get_ok()
+    );
+    let r_abs: AgentResponse = engine.call(AgentRequest::new(
+        "session.export_image".to_string(),
+        Some("sec".to_string()),
+        json!({"path": dangling_abs.to_string_lossy().to_string()}),
+    ));
+    assert!(!r_abs.get_ok(), "dangling abs symlink write must fail");
+    assert!(!pwned_abs.exists(), "outside target must not be created");
+    let r_rel: AgentResponse = engine.call(AgentRequest::new(
+        "session.save_project".to_string(),
+        Some("sec".to_string()),
+        json!({"path": dangling_rel.to_string_lossy().to_string()}),
+    ));
+    assert!(!r_rel.get_ok(), "dangling rel symlink write must fail");
+    assert!(
+        !pwned_rel.exists(),
+        "outside rel target must not be created"
+    );
+    let r_dir: AgentResponse = engine.call(AgentRequest::new(
+        "session.export_image".to_string(),
+        Some("sec".to_string()),
+        json!({"path": nested_escape.to_string_lossy().to_string()}),
+    ));
+    assert!(!r_dir.get_ok(), "symlinked parent dir write must fail");
+    assert!(!outside.join("nested_new").exists());
+}
+
+#[test]
+fn r59_video_open_project_embedded_external_paths_and_dry_run_parity() {
+    let dir: TempDir = tempdir().expect("tempdir");
+    let allowed: PathBuf = dir.path().join("allowed");
+    let outside: PathBuf = dir.path().join("outside");
+    fs::create_dir_all(&allowed).expect("mkdir allowed");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let outside_img: PathBuf = outside.join("secret.png");
+    let outside_vid: PathBuf = outside.join("secret.mp4");
+    let outside_aud: PathBuf = outside.join("secret.wav");
+    let mut seed: AgentEngine = AgentEngine::new();
+    assert!(
+        seed.call(AgentRequest::new(
+            "session.create_photo".to_string(),
+            Some("seed".to_string()),
+            json!({"width": 8, "height": 8, "fill_rgba": [0.9, 0.1, 0.1, 1.0]}),
+        ))
+        .get_ok()
+    );
+    assert!(
+        seed.call(AgentRequest::new(
+            "session.export_image".to_string(),
+            Some("seed".to_string()),
+            json!({"path": outside_img.to_string_lossy().to_string()}),
+        ))
+        .get_ok()
+    );
+    fs::write(&outside_vid, b"dummy").expect("write dummy vid");
+    fs::write(&outside_aud, b"dummy").expect("write dummy aud");
+    let cfg: AgentSandboxConfig =
+        AgentSandboxConfig::new(Some(vec![allowed.clone()]), 8, 128_000_000);
+    let mut engine: AgentEngine = AgentEngine::with_sandbox(cfg);
+    let dcut_text: String = format!(
+        "source={}\nstart=0.0\nend=1.0\n",
+        outside_vid.to_string_lossy()
+    );
+    let r_dcut: AgentResponse = engine.call(AgentRequest::new(
+        "video.open_project".to_string(),
+        Some("v_dcut".to_string()),
+        json!({"text": dcut_text}),
+    ));
+    assert!(!r_dcut.get_ok(), "inline dcut with outside path must fail");
+    assert!(
+        r_dcut
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox"),
+        "expected sandbox error for dcut, got: {:?}",
+        r_dcut.error()
+    );
+    assert!(engine.video_session("v_dcut").is_none());
+    let mut proj_img: TimelineProject = TimelineProject::new("LeakImg".to_string(), 16, 16, 10.0);
+    let mut vs_img: VideoSession = VideoSession::new(proj_img);
+    let t0: u64 = vs_img.get_project().get_video_tracks()[0].get_id();
+    let _: u64 = vs_img
+        .add_video_clip(
+            t0,
+            VideoClip::with_kind(
+                0,
+                "Img".to_string(),
+                ClipKind::ImageFile {
+                    path: outside_img.to_string_lossy().to_string(),
+                },
+                0.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .expect("add img clip");
+    proj_img = vs_img.get_project().clone();
+    let dvid_img_text: String = proj_img.to_json().expect("dvid json");
+    let r_dvid_img: AgentResponse = engine.call(AgentRequest::new(
+        "video.open_project".to_string(),
+        Some("v_img".to_string()),
+        json!({"text": dvid_img_text}),
+    ));
+    assert!(
+        !r_dvid_img.get_ok(),
+        "inline dvid with outside ImageFile must fail"
+    );
+    assert!(
+        r_dvid_img
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox")
+    );
+    assert!(engine.video_session("v_img").is_none());
+    let mut vs_aud: VideoSession =
+        VideoSession::new(TimelineProject::new("LeakAud".to_string(), 16, 16, 10.0));
+    let at: u64 = vs_aud.add_audio_track("A1".to_string());
+    let _: u64 = vs_aud
+        .add_audio_clip(
+            at,
+            AudioClip::from_file(
+                0,
+                "BGM".to_string(),
+                outside_aud.to_string_lossy().to_string(),
+                0.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .expect("add aud");
+    let dvid_aud_text: String = vs_aud.get_project().to_json().expect("dvid aud json");
+    let r_dvid_aud: AgentResponse = engine.call(AgentRequest::new(
+        "video.open_project".to_string(),
+        Some("v_aud".to_string()),
+        json!({"text": dvid_aud_text}),
+    ));
+    assert!(
+        !r_dvid_aud.get_ok(),
+        "inline dvid with outside AudioClip must fail"
+    );
+    assert!(
+        r_dvid_aud
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox")
+    );
+    let r_dry_vid: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "video.create", "args": {"session_id": "v_dry", "width": 16, "height": 16, "fps": 10.0}},
+                {
+                    "tool": "video.add_clip",
+                    "args": {
+                        "kind": {"VideoFile": {"path": outside_vid.to_string_lossy().to_string()}},
+                        "start_sec": 0.0,
+                        "duration_sec": 1.0
+                    }
+                }
+            ]
+        }),
+    ));
+    assert!(
+        !r_dry_vid.get_ok(),
+        "dry_run must reject outside kind.VideoFile.path"
+    );
+    assert!(
+        r_dry_vid
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox")
+    );
+    assert_eq!(r_dry_vid.get_result()["failed_step"].as_u64(), Some(1));
+    let r_dry_img: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "video.create", "args": {"session_id": "v_dry2", "width": 16, "height": 16, "fps": 10.0}},
+                {
+                    "tool": "video.add_clip",
+                    "args": {
+                        "kind": {"ImageFile": {"path": outside_img.to_string_lossy().to_string()}},
+                        "start_sec": 0.0,
+                        "duration_sec": 1.0
+                    }
+                }
+            ]
+        }),
+    ));
+    assert!(
+        !r_dry_img.get_ok(),
+        "dry_run must reject outside kind.ImageFile.path"
+    );
+    assert!(
+        r_dry_img
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox")
+    );
+    let r_dry_proj: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        None,
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "video.open_project", "args": {"text": dcut_text}}
+            ]
+        }),
+    ));
+    assert!(
+        !r_dry_proj.get_ok(),
+        "dry_run must reject inline video.open_project with outside path"
+    );
+    assert!(
+        r_dry_proj
+            .error()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("sandbox")
+    );
+}
