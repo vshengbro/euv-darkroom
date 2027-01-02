@@ -85,3 +85,25 @@ pub struct FlowField {
     /// Row-major vertical displacement (`target(x + dx, y + dy) ~= reference(x, y)`).
     pub(crate) dy: Vec<f32>,
 }
+
+/// One level of the V-cycle multi-grid Poisson hierarchy padded with a 1-pixel zero sentinel border.
+pub(crate) struct PoissonLevel {
+    /// Active interior grid width (`stride = bw + 2`).
+    pub(crate) bw: usize,
+    /// Active interior grid height (`rows = bh + 2`).
+    pub(crate) bh: usize,
+    /// Per-cell active mask (`1` inside masked domain, `0` Dirichlet boundary or sentinel).
+    pub(crate) active: Vec<u8>,
+    /// Valid in-image 4-neighbor degree (`0.0..=4.0`) for each cell.
+    pub(crate) deg: Vec<f64>,
+    /// Reciprocal degree (`1.0 / deg` when active and `deg > 0`, else `0.0`).
+    pub(crate) inv_deg: Vec<f64>,
+    /// Single-precision degree (`0.0..=4.0`) for L2-resident fast-path multi-grid V-cycles.
+    pub(crate) deg_f32: Vec<f32>,
+    /// Single-precision reciprocal degree (`0.0` when inactive or isolated) for fast-path smoothing.
+    pub(crate) inv_deg_f32: Vec<f32>,
+    /// Per-row flag (`bh + 2`) set when every interior cell `1..=bw` on the row is active with `deg == 4`.
+    pub(crate) full_interior_row: Vec<bool>,
+    /// Boundary flags `[touch_left, touch_right, touch_top, touch_bottom]` indicating image-edge Neumann sides.
+    pub(crate) neumann: [bool; 4],
+}

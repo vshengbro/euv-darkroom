@@ -6167,3 +6167,3253 @@ pub(crate) fn unpremultiply_rgba_in_place_inner(pixels: &mut [[f32; 4]]) {
         unpremultiply_rgba_chunk(pixels);
     }
 }
+
+/// Branchless compare-and-swap ordering two finite `f32` values ascending (`a <= b`).
+///
+/// # Arguments
+///
+/// - `&mut f32` - First value (receives minimum).
+/// - `&mut f32` - Second value (receives maximum).
+fn cas_f32(a: &mut f32, b: &mut f32) {
+    let lo: f32 = (*a).min(*b);
+    let hi: f32 = (*a).max(*b);
+    *a = lo;
+    *b = hi;
+}
+
+/// Branchless 4-wide SIMD compare-and-swap ordering two `[f32; 4]` vectors lane-wise (`a[i] <= b[i]`).
+///
+/// # Arguments
+///
+/// - `&mut [f32; 4]` - First 4-lane vector (receives lane-wise minima).
+/// - `&mut [f32; 4]` - Second 4-lane vector (receives lane-wise maxima).
+fn cas_f32x4(a: &mut [f32; 4], b: &mut [f32; 4]) {
+    let lo: [f32; 4] = [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    let hi: [f32; 4] = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ];
+    *a = lo;
+    *b = hi;
+}
+
+/// Compute the exact median of 9 finite `f32` values via the optimal branchless 19-comparison network.
+///
+/// # Arguments
+///
+/// - `[f32; 9]` - Nine sanitized finite samples.
+///
+/// # Returns
+///
+/// - `f32` - Exact 5th-smallest (median) value.
+fn median_9_f32(mut v: [f32; 9]) -> f32 {
+    let (mut v0, mut v1, mut v2): (f32, f32, f32) = (v[0], v[1], v[2]);
+    let (mut v3, mut v4, mut v5): (f32, f32, f32) = (v[3], v[4], v[5]);
+    let (mut v6, mut v7, mut v8): (f32, f32, f32) = (v[6], v[7], v[8]);
+    cas_f32(&mut v1, &mut v2);
+    cas_f32(&mut v4, &mut v5);
+    cas_f32(&mut v7, &mut v8);
+    cas_f32(&mut v0, &mut v1);
+    cas_f32(&mut v3, &mut v4);
+    cas_f32(&mut v6, &mut v7);
+    cas_f32(&mut v1, &mut v2);
+    cas_f32(&mut v4, &mut v5);
+    cas_f32(&mut v7, &mut v8);
+    v6 = v6.max(v0.max(v3));
+    v2 = v2.min(v5.min(v8));
+    cas_f32(&mut v4, &mut v7);
+    cas_f32(&mut v1, &mut v4);
+    cas_f32(&mut v4, &mut v7);
+    cas_f32(&mut v2, &mut v4);
+    cas_f32(&mut v4, &mut v6);
+    v[4] = v2.max(v4);
+    v[4]
+}
+
+/// Compute 4 exact 9-element medians simultaneously using a 4-wide SIMD-friendly branchless sorting network.
+///
+/// # Arguments
+///
+/// - `[[f32; 4]; 9]` - Nine 4-lane sample vectors across four adjacent pixels.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Exact median for each of the four lanes.
+fn median_9_f32x4(v: [[f32; 4]; 9]) -> [f32; 4] {
+    let mut v0: [f32; 4] = v[0];
+    let mut v1: [f32; 4] = v[1];
+    let mut v2: [f32; 4] = v[2];
+    let mut v3: [f32; 4] = v[3];
+    let mut v4: [f32; 4] = v[4];
+    let mut v5: [f32; 4] = v[5];
+    let mut v6: [f32; 4] = v[6];
+    let mut v7: [f32; 4] = v[7];
+    let mut v8: [f32; 4] = v[8];
+    cas_f32x4(&mut v1, &mut v2);
+    cas_f32x4(&mut v4, &mut v5);
+    cas_f32x4(&mut v7, &mut v8);
+    cas_f32x4(&mut v0, &mut v1);
+    cas_f32x4(&mut v3, &mut v4);
+    cas_f32x4(&mut v6, &mut v7);
+    cas_f32x4(&mut v1, &mut v2);
+    cas_f32x4(&mut v4, &mut v5);
+    cas_f32x4(&mut v7, &mut v8);
+    for lane in 0..4 {
+        v6[lane] = v6[lane].max(v0[lane].max(v3[lane]));
+        v2[lane] = v2[lane].min(v5[lane].min(v8[lane]));
+    }
+    cas_f32x4(&mut v4, &mut v7);
+    cas_f32x4(&mut v1, &mut v4);
+    cas_f32x4(&mut v4, &mut v7);
+    cas_f32x4(&mut v2, &mut v4);
+    cas_f32x4(&mut v4, &mut v6);
+    [
+        v2[0].max(v4[0]),
+        v2[1].max(v4[1]),
+        v2[2].max(v4[2]),
+        v2[3].max(v4[3]),
+    ]
+}
+
+/// Sanitize one source row into a padded scratch row (`width + 2 * pad`) with clamp-to-edge borders.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input row of length `width`.
+/// - `&mut [f32]` - Destination padded row of length `width + 2 * pad`.
+/// - `usize` - Left and right clamp padding width.
+fn sanitize_padded_row(src: &[f32], dst: &mut [f32], pad: usize) {
+    let w: usize = src.len();
+    for (d, &s) in dst[pad..pad + w].iter_mut().zip(src.iter()) {
+        *d = if s.abs() <= f32::MAX { s } else { 0.0 };
+    }
+    let first: f32 = dst[pad];
+    let last: f32 = dst[pad + w - 1];
+    dst[..pad].fill(first);
+    dst[pad + w..].fill(last);
+}
+
+/// Evaluate 3x3 sorting-network median over one strip of output rows using a 3-row L1 ring buffer.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `&mut [f32]` - Output destination strip (`strip_rows * width`).
+/// - `(usize, usize, usize)` - Tuple `(width, height, y0)`.
+fn median_3x3_strip(src: &[f32], dst_strip: &mut [f32], meta: (usize, usize, usize)) {
+    let (width, height, y0): (usize, usize, usize) = meta;
+    let strip_rows: usize = dst_strip.len() / width;
+    let pw: usize = width + 2;
+    let h_last: isize = (height - 1) as isize;
+    let mut rows: [Vec<f32>; 3] = [vec![0.0; pw], vec![0.0; pw], vec![0.0; pw]];
+    let sy0: usize = (y0 as isize - 1).clamp(0, h_last) as usize;
+    let sy1: usize = y0.min(height - 1);
+    let sy2: usize = (y0 + 1).min(height - 1);
+    sanitize_padded_row(&src[sy0 * width..(sy0 + 1) * width], &mut rows[0], 1);
+    sanitize_padded_row(&src[sy1 * width..(sy1 + 1) * width], &mut rows[1], 1);
+    sanitize_padded_row(&src[sy2 * width..(sy2 + 1) * width], &mut rows[2], 1);
+    let mut head: usize = 0;
+    for (local_y, out_row) in dst_strip.chunks_exact_mut(width).enumerate() {
+        let r0: &[f32] = &rows[head];
+        let r1: &[f32] = &rows[(head + 1) % 3];
+        let r2: &[f32] = &rows[(head + 2) % 3];
+        let (quads, rem): (&mut [[f32; 4]], &mut [f32]) = out_row.as_chunks_mut::<4>();
+        for (qi, dst4) in quads.iter_mut().enumerate() {
+            let x: usize = qi * 4;
+            let p0: usize = x;
+            let p1: usize = x + 1;
+            let p2: usize = x + 2;
+            let win: [[f32; 4]; 9] = [
+                [r0[p0], r0[p0 + 1], r0[p0 + 2], r0[p0 + 3]],
+                [r0[p1], r0[p1 + 1], r0[p1 + 2], r0[p1 + 3]],
+                [r0[p2], r0[p2 + 1], r0[p2 + 2], r0[p2 + 3]],
+                [r1[p0], r1[p0 + 1], r1[p0 + 2], r1[p0 + 3]],
+                [r1[p1], r1[p1 + 1], r1[p1 + 2], r1[p1 + 3]],
+                [r1[p2], r1[p2 + 1], r1[p2 + 2], r1[p2 + 3]],
+                [r2[p0], r2[p0 + 1], r2[p0 + 2], r2[p0 + 3]],
+                [r2[p1], r2[p1 + 1], r2[p1 + 2], r2[p1 + 3]],
+                [r2[p2], r2[p2 + 1], r2[p2 + 2], r2[p2 + 3]],
+            ];
+            *dst4 = median_9_f32x4(win);
+        }
+        let rem_base: usize = quads.len() * 4;
+        for (off, slot) in rem.iter_mut().enumerate() {
+            let x: usize = rem_base + off;
+            *slot = median_9_f32([
+                r0[x],
+                r0[x + 1],
+                r0[x + 2],
+                r1[x],
+                r1[x + 1],
+                r1[x + 2],
+                r2[x],
+                r2[x + 1],
+                r2[x + 2],
+            ]);
+        }
+        if local_y + 1 < strip_rows {
+            let next_y: usize = (y0 + local_y + 2).min(height - 1);
+            sanitize_padded_row(
+                &src[next_y * width..(next_y + 1) * width],
+                &mut rows[head],
+                1,
+            );
+            head = if head == 2 { 0 } else { head + 1 };
+        }
+    }
+}
+
+/// Filter a scalar plane with the branchless 19-comparison 3x3 sorting-network median in parallel.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Filtered plane or dimension mismatch error.
+pub(crate) fn median_3x3_plane_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let n: usize = width * height;
+    let mut out: Vec<f32> = vec![0.0; n];
+    let strip_elems: usize = MEDIAN_STRIP_ROWS * width;
+    if n >= MATH_PAR_THRESHOLD {
+        out.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                median_3x3_strip(plane, strip, (width, height, si * MEDIAN_STRIP_ROWS));
+            });
+    } else {
+        median_3x3_strip(plane, &mut out, (width, height, 0));
+    }
+    Ok(out)
+}
+
+/// Sort 5 finite `f32` values ascending using Knuth's optimal 9-comparison branchless sorting network.
+///
+/// # Arguments
+///
+/// - `[f32; 5]` - Five sanitized finite samples.
+///
+/// # Returns
+///
+/// - `[f32; 5]` - Samples sorted ascending (`out[0] <= ... <= out[4]`).
+fn sort_5_f32(v: [f32; 5]) -> [f32; 5] {
+    let mut v0: f32 = v[0];
+    let mut v1: f32 = v[1];
+    let mut v2: f32 = v[2];
+    let mut v3: f32 = v[3];
+    let mut v4: f32 = v[4];
+    cas_f32(&mut v0, &mut v1);
+    cas_f32(&mut v3, &mut v4);
+    cas_f32(&mut v2, &mut v4);
+    cas_f32(&mut v2, &mut v3);
+    cas_f32(&mut v1, &mut v4);
+    cas_f32(&mut v0, &mut v3);
+    cas_f32(&mut v0, &mut v2);
+    cas_f32(&mut v1, &mut v3);
+    cas_f32(&mut v1, &mut v2);
+    [v0, v1, v2, v3, v4]
+}
+
+/// Merge two sorted 5-element arrays into a sorted 10-element array via exact bitonic 5/5 split + dual `sort_5_f32`.
+///
+/// # Arguments
+///
+/// - `[f32; 5]` - First ascending 5-element array.
+/// - `[f32; 5]` - Second ascending 5-element array.
+///
+/// # Returns
+///
+/// - `[f32; 10]` - Combined ascending 10-element array.
+fn merge_sorted_5_5(a: [f32; 5], b: [f32; 5]) -> [f32; 10] {
+    let lo: [f32; 5] = sort_5_f32([
+        a[0].min(b[4]),
+        a[1].min(b[3]),
+        a[2].min(b[2]),
+        a[3].min(b[1]),
+        a[4].min(b[0]),
+    ]);
+    let hi: [f32; 5] = sort_5_f32([
+        a[0].max(b[4]),
+        a[1].max(b[3]),
+        a[2].max(b[2]),
+        a[3].max(b[1]),
+        a[4].max(b[0]),
+    ]);
+    [
+        lo[0], lo[1], lo[2], lo[3], lo[4], hi[0], hi[1], hi[2], hi[3], hi[4],
+    ]
+}
+
+/// Extract the exact median (rank 12) of two sorted 10-element arrays `ab`, `cd` and one sorted 5-element array `e`.
+///
+/// # Arguments
+///
+/// - `[f32; 10]` - First merged sorted pair of 5-element columns.
+/// - `[f32; 10]` - Second merged sorted pair of 5-element columns.
+/// - `[f32; 5]` - Fifth sorted 5-element column.
+///
+/// # Returns
+///
+/// - `f32` - Exact 13th-smallest (median) value across all 25 elements.
+fn median_25_from_merged(ab: [f32; 10], cd: [f32; 10], e: [f32; 5]) -> f32 {
+    let lo: [f32; 10] = [
+        ab[0].min(cd[9]),
+        ab[1].min(cd[8]),
+        ab[2].min(cd[7]),
+        ab[3].min(cd[6]),
+        ab[4].min(cd[5]),
+        ab[5].min(cd[4]),
+        ab[6].min(cd[3]),
+        ab[7].min(cd[2]),
+        ab[8].min(cd[1]),
+        ab[9].min(cd[0]),
+    ];
+    let hi: [f32; 10] = [
+        ab[0].max(cd[9]),
+        ab[1].max(cd[8]),
+        ab[2].max(cd[7]),
+        ab[3].max(cd[6]),
+        ab[4].max(cd[5]),
+        ab[5].max(cd[4]),
+        ab[6].max(cd[3]),
+        ab[7].max(cd[2]),
+        ab[8].max(cd[1]),
+        ab[9].max(cd[0]),
+    ];
+    let mut t0: f32 = lo[0];
+    let mut t1: f32 = lo[1];
+    let mut t2: f32 = lo[2];
+    cas_f32(&mut t1, &mut t0);
+    cas_f32(&mut t2, &mut t1);
+    cas_f32(&mut t1, &mut t0);
+    for &x in &lo[3..10] {
+        let u2: f32 = t2.max(x);
+        let u1: f32 = t1.max(u2);
+        t2 = t1.min(u2);
+        let u0: f32 = t0.max(u1);
+        t1 = t0.min(u1);
+        t0 = u0;
+    }
+    let mut b0: f32 = hi[0];
+    let mut b1: f32 = hi[1];
+    let mut b2: f32 = hi[2];
+    cas_f32(&mut b0, &mut b1);
+    cas_f32(&mut b1, &mut b2);
+    cas_f32(&mut b0, &mut b1);
+    for &x in &hi[3..10] {
+        let u2: f32 = b2.min(x);
+        let u1: f32 = b1.min(u2);
+        b2 = b1.max(u2);
+        let u0: f32 = b0.min(u1);
+        b1 = b0.max(u1);
+        b0 = u0;
+    }
+    t2.max(t1.min(e[4]))
+        .max(t0.min(e[3]))
+        .max(b0.min(e[2]))
+        .max(b1.min(e[1]))
+        .max(b2.min(e[0]))
+}
+
+/// Evaluate exact 5x5 column-merged median over one strip of output rows using L2-resident scratch buffers.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `&mut [f32]` - Output destination strip (`strip_rows * width`).
+/// - `(usize, usize, usize)` - Tuple `(width, height, y0)`.
+fn median_5x5_strip(src: &[f32], dst_strip: &mut [f32], meta: (usize, usize, usize)) {
+    let (width, height, y0): (usize, usize, usize) = meta;
+    let strip_rows: usize = dst_strip.len() / width;
+    let h_last: isize = (height - 1) as isize;
+    let mut rows: [Vec<f32>; 5] = [
+        vec![0.0; width],
+        vec![0.0; width],
+        vec![0.0; width],
+        vec![0.0; width],
+        vec![0.0; width],
+    ];
+    for (slot, dy) in (-2_isize..=2).enumerate() {
+        let sy: usize = (y0 as isize + dy).clamp(0, h_last) as usize;
+        sanitize_padded_row(&src[sy * width..(sy + 1) * width], &mut rows[slot], 0);
+    }
+    let mut cols: Vec<[f32; 5]> = vec![[0.0; 5]; width + 4];
+    let mut pairs: Vec<[f32; 10]> = vec![[0.0; 10]; width + 3];
+    let mut head: usize = 0;
+    for (local_y, out_row) in dst_strip.chunks_exact_mut(width).enumerate() {
+        let r0: &[f32] = &rows[head];
+        let r1: &[f32] = &rows[(head + 1) % 5];
+        let r2: &[f32] = &rows[(head + 2) % 5];
+        let r3: &[f32] = &rows[(head + 3) % 5];
+        let r4: &[f32] = &rows[(head + 4) % 5];
+        for x in 0..width {
+            cols[x + 2] = sort_5_f32([r0[x], r1[x], r2[x], r3[x], r4[x]]);
+        }
+        cols[0] = cols[2];
+        cols[1] = cols[2];
+        cols[width + 2] = cols[width + 1];
+        cols[width + 3] = cols[width + 1];
+        for (i, slot) in pairs.iter_mut().enumerate() {
+            *slot = merge_sorted_5_5(cols[i], cols[i + 1]);
+        }
+        for (x, slot) in out_row.iter_mut().enumerate() {
+            *slot = median_25_from_merged(pairs[x], pairs[x + 2], cols[x + 4]);
+        }
+        if local_y + 1 < strip_rows {
+            let next_y: usize = (y0 + local_y + 3).min(height - 1);
+            sanitize_padded_row(
+                &src[next_y * width..(next_y + 1) * width],
+                &mut rows[head],
+                0,
+            );
+            head = if head == 4 { 0 } else { head + 1 };
+        }
+    }
+}
+
+/// Filter a scalar plane with the branchless exact column-merged 5x5 median network in parallel.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Filtered plane or dimension mismatch error.
+pub(crate) fn median_5x5_plane_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let n: usize = width * height;
+    let mut out: Vec<f32> = vec![0.0; n];
+    let strip_elems: usize = MEDIAN_STRIP_ROWS * width;
+    if n >= MATH_PAR_THRESHOLD {
+        out.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                median_5x5_strip(plane, strip, (width, height, si * MEDIAN_STRIP_ROWS));
+            });
+    } else {
+        median_5x5_strip(plane, &mut out, (width, height, 0));
+    }
+    Ok(out)
+}
+
+/// Compute finite `(min_v, max_v)` over a single slice chunk (`NaN`/`±Inf` mapped to `0.0`).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar slice chunk.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Finite `(min_v, max_v)` bounds for the chunk.
+fn clahe_min_max_chunk(chunk: &[f32]) -> (f32, f32) {
+    let mut lo: f32 = f32::INFINITY;
+    let mut hi: f32 = f32::NEG_INFINITY;
+    for &raw in chunk {
+        let v: f32 = if raw.abs() <= f32::MAX { raw } else { 0.0 };
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    (lo, hi)
+}
+
+/// Compute global finite `(min_v, max_v)` over a scalar plane (`NaN`/`±Inf` mapped to `0.0`).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Finite `(min_v, max_v)` bounds.
+fn clahe_min_max(plane: &[f32]) -> (f32, f32) {
+    if plane.len() >= MATH_PAR_THRESHOLD {
+        plane
+            .par_chunks(SWIZZLE_PAR_CHUNK)
+            .map(|chunk: &[f32]| clahe_min_max_chunk(chunk))
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.max(b.1)),
+            )
+    } else {
+        clahe_min_max_chunk(plane)
+    }
+}
+
+/// Build one tile's contrast-limited 257-knot piecewise-linear CDF LUT in `[0.0, 1.0]`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Full input plane (`width * height`).
+/// - `(usize, usize, usize, usize, usize)` - Tuple `(width, x0, x1, y0, y1)` for this tile.
+/// - `(f64, f64, f64)` - Tuple `(min_v, inv_span_bins, clip_limit)`.
+///
+/// # Returns
+///
+/// - `[f32; 257]` - Monotone piecewise-linear normalized CDF LUT (`cdf[0] == 0.0`, `cdf[256] == 1.0`).
+fn clahe_build_tile_cdf(
+    plane: &[f32],
+    bounds: (usize, usize, usize, usize, usize),
+    range: (f64, f64, f64),
+) -> [f32; 257] {
+    let (width, x0, x1, y0, y1): (usize, usize, usize, usize, usize) = bounds;
+    let (min_v, inv_span_bins, clip_rel): (f64, f64, f64) = range;
+    let mut hist: [u32; CLAHE_BINS] = [0; CLAHE_BINS];
+    let use_f32: bool = (1.0e-18..=1.0e18).contains(&inv_span_bins) && min_v.abs() <= 1.0e18;
+    if use_f32 {
+        let lo_f: f32 = min_v as f32;
+        let sc_f: f32 = inv_span_bins as f32;
+        for y in y0..y1 {
+            let row: &[f32] = &plane[y * width + x0..y * width + x1];
+            for &raw in row {
+                let v: f32 = if raw.abs() <= f32::MAX { raw } else { 0.0 };
+                let bin: usize = (((v - lo_f) * sc_f) as i32).clamp(0, 255) as usize;
+                hist[bin] += 1;
+            }
+        }
+    } else {
+        for y in y0..y1 {
+            let row: &[f32] = &plane[y * width + x0..y * width + x1];
+            for &raw in row {
+                let v: f64 = if raw.abs() <= f32::MAX {
+                    f64::from(raw)
+                } else {
+                    0.0
+                };
+                let bin: usize =
+                    (((v - min_v) * inv_span_bins).floor() as isize).clamp(0, 255) as usize;
+                hist[bin] += 1;
+            }
+        }
+    }
+    let total: f64 = ((x1 - x0) * (y1 - y0)) as f64;
+    let avg: f64 = total / CLAHE_BINS as f64;
+    let mut h: [f64; CLAHE_BINS] = [0.0; CLAHE_BINS];
+    for (dst, &cnt) in h.iter_mut().zip(hist.iter()) {
+        *dst = f64::from(cnt);
+    }
+    if clip_rel.is_finite() {
+        let limit: f64 = (clip_rel * avg).max(avg);
+        if clip_rel <= 1.0 {
+            h.fill(avg);
+        } else {
+            for _ in 0..16 {
+                let mut excess: f64 = 0.0;
+                let mut under: usize = 0;
+                for slot in h.iter_mut() {
+                    if *slot > limit {
+                        excess += *slot - limit;
+                        *slot = limit;
+                    } else if *slot < limit {
+                        under += 1;
+                    }
+                }
+                if excess <= 1.0e-9 || under == 0 {
+                    break;
+                }
+                let add: f64 = excess / under as f64;
+                for slot in h.iter_mut() {
+                    if *slot < limit {
+                        *slot += add;
+                    }
+                }
+            }
+        }
+    }
+    let sum: f64 = h.iter().sum();
+    let inv_sum: f64 = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    let mut cdf: [f32; 257] = [0.0; 257];
+    let mut acc: f64 = 0.0;
+    for b in 0..CLAHE_BINS {
+        acc += h[b];
+        cdf[b + 1] = (acc * inv_sum).clamp(0.0, 1.0) as f32;
+    }
+    cdf[CLAHE_BINS] = 1.0;
+    cdf
+}
+
+/// Evaluate one output row of bilinear-interpolated tiled CLAHE into `dst_row`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Source row of length `width`.
+/// - `&mut [f32]` - Destination row of length `width`.
+/// - `&[[f32; 257]]` - Flattened grid of per-tile normalized CDF LUTs (`gx * gy`).
+/// - `&[(usize, usize, f32)]` - Precomputed per-column tile interpolation weights.
+/// - `&[(usize, usize, usize, usize)]` - Contiguous `(xs, xe, tx0, tx1)` column spans.
+/// - `(usize, usize, usize, usize, usize)` - Tuple `(y, height, gx, gy, use_f32_flag)`.
+/// - `(f32, f32, f64, f64)` - Tuple `(min_v, max_v, span, inv_span_bins)`.
+fn clahe_apply_row(
+    row_src: &[f32],
+    dst_row: &mut [f32],
+    luts: &[[f32; 257]],
+    x_map: &[(usize, usize, f32)],
+    x_spans: &[(usize, usize, usize, usize)],
+    grid_meta: (usize, usize, usize, usize, usize),
+    range: (f32, f32, f64, f64),
+) {
+    let (y, height, gx, gy, use_f32_flag): (usize, usize, usize, usize, usize) = grid_meta;
+    let (min_v, max_v, span, inv_span_bins): (f32, f32, f64, f64) = range;
+    let min_f64: f64 = f64::from(min_v);
+    let use_f32_scale: bool = use_f32_flag != 0;
+    let ty_f: f64 = (y as f64 + 0.5) * gy as f64 / height as f64 - 0.5;
+    let (ty0, ty1, wy): (usize, usize, f32) = if ty_f <= 0.0 || gy == 1 {
+        (0, 0, 0.0)
+    } else if ty_f >= (gy - 1) as f64 {
+        (gy - 1, gy - 1, 0.0)
+    } else {
+        let t0: usize = ty_f.floor() as usize;
+        (t0, t0 + 1, (ty_f - t0 as f64) as f32)
+    };
+    let mut left_lut: [f32; 257] = [0.0; 257];
+    let mut right_lut: [f32; 257] = [0.0; 257];
+    let wy0: f32 = 1.0 - wy;
+    for &(xs, xe, tx0, tx1) in x_spans {
+        let l00: &[f32; 257] = &luts[ty0 * gx + tx0];
+        let l10: &[f32; 257] = &luts[ty1 * gx + tx0];
+        if ty0 == ty1 {
+            left_lut = *l00;
+        } else {
+            for b in 0..257 {
+                left_lut[b] = l00[b] * wy0 + l10[b] * wy;
+            }
+        }
+        if tx0 == tx1 {
+            if use_f32_scale {
+                let lo_f: f32 = min_v;
+                let sc_f: f32 = inv_span_bins as f32;
+                let span_f: f32 = span as f32;
+                for x in xs..xe {
+                    let raw: f32 = row_src[x];
+                    let v: f32 = if raw.abs() <= f32::MAX { raw } else { 0.0 };
+                    let pos: f32 = ((v - lo_f) * sc_f).clamp(0.0, 256.0);
+                    let b: usize = (pos as usize).min(255);
+                    let frac: f32 = (pos - b as f32).clamp(0.0, 1.0);
+                    let mapped: f32 = left_lut[b] + (left_lut[b + 1] - left_lut[b]) * frac;
+                    dst_row[x] = (lo_f + mapped * span_f).clamp(min_v, max_v);
+                }
+            } else {
+                for x in xs..xe {
+                    let raw: f32 = row_src[x];
+                    let v: f64 = if raw.abs() <= f32::MAX {
+                        f64::from(raw)
+                    } else {
+                        0.0
+                    };
+                    let pos: f64 = ((v - min_f64) * inv_span_bins).clamp(0.0, 256.0);
+                    let b: usize = (pos.floor() as usize).min(255);
+                    let frac: f64 = (pos - b as f64).clamp(0.0, 1.0);
+                    let mapped: f64 =
+                        f64::from(left_lut[b]) * (1.0 - frac) + f64::from(left_lut[b + 1]) * frac;
+                    dst_row[x] = saturate_f64_to_f32(min_f64 + mapped * span).clamp(min_v, max_v);
+                }
+            }
+        } else {
+            let l01: &[f32; 257] = &luts[ty0 * gx + tx1];
+            let l11: &[f32; 257] = &luts[ty1 * gx + tx1];
+            if ty0 == ty1 {
+                right_lut = *l01;
+            } else {
+                for b in 0..257 {
+                    right_lut[b] = l01[b] * wy0 + l11[b] * wy;
+                }
+            }
+            if use_f32_scale {
+                let lo_f: f32 = min_v;
+                let sc_f: f32 = inv_span_bins as f32;
+                let span_f: f32 = span as f32;
+                for x in xs..xe {
+                    let raw: f32 = row_src[x];
+                    let v: f32 = if raw.abs() <= f32::MAX { raw } else { 0.0 };
+                    let pos: f32 = ((v - lo_f) * sc_f).clamp(0.0, 256.0);
+                    let b: usize = (pos as usize).min(255);
+                    let frac: f32 = (pos - b as f32).clamp(0.0, 1.0);
+                    let m0: f32 = left_lut[b] + (left_lut[b + 1] - left_lut[b]) * frac;
+                    let m1: f32 = right_lut[b] + (right_lut[b + 1] - right_lut[b]) * frac;
+                    let wx: f32 = x_map[x].2;
+                    let mapped: f32 = m0 + (m1 - m0) * wx;
+                    dst_row[x] = (lo_f + mapped * span_f).clamp(min_v, max_v);
+                }
+            } else {
+                for x in xs..xe {
+                    let raw: f32 = row_src[x];
+                    let v: f64 = if raw.abs() <= f32::MAX {
+                        f64::from(raw)
+                    } else {
+                        0.0
+                    };
+                    let pos: f64 = ((v - min_f64) * inv_span_bins).clamp(0.0, 256.0);
+                    let b: usize = (pos.floor() as usize).min(255);
+                    let frac: f64 = (pos - b as f64).clamp(0.0, 1.0);
+                    let m0: f64 =
+                        f64::from(left_lut[b]) * (1.0 - frac) + f64::from(left_lut[b + 1]) * frac;
+                    let m1: f64 =
+                        f64::from(right_lut[b]) * (1.0 - frac) + f64::from(right_lut[b + 1]) * frac;
+                    let wx: f64 = f64::from(x_map[x].2);
+                    let mapped: f64 = m0 * (1.0 - wx) + m1 * wx;
+                    dst_row[x] = saturate_f64_to_f32(min_f64 + mapped * span).clamp(min_v, max_v);
+                }
+            }
+        }
+    }
+}
+
+/// Apply tiled Contrast Limited Adaptive Histogram Equalization (CLAHE) with bilinear tile interpolation.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `(usize, usize)` - Tile grid `(tiles_x, tiles_y)`.
+/// - `f32` - Normalized relative histogram clip limit.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Contrast-enhanced scalar plane or dimension mismatch error.
+pub(crate) fn clahe_plane_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    tile_grid: (usize, usize),
+    clip_limit: f32,
+) -> Result<Vec<f32>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let n: usize = width * height;
+    let invalid_clip: bool = clip_limit.is_nan() || clip_limit <= 0.0;
+    let (min_v, max_v): (f32, f32) = clahe_min_max(plane);
+    let span: f64 = f64::from(max_v) - f64::from(min_v);
+    let degenerate_span: bool = !span.is_finite() || span <= 0.0;
+    if invalid_clip || degenerate_span {
+        return Ok(plane
+            .iter()
+            .map(|&v: &f32| if v.abs() <= f32::MAX { v } else { 0.0 })
+            .collect());
+    }
+    let gx: usize = tile_grid.0.clamp(1, width.min(CLAHE_MAX_TILES));
+    let gy: usize = tile_grid.1.clamp(1, height.min(CLAHE_MAX_TILES));
+    let min_f64: f64 = f64::from(min_v);
+    let inv_span_bins: f64 = CLAHE_BINS as f64 / span;
+    let clip_f64: f64 = f64::from(clip_limit);
+    let tile_count: usize = gx * gy;
+    let mut luts: Vec<[f32; 257]> = vec![[0.0; 257]; tile_count];
+    if n >= MATH_PAR_THRESHOLD && tile_count > 1 {
+        luts.par_chunks_mut(1)
+            .enumerate()
+            .for_each(|(ti, chunk): (usize, &mut [[f32; 257]])| {
+                let tx: usize = ti % gx;
+                let ty: usize = ti / gx;
+                let x0: usize = tx * width / gx;
+                let x1: usize = ((tx + 1) * width / gx).max(x0 + 1).min(width);
+                let y0: usize = ty * height / gy;
+                let y1: usize = ((ty + 1) * height / gy).max(y0 + 1).min(height);
+                chunk[0] = clahe_build_tile_cdf(
+                    plane,
+                    (width, x0, x1, y0, y1),
+                    (min_f64, inv_span_bins, clip_f64),
+                );
+            });
+    } else {
+        for (ti, slot) in luts.iter_mut().enumerate() {
+            let tx: usize = ti % gx;
+            let ty: usize = ti / gx;
+            let x0: usize = tx * width / gx;
+            let x1: usize = ((tx + 1) * width / gx).max(x0 + 1).min(width);
+            let y0: usize = ty * height / gy;
+            let y1: usize = ((ty + 1) * height / gy).max(y0 + 1).min(height);
+            *slot = clahe_build_tile_cdf(
+                plane,
+                (width, x0, x1, y0, y1),
+                (min_f64, inv_span_bins, clip_f64),
+            );
+        }
+    }
+    let mut x_map: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
+    for x in 0..width {
+        let t: f64 = (x as f64 + 0.5) * gx as f64 / width as f64 - 0.5;
+        if t <= 0.0 || gx == 1 {
+            x_map.push((0, 0, 0.0));
+        } else if t >= (gx - 1) as f64 {
+            x_map.push((gx - 1, gx - 1, 0.0));
+        } else {
+            let t0: usize = t.floor() as usize;
+            x_map.push((t0, t0 + 1, (t - t0 as f64) as f32));
+        }
+    }
+    let mut x_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(gx + 1);
+    let mut cur_start: usize = 0;
+    while cur_start < width {
+        let (tx0, tx1, _): (usize, usize, f32) = x_map[cur_start];
+        let mut cur_end: usize = cur_start + 1;
+        while cur_end < width && x_map[cur_end].0 == tx0 && x_map[cur_end].1 == tx1 {
+            cur_end += 1;
+        }
+        x_spans.push((cur_start, cur_end, tx0, tx1));
+        cur_start = cur_end;
+    }
+    let use_f32_flag: usize = usize::from(
+        (1.0e-18..=1.0e18).contains(&span) && min_v.abs() <= 1.0e18 && max_v.abs() <= 1.0e18,
+    );
+    let mut out: Vec<f32> = vec![0.0; n];
+    if n >= MATH_PAR_THRESHOLD {
+        out.par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(y, dst_row): (usize, &mut [f32])| {
+                clahe_apply_row(
+                    &plane[y * width..(y + 1) * width],
+                    dst_row,
+                    &luts,
+                    &x_map,
+                    &x_spans,
+                    (y, height, gx, gy, use_f32_flag),
+                    (min_v, max_v, span, inv_span_bins),
+                );
+            });
+    } else {
+        for (y, dst_row) in out.chunks_exact_mut(width).enumerate() {
+            clahe_apply_row(
+                &plane[y * width..(y + 1) * width],
+                dst_row,
+                &luts,
+                &x_map,
+                &x_spans,
+                (y, height, gx, gy, use_f32_flag),
+                (min_v, max_v, span, inv_span_bins),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Copy and sanitize a straight-alpha RGBA32F image in parallel for exact identity warp fast paths.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source RGBA32F image.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Sanitized RGBA32F image of identical dimensions.
+fn sanitize_rgba_identity(image: &Rgba32FImage) -> Result<Rgba32FImage, String> {
+    let (w, h): (u32, u32) = image.dimensions();
+    let src: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let mut out_raw: Vec<f32> = vec![0.0; src.len() * 4];
+    let dst: &mut [[f32; 4]] = out_raw.as_chunks_mut::<4>().0;
+    if src.len() >= MATH_PAR_THRESHOLD {
+        dst.par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .zip(src.par_chunks(SWIZZLE_PAR_CHUNK))
+            .for_each(|(dc, sc): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                    let a: f32 = if s[3] > 0.0 { s[3].min(1.0) } else { 0.0 };
+                    let r: f32 = if s[0].abs() <= f32::MAX { s[0] } else { 0.0 };
+                    let g: f32 = if s[1].abs() <= f32::MAX { s[1] } else { 0.0 };
+                    let b: f32 = if s[2].abs() <= f32::MAX { s[2] } else { 0.0 };
+                    *d = [r, g, b, a];
+                }
+            });
+    } else {
+        for (d, s) in dst.iter_mut().zip(src.iter()) {
+            let a: f32 = if s[3] > 0.0 { s[3].min(1.0) } else { 0.0 };
+            let r: f32 = if s[0].abs() <= f32::MAX { s[0] } else { 0.0 };
+            let g: f32 = if s[1].abs() <= f32::MAX { s[1] } else { 0.0 };
+            let b: f32 = if s[2].abs() <= f32::MAX { s[2] } else { 0.0 };
+            *d = [r, g, b, a];
+        }
+    }
+    Rgba32FImage::from_raw(w, h, out_raw).ok_or_else(|| ERROR_EMPTY_IMAGE.to_owned())
+}
+
+/// Sanitize and premultiply one straight-alpha RGBA pixel into `f64` precision on the fly.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Raw straight-alpha RGBA32F source pixel.
+///
+/// # Returns
+///
+/// - `[f64; 4]` - Sanitized premultiplied `[r * a, g * a, b * a, a]` with `a in [0, 1]`.
+fn premul_pixel_f64(p: [f32; 4]) -> [f64; 4] {
+    let a: f64 = f64::from(sanitize_finite_f32(p[3]).clamp(0.0, 1.0));
+    if a == 0.0 {
+        return [0.0; 4];
+    }
+    let r: f64 = f64::from(sanitize_finite_f32(p[0]));
+    let g: f64 = f64::from(sanitize_finite_f32(p[1]));
+    let b: f64 = f64::from(sanitize_finite_f32(p[2]));
+    [r * a, g * a, b * a, a]
+}
+
+/// Sample one straight-alpha RGBA pixel in exact `f64` premultiplied precision with zero-halo unpremultiplication.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source pixels (`sw * sh`).
+/// - `usize` - Source width.
+/// - `usize` - Source height.
+/// - `f64` - Continuous source X coordinate.
+/// - `f64` - Continuous source Y coordinate.
+/// - `bool` - When `true`, use Catmull-Rom bicubic weights; otherwise bilinear weights.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Finite straight-alpha RGBA pixel (`[0; 4]` outside `[-0.5, sw-0.5] x [-0.5, sh-0.5]`).
+#[cold]
+fn sample_direct_warp_f64(
+    src: &[[f32; 4]],
+    sw: usize,
+    sh: usize,
+    sx: f64,
+    sy: f64,
+    bicubic: bool,
+) -> [f32; 4] {
+    let in_bounds: bool =
+        sx >= -0.5 && sx <= sw as f64 - 0.5 && sy >= -0.5 && sy <= sh as f64 - 0.5;
+    if !in_bounds {
+        return [0.0; 4];
+    }
+    let w_last: isize = (sw - 1) as isize;
+    let h_last: isize = (sh - 1) as isize;
+    let cx: f64 = sx.clamp(0.0, w_last as f64);
+    let cy: f64 = sy.clamp(0.0, h_last as f64);
+    if !bicubic {
+        let x0: usize = cx.floor() as usize;
+        let y0: usize = cy.floor() as usize;
+        let x1: usize = (x0 + 1).min(sw - 1);
+        let y1: usize = (y0 + 1).min(sh - 1);
+        let fx: f64 = cx - x0 as f64;
+        let fy: f64 = cy - y0 as f64;
+        let w00: f64 = (1.0 - fx) * (1.0 - fy);
+        let w10: f64 = fx * (1.0 - fy);
+        let w01: f64 = (1.0 - fx) * fy;
+        let w11: f64 = fx * fy;
+        let p00: [f64; 4] = premul_pixel_f64(src[y0 * sw + x0]);
+        let p10: [f64; 4] = premul_pixel_f64(src[y0 * sw + x1]);
+        let p01: [f64; 4] = premul_pixel_f64(src[y1 * sw + x0]);
+        let p11: [f64; 4] = premul_pixel_f64(src[y1 * sw + x1]);
+        let pa: f64 = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+        if pa <= 1.0e-6 {
+            return [0.0; 4];
+        }
+        let pr: f64 = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+        let pg: f64 = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+        let pb: f64 = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+        let inv_a: f64 = 1.0 / pa;
+        return [
+            saturate_f64_to_f32(pr * inv_a),
+            saturate_f64_to_f32(pg * inv_a),
+            saturate_f64_to_f32(pb * inv_a),
+            pa.clamp(0.0, 1.0) as f32,
+        ];
+    }
+    let ix: isize = cx.floor() as isize;
+    let iy: isize = cy.floor() as isize;
+    let (wx, _): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cx - ix as f64);
+    let (wy, _): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cy - iy as f64);
+    let cols: [usize; 4] = [
+        (ix - 1).clamp(0, w_last) as usize,
+        ix.clamp(0, w_last) as usize,
+        (ix + 1).clamp(0, w_last) as usize,
+        (ix + 2).clamp(0, w_last) as usize,
+    ];
+    let rows: [usize; 4] = [
+        (iy - 1).clamp(0, h_last) as usize * sw,
+        iy.clamp(0, h_last) as usize * sw,
+        (iy + 1).clamp(0, h_last) as usize * sw,
+        (iy + 2).clamp(0, h_last) as usize * sw,
+    ];
+    let mut pr: f64 = 0.0;
+    let mut pg: f64 = 0.0;
+    let mut pb: f64 = 0.0;
+    let mut pa: f64 = 0.0;
+    for (&rb, &wy_v) in rows.iter().zip(wy.iter()) {
+        let mut rr: f64 = 0.0;
+        let mut rg: f64 = 0.0;
+        let mut rb_c: f64 = 0.0;
+        let mut ra: f64 = 0.0;
+        for (&col, &wx_v) in cols.iter().zip(wx.iter()) {
+            let p: [f64; 4] = premul_pixel_f64(src[rb + col]);
+            rr += p[0] * wx_v;
+            rg += p[1] * wx_v;
+            rb_c += p[2] * wx_v;
+            ra += p[3] * wx_v;
+        }
+        pr += rr * wy_v;
+        pg += rg * wy_v;
+        pb += rb_c * wy_v;
+        pa += ra * wy_v;
+    }
+    if pa <= 1.0e-6 {
+        return [0.0; 4];
+    }
+    let inv_a: f64 = 1.0 / pa;
+    [
+        saturate_f64_to_f32(pr * inv_a),
+        saturate_f64_to_f32(pg * inv_a),
+        saturate_f64_to_f32(pb * inv_a),
+        pa.clamp(0.0, 1.0) as f32,
+    ]
+}
+
+/// Sample one RGBA pixel directly via single-bounds-checked 4-lane SIMD bilinear interpolation with exact `f64` fallback.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source image (`sw * sh`).
+/// - `usize` - Source width.
+/// - `usize` - Source height.
+/// - `f32` - Continuous source X coordinate.
+/// - `f32` - Continuous source Y coordinate.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Interpolated straight-alpha RGBA pixel.
+fn sample_direct_bilinear_f32(
+    src: &[[f32; 4]],
+    sw: usize,
+    sh: usize,
+    sx: f32,
+    sy: f32,
+) -> [f32; 4] {
+    let last_x: f32 = (sw - 1) as f32;
+    let last_y: f32 = (sh - 1) as f32;
+    if sx >= 0.0 && sx < last_x && sy >= 0.0 && sy < last_y {
+        let x0: usize = sx as usize;
+        let y0: usize = sy as usize;
+        let off0: usize = y0 * sw + x0;
+        if off0 + sw + 1 < src.len() {
+            let win: &[[f32; 4]] = &src[off0..off0 + sw + 2];
+            let p00: [f32; 4] = win[0];
+            let p10: [f32; 4] = win[1];
+            let p01: [f32; 4] = win[sw];
+            let p11: [f32; 4] = win[sw + 1];
+            if p00[3] == 1.0 && p10[3] == 1.0 && p01[3] == 1.0 && p11[3] == 1.0 {
+                let fx: f32 = sx - x0 as f32;
+                let fy: f32 = sy - y0 as f32;
+                let ox: f32 = 1.0 - fx;
+                let oy: f32 = 1.0 - fy;
+                let w00: f32 = ox * oy;
+                let w10: f32 = fx * oy;
+                let w01: f32 = ox * fy;
+                let w11: f32 = fx * fy;
+                let mut out: [f32; 4] = [0.0; 4];
+                for c in 0..4 {
+                    out[c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                }
+                if out[0].abs() <= 1.0e30 && out[1].abs() <= 1.0e30 && out[2].abs() <= 1.0e30 {
+                    out[3] = 1.0;
+                    return out;
+                }
+            }
+        }
+    }
+    sample_direct_warp_f64(src, sw, sh, f64::from(sx), f64::from(sy), false)
+}
+
+/// Sample one RGBA pixel directly via single-bounds-checked 4-lane SIMD Catmull-Rom bicubic interpolation with exact `f64` fallback.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source image (`sw * sh`).
+/// - `usize` - Source width.
+/// - `usize` - Source height.
+/// - `f32` - Continuous source X coordinate.
+/// - `f32` - Continuous source Y coordinate.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Interpolated straight-alpha RGBA pixel.
+fn sample_direct_bicubic_f32(src: &[[f32; 4]], sw: usize, sh: usize, sx: f32, sy: f32) -> [f32; 4] {
+    if sw >= 4 && sh >= 4 {
+        let hi_x: f32 = (sw - 2) as f32;
+        let hi_y: f32 = (sh - 2) as f32;
+        if sx >= 1.0 && sx < hi_x && sy >= 1.0 && sy < hi_y {
+            let ix: usize = sx as usize;
+            let iy: usize = sy as usize;
+            let base: usize = (iy - 1) * sw + (ix - 1);
+            if base + 3 * sw + 3 < src.len() {
+                let win: &[[f32; 4]] = &src[base..base + 3 * sw + 4];
+                let tx: f32 = sx - ix as f32;
+                let ty: f32 = sy - iy as f32;
+                let tx2: f32 = tx * tx;
+                let wx0: f32 = tx * (-0.5 + tx * (1.0 - 0.5 * tx));
+                let wx1: f32 = 1.0 + tx2 * (-2.5 + 1.5 * tx);
+                let wx2: f32 = tx * (0.5 + tx * (2.0 - 1.5 * tx));
+                let wx3: f32 = tx2 * (-0.5 + 0.5 * tx);
+                let ty2: f32 = ty * ty;
+                let wy: [f32; 4] = [
+                    ty * (-0.5 + ty * (1.0 - 0.5 * ty)),
+                    1.0 + ty2 * (-2.5 + 1.5 * ty),
+                    ty * (0.5 + ty * (2.0 - 1.5 * ty)),
+                    ty2 * (-0.5 + 0.5 * ty),
+                ];
+                let mut acc: [f32; 4] = [0.0; 4];
+                let mut all_opaque: bool = true;
+                for (r_idx, &wy_v) in wy.iter().enumerate() {
+                    let row_off: usize = r_idx * sw;
+                    let p0: [f32; 4] = win[row_off];
+                    let p1: [f32; 4] = win[row_off + 1];
+                    let p2: [f32; 4] = win[row_off + 2];
+                    let p3: [f32; 4] = win[row_off + 3];
+                    all_opaque &= p0[3] == 1.0 && p1[3] == 1.0 && p2[3] == 1.0 && p3[3] == 1.0;
+                    for c in 0..4 {
+                        acc[c] += (p0[c] * wx0 + p1[c] * wx1 + p2[c] * wx2 + p3[c] * wx3) * wy_v;
+                    }
+                }
+                if all_opaque
+                    && acc[0].abs() <= 1.0e30
+                    && acc[1].abs() <= 1.0e30
+                    && acc[2].abs() <= 1.0e30
+                {
+                    acc[3] = 1.0;
+                    return acc;
+                }
+            }
+        }
+    }
+    sample_direct_warp_f64(src, sw, sh, f64::from(sx), f64::from(sy), true)
+}
+
+/// Invert a finite 3x3 homography matrix using exact `f64` adjugate cofactors.
+///
+/// # Arguments
+///
+/// - `[[f64; 3]; 3]` - Forward 3x3 homography matrix.
+///
+/// # Returns
+///
+/// - `Option<[[f64; 3]; 3]>` - Inverse 3x3 matrix or `None` when non-finite or singular.
+fn invert_homography_3x3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    for row in &m {
+        for &v in row {
+            if !v.is_finite() {
+                return None;
+            }
+        }
+    }
+    let c00: f64 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01: f64 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02: f64 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let det: f64 = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let inv_d: f64 = 1.0 / det;
+    let c10: f64 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11: f64 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12: f64 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20: f64 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21: f64 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22: f64 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let inv: [[f64; 3]; 3] = [
+        [c00 * inv_d, c10 * inv_d, c20 * inv_d],
+        [c01 * inv_d, c11 * inv_d, c21 * inv_d],
+        [c02 * inv_d, c12 * inv_d, c22 * inv_d],
+    ];
+    for row in &inv {
+        for &v in row {
+            if !v.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(inv)
+}
+
+/// Test whether a 3x3 homography is a positive scalar multiple of the identity matrix.
+///
+/// # Arguments
+///
+/// - `[[f64; 3]; 3]` - Forward 3x3 homography matrix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `H` maps every pixel identically.
+fn is_identity_homography(m: [[f64; 3]; 3]) -> bool {
+    let s: f64 = m[2][2];
+    if !s.is_finite() || s.abs() <= 1.0e-12 {
+        return false;
+    }
+    let inv_s: f64 = 1.0 / s;
+    let diag_ok: bool =
+        (m[0][0] * inv_s - 1.0).abs() <= 1.0e-12 && (m[1][1] * inv_s - 1.0).abs() <= 1.0e-12;
+    let off_ok: bool = (m[0][1] * inv_s).abs() <= 1.0e-12
+        && (m[0][2] * inv_s).abs() <= 1.0e-12
+        && (m[1][0] * inv_s).abs() <= 1.0e-12
+        && (m[1][2] * inv_s).abs() <= 1.0e-12
+        && (m[2][0] * inv_s).abs() <= 1.0e-12
+        && (m[2][1] * inv_s).abs() <= 1.0e-12;
+    diag_ok && off_ok
+}
+
+/// Warp one horizontal tile segment of one output row using 4-wide projective reciprocals.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source image (`sw * sh`).
+/// - `&mut [[f32; 4]]` - Destination tile slice on one row (`len <= WARP_TILE_COLS`).
+/// - `(f64, f64, f64)` - Initial projective numerator tuple `(nx, ny, nw)` at tile start.
+/// - `(f64, f64, f64)` - Horizontal step tuple `(dx_n, dy_n, dw_n)`.
+/// - `(usize, usize, bool)` - Tuple `(sw, sh, bicubic)`.
+fn warp_perspective_tile_row(
+    src: &[[f32; 4]],
+    tile: &mut [[f32; 4]],
+    start: (f64, f64, f64),
+    step: (f64, f64, f64),
+    cfg: (usize, usize, bool),
+) {
+    let (nx0, ny0, nw0): (f64, f64, f64) = start;
+    let (dx_n, dy_n, dw_n): (f64, f64, f64) = step;
+    let (sw, sh, bicubic): (usize, usize, bool) = cfg;
+    let mut nx_f: f32 = nx0 as f32;
+    let mut ny_f: f32 = ny0 as f32;
+    let mut nw_f: f32 = nw0 as f32;
+    let dx_f: f32 = dx_n as f32;
+    let dy_f: f32 = dy_n as f32;
+    let dw_f: f32 = dw_n as f32;
+    let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = tile.as_chunks_mut::<4>();
+    if !bicubic {
+        for q in quads.iter_mut() {
+            let w4: [f32; 4] = [nw_f, nw_f + dw_f, nw_f + 2.0 * dw_f, nw_f + 3.0 * dw_f];
+            let x4: [f32; 4] = [nx_f, nx_f + dx_f, nx_f + 2.0 * dx_f, nx_f + 3.0 * dx_f];
+            let y4: [f32; 4] = [ny_f, ny_f + dy_f, ny_f + 2.0 * dy_f, ny_f + 3.0 * dy_f];
+            if w4[0] > 1.0e-9 && w4[1] > 1.0e-9 && w4[2] > 1.0e-9 && w4[3] > 1.0e-9 {
+                let sx4: [f32; 4] = [x4[0] / w4[0], x4[1] / w4[1], x4[2] / w4[2], x4[3] / w4[3]];
+                let sy4: [f32; 4] = [y4[0] / w4[0], y4[1] / w4[1], y4[2] / w4[2], y4[3] / w4[3]];
+                q[0] = sample_direct_bilinear_f32(src, sw, sh, sx4[0], sy4[0]);
+                q[1] = sample_direct_bilinear_f32(src, sw, sh, sx4[1], sy4[1]);
+                q[2] = sample_direct_bilinear_f32(src, sw, sh, sx4[2], sy4[2]);
+                q[3] = sample_direct_bilinear_f32(src, sw, sh, sx4[3], sy4[3]);
+            } else {
+                for k in 0..4 {
+                    q[k] = if w4[k] > 1.0e-9 {
+                        let inv_w: f32 = 1.0 / w4[k];
+                        sample_direct_bilinear_f32(src, sw, sh, x4[k] * inv_w, y4[k] * inv_w)
+                    } else {
+                        [0.0; 4]
+                    };
+                }
+            }
+            nx_f += 4.0 * dx_f;
+            ny_f += 4.0 * dy_f;
+            nw_f += 4.0 * dw_f;
+        }
+        for slot in rem.iter_mut() {
+            if nw_f > 1.0e-9 {
+                let inv_w: f32 = 1.0 / nw_f;
+                *slot = sample_direct_bilinear_f32(src, sw, sh, nx_f * inv_w, ny_f * inv_w);
+            } else {
+                *slot = [0.0; 4];
+            }
+            nx_f += dx_f;
+            ny_f += dy_f;
+            nw_f += dw_f;
+        }
+    } else {
+        for q in quads.iter_mut() {
+            let w4: [f32; 4] = [nw_f, nw_f + dw_f, nw_f + 2.0 * dw_f, nw_f + 3.0 * dw_f];
+            let x4: [f32; 4] = [nx_f, nx_f + dx_f, nx_f + 2.0 * dx_f, nx_f + 3.0 * dx_f];
+            let y4: [f32; 4] = [ny_f, ny_f + dy_f, ny_f + 2.0 * dy_f, ny_f + 3.0 * dy_f];
+            if w4[0] > 1.0e-9 && w4[1] > 1.0e-9 && w4[2] > 1.0e-9 && w4[3] > 1.0e-9 {
+                let sx4: [f32; 4] = [x4[0] / w4[0], x4[1] / w4[1], x4[2] / w4[2], x4[3] / w4[3]];
+                let sy4: [f32; 4] = [y4[0] / w4[0], y4[1] / w4[1], y4[2] / w4[2], y4[3] / w4[3]];
+                q[0] = sample_direct_bicubic_f32(src, sw, sh, sx4[0], sy4[0]);
+                q[1] = sample_direct_bicubic_f32(src, sw, sh, sx4[1], sy4[1]);
+                q[2] = sample_direct_bicubic_f32(src, sw, sh, sx4[2], sy4[2]);
+                q[3] = sample_direct_bicubic_f32(src, sw, sh, sx4[3], sy4[3]);
+            } else {
+                for k in 0..4 {
+                    q[k] = if w4[k] > 1.0e-9 {
+                        let inv_w: f32 = 1.0 / w4[k];
+                        sample_direct_bicubic_f32(src, sw, sh, x4[k] * inv_w, y4[k] * inv_w)
+                    } else {
+                        [0.0; 4]
+                    };
+                }
+            }
+            nx_f += 4.0 * dx_f;
+            ny_f += 4.0 * dy_f;
+            nw_f += 4.0 * dw_f;
+        }
+        for slot in rem.iter_mut() {
+            if nw_f > 1.0e-9 {
+                let inv_w: f32 = 1.0 / nw_f;
+                *slot = sample_direct_bicubic_f32(src, sw, sh, nx_f * inv_w, ny_f * inv_w);
+            } else {
+                *slot = [0.0; 4];
+            }
+            nx_f += dx_f;
+            ny_f += dy_f;
+            nw_f += dw_f;
+        }
+    }
+}
+
+/// Warp one horizontal strip of output rows through an inverted 3x3 homography with cache-adaptive traversal.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source image (`sw * sh`).
+/// - `&mut [[f32; 4]]` - Destination strip (`strip_rows * dw`).
+/// - `[[f64; 3]; 3]` - Backward homography mapping `(dst_x, dst_y, 1)` to `(src_x, src_y, w)`.
+/// - `(usize, usize, usize, usize)` - Tuple `(sw, sh, dw, y0)`.
+/// - `bool` - When `true`, use Catmull-Rom bicubic sampling; otherwise bilinear.
+fn warp_perspective_strip(
+    src: &[[f32; 4]],
+    dst_strip: &mut [[f32; 4]],
+    inv: [[f64; 3]; 3],
+    dims: (usize, usize, usize, usize),
+    bicubic: bool,
+) {
+    let (sw, sh, dw, y0): (usize, usize, usize, usize) = dims;
+    let strip_rows: usize = dst_strip.len() / dw;
+    let dx_n: f64 = inv[0][0];
+    let dy_n: f64 = inv[1][0];
+    let dw_n: f64 = inv[2][0];
+    let step: (f64, f64, f64) = (dx_n, dy_n, dw_n);
+    if dy_n.abs() < 0.25 {
+        for (local_y, dst_row) in dst_strip.chunks_exact_mut(dw).enumerate() {
+            let y: f64 = (y0 + local_y) as f64;
+            let row_nx: f64 = inv[0][1] * y + inv[0][2];
+            let row_ny: f64 = inv[1][1] * y + inv[1][2];
+            let row_nw: f64 = inv[2][1] * y + inv[2][2];
+            for (tile_idx, tile) in dst_row.chunks_mut(WARP_TILE_COLS).enumerate() {
+                let fx0: f64 = (tile_idx * WARP_TILE_COLS) as f64;
+                warp_perspective_tile_row(
+                    src,
+                    tile,
+                    (
+                        dx_n * fx0 + row_nx,
+                        dy_n * fx0 + row_ny,
+                        dw_n * fx0 + row_nw,
+                    ),
+                    step,
+                    (sw, sh, bicubic),
+                );
+            }
+        }
+    } else {
+        let mut tx0: usize = 0;
+        while tx0 < dw {
+            let tx1: usize = (tx0 + WARP_TILE_COLS).min(dw);
+            let fx0: f64 = tx0 as f64;
+            for local_y in 0..strip_rows {
+                let y: f64 = (y0 + local_y) as f64;
+                let tile: &mut [[f32; 4]] = &mut dst_strip[local_y * dw + tx0..local_y * dw + tx1];
+                warp_perspective_tile_row(
+                    src,
+                    tile,
+                    (
+                        dx_n * fx0 + inv[0][1] * y + inv[0][2],
+                        dy_n * fx0 + inv[1][1] * y + inv[1][2],
+                        dw_n * fx0 + inv[2][1] * y + inv[2][2],
+                    ),
+                    step,
+                    (sw, sh, bicubic),
+                );
+            }
+            tx0 = tx1;
+        }
+    }
+}
+
+/// Warp an RGBA32F image through a forward 3x3 projective homography (`dst = H * src`) in parallel.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source straight-alpha RGBA32F image.
+/// - `[[f64; 3]; 3]` - Forward 3x3 projective homography matrix.
+/// - `u32` - Output canvas width.
+/// - `u32` - Output canvas height.
+/// - `bool` - When `true`, use Catmull-Rom bicubic sampling; otherwise bilinear.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Warped RGBA32F image or error.
+pub(crate) fn warp_perspective_rgba_inner(
+    image: &Rgba32FImage,
+    homography: [[f64; 3]; 3],
+    out_width: u32,
+    out_height: u32,
+    bicubic: bool,
+) -> Result<Rgba32FImage, String> {
+    let (sw_u, sh_u): (u32, u32) = image.dimensions();
+    if sw_u == 0 || sh_u == 0 {
+        return Err(ERROR_EMPTY_IMAGE.to_owned());
+    }
+    if out_width == 0 || out_height == 0 {
+        return Err(ERROR_ZERO_OUTPUT_DIM.to_owned());
+    }
+    let inv: [[f64; 3]; 3] =
+        invert_homography_3x3(homography).ok_or_else(|| ERROR_SINGULAR_HOMOGRAPHY.to_owned())?;
+    if out_width == sw_u && out_height == sh_u && is_identity_homography(homography) {
+        return sanitize_rgba_identity(image);
+    }
+    let sw: usize = sw_u as usize;
+    let sh: usize = sh_u as usize;
+    let dw: usize = out_width as usize;
+    let dh: usize = out_height as usize;
+    let src_direct: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let mut out_raw: Vec<f32> = vec![0.0; dw * dh * 4];
+    let dst_px: &mut [[f32; 4]] = out_raw.as_chunks_mut::<4>().0;
+    let strip_elems: usize = WARP_STRIP_ROWS * dw;
+    if dw * dh >= MATH_PAR_THRESHOLD {
+        dst_px.par_chunks_mut(strip_elems).enumerate().for_each(
+            |(si, strip): (usize, &mut [[f32; 4]])| {
+                warp_perspective_strip(
+                    src_direct,
+                    strip,
+                    inv,
+                    (sw, sh, dw, si * WARP_STRIP_ROWS),
+                    bicubic,
+                );
+            },
+        );
+    } else {
+        warp_perspective_strip(src_direct, dst_px, inv, (sw, sh, dw, 0), bicubic);
+    }
+    Rgba32FImage::from_raw(out_width, out_height, out_raw)
+        .ok_or_else(|| ERROR_ZERO_OUTPUT_DIM.to_owned())
+}
+
+/// Warp one horizontal strip of output rows sequentially through the 4-wide vectorized Brown-Conrady model.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Raw straight-alpha source image (`w * h`).
+/// - `&mut [[f32; 4]]` - Destination strip (`strip_rows * w`).
+/// - `(f64, f64, f64, f64, f64)` - Tuple `(k1, k2, k3, p1, p2)`.
+/// - `(usize, usize, usize)` - Tuple `(w, h, y0)`.
+/// - `bool` - When `true`, use Catmull-Rom bicubic sampling; otherwise bilinear.
+fn warp_lens_strip(
+    src: &[[f32; 4]],
+    dst_strip: &mut [[f32; 4]],
+    params: (f64, f64, f64, f64, f64),
+    dims: (usize, usize, usize),
+    bicubic: bool,
+) {
+    let (k1, k2, k3, p1, p2): (f64, f64, f64, f64, f64) = params;
+    let (w, h, y0): (usize, usize, usize) = dims;
+    let cx: f64 = 0.5 * (w - 1) as f64;
+    let cy: f64 = 0.5 * (h - 1) as f64;
+    let r_scale: f64 = cx.hypot(cy).max(1.0);
+    let inv_r: f64 = 1.0 / r_scale;
+    let max_p: f64 = k1
+        .abs()
+        .max(k2.abs())
+        .max(k3.abs())
+        .max(p1.abs())
+        .max(p2.abs());
+    let fast_f32: bool = max_p <= 1.0e4 && w.max(h) <= 16_384;
+    let cx_f: f32 = cx as f32;
+    let cy_f: f32 = cy as f32;
+    let rs_f: f32 = r_scale as f32;
+    let ir_f: f32 = inv_r as f32;
+    let k1_f: f32 = k1 as f32;
+    let k2_f: f32 = k2 as f32;
+    let k3_f: f32 = k3 as f32;
+    let p1_f: f32 = p1 as f32;
+    let p2_f: f32 = p2 as f32;
+    for (local_y, dst_row) in dst_strip.chunks_exact_mut(w).enumerate() {
+        let y: f64 = (y0 + local_y) as f64;
+        if fast_f32 {
+            let yn: f32 = (y as f32 - cy_f) * ir_f;
+            let yn2: f32 = yn * yn;
+            let two_p1_yn: f32 = 2.0 * p1_f * yn;
+            let two_p2_yn: f32 = 2.0 * p2_f * yn;
+            let p1_2yn2: f32 = p1_f * (2.0 * yn2);
+            let mut xn_base: f32 = -cx_f * ir_f;
+            let xn_step: f32 = ir_f;
+            let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) =
+                dst_row.as_chunks_mut::<4>();
+            if !bicubic {
+                for q in quads.iter_mut() {
+                    let xn4: [f32; 4] = [
+                        xn_base,
+                        xn_base + xn_step,
+                        xn_base + 2.0 * xn_step,
+                        xn_base + 3.0 * xn_step,
+                    ];
+                    let mut sx4: [f32; 4] = [0.0; 4];
+                    let mut sy4: [f32; 4] = [0.0; 4];
+                    for k in 0..4 {
+                        let xn: f32 = xn4[k];
+                        let xn2: f32 = xn * xn;
+                        let r2: f32 = xn2 + yn2;
+                        let rad: f32 = 1.0 + r2 * (k1_f + r2 * (k2_f + r2 * k3_f));
+                        let xd: f32 = xn * rad + two_p1_yn * xn + p2_f * (r2 + 2.0 * xn2);
+                        let yd: f32 = yn * rad + p1_f * r2 + p1_2yn2 + two_p2_yn * xn;
+                        sx4[k] = cx_f + xd * rs_f;
+                        sy4[k] = cy_f + yd * rs_f;
+                    }
+                    q[0] = sample_direct_bilinear_f32(src, w, h, sx4[0], sy4[0]);
+                    q[1] = sample_direct_bilinear_f32(src, w, h, sx4[1], sy4[1]);
+                    q[2] = sample_direct_bilinear_f32(src, w, h, sx4[2], sy4[2]);
+                    q[3] = sample_direct_bilinear_f32(src, w, h, sx4[3], sy4[3]);
+                    xn_base += 4.0 * xn_step;
+                }
+                for slot in rem.iter_mut() {
+                    let xn: f32 = xn_base;
+                    let xn2: f32 = xn * xn;
+                    let r2: f32 = xn2 + yn2;
+                    let rad: f32 = 1.0 + r2 * (k1_f + r2 * (k2_f + r2 * k3_f));
+                    let xd: f32 = xn * rad + two_p1_yn * xn + p2_f * (r2 + 2.0 * xn2);
+                    let yd: f32 = yn * rad + p1_f * r2 + p1_2yn2 + two_p2_yn * xn;
+                    *slot =
+                        sample_direct_bilinear_f32(src, w, h, cx_f + xd * rs_f, cy_f + yd * rs_f);
+                    xn_base += xn_step;
+                }
+            } else {
+                for q in quads.iter_mut() {
+                    let xn4: [f32; 4] = [
+                        xn_base,
+                        xn_base + xn_step,
+                        xn_base + 2.0 * xn_step,
+                        xn_base + 3.0 * xn_step,
+                    ];
+                    let mut sx4: [f32; 4] = [0.0; 4];
+                    let mut sy4: [f32; 4] = [0.0; 4];
+                    for k in 0..4 {
+                        let xn: f32 = xn4[k];
+                        let xn2: f32 = xn * xn;
+                        let r2: f32 = xn2 + yn2;
+                        let rad: f32 = 1.0 + r2 * (k1_f + r2 * (k2_f + r2 * k3_f));
+                        let xd: f32 = xn * rad + two_p1_yn * xn + p2_f * (r2 + 2.0 * xn2);
+                        let yd: f32 = yn * rad + p1_f * r2 + p1_2yn2 + two_p2_yn * xn;
+                        sx4[k] = cx_f + xd * rs_f;
+                        sy4[k] = cy_f + yd * rs_f;
+                    }
+                    q[0] = sample_direct_bicubic_f32(src, w, h, sx4[0], sy4[0]);
+                    q[1] = sample_direct_bicubic_f32(src, w, h, sx4[1], sy4[1]);
+                    q[2] = sample_direct_bicubic_f32(src, w, h, sx4[2], sy4[2]);
+                    q[3] = sample_direct_bicubic_f32(src, w, h, sx4[3], sy4[3]);
+                    xn_base += 4.0 * xn_step;
+                }
+                for slot in rem.iter_mut() {
+                    let xn: f32 = xn_base;
+                    let xn2: f32 = xn * xn;
+                    let r2: f32 = xn2 + yn2;
+                    let rad: f32 = 1.0 + r2 * (k1_f + r2 * (k2_f + r2 * k3_f));
+                    let xd: f32 = xn * rad + two_p1_yn * xn + p2_f * (r2 + 2.0 * xn2);
+                    let yd: f32 = yn * rad + p1_f * r2 + p1_2yn2 + two_p2_yn * xn;
+                    *slot =
+                        sample_direct_bicubic_f32(src, w, h, cx_f + xd * rs_f, cy_f + yd * rs_f);
+                    xn_base += xn_step;
+                }
+            }
+        } else {
+            let yn: f64 = (y - cy) * inv_r;
+            let yn2: f64 = yn * yn;
+            for (x, slot) in dst_row.iter_mut().enumerate() {
+                let xn: f64 = (x as f64 - cx) * inv_r;
+                let r2: f64 = xn * xn + yn2;
+                let rad: f64 = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+                let xd: f64 = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn);
+                let yd: f64 = yn * rad + p1 * (r2 + 2.0 * yn2) + 2.0 * p2 * xn * yn;
+                *slot = sample_direct_warp_f64(
+                    src,
+                    w,
+                    h,
+                    cx + xd * r_scale,
+                    cy + yd * r_scale,
+                    bicubic,
+                );
+            }
+        }
+    }
+}
+
+/// Apply a Brown-Conrady radial and tangential lens-distortion warp to an RGBA32F image in parallel.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source straight-alpha RGBA32F image.
+/// - `(f64, f64, f64, f64, f64)` - Distortion coefficients `(k1, k2, k3, p1, p2)`.
+/// - `bool` - When `true`, use Catmull-Rom bicubic sampling; otherwise bilinear.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Warped RGBA32F image or validation error.
+pub(crate) fn warp_lens_distortion_rgba_inner(
+    image: &Rgba32FImage,
+    params: (f64, f64, f64, f64, f64),
+    bicubic: bool,
+) -> Result<Rgba32FImage, String> {
+    let (w_u, h_u): (u32, u32) = image.dimensions();
+    if w_u == 0 || h_u == 0 {
+        return Err(ERROR_EMPTY_IMAGE.to_owned());
+    }
+    let (k1, k2, k3, p1, p2): (f64, f64, f64, f64, f64) = params;
+    let params_ok: bool =
+        k1.is_finite() && k2.is_finite() && k3.is_finite() && p1.is_finite() && p2.is_finite();
+    if !params_ok {
+        return Err(ERROR_INVALID_LENS_PARAMS.to_owned());
+    }
+    let all_zero: bool = k1 == 0.0 && k2 == 0.0 && k3 == 0.0 && p1 == 0.0 && p2 == 0.0;
+    if all_zero {
+        return sanitize_rgba_identity(image);
+    }
+    let w: usize = w_u as usize;
+    let h: usize = h_u as usize;
+    let src_direct: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let mut out_raw: Vec<f32> = vec![0.0; w * h * 4];
+    let dst_px: &mut [[f32; 4]] = out_raw.as_chunks_mut::<4>().0;
+    let strip_elems: usize = WARP_STRIP_ROWS * w;
+    if w * h >= MATH_PAR_THRESHOLD {
+        dst_px.par_chunks_mut(strip_elems).enumerate().for_each(
+            |(si, strip): (usize, &mut [[f32; 4]])| {
+                warp_lens_strip(
+                    src_direct,
+                    strip,
+                    params,
+                    (w, h, si * WARP_STRIP_ROWS),
+                    bicubic,
+                );
+            },
+        );
+    } else {
+        warp_lens_strip(src_direct, dst_px, params, (w, h, 0), bicubic);
+    }
+    Rgba32FImage::from_raw(w_u, h_u, out_raw).ok_or_else(|| ERROR_EMPTY_IMAGE.to_owned())
+}
+
+/// Build the multi-grid Poisson level hierarchy from the fine masked bounding box down to coarse grids.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Full image edit mask (`w * h`).
+/// - `(usize, usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, bw, bh)`.
+/// - `bool` - When `true`, anchor the first active cell to `u = 0` so pure-Neumann domains remain SPD.
+/// - `bool` - When `true`, populate only `f32` degree arrays; otherwise populate `f64` degree arrays.
+///
+/// # Returns
+///
+/// - `Vec<PoissonLevel>` - Multi-grid levels ordered fine-to-coarse.
+fn build_poisson_hierarchy(
+    mask: &[bool],
+    bbox: (usize, usize, usize, usize, usize, usize),
+    anchor_first: bool,
+    use_f32: bool,
+) -> Vec<PoissonLevel> {
+    let (w, h, bx0, by0, bw, bh): (usize, usize, usize, usize, usize, usize) = bbox;
+    let neumann: [bool; 4] = [bx0 == 0, bx0 + bw == w, by0 == 0, by0 + bh == h];
+    let stride: usize = bw + 2;
+    let cells: usize = stride * (bh + 2);
+    let mut active: Vec<u8> = vec![0; cells];
+    let mut deg: Vec<f64> = if use_f32 {
+        Vec::new()
+    } else {
+        vec![0.0; cells]
+    };
+    let mut inv_deg: Vec<f64> = if use_f32 {
+        Vec::new()
+    } else {
+        vec![0.0; cells]
+    };
+    let mut deg_f32: Vec<f32> = if use_f32 {
+        vec![0.0; cells]
+    } else {
+        Vec::new()
+    };
+    let mut inv_deg_f32: Vec<f32> = if use_f32 {
+        vec![0.0; cells]
+    } else {
+        Vec::new()
+    };
+    let mut full_interior_row: Vec<bool> = vec![false; bh + 2];
+    let mut anchored: bool = !anchor_first;
+    for (gy, row_flag) in full_interior_row
+        .iter_mut()
+        .enumerate()
+        .take(bh + 1)
+        .skip(1)
+    {
+        let img_y: usize = by0 + gy - 1;
+        let mut all_deg4: bool = true;
+        for gx in 1..=bw {
+            let img_x: usize = bx0 + gx - 1;
+            if mask[img_y * w + img_x] {
+                if !anchored {
+                    anchored = true;
+                    all_deg4 = false;
+                    continue;
+                }
+                let idx: usize = gy * stride + gx;
+                active[idx] = 1;
+                let mut d: usize = 0;
+                if img_x > 0 {
+                    d += 1;
+                }
+                if img_x + 1 < w {
+                    d += 1;
+                }
+                if img_y > 0 {
+                    d += 1;
+                }
+                if img_y + 1 < h {
+                    d += 1;
+                }
+                if d != 4 {
+                    all_deg4 = false;
+                }
+                if d > 0 {
+                    if use_f32 {
+                        deg_f32[idx] = d as f32;
+                        inv_deg_f32[idx] = 1.0 / d as f32;
+                    } else {
+                        deg[idx] = d as f64;
+                        inv_deg[idx] = 1.0 / d as f64;
+                    }
+                }
+            } else {
+                all_deg4 = false;
+            }
+        }
+        *row_flag = all_deg4;
+    }
+    let mut levels: Vec<PoissonLevel> = Vec::new();
+    levels.push(PoissonLevel {
+        bw,
+        bh,
+        active,
+        deg,
+        inv_deg,
+        deg_f32,
+        inv_deg_f32,
+        full_interior_row,
+        neumann,
+    });
+    while levels[levels.len() - 1].bw >= 5 && levels[levels.len() - 1].bh >= 5 {
+        let fine: &PoissonLevel = &levels[levels.len() - 1];
+        let f_stride: usize = fine.bw + 2;
+        let cw: usize = (fine.bw - 1) / 2;
+        let ch: usize = (fine.bh - 1) / 2;
+        let c_stride: usize = cw + 2;
+        let c_cells: usize = c_stride * (ch + 2);
+        let mut c_active: Vec<u8> = vec![0; c_cells];
+        let mut c_deg: Vec<f64> = if use_f32 {
+            Vec::new()
+        } else {
+            vec![0.0; c_cells]
+        };
+        let mut c_inv_deg: Vec<f64> = if use_f32 {
+            Vec::new()
+        } else {
+            vec![0.0; c_cells]
+        };
+        let mut c_deg_f32: Vec<f32> = if use_f32 {
+            vec![0.0; c_cells]
+        } else {
+            Vec::new()
+        };
+        let mut c_inv_deg_f32: Vec<f32> = if use_f32 {
+            vec![0.0; c_cells]
+        } else {
+            Vec::new()
+        };
+        let mut c_full_row: Vec<bool> = vec![false; ch + 2];
+        let mut c_count: usize = 0;
+        for (cy, row_flag) in c_full_row.iter_mut().enumerate().take(ch + 1).skip(1) {
+            let fy: usize = cy * 2;
+            let mut all_deg4: bool = true;
+            for cx in 1..=cw {
+                let fx: usize = cx * 2;
+                let mut all_on: bool = true;
+                for dy in 0..3 {
+                    let row_off: usize = (fy + dy - 1) * f_stride;
+                    for dx in 0..3 {
+                        if fine.active[row_off + (fx + dx - 1)] == 0 {
+                            all_on = false;
+                        }
+                    }
+                }
+                if all_on {
+                    let c_idx: usize = cy * c_stride + cx;
+                    c_active[c_idx] = 1;
+                    let mut d: usize = 0;
+                    if cx > 1 || !fine.neumann[0] {
+                        d += 1;
+                    }
+                    if cx < cw || !fine.neumann[1] {
+                        d += 1;
+                    }
+                    if cy > 1 || !fine.neumann[2] {
+                        d += 1;
+                    }
+                    if cy < ch || !fine.neumann[3] {
+                        d += 1;
+                    }
+                    if d != 4 {
+                        all_deg4 = false;
+                    }
+                    if d > 0 {
+                        if use_f32 {
+                            c_deg_f32[c_idx] = d as f32;
+                            c_inv_deg_f32[c_idx] = 1.0 / d as f32;
+                        } else {
+                            c_deg[c_idx] = d as f64;
+                            c_inv_deg[c_idx] = 1.0 / d as f64;
+                        }
+                    }
+                    c_count += 1;
+                } else {
+                    all_deg4 = false;
+                }
+            }
+            *row_flag = all_deg4;
+        }
+        if c_count == 0 {
+            break;
+        }
+        levels.push(PoissonLevel {
+            bw: cw,
+            bh: ch,
+            active: c_active,
+            deg: c_deg,
+            inv_deg: c_inv_deg,
+            deg_f32: c_deg_f32,
+            inv_deg_f32: c_inv_deg_f32,
+            full_interior_row: c_full_row,
+            neumann: fine.neumann,
+        });
+    }
+    levels
+}
+
+/// Run Red-Black Gauss-Seidel / SOR relaxation sweeps on one Poisson multi-grid level.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Grid topology and reciprocal degrees.
+/// - `&mut [f64]` - Unknown correction field `u` (padded with zero sentinel ring).
+/// - `&[f64]` - Right-hand side `b` (padded).
+/// - `usize` - Number of full Red+Black sweeps.
+/// - `f64` - SOR relaxation factor (`1.0` for standard Gauss-Seidel).
+/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for symmetric preconditioning.
+fn poisson_smooth_rb(
+    lvl: &PoissonLevel,
+    u: &mut [f64],
+    b: &[f64],
+    iters: usize,
+    omega: f64,
+    reverse: bool,
+) {
+    let bw: usize = lvl.bw;
+    let bh: usize = lvl.bh;
+    let stride: usize = bw + 2;
+    let use_sor: bool = (omega - 1.0).abs() > 1.0e-9;
+    let one_m_w: f64 = 1.0 - omega;
+    let colors: [usize; 2] = if reverse { [1, 0] } else { [0, 1] };
+    for _ in 0..iters {
+        for color in colors {
+            for gy in 1..=bh {
+                let row_off: usize = gy * stride;
+                let gx_start: usize = 1 + ((gy + color) & 1);
+                let mut gx: usize = gx_start;
+                while gx <= bw {
+                    let idx: usize = row_off + gx;
+                    if lvl.active[idx] != 0 {
+                        let inv_d: f64 = lvl.inv_deg[idx];
+                        if inv_d > 0.0 {
+                            let nb: f64 =
+                                u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride];
+                            let gs: f64 = (b[idx] + nb) * inv_d;
+                            u[idx] = if use_sor {
+                                one_m_w * u[idx] + omega * gs
+                            } else {
+                                gs
+                            };
+                        }
+                    }
+                    gx += 2;
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate fine residual `b - A u` at one fine grid index (`0.0` for inactive cells).
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&[f64]` - Fine unknown `u`.
+/// - `&[f64]` - Fine right-hand side `b`.
+/// - `usize` - Linear cell index.
+/// - `usize` - Fine row stride (`bw + 2`).
+///
+/// # Returns
+///
+/// - `f64` - Residual at cell `idx`.
+fn poisson_cell_res(
+    fine: &PoissonLevel,
+    u_fine: &[f64],
+    b_fine: &[f64],
+    idx: usize,
+    f_stride: usize,
+) -> f64 {
+    if fine.active[idx] == 0 {
+        0.0
+    } else {
+        let nb: f64 =
+            u_fine[idx - 1] + u_fine[idx + 1] + u_fine[idx - f_stride] + u_fine[idx + f_stride];
+        b_fine[idx] - (fine.deg[idx] * u_fine[idx] - nb)
+    }
+}
+
+/// Compute fine residual `r = b - A u` and restrict via exact vertex-centered full-weighting (`R = 4 P^T`).
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f64]` - Fine unknown `u`.
+/// - `&[f64]` - Fine right-hand side `b`.
+/// - `&mut [f64]` - Coarse right-hand side buffer (overwritten).
+fn poisson_restrict_residual(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    u_fine: &[f64],
+    b_fine: &[f64],
+    b_coarse: &mut [f64],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    b_coarse.fill(0.0);
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let row_m: usize = (fy - 1) * f_stride;
+        let row_0: usize = fy * f_stride;
+        let row_p: usize = (fy + 1) * f_stride;
+        for cx in 1..=coarse.bw {
+            let c_idx: usize = cy * c_stride + cx;
+            if coarse.active[c_idx] == 0 {
+                continue;
+            }
+            let fx: usize = cx * 2;
+            let rc: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx, f_stride);
+            let rl: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx - 1, f_stride);
+            let rr: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx + 1, f_stride);
+            let ru: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx, f_stride);
+            let rd: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx, f_stride);
+            let rul: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx - 1, f_stride);
+            let rur: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx + 1, f_stride);
+            let rdl: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx - 1, f_stride);
+            let rdr: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx + 1, f_stride);
+            b_coarse[c_idx] = rc + 0.5 * (rl + rr + ru + rd) + 0.25 * (rul + rur + rdl + rdr);
+        }
+    }
+}
+
+/// Prolongate coarse `f64` error via the exact matrix transpose of full-weighting restriction (`P = R^T`).
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f64]` - Coarse error grid `e_coarse`.
+/// - `&mut [f64]` - Fine solution grid `u_fine` updated in place.
+fn poisson_prolongate_add(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    u_coarse: &[f64],
+    u_fine: &mut [f64],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let rm: usize = (fy - 1) * f_stride;
+        let r0: usize = fy * f_stride;
+        let rp: usize = (fy + 1) * f_stride;
+        let c_off: usize = cy * c_stride;
+        for cx in 1..=coarse.bw {
+            let c_idx: usize = c_off + cx;
+            if coarse.active[c_idx] == 0 {
+                continue;
+            }
+            let v: f64 = u_coarse[c_idx];
+            if v == 0.0 {
+                continue;
+            }
+            let fx: usize = cx * 2;
+            let hv: f64 = 0.5 * v;
+            let qv: f64 = 0.25 * v;
+            u_fine[r0 + fx] += v;
+            u_fine[r0 + fx - 1] += hv;
+            u_fine[r0 + fx + 1] += hv;
+            u_fine[rm + fx] += hv;
+            u_fine[rp + fx] += hv;
+            u_fine[rm + fx - 1] += qv;
+            u_fine[rm + fx + 1] += qv;
+            u_fine[rp + fx - 1] += qv;
+            u_fine[rp + fx + 1] += qv;
+        }
+    }
+}
+
+/// Execute one symmetric SPD recursive V-cycle on the multi-grid Poisson hierarchy starting at `lvl_idx`.
+///
+/// # Arguments
+///
+/// - `&[PoissonLevel]` - Full multi-grid hierarchy.
+/// - `usize` - Current level index (`0` = finest).
+/// - `&mut [Vec<f64>]` - Per-level unknown buffers `u`.
+/// - `&mut [Vec<f64>]` - Per-level right-hand side buffers `b`.
+fn poisson_vcycle(
+    levels: &[PoissonLevel],
+    lvl_idx: usize,
+    u_all: &mut [Vec<f64>],
+    b_all: &mut [Vec<f64>],
+) {
+    let lvl: &PoissonLevel = &levels[lvl_idx];
+    if lvl_idx + 1 >= levels.len() {
+        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
+        poisson_smooth_rb(
+            lvl,
+            &mut u_all[lvl_idx],
+            &b_all[lvl_idx],
+            half,
+            POISSON_COARSE_OMEGA,
+            false,
+        );
+        poisson_smooth_rb(
+            lvl,
+            &mut u_all[lvl_idx],
+            &b_all[lvl_idx],
+            half,
+            POISSON_COARSE_OMEGA,
+            true,
+        );
+        return;
+    }
+    poisson_smooth_rb(
+        lvl,
+        &mut u_all[lvl_idx],
+        &b_all[lvl_idx],
+        POISSON_SMOOTH_ITERS,
+        1.0,
+        false,
+    );
+    let (b_left, b_right): (&mut [Vec<f64>], &mut [Vec<f64>]) = b_all.split_at_mut(lvl_idx + 1);
+    poisson_restrict_residual(
+        lvl,
+        &levels[lvl_idx + 1],
+        &u_all[lvl_idx],
+        &b_left[lvl_idx],
+        &mut b_right[0],
+    );
+    u_all[lvl_idx + 1].fill(0.0);
+    poisson_vcycle(levels, lvl_idx + 1, u_all, b_all);
+    let (u_left, u_right): (&mut [Vec<f64>], &mut [Vec<f64>]) = u_all.split_at_mut(lvl_idx + 1);
+    poisson_prolongate_add(lvl, &levels[lvl_idx + 1], &u_right[0], &mut u_left[lvl_idx]);
+    poisson_smooth_rb(
+        lvl,
+        &mut u_all[lvl_idx],
+        &b_all[lvl_idx],
+        POISSON_SMOOTH_ITERS,
+        1.0,
+        true,
+    );
+}
+
+/// Compute `r = b - A u` in `f64` across active cells on level 0 and return the maximum absolute residual.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Finest level topology.
+/// - `&[f64]` - Finest unknown `u`.
+/// - `&[f64]` - Finest right-hand side `b`.
+/// - `&mut [f64]` - Output residual buffer `r` (overwritten on active cells).
+///
+/// # Returns
+///
+/// - `f64` - Maximum absolute residual across all active masked pixels.
+fn poisson_compute_residual_f64(
+    lvl: &PoissonLevel,
+    u: &[f64],
+    b: &[f64],
+    r_out: &mut [f64],
+) -> f64 {
+    let stride: usize = lvl.bw + 2;
+    let mut max_r: f64 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                let nb: f64 = u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride];
+                let rv: f64 = b[idx] - (lvl.deg[idx] * u[idx] - nb);
+                r_out[idx] = rv;
+                if rv.abs() > max_r {
+                    max_r = rv.abs();
+                }
+            } else {
+                r_out[idx] = 0.0;
+            }
+        }
+    }
+    max_r
+}
+
+/// Apply the discrete Laplacian `ap = A p` in `f64` and return the inner product `p^T A p`.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Finest level topology.
+/// - `&[f64]` - Search direction `p`.
+/// - `&mut [f64]` - Output buffer `ap = A p`.
+///
+/// # Returns
+///
+/// - `f64` - Scalar quadratic form `p^T A p`.
+fn poisson_apply_a_f64(lvl: &PoissonLevel, p: &[f64], ap: &mut [f64]) -> f64 {
+    let stride: usize = lvl.bw + 2;
+    let mut pap: f64 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                let nb: f64 = p[idx - 1] + p[idx + 1] + p[idx - stride] + p[idx + stride];
+                let av: f64 = lvl.deg[idx] * p[idx] - nb;
+                ap[idx] = av;
+                pap += p[idx] * av;
+            } else {
+                ap[idx] = 0.0;
+            }
+        }
+    }
+    pap
+}
+
+/// Restrict a fine `f64` right-hand side via exact `P^T` full-weighting for Full Multigrid initialization.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f64]` - Fine right-hand side `b_fine`.
+/// - `&mut [f64]` - Coarse right-hand side buffer (overwritten).
+fn poisson_restrict_rhs_f64(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    b_fine: &[f64],
+    b_coarse: &mut [f64],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    b_coarse.fill(0.0);
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let rm: &[f64] = &b_fine[(fy - 1) * f_stride..fy * f_stride];
+        let r0: &[f64] = &b_fine[fy * f_stride..(fy + 1) * f_stride];
+        let rp: &[f64] = &b_fine[(fy + 1) * f_stride..(fy + 2) * f_stride];
+        let c_off: usize = cy * c_stride;
+        for cx in 1..=coarse.bw {
+            let c_idx: usize = c_off + cx;
+            if coarse.active[c_idx] != 0 {
+                let fx: usize = cx * 2;
+                let edges: f64 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
+                let corners: f64 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
+                b_coarse[c_idx] = r0[fx] + 0.5 * edges + 0.25 * corners;
+            }
+        }
+    }
+}
+
+/// Solve one RGB channel of the seamless Poisson blend in `f64` precision via Full Multigrid + V-cycles.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Flattened raw target RGBA floats (`w * h * 4`).
+/// - `&[f32]` - Flattened raw source RGBA floats (`w * h * 4`).
+/// - `&[PoissonLevel]` - Prebuilt multi-grid hierarchy.
+/// - `(usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, channel)`.
+/// - `bool` - When `true`, solve mixed-gradient `u = f - t`; otherwise solve harmonic `v = f - s`.
+///
+/// # Returns
+///
+/// - `Vec<f64>` - Converged field (`v = f - s` when `!mixed_gradients`, `u = f - t` when `mixed_gradients`).
+fn solve_poisson_channel(
+    raw_t: &[f32],
+    raw_s: &[f32],
+    levels: &[PoissonLevel],
+    meta: (usize, usize, usize, usize, usize),
+    mixed_gradients: bool,
+) -> Vec<f64> {
+    let (w, h, bx0, by0, ch): (usize, usize, usize, usize, usize) = meta;
+    let fine: &PoissonLevel = &levels[0];
+    let bw: usize = fine.bw;
+    let bh: usize = fine.bh;
+    let stride: usize = bw + 2;
+    let mut u_all: Vec<Vec<f64>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut b_all: Vec<Vec<f64>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut max_rhs: f64 = 0.0;
+    if !mixed_gradients {
+        for gy in 1..=bh {
+            let y: usize = by0 + gy - 1;
+            let row_off: usize = gy * stride;
+            for gx in 1..=bw {
+                let idx: usize = row_off + gx;
+                if fine.active[idx] == 0 {
+                    continue;
+                }
+                let x: usize = bx0 + gx - 1;
+                let mut rhs: f64 = 0.0;
+                if x > 0 && fine.active[idx - 1] == 0 {
+                    let q_off: usize = (y * w + (x - 1)) * 4 + ch;
+                    rhs += f64::from(sanitize_finite_f32(raw_t[q_off]))
+                        - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                }
+                if x + 1 < w && fine.active[idx + 1] == 0 {
+                    let q_off: usize = (y * w + (x + 1)) * 4 + ch;
+                    rhs += f64::from(sanitize_finite_f32(raw_t[q_off]))
+                        - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                }
+                if y > 0 && fine.active[idx - stride] == 0 {
+                    let q_off: usize = ((y - 1) * w + x) * 4 + ch;
+                    rhs += f64::from(sanitize_finite_f32(raw_t[q_off]))
+                        - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                }
+                if y + 1 < h && fine.active[idx + stride] == 0 {
+                    let q_off: usize = ((y + 1) * w + x) * 4 + ch;
+                    rhs += f64::from(sanitize_finite_f32(raw_t[q_off]))
+                        - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                }
+                if rhs != 0.0 {
+                    b_all[0][idx] = rhs;
+                    if rhs.abs() > max_rhs {
+                        max_rhs = rhs.abs();
+                    }
+                }
+            }
+        }
+    } else {
+        for gy in 1..=bh {
+            let y: usize = by0 + gy - 1;
+            for gx in 1..=bw {
+                let idx: usize = gy * stride + gx;
+                if fine.active[idx] == 0 {
+                    continue;
+                }
+                let x: usize = bx0 + gx - 1;
+                let p_off: usize = (y * w + x) * 4 + ch;
+                let t_p: f64 = f64::from(sanitize_finite_f32(raw_t[p_off]));
+                let s_p: f64 = f64::from(sanitize_finite_f32(raw_s[p_off]));
+                let mut rhs: f64 = 0.0;
+                if x > 0 {
+                    let q_off: usize = (y * w + (x - 1)) * 4 + ch;
+                    let dt: f64 = t_p - f64::from(sanitize_finite_f32(raw_t[q_off]));
+                    let ds: f64 = s_p - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                    let g_pq: f64 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if x + 1 < w {
+                    let q_off: usize = (y * w + (x + 1)) * 4 + ch;
+                    let dt: f64 = t_p - f64::from(sanitize_finite_f32(raw_t[q_off]));
+                    let ds: f64 = s_p - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                    let g_pq: f64 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if y > 0 {
+                    let q_off: usize = ((y - 1) * w + x) * 4 + ch;
+                    let dt: f64 = t_p - f64::from(sanitize_finite_f32(raw_t[q_off]));
+                    let ds: f64 = s_p - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                    let g_pq: f64 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if y + 1 < h {
+                    let q_off: usize = ((y + 1) * w + x) * 4 + ch;
+                    let dt: f64 = t_p - f64::from(sanitize_finite_f32(raw_t[q_off]));
+                    let ds: f64 = s_p - f64::from(sanitize_finite_f32(raw_s[q_off]));
+                    let g_pq: f64 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                b_all[0][idx] = rhs;
+                if rhs.abs() > max_rhs {
+                    max_rhs = rhs.abs();
+                }
+            }
+        }
+    }
+    if max_rhs <= 1.0e-12 {
+        return u_all.swap_remove(0);
+    }
+    let tol: f64 = (1.0e-6 * max_rhs).clamp(1.0e-6, 2.0e-5);
+    let num_levels: usize = levels.len();
+    let cells: usize = stride * (bh + 2);
+    if num_levels >= 2 {
+        for lvl_idx in 0..(num_levels - 1) {
+            let (b_left, b_right): (&mut [Vec<f64>], &mut [Vec<f64>]) =
+                b_all.split_at_mut(lvl_idx + 1);
+            poisson_restrict_rhs_f64(
+                &levels[lvl_idx],
+                &levels[lvl_idx + 1],
+                &b_left[lvl_idx],
+                &mut b_right[0],
+            );
+        }
+        let last: usize = num_levels - 1;
+        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
+        poisson_smooth_rb(
+            &levels[last],
+            &mut u_all[last],
+            &b_all[last],
+            half,
+            POISSON_COARSE_OMEGA,
+            false,
+        );
+        poisson_smooth_rb(
+            &levels[last],
+            &mut u_all[last],
+            &b_all[last],
+            half,
+            POISSON_COARSE_OMEGA,
+            true,
+        );
+        for lvl_idx in (0..last).rev() {
+            let (u_left, u_right): (&mut [Vec<f64>], &mut [Vec<f64>]) =
+                u_all.split_at_mut(lvl_idx + 1);
+            poisson_prolongate_add(
+                &levels[lvl_idx],
+                &levels[lvl_idx + 1],
+                &u_right[0],
+                &mut u_left[lvl_idx],
+            );
+            poisson_vcycle(levels, lvl_idx, &mut u_all, &mut b_all);
+        }
+    }
+    let mut sol: Vec<f64> = vec![0.0; cells];
+    sol.copy_from_slice(&u_all[0]);
+    let mut r_vec: Vec<f64> = vec![0.0; cells];
+    let init_r: f64 = poisson_compute_residual_f64(fine, &sol, &b_all[0], &mut r_vec);
+    if init_r <= tol {
+        return sol;
+    }
+    b_all[0].copy_from_slice(&r_vec);
+    u_all[0].fill(0.0);
+    poisson_vcycle(levels, 0, &mut u_all, &mut b_all);
+    let mut p_vec: Vec<f64> = u_all[0].clone();
+    let mut ap_vec: Vec<f64> = vec![0.0; cells];
+    let mut rz: f64 = b_all[0]
+        .iter()
+        .zip(u_all[0].iter())
+        .map(|(&rv, &zv): (&f64, &f64)| rv * zv)
+        .sum();
+    for _ in 0..POISSON_MAX_VCYCLES {
+        let pap: f64 = poisson_apply_a_f64(fine, &p_vec, &mut ap_vec);
+        if pap <= 1.0e-30 {
+            break;
+        }
+        let alpha: f64 = rz / pap;
+        let mut max_r: f64 = 0.0;
+        for idx in 0..cells {
+            sol[idx] += alpha * p_vec[idx];
+            let nr: f64 = b_all[0][idx] - alpha * ap_vec[idx];
+            b_all[0][idx] = nr;
+            if nr.abs() > max_r {
+                max_r = nr.abs();
+            }
+        }
+        if max_r <= tol {
+            break;
+        }
+        u_all[0].fill(0.0);
+        poisson_vcycle(levels, 0, &mut u_all, &mut b_all);
+        let rz_new: f64 = b_all[0]
+            .iter()
+            .zip(u_all[0].iter())
+            .map(|(&rv, &zv): (&f64, &f64)| rv * zv)
+            .sum();
+        if rz_new <= 1.0e-30 || rz <= 1.0e-30 {
+            break;
+        }
+        let beta: f64 = rz_new / rz;
+        rz = rz_new;
+        for (p_s, &z_s) in p_vec.iter_mut().zip(u_all[0].iter()) {
+            *p_s = z_s + beta * *p_s;
+        }
+    }
+    sol
+}
+
+/// Run L2-resident `f32` Red-Black Gauss-Seidel / SOR sweeps with a zero-branch fast path for full interior rows.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Grid topology and reciprocal degrees.
+/// - `&mut [f32]` - Single-precision unknown correction field `u`.
+/// - `&[f32]` - Single-precision right-hand side `b`.
+/// - `usize` - Number of full Red+Black sweeps.
+/// - `f32` - SOR relaxation factor (`1.0` for Gauss-Seidel).
+/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for symmetric SPD preconditioning.
+fn poisson_smooth_rb_f32(
+    lvl: &PoissonLevel,
+    u: &mut [f32],
+    b: &[f32],
+    iters: usize,
+    omega: f32,
+    reverse: bool,
+) {
+    let bw: usize = lvl.bw;
+    let bh: usize = lvl.bh;
+    let stride: usize = bw + 2;
+    let use_sor: bool = (omega - 1.0).abs() > 1.0e-6;
+    let one_m_w: f32 = 1.0 - omega;
+    let colors: [usize; 2] = if reverse { [1, 0] } else { [0, 1] };
+    for _ in 0..iters {
+        for color in colors {
+            for gy in 1..=bh {
+                let row_off: usize = gy * stride;
+                let gx_start: usize = 1 + ((gy + color) & 1);
+                if !use_sor && lvl.full_interior_row[gy] {
+                    let b_row: &[f32] = &b[row_off..row_off + stride];
+                    let (u_before, u_rest): (&mut [f32], &mut [f32]) = u.split_at_mut(row_off);
+                    let (u_cur, u_after): (&mut [f32], &mut [f32]) = u_rest.split_at_mut(stride);
+                    let u_prev: &[f32] = &u_before[row_off - stride..row_off];
+                    let u_next: &[f32] = &u_after[..stride];
+                    let mut gx: usize = gx_start;
+                    while gx + 6 <= bw {
+                        u_cur[gx] = 0.25
+                            * (b_row[gx] + u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx]);
+                        let g2: usize = gx + 2;
+                        u_cur[g2] = 0.25
+                            * (b_row[g2] + u_cur[g2 - 1] + u_cur[g2 + 1] + u_prev[g2] + u_next[g2]);
+                        let g4: usize = gx + 4;
+                        u_cur[g4] = 0.25
+                            * (b_row[g4] + u_cur[g4 - 1] + u_cur[g4 + 1] + u_prev[g4] + u_next[g4]);
+                        let g6: usize = gx + 6;
+                        u_cur[g6] = 0.25
+                            * (b_row[g6] + u_cur[g6 - 1] + u_cur[g6 + 1] + u_prev[g6] + u_next[g6]);
+                        gx += 8;
+                    }
+                    while gx <= bw {
+                        u_cur[gx] = 0.25
+                            * (b_row[gx] + u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx]);
+                        gx += 2;
+                    }
+                } else {
+                    let mut gx: usize = gx_start;
+                    while gx <= bw {
+                        let idx: usize = row_off + gx;
+                        let inv_d: f32 = lvl.inv_deg_f32[idx];
+                        if inv_d > 0.0 {
+                            let gs: f32 = (b[idx]
+                                + u[idx - 1]
+                                + u[idx + 1]
+                                + u[idx - stride]
+                                + u[idx + stride])
+                                * inv_d;
+                            u[idx] = if use_sor {
+                                one_m_w * u[idx] + omega * gs
+                            } else {
+                                gs
+                            };
+                        }
+                        gx += 2;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compute fine `f32` residual into `r_buf` in one auto-vectorizable pass and restrict via full-weighting (`R = 4 P^T`).
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f32]` - Fine unknown `u`.
+/// - `&[f32]` - Fine right-hand side `b`.
+/// - `&mut [f32]` - Reusable fine residual buffer (`(fine.bw + 2) * (fine.bh + 2)`).
+/// - `&mut [f32]` - Coarse right-hand side buffer (overwritten).
+fn poisson_restrict_residual_f32(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    u_fine: &[f32],
+    b_fine: &[f32],
+    r_buf: &mut [f32],
+    b_coarse: &mut [f32],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    for gy in 1..=fine.bh {
+        let row_off: usize = gy * f_stride;
+        let u_prev: &[f32] = &u_fine[row_off - f_stride..row_off];
+        let u_cur: &[f32] = &u_fine[row_off..row_off + f_stride];
+        let u_next: &[f32] = &u_fine[row_off + f_stride..row_off + 2 * f_stride];
+        let b_cur: &[f32] = &b_fine[row_off..row_off + f_stride];
+        let r_cur: &mut [f32] = &mut r_buf[row_off..row_off + f_stride];
+        if fine.full_interior_row[gy] {
+            for gx in 1..=fine.bw {
+                let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
+                r_cur[gx] = b_cur[gx] - (4.0 * u_cur[gx] - nb);
+            }
+        } else {
+            let act_row: &[u8] = &fine.active[row_off..row_off + f_stride];
+            let deg_row: &[f32] = &fine.deg_f32[row_off..row_off + f_stride];
+            for gx in 1..=fine.bw {
+                r_cur[gx] = if act_row[gx] != 0 {
+                    let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
+                    b_cur[gx] - (deg_row[gx] * u_cur[gx] - nb)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+    b_coarse.fill(0.0);
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let rm: &[f32] = &r_buf[(fy - 1) * f_stride..fy * f_stride];
+        let r0: &[f32] = &r_buf[fy * f_stride..(fy + 1) * f_stride];
+        let rp: &[f32] = &r_buf[(fy + 1) * f_stride..(fy + 2) * f_stride];
+        let c_off: usize = cy * c_stride;
+        let bc_row: &mut [f32] = &mut b_coarse[c_off..c_off + c_stride];
+        if coarse.full_interior_row[cy] {
+            for (cx, dst) in bc_row.iter_mut().enumerate().take(coarse.bw + 1).skip(1) {
+                let fx: usize = cx * 2;
+                let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
+                let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
+                *dst = r0[fx] + 0.5 * edges + 0.25 * corners;
+            }
+        } else {
+            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
+            for cx in 1..=coarse.bw {
+                if act_c[cx] != 0 {
+                    let fx: usize = cx * 2;
+                    let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
+                    let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
+                    bc_row[cx] = r0[fx] + 0.5 * edges + 0.25 * corners;
+                }
+            }
+        }
+    }
+}
+
+/// Prolongate coarse `f32` error via the exact matrix transpose of full-weighting restriction (`P = R^T`).
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f32]` - Coarse error grid `e_coarse`.
+/// - `&mut [f32]` - Fine solution grid `u_fine` updated in place.
+fn poisson_prolongate_add_f32(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    u_coarse: &[f32],
+    u_fine: &mut [f32],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let rm: usize = (fy - 1) * f_stride;
+        let r0: usize = fy * f_stride;
+        let rp: usize = (fy + 1) * f_stride;
+        let c_off: usize = cy * c_stride;
+        let c_row: &[f32] = &u_coarse[c_off..c_off + c_stride];
+        if coarse.full_interior_row[cy] {
+            for (cx, &v) in c_row.iter().enumerate().take(coarse.bw + 1).skip(1) {
+                let fx: usize = cx * 2;
+                let hv: f32 = 0.5 * v;
+                let qv: f32 = 0.25 * v;
+                u_fine[r0 + fx] += v;
+                u_fine[r0 + fx - 1] += hv;
+                u_fine[r0 + fx + 1] += hv;
+                u_fine[rm + fx] += hv;
+                u_fine[rp + fx] += hv;
+                u_fine[rm + fx - 1] += qv;
+                u_fine[rm + fx + 1] += qv;
+                u_fine[rp + fx - 1] += qv;
+                u_fine[rp + fx + 1] += qv;
+            }
+        } else {
+            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
+            for cx in 1..=coarse.bw {
+                if act_c[cx] == 0 {
+                    continue;
+                }
+                let v: f32 = c_row[cx];
+                if v == 0.0 {
+                    continue;
+                }
+                let fx: usize = cx * 2;
+                let hv: f32 = 0.5 * v;
+                let qv: f32 = 0.25 * v;
+                u_fine[r0 + fx] += v;
+                u_fine[r0 + fx - 1] += hv;
+                u_fine[r0 + fx + 1] += hv;
+                u_fine[rm + fx] += hv;
+                u_fine[rp + fx] += hv;
+                u_fine[rm + fx - 1] += qv;
+                u_fine[rm + fx + 1] += qv;
+                u_fine[rp + fx - 1] += qv;
+                u_fine[rp + fx + 1] += qv;
+            }
+        }
+    }
+}
+
+/// Execute one symmetric SPD recursive `f32` V-cycle on the multi-grid Poisson hierarchy starting at `lvl_idx`.
+///
+/// # Arguments
+///
+/// - `&[PoissonLevel]` - Full multi-grid hierarchy.
+/// - `usize` - Current level index (`0` = finest).
+/// - `&mut [Vec<f32>]` - Per-level unknown buffers `u`.
+/// - `&mut [Vec<f32>]` - Per-level right-hand side buffers `b`.
+/// - `&mut [Vec<f32>]` - Per-level reusable fine residual scratch buffers `r`.
+fn poisson_vcycle_f32(
+    levels: &[PoissonLevel],
+    lvl_idx: usize,
+    u_all: &mut [Vec<f32>],
+    b_all: &mut [Vec<f32>],
+    r_all: &mut [Vec<f32>],
+) {
+    let lvl: &PoissonLevel = &levels[lvl_idx];
+    if lvl_idx + 1 >= levels.len() {
+        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
+        let omega: f32 = POISSON_COARSE_OMEGA as f32;
+        poisson_smooth_rb_f32(
+            lvl,
+            &mut u_all[lvl_idx],
+            &b_all[lvl_idx],
+            half,
+            omega,
+            false,
+        );
+        poisson_smooth_rb_f32(lvl, &mut u_all[lvl_idx], &b_all[lvl_idx], half, omega, true);
+        return;
+    }
+    poisson_smooth_rb_f32(
+        lvl,
+        &mut u_all[lvl_idx],
+        &b_all[lvl_idx],
+        POISSON_SMOOTH_ITERS,
+        1.0,
+        false,
+    );
+    let (b_left, b_right): (&mut [Vec<f32>], &mut [Vec<f32>]) = b_all.split_at_mut(lvl_idx + 1);
+    poisson_restrict_residual_f32(
+        lvl,
+        &levels[lvl_idx + 1],
+        &u_all[lvl_idx],
+        &b_left[lvl_idx],
+        &mut r_all[lvl_idx],
+        &mut b_right[0],
+    );
+    u_all[lvl_idx + 1].fill(0.0);
+    poisson_vcycle_f32(levels, lvl_idx + 1, u_all, b_all, r_all);
+    let (u_left, u_right): (&mut [Vec<f32>], &mut [Vec<f32>]) = u_all.split_at_mut(lvl_idx + 1);
+    poisson_prolongate_add_f32(lvl, &levels[lvl_idx + 1], &u_right[0], &mut u_left[lvl_idx]);
+    poisson_smooth_rb_f32(
+        lvl,
+        &mut u_all[lvl_idx],
+        &b_all[lvl_idx],
+        POISSON_SMOOTH_ITERS,
+        1.0,
+        true,
+    );
+}
+
+/// Compute `r = b - A u` in `f32` across active cells on level 0 and return the maximum absolute residual.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Finest level topology.
+/// - `&[f32]` - Finest unknown `u`.
+/// - `&[f32]` - Finest right-hand side `b`.
+/// - `&mut [f32]` - Output residual buffer `r_out`.
+///
+/// # Returns
+///
+/// - `f32` - Maximum absolute residual across all active masked pixels.
+fn poisson_compute_residual_f32(
+    lvl: &PoissonLevel,
+    u: &[f32],
+    b: &[f32],
+    r_out: &mut [f32],
+) -> f32 {
+    let stride: usize = lvl.bw + 2;
+    let mut max_r: f32 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        let u_prev: &[f32] = &u[row_off - stride..row_off];
+        let u_cur: &[f32] = &u[row_off..row_off + stride];
+        let u_next: &[f32] = &u[row_off + stride..row_off + 2 * stride];
+        let b_cur: &[f32] = &b[row_off..row_off + stride];
+        let r_cur: &mut [f32] = &mut r_out[row_off..row_off + stride];
+        if lvl.full_interior_row[gy] {
+            for gx in 1..=lvl.bw {
+                let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
+                let rv: f32 = b_cur[gx] - (4.0 * u_cur[gx] - nb);
+                r_cur[gx] = rv;
+                if rv.abs() > max_r {
+                    max_r = rv.abs();
+                }
+            }
+        } else {
+            let act_row: &[u8] = &lvl.active[row_off..row_off + stride];
+            let deg_row: &[f32] = &lvl.deg_f32[row_off..row_off + stride];
+            for gx in 1..=lvl.bw {
+                if act_row[gx] != 0 {
+                    let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
+                    let rv: f32 = b_cur[gx] - (deg_row[gx] * u_cur[gx] - nb);
+                    r_cur[gx] = rv;
+                    if rv.abs() > max_r {
+                        max_r = rv.abs();
+                    }
+                } else {
+                    r_cur[gx] = 0.0;
+                }
+            }
+        }
+    }
+    max_r
+}
+
+/// Apply the discrete Laplacian `ap = A p` in `f32` and accumulate `p^T A p` in `f64` precision.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Finest level topology.
+/// - `&[f32]` - Search direction `p`.
+/// - `&mut [f32]` - Output buffer `ap = A p`.
+///
+/// # Returns
+///
+/// - `f64` - Scalar quadratic form `p^T A p`.
+fn poisson_apply_a_f32(lvl: &PoissonLevel, p: &[f32], ap: &mut [f32]) -> f64 {
+    let stride: usize = lvl.bw + 2;
+    let mut pap: f64 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        let p_prev: &[f32] = &p[row_off - stride..row_off];
+        let p_cur: &[f32] = &p[row_off..row_off + stride];
+        let p_next: &[f32] = &p[row_off + stride..row_off + 2 * stride];
+        let ap_cur: &mut [f32] = &mut ap[row_off..row_off + stride];
+        if lvl.full_interior_row[gy] {
+            let mut row_dot: f64 = 0.0;
+            for gx in 1..=lvl.bw {
+                let nb: f32 = p_cur[gx - 1] + p_cur[gx + 1] + p_prev[gx] + p_next[gx];
+                let av: f32 = 4.0 * p_cur[gx] - nb;
+                ap_cur[gx] = av;
+                row_dot += f64::from(p_cur[gx]) * f64::from(av);
+            }
+            pap += row_dot;
+        } else {
+            let act_row: &[u8] = &lvl.active[row_off..row_off + stride];
+            let deg_row: &[f32] = &lvl.deg_f32[row_off..row_off + stride];
+            let mut row_dot: f64 = 0.0;
+            for gx in 1..=lvl.bw {
+                if act_row[gx] != 0 {
+                    let nb: f32 = p_cur[gx - 1] + p_cur[gx + 1] + p_prev[gx] + p_next[gx];
+                    let av: f32 = deg_row[gx] * p_cur[gx] - nb;
+                    ap_cur[gx] = av;
+                    row_dot += f64::from(p_cur[gx]) * f64::from(av);
+                } else {
+                    ap_cur[gx] = 0.0;
+                }
+            }
+            pap += row_dot;
+        }
+    }
+    pap
+}
+
+/// Restrict a fine `f32` right-hand side via exact `P^T` full-weighting for Full Multigrid initialization.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Fine grid topology.
+/// - `&PoissonLevel` - Coarse grid topology.
+/// - `&[f32]` - Fine right-hand side `b_fine`.
+/// - `&mut [f32]` - Coarse right-hand side buffer (overwritten).
+fn poisson_restrict_rhs_f32(
+    fine: &PoissonLevel,
+    coarse: &PoissonLevel,
+    b_fine: &[f32],
+    b_coarse: &mut [f32],
+) {
+    let f_stride: usize = fine.bw + 2;
+    let c_stride: usize = coarse.bw + 2;
+    b_coarse.fill(0.0);
+    for cy in 1..=coarse.bh {
+        let fy: usize = cy * 2;
+        let rm: &[f32] = &b_fine[(fy - 1) * f_stride..fy * f_stride];
+        let r0: &[f32] = &b_fine[fy * f_stride..(fy + 1) * f_stride];
+        let rp: &[f32] = &b_fine[(fy + 1) * f_stride..(fy + 2) * f_stride];
+        let c_off: usize = cy * c_stride;
+        let bc_row: &mut [f32] = &mut b_coarse[c_off..c_off + c_stride];
+        if coarse.full_interior_row[cy] {
+            for (cx, dst) in bc_row.iter_mut().enumerate().take(coarse.bw + 1).skip(1) {
+                let fx: usize = cx * 2;
+                let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
+                let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
+                *dst = r0[fx] + 0.5 * edges + 0.25 * corners;
+            }
+        } else {
+            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
+            for cx in 1..=coarse.bw {
+                if act_c[cx] != 0 {
+                    let fx: usize = cx * 2;
+                    let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
+                    let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
+                    bc_row[cx] = r0[fx] + 0.5 * edges + 0.25 * corners;
+                }
+            }
+        }
+    }
+}
+
+/// Solve one RGB channel of the seamless Poisson blend in L2-resident `f32` precision via Full Multigrid + V-cycles.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Flattened raw target RGBA floats (`w * h * 4`).
+/// - `&[f32]` - Flattened raw source RGBA floats (`w * h * 4`).
+/// - `&[PoissonLevel]` - Prebuilt multi-grid hierarchy.
+/// - `(usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, channel)`.
+/// - `bool` - When `true`, solve mixed-gradient `u = f - t`; otherwise solve harmonic `v = f - s`.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Converged field (`v = f - s` when `!mixed_gradients`, `u = f - t` when `mixed_gradients`).
+fn solve_poisson_channel_f32(
+    raw_t: &[f32],
+    raw_s: &[f32],
+    levels: &[PoissonLevel],
+    meta: (usize, usize, usize, usize, usize),
+    mixed_gradients: bool,
+) -> Vec<f32> {
+    let (w, h, bx0, by0, ch): (usize, usize, usize, usize, usize) = meta;
+    let fine: &PoissonLevel = &levels[0];
+    let bw: usize = fine.bw;
+    let bh: usize = fine.bh;
+    let stride: usize = bw + 2;
+    let mut u_all: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut b_all: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut r_all: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut max_rhs: f32 = 0.0;
+    if !mixed_gradients {
+        for gy in 1..=bh {
+            let y: usize = by0 + gy - 1;
+            let row_off: usize = gy * stride;
+            for gx in 1..=bw {
+                let idx: usize = row_off + gx;
+                if fine.active[idx] == 0 {
+                    continue;
+                }
+                let x: usize = bx0 + gx - 1;
+                let mut rhs: f32 = 0.0;
+                if x > 0 && fine.active[idx - 1] == 0 {
+                    let q_off: usize = (y * w + (x - 1)) * 4 + ch;
+                    rhs += sanitize_finite_f32(raw_t[q_off]) - sanitize_finite_f32(raw_s[q_off]);
+                }
+                if x + 1 < w && fine.active[idx + 1] == 0 {
+                    let q_off: usize = (y * w + (x + 1)) * 4 + ch;
+                    rhs += sanitize_finite_f32(raw_t[q_off]) - sanitize_finite_f32(raw_s[q_off]);
+                }
+                if y > 0 && fine.active[idx - stride] == 0 {
+                    let q_off: usize = ((y - 1) * w + x) * 4 + ch;
+                    rhs += sanitize_finite_f32(raw_t[q_off]) - sanitize_finite_f32(raw_s[q_off]);
+                }
+                if y + 1 < h && fine.active[idx + stride] == 0 {
+                    let q_off: usize = ((y + 1) * w + x) * 4 + ch;
+                    rhs += sanitize_finite_f32(raw_t[q_off]) - sanitize_finite_f32(raw_s[q_off]);
+                }
+                if rhs != 0.0 {
+                    b_all[0][idx] = rhs;
+                    if rhs.abs() > max_rhs {
+                        max_rhs = rhs.abs();
+                    }
+                }
+            }
+        }
+    } else {
+        for gy in 1..=bh {
+            let y: usize = by0 + gy - 1;
+            for gx in 1..=bw {
+                let idx: usize = gy * stride + gx;
+                if fine.active[idx] == 0 {
+                    continue;
+                }
+                let x: usize = bx0 + gx - 1;
+                let p_off: usize = (y * w + x) * 4 + ch;
+                let t_p: f32 = sanitize_finite_f32(raw_t[p_off]);
+                let s_p: f32 = sanitize_finite_f32(raw_s[p_off]);
+                let mut rhs: f32 = 0.0;
+                if x > 0 {
+                    let q_off: usize = (y * w + (x - 1)) * 4 + ch;
+                    let dt: f32 = t_p - sanitize_finite_f32(raw_t[q_off]);
+                    let ds: f32 = s_p - sanitize_finite_f32(raw_s[q_off]);
+                    let g_pq: f32 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if x + 1 < w {
+                    let q_off: usize = (y * w + (x + 1)) * 4 + ch;
+                    let dt: f32 = t_p - sanitize_finite_f32(raw_t[q_off]);
+                    let ds: f32 = s_p - sanitize_finite_f32(raw_s[q_off]);
+                    let g_pq: f32 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if y > 0 {
+                    let q_off: usize = ((y - 1) * w + x) * 4 + ch;
+                    let dt: f32 = t_p - sanitize_finite_f32(raw_t[q_off]);
+                    let ds: f32 = s_p - sanitize_finite_f32(raw_s[q_off]);
+                    let g_pq: f32 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                if y + 1 < h {
+                    let q_off: usize = ((y + 1) * w + x) * 4 + ch;
+                    let dt: f32 = t_p - sanitize_finite_f32(raw_t[q_off]);
+                    let ds: f32 = s_p - sanitize_finite_f32(raw_s[q_off]);
+                    let g_pq: f32 = if dt.abs() > ds.abs() { dt } else { ds };
+                    rhs += g_pq - dt;
+                }
+                b_all[0][idx] = rhs;
+                if rhs.abs() > max_rhs {
+                    max_rhs = rhs.abs();
+                }
+            }
+        }
+    }
+    if max_rhs <= 1.0e-7 {
+        return u_all.swap_remove(0);
+    }
+    let tol: f32 = (3.5e-5 * max_rhs).clamp(1.5e-5, 4.5e-5);
+    let num_levels: usize = levels.len();
+    let cells: usize = stride * (bh + 2);
+    if num_levels >= 2 {
+        for lvl_idx in 0..(num_levels - 1) {
+            let (b_left, b_right): (&mut [Vec<f32>], &mut [Vec<f32>]) =
+                b_all.split_at_mut(lvl_idx + 1);
+            poisson_restrict_rhs_f32(
+                &levels[lvl_idx],
+                &levels[lvl_idx + 1],
+                &b_left[lvl_idx],
+                &mut b_right[0],
+            );
+        }
+        let last: usize = num_levels - 1;
+        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
+        let omega: f32 = POISSON_COARSE_OMEGA as f32;
+        poisson_smooth_rb_f32(
+            &levels[last],
+            &mut u_all[last],
+            &b_all[last],
+            half,
+            omega,
+            false,
+        );
+        poisson_smooth_rb_f32(
+            &levels[last],
+            &mut u_all[last],
+            &b_all[last],
+            half,
+            omega,
+            true,
+        );
+        for lvl_idx in (0..last).rev() {
+            let (u_left, u_right): (&mut [Vec<f32>], &mut [Vec<f32>]) =
+                u_all.split_at_mut(lvl_idx + 1);
+            poisson_prolongate_add_f32(
+                &levels[lvl_idx],
+                &levels[lvl_idx + 1],
+                &u_right[0],
+                &mut u_left[lvl_idx],
+            );
+            poisson_vcycle_f32(levels, lvl_idx, &mut u_all, &mut b_all, &mut r_all);
+        }
+    }
+    let mut sol: Vec<f32> = u_all[0].clone();
+    let init_r: f32 = poisson_compute_residual_f32(fine, &sol, &b_all[0], &mut r_all[0]);
+    if init_r <= tol {
+        return sol;
+    }
+    b_all[0].copy_from_slice(&r_all[0]);
+    u_all[0].fill(0.0);
+    poisson_vcycle_f32(levels, 0, &mut u_all, &mut b_all, &mut r_all);
+    let mut p_vec: Vec<f32> = u_all[0].clone();
+    let mut ap_vec: Vec<f32> = vec![0.0; cells];
+    let mut rz: f64 = b_all[0]
+        .iter()
+        .zip(u_all[0].iter())
+        .map(|(&rv, &zv): (&f32, &f32)| f64::from(rv) * f64::from(zv))
+        .sum();
+    for _ in 0..POISSON_MAX_VCYCLES {
+        let pap: f64 = poisson_apply_a_f32(fine, &p_vec, &mut ap_vec);
+        if pap <= 1.0e-30 {
+            break;
+        }
+        let alpha: f32 = (rz / pap) as f32;
+        let mut max_r: f32 = 0.0;
+        for idx in 0..cells {
+            sol[idx] += alpha * p_vec[idx];
+            let nr: f32 = b_all[0][idx] - alpha * ap_vec[idx];
+            b_all[0][idx] = nr;
+            if nr.abs() > max_r {
+                max_r = nr.abs();
+            }
+        }
+        if max_r <= tol {
+            break;
+        }
+        u_all[0].fill(0.0);
+        poisson_vcycle_f32(levels, 0, &mut u_all, &mut b_all, &mut r_all);
+        let rz_new: f64 = b_all[0]
+            .iter()
+            .zip(u_all[0].iter())
+            .map(|(&rv, &zv): (&f32, &f32)| f64::from(rv) * f64::from(zv))
+            .sum();
+        if rz_new <= 1.0e-30 || rz <= 1.0e-30 {
+            break;
+        }
+        let beta: f32 = (rz_new / rz) as f32;
+        rz = rz_new;
+        for (p_s, &z_s) in p_vec.iter_mut().zip(u_all[0].iter()) {
+            *p_s = z_s + beta * *p_s;
+        }
+    }
+    sol
+}
+
+/// Seamlessly blend `source` into `target` inside `mask` using a Full Multigrid V-cycle Red-Black SOR Poisson solver.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Destination target image providing Dirichlet boundary values outside `mask`.
+/// - `&Rgba32FImage` - Source image providing guidance gradients inside `mask`.
+/// - `&[bool]` - Row-major edit domain mask (`len == width * height`).
+/// - `bool` - When `true`, preserve larger-magnitude gradients from either `target` or `source`.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Seamlessly blended RGBA32F image or dimension error.
+pub(crate) fn solve_poisson_blend_rgba_inner(
+    target: &Rgba32FImage,
+    source: &Rgba32FImage,
+    mask: &[bool],
+    mixed_gradients: bool,
+) -> Result<Rgba32FImage, String> {
+    let (w_u, h_u): (u32, u32) = target.dimensions();
+    let empty_dim: bool = w_u == 0 || h_u == 0;
+    if empty_dim || source.dimensions() != (w_u, h_u) {
+        return Err(ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let w: usize = w_u as usize;
+    let h: usize = h_u as usize;
+    let n: usize = w * h;
+    if mask.len() != n {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    let mut min_x: usize = w;
+    let mut max_x: usize = 0;
+    let mut min_y: usize = h;
+    let mut max_y: usize = 0;
+    let mut any_masked: bool = false;
+    let mut any_unmasked: bool = false;
+    for y in 0..h {
+        let off: usize = y * w;
+        for x in 0..w {
+            if mask[off + x] {
+                any_masked = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            } else {
+                any_unmasked = true;
+            }
+        }
+    }
+    if !any_masked {
+        return sanitize_rgba_identity(target);
+    }
+    let raw_t: &[f32] = target.as_raw();
+    let raw_s: &[f32] = source.as_raw();
+    if !any_unmasked && !mixed_gradients {
+        let mut out_raw: Vec<f32> = vec![0.0; n * 4];
+        for i in 0..n {
+            let base: usize = i * 4;
+            out_raw[base] = sanitize_finite_f32(raw_s[base]);
+            out_raw[base + 1] = sanitize_finite_f32(raw_s[base + 1]);
+            out_raw[base + 2] = sanitize_finite_f32(raw_s[base + 2]);
+            out_raw[base + 3] = sanitize_finite_f32(raw_t[base + 3]).clamp(0.0, 1.0);
+        }
+        return Rgba32FImage::from_raw(w_u, h_u, out_raw)
+            .ok_or_else(|| ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let bw: usize = max_x - min_x + 1;
+    let bh: usize = max_y - min_y + 1;
+    let mut max_abs: f32 = 0.0;
+    let pad_x0: usize = min_x.saturating_sub(1);
+    let pad_x1: usize = (max_x + 1).min(w - 1);
+    let pad_y0: usize = min_y.saturating_sub(1);
+    let pad_y1: usize = (max_y + 1).min(h - 1);
+    for y in pad_y0..=pad_y1 {
+        let row_base: usize = (y * w + pad_x0) * 4;
+        let row_end: usize = (y * w + pad_x1 + 1) * 4;
+        for (&tv, &sv) in raw_t[row_base..row_end]
+            .iter()
+            .zip(raw_s[row_base..row_end].iter())
+        {
+            let st: f32 = sanitize_finite_f32(tv).abs();
+            let ss: f32 = sanitize_finite_f32(sv).abs();
+            let m: f32 = st.max(ss);
+            if m > max_abs {
+                max_abs = m;
+            }
+        }
+    }
+    let use_f32: bool = max_abs <= 64.0;
+    let levels: Vec<PoissonLevel> =
+        build_poisson_hierarchy(mask, (w, h, min_x, min_y, bw, bh), !any_unmasked, use_f32);
+    let mut out_raw: Vec<f32> = vec![0.0; n * 4];
+    let dst_px: &mut [[f32; 4]] = out_raw.as_chunks_mut::<4>().0;
+    let src_t_px: &[[f32; 4]] = raw_t.as_chunks::<4>().0;
+    if n >= MATH_PAR_THRESHOLD {
+        dst_px
+            .par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .zip(src_t_px.par_chunks(SWIZZLE_PAR_CHUNK))
+            .for_each(|(dc, sc): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                    *d = [
+                        sanitize_finite_f32(s[0]),
+                        sanitize_finite_f32(s[1]),
+                        sanitize_finite_f32(s[2]),
+                        sanitize_finite_f32(s[3]).clamp(0.0, 1.0),
+                    ];
+                }
+            });
+    } else {
+        for (d, s) in dst_px.iter_mut().zip(src_t_px.iter()) {
+            *d = [
+                sanitize_finite_f32(s[0]),
+                sanitize_finite_f32(s[1]),
+                sanitize_finite_f32(s[2]),
+                sanitize_finite_f32(s[3]).clamp(0.0, 1.0),
+            ];
+        }
+    }
+    let fine: &PoissonLevel = &levels[0];
+    let stride: usize = bw + 2;
+    let base_raw: &[f32] = if mixed_gradients { raw_t } else { raw_s };
+    if use_f32 {
+        let solutions_f32: Vec<Vec<f32>> = [0_usize, 1, 2]
+            .into_par_iter()
+            .map(|ch: usize| {
+                solve_poisson_channel_f32(
+                    raw_t,
+                    raw_s,
+                    &levels,
+                    (w, h, min_x, min_y, ch),
+                    mixed_gradients,
+                )
+            })
+            .collect();
+        for gy in 1..=bh {
+            let y: usize = min_y + gy - 1;
+            let g_row: usize = gy * stride;
+            for gx in 1..=bw {
+                let g_idx: usize = g_row + gx;
+                if fine.active[g_idx] == 0 {
+                    continue;
+                }
+                let x: usize = min_x + gx - 1;
+                let base: usize = (y * w + x) * 4;
+                for (ch, sol) in solutions_f32.iter().enumerate() {
+                    out_raw[base + ch] = sanitize_finite_f32(base_raw[base + ch]) + sol[g_idx];
+                }
+            }
+        }
+    } else {
+        let solutions: Vec<Vec<f64>> = [0_usize, 1, 2]
+            .into_par_iter()
+            .map(|ch: usize| {
+                solve_poisson_channel(
+                    raw_t,
+                    raw_s,
+                    &levels,
+                    (w, h, min_x, min_y, ch),
+                    mixed_gradients,
+                )
+            })
+            .collect();
+        for gy in 1..=bh {
+            let y: usize = min_y + gy - 1;
+            let g_row: usize = gy * stride;
+            for gx in 1..=bw {
+                let g_idx: usize = g_row + gx;
+                if fine.active[g_idx] == 0 {
+                    continue;
+                }
+                let x: usize = min_x + gx - 1;
+                let base: usize = (y * w + x) * 4;
+                for (ch, sol) in solutions.iter().enumerate() {
+                    let b_v: f64 = f64::from(sanitize_finite_f32(base_raw[base + ch]));
+                    out_raw[base + ch] = saturate_f64_to_f32(b_v + sol[g_idx]);
+                }
+            }
+        }
+    }
+    Rgba32FImage::from_raw(w_u, h_u, out_raw).ok_or_else(|| ERROR_IMAGE_DIM_MISMATCH.to_owned())
+}

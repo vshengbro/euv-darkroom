@@ -788,4 +788,136 @@ impl ImageMath {
     pub fn unpremultiply_rgba_in_place(pixels: &mut [[f32; 4]]) {
         unpremultiply_rgba_in_place_inner(pixels);
     }
+
+    /// Filter a scalar plane with a branchless 19-comparison 3x3 sorting-network median (clamp-to-edge).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`width * height`).
+    /// - `usize` - Plane width.
+    /// - `usize` - Plane height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Filtered scalar plane or dimension mismatch error.
+    pub fn median_3x3_plane(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<f32>, String> {
+        median_3x3_plane_inner(plane, width, height)
+    }
+
+    /// Filter a scalar plane with a branchless column-merged exact 5x5 median network (clamp-to-edge).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`width * height`).
+    /// - `usize` - Plane width.
+    /// - `usize` - Plane height.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Filtered scalar plane or dimension mismatch error.
+    pub fn median_5x5_plane(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<f32>, String> {
+        median_5x5_plane_inner(plane, width, height)
+    }
+
+    /// Enhance local contrast with parallel tiled Contrast Limited Adaptive Histogram Equalization (CLAHE).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`width * height`).
+    /// - `usize` - Plane width.
+    /// - `usize` - Plane height.
+    /// - `(usize, usize)` - Tile grid `(tiles_x, tiles_y)` clamped to `1..=min(dim, 64)`.
+    /// - `f32` - Relative histogram clip limit (`<= 1.0` yields identity, typical `2.0..=4.0`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<f32>, String>` - Contrast-enhanced scalar plane within input finite bounds or error.
+    pub fn clahe_plane(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+        tile_grid: (usize, usize),
+        clip_limit: f32,
+    ) -> Result<Vec<f32>, String> {
+        clahe_plane_inner(plane, width, height, tile_grid, clip_limit)
+    }
+
+    /// Warp an RGBA32F image through a forward 3x3 projective homography (`dst = H * src`) with premultiplied Bilinear or Catmull-Rom filtering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Source straight-alpha RGBA32F image.
+    /// - `[[f64; 3]; 3]` - Forward 3x3 projective homography mapping source to destination pixels.
+    /// - `u32` - Output width in pixels.
+    /// - `u32` - Output height in pixels.
+    /// - `bool` - When `true`, use Catmull-Rom bicubic filtering; otherwise use bilinear filtering.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Warped RGBA32F image or validation/singularity error.
+    pub fn warp_perspective_rgba(
+        image: &Rgba32FImage,
+        homography: [[f64; 3]; 3],
+        out_width: u32,
+        out_height: u32,
+        bicubic: bool,
+    ) -> Result<Rgba32FImage, String> {
+        warp_perspective_rgba_inner(image, homography, out_width, out_height, bicubic)
+    }
+
+    /// Apply a Brown-Conrady radial and tangential lens-distortion warp with premultiplied Bilinear or Catmull-Rom filtering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Source straight-alpha RGBA32F image.
+    /// - `f64` - First radial distortion coefficient `k1`.
+    /// - `f64` - Second radial distortion coefficient `k2`.
+    /// - `f64` - Third radial distortion coefficient `k3`.
+    /// - `f64` - First tangential (decentering) coefficient `p1`.
+    /// - `f64` - Second tangential (decentering) coefficient `p2`.
+    /// - `bool` - When `true`, use Catmull-Rom bicubic filtering; otherwise use bilinear filtering.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Distorted/undistorted RGBA32F image or validation error.
+    pub fn warp_lens_distortion_rgba(
+        image: &Rgba32FImage,
+        k1: f64,
+        k2: f64,
+        k3: f64,
+        p1: f64,
+        p2: f64,
+        bicubic: bool,
+    ) -> Result<Rgba32FImage, String> {
+        warp_lens_distortion_rgba_inner(image, (k1, k2, k3, p1, p2), bicubic)
+    }
+
+    /// Seamlessly blend `source` into `target` inside `mask` via a V-cycle multi-grid Red-Black SOR Poisson solver.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Destination target image providing Dirichlet boundary values outside `mask`.
+    /// - `&Rgba32FImage` - Source image providing the guidance gradient field inside `mask`.
+    /// - `&[bool]` - Row-major edit domain mask (`len == width * height`).
+    /// - `bool` - When `true`, select the larger-magnitude gradient between `target` and `source` per edge.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Seamlessly blended RGBA32F image or dimension mismatch error.
+    pub fn solve_poisson_blend_rgba(
+        target: &Rgba32FImage,
+        source: &Rgba32FImage,
+        mask: &[bool],
+        mixed_gradients: bool,
+    ) -> Result<Rgba32FImage, String> {
+        solve_poisson_blend_rgba_inner(target, source, mask, mixed_gradients)
+    }
 }
