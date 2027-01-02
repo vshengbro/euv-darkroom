@@ -2686,8 +2686,20 @@ impl State {
     /// - `Result<(), String>` - Success.
     fn rotate(&mut self) -> Result<(), String> {
         let dims: (u32, u32) = self.dimensions();
+        let new_dims: (u32, u32) = (dims.1, dims.0);
+        let rot_mat: [[f64; 3]; 3] = [
+            [0.0, -1.0, f64::from(dims.1 - 1)],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let rotated: Rgba32FImage = rotate90(layer.get_image().as_ref());
+            let rotated: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(rot_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(new_dims)?
+            } else {
+                rotate90(layer.get_image().as_ref())
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| rotate90(plane))?;
             layer.set_image(Arc::new(rotated));
         }
@@ -2714,12 +2726,31 @@ impl State {
     /// - `Result<(), String>` - Success.
     fn flip(&mut self, horizontal: bool) -> Result<(), String> {
         self.ensure_pixels_unlocked()?;
+        let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
-        let image: Rgba32FImage = if horizontal {
-            flip_horizontal(self.get_layers()[active].get_image().as_ref())
+        let flip_mat: [[f64; 3]; 3] = if horizontal {
+            [
+                [-1.0, 0.0, f64::from(dims.0 - 1)],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
         } else {
-            flip_vertical(self.get_layers()[active].get_image().as_ref())
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, -1.0, f64::from(dims.1 - 1)],
+                [0.0, 0.0, 1.0],
+            ]
         };
+        let image: Rgba32FImage =
+            if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(flip_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(dims)?
+            } else if horizontal {
+                flip_horizontal(self.get_layers()[active].get_image().as_ref())
+            } else {
+                flip_vertical(self.get_layers()[active].get_image().as_ref())
+            };
         if self.get_layers()[active].get_mask_linked() {
             self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 if horizontal {
@@ -2747,13 +2778,26 @@ impl State {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         validate_dimensions(width, height)?;
         let dims: (u32, u32) = self.dimensions();
+        let sx: f64 = f64::from(width) / f64::from(dims.0);
+        let sy: f64 = f64::from(height) / f64::from(dims.1);
+        let scale_mat: [[f64; 3]; 3] = [
+            [sx, 0.0, 0.5 * (sx - 1.0)],
+            [0.0, sy, 0.5 * (sy - 1.0)],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let resized: Rgba32FImage = Resampler::resize(
-                layer.get_image().as_ref(),
-                width,
-                height,
-                ResampleFilter::Bilinear,
-            )?;
+            let resized: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas((width, height))?
+            } else {
+                Resampler::resize(
+                    layer.get_image().as_ref(),
+                    width,
+                    height,
+                    ResampleFilter::Bilinear,
+                )?
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 resize(plane, width, height, FilterType::Triangle)
             })?;
@@ -2791,9 +2835,19 @@ impl State {
         {
             return Err("crop rectangle exceeds document bounds".into());
         }
+        let crop_mat: [[f64; 3]; 3] = [
+            [1.0, 0.0, -f64::from(x)],
+            [0.0, 1.0, -f64::from(y)],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let cropped: Rgba32FImage =
-                crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image();
+            let cropped: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(crop_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas((width, height))?
+            } else {
+                crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image()
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 ImageBuffer::from_fn(width, height, |i: u32, j: u32| {
                     *plane.get_pixel(x + i, y + j)
@@ -3316,17 +3370,30 @@ impl State {
         self.ensure_pixels_unlocked()?;
         let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
-        let source: &Rgba32FImage = self.get_layers()[active].get_image();
-        let mut output: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
-        for y in 0..dims.1 {
-            for x in 0..dims.0 {
-                let sx: i64 = i64::from(x) - i64::from(dx);
-                let sy: i64 = i64::from(y) - i64::from(dy);
-                if sx >= 0 && sy >= 0 && sx < i64::from(dims.0) && sy < i64::from(dims.1) {
-                    output.put_pixel(x, y, *source.get_pixel(sx as u32, sy as u32));
+        let move_mat: [[f64; 3]; 3] = [
+            [1.0, 0.0, f64::from(dx)],
+            [0.0, 1.0, f64::from(dy)],
+            [0.0, 0.0, 1.0],
+        ];
+        let output: Rgba32FImage =
+            if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(move_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(dims)?
+            } else {
+                let source: &Rgba32FImage = self.get_layers()[active].get_image();
+                let mut shifted: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
+                for y in 0..dims.1 {
+                    for x in 0..dims.0 {
+                        let sx: i64 = i64::from(x) - i64::from(dx);
+                        let sy: i64 = i64::from(y) - i64::from(dy);
+                        if sx >= 0 && sy >= 0 && sx < i64::from(dims.0) && sy < i64::from(dims.1) {
+                            shifted.put_pixel(x, y, *source.get_pixel(sx as u32, sy as u32));
+                        }
+                    }
                 }
-            }
-        }
+                shifted
+            };
         if self.get_layers()[active].get_mask_linked() {
             self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 ImageBuffer::from_fn(dims.0, dims.1, |x: u32, y: u32| {

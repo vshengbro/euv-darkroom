@@ -241,14 +241,18 @@ impl Document {
     ///
     /// - `Result<Self, String>` - Decoded document or validation error.
     fn decode_v4(compressed: &[u8]) -> Result<Self, String> {
-        let decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
+        let mut decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
         let mut raw: Vec<u8> = Vec::new();
         decoder
+            .by_ref()
             .take(MAX_PROJECT_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
         if raw.len() > MAX_PROJECT_BYTES {
             return Err(ERROR_PROJECT_SIZE.into());
+        }
+        if decoder.total_in() as usize != compressed.len() {
+            return Err(ERROR_TRAILING_DATA.into());
         }
         let mut reader: Reader<'_> = Reader {
             bytes: &raw,

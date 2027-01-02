@@ -166,3 +166,66 @@ fn smart_object_preserves_source_across_scale_roundtrip_and_all_smart_filters_an
     assert_eq!(decoded.active_image().as_raw(), blurred_raw.as_slice());
     assert!(decoded.edit(Edit::RemoveSmartFilter(0)).is_err());
 }
+
+#[test]
+fn smart_object_preserves_geometry_across_crop_canvas_size_resize_rotate_flip_and_filters() {
+    let base: Rgba32FImage = Rgba32FImage::from_fn(64, 64, |x: u32, y: u32| {
+        if (44..52).contains(&x) && (44..52).contains(&y) {
+            Rgba([1.0, 0.0, 0.0, 1.0])
+        } else if (8..16).contains(&x) && (44..52).contains(&y) {
+            Rgba([0.0, 0.0, 1.0, 1.0])
+        } else {
+            Rgba([0.0, 0.0, 0.0, 1.0])
+        }
+    });
+    let tiny_blur: SmartFilter =
+        SmartFilter::enabled(SmartFilterKind::GaussianBlur { radius: 0.5 });
+    let mut crop_doc: Document = Document::new(base.clone()).unwrap();
+    crop_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    crop_doc.edit(Edit::Crop(32, 32, 32, 32)).unwrap();
+    assert!(crop_doc.render().get_pixel(16, 16).0[0] > 0.95);
+    crop_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(crop_doc.render().get_pixel(16, 16).0[0] > 0.9);
+    let mut cs_doc: Document = Document::new(base.clone()).unwrap();
+    cs_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    cs_doc
+        .edit(Edit::CanvasSize(128, 128, CanvasAnchor::Center, [0.0; 4]))
+        .unwrap();
+    assert!(cs_doc.render().get_pixel(80, 80).0[0] > 0.95);
+    cs_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(cs_doc.render().get_pixel(80, 80).0[0] > 0.9);
+    let mut rs_doc: Document = Document::new(base.clone()).unwrap();
+    rs_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    rs_doc.edit(Edit::Resize(32, 32)).unwrap();
+    assert!(rs_doc.render().get_pixel(24, 24).0[0] > 0.9);
+    rs_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(rs_doc.render().get_pixel(24, 24).0[0] > 0.85);
+    let mut rot_doc: Document = Document::new(base.clone()).unwrap();
+    rot_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    rot_doc.edit(Edit::Rotate).unwrap();
+    assert!(rot_doc.render().get_pixel(15, 48).0[0] > 0.95);
+    assert!(rot_doc.render().get_pixel(15, 12).0[2] > 0.95);
+    rot_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(rot_doc.render().get_pixel(15, 48).0[0] > 0.9);
+    assert!(rot_doc.render().get_pixel(15, 12).0[2] > 0.9);
+    let mut fx_doc: Document = Document::new(base.clone()).unwrap();
+    fx_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    fx_doc.edit(Edit::FlipX).unwrap();
+    assert!(fx_doc.render().get_pixel(15, 48).0[0] > 0.95);
+    assert!(fx_doc.render().get_pixel(51, 48).0[2] > 0.95);
+    fx_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(fx_doc.render().get_pixel(15, 48).0[0] > 0.9);
+    assert!(fx_doc.render().get_pixel(51, 48).0[2] > 0.9);
+    let mut fy_doc: Document = Document::new(base.clone()).unwrap();
+    fy_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    fy_doc.edit(Edit::FlipY).unwrap();
+    assert!(fy_doc.render().get_pixel(48, 15).0[0] > 0.95);
+    fy_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(fy_doc.render().get_pixel(48, 15).0[0] > 0.9);
+    let mut mv_doc: Document = Document::new(base).unwrap();
+    mv_doc.edit(Edit::ConvertToSmartObject).unwrap();
+    mv_doc.edit(Edit::Move(-20, -16)).unwrap();
+    assert!(mv_doc.render().get_pixel(28, 32).0[0] > 0.95);
+    mv_doc.edit(Edit::AddSmartFilter(tiny_blur)).unwrap();
+    assert!(mv_doc.render().get_pixel(28, 32).0[0] > 0.9);
+}

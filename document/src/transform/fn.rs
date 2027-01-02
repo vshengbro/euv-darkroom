@@ -259,28 +259,40 @@ pub(crate) fn apply_canvas_size(
             i64::from(new_h) - i64::from(old_h)
         }
     };
+    let shift_mat: [[f64; 3]; 3] = [
+        [1.0, 0.0, dx as f64],
+        [0.0, 1.0, dy as f64],
+        [0.0, 0.0, 1.0],
+    ];
     let layers: &mut Vec<Layer> = state.get_mut_layers();
     for (layer_idx, layer) in layers.iter_mut().enumerate() {
-        let bg: Rgba<f32> = if layer_idx == 0 {
-            Rgba(fill)
+        let out: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+            let combined: [[f64; 3]; 3] = mat3_mul(shift_mat, smart.get_transform());
+            smart.set_transform(combined);
+            smart.render_to_canvas((new_w, new_h))?
         } else {
-            Rgba([0.0; 4])
-        };
-        let mut out: Rgba32FImage = Rgba32FImage::from_pixel(new_w, new_h, bg);
-        let src: &Rgba32FImage = layer.source_image();
-        for ny in 0..new_h {
-            let oy: i64 = i64::from(ny) - dy;
-            if oy < 0 || oy >= i64::from(old_h) {
-                continue;
-            }
-            for nx in 0..new_w {
-                let ox: i64 = i64::from(nx) - dx;
-                if ox < 0 || ox >= i64::from(old_w) {
+            let bg: Rgba<f32> = if layer_idx == 0 {
+                Rgba(fill)
+            } else {
+                Rgba([0.0; 4])
+            };
+            let mut raster: Rgba32FImage = Rgba32FImage::from_pixel(new_w, new_h, bg);
+            let src: &Rgba32FImage = layer.source_image();
+            for ny in 0..new_h {
+                let oy: i64 = i64::from(ny) - dy;
+                if oy < 0 || oy >= i64::from(old_h) {
                     continue;
                 }
-                out.put_pixel(nx, ny, *src.get_pixel(ox as u32, oy as u32));
+                for nx in 0..new_w {
+                    let ox: i64 = i64::from(nx) - dx;
+                    if ox < 0 || ox >= i64::from(old_w) {
+                        continue;
+                    }
+                    raster.put_pixel(nx, ny, *src.get_pixel(ox as u32, oy as u32));
+                }
             }
-        }
+            raster
+        };
         layer.set_image(Arc::new(out));
         if let Some(old_mask) = layer.mask() {
             let mut new_mask: Vec<f32> = vec![1.0; new_w as usize * new_h as usize];
@@ -349,7 +361,11 @@ pub(crate) fn apply_resize_filtered(
     let (old_w, old_h): (u32, u32) = state.dimensions();
     let sx: f64 = f64::from(width) / f64::from(old_w);
     let sy: f64 = f64::from(height) / f64::from(old_h);
-    let scale_mat: [[f64; 3]; 3] = [[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]];
+    let scale_mat: [[f64; 3]; 3] = [
+        [sx, 0.0, 0.5 * (sx - 1.0)],
+        [0.0, sy, 0.5 * (sy - 1.0)],
+        [0.0, 0.0, 1.0],
+    ];
     for layer in state.get_mut_layers() {
         let resized: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
             let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
@@ -425,6 +441,45 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
     ]
 }
 
+/// Evaluates 1D horizontal Catmull-Rom interpolation across one control-mesh row using linear boundary reflection.
+///
+/// # Arguments
+///
+/// - `usize` - Row index inside the control grid.
+/// - `usize` - Horizontal cell index in `0..=cols - 2`.
+/// - `[f32; 4]` - Catmull-Rom basis weights for `[p-1, p0, p1, p2]`.
+/// - `usize` - Grid column count (`>= 2`).
+/// - `&[(f32, f32)]` - Row-major control point coordinates.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Interpolated coordinate along the row.
+fn eval_mesh_row(
+    row: usize,
+    iu: usize,
+    wu: [f32; 4],
+    cols: usize,
+    pts: &[(f32, f32)],
+) -> (f32, f32) {
+    let base: usize = row * cols;
+    let p0: (f32, f32) = pts[base + iu];
+    let p1: (f32, f32) = pts[base + iu + 1];
+    let pm1: (f32, f32) = if iu > 0 {
+        pts[base + iu - 1]
+    } else {
+        (2.0 * p0.0 - p1.0, 2.0 * p0.1 - p1.1)
+    };
+    let p2: (f32, f32) = if iu + 2 < cols {
+        pts[base + iu + 2]
+    } else {
+        (2.0 * p1.0 - p0.0, 2.0 * p1.1 - p0.1)
+    };
+    (
+        pm1.0 * wu[0] + p0.0 * wu[1] + p1.0 * wu[2] + p2.0 * wu[3],
+        pm1.1 * wu[0] + p0.1 * wu[1] + p1.1 * wu[2] + p2.1 * wu[3],
+    )
+}
+
 /// Evaluates the bicubic Catmull-Rom control mesh surface `F(u, v) -> (x, y)` for `u, v` in `[0, 1]`.
 ///
 /// # Arguments
@@ -441,25 +496,28 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
 fn eval_mesh_surface(u: f32, v: f32, cols: usize, rows: usize, pts: &[(f32, f32)]) -> (f32, f32) {
     let su: f32 = u.clamp(0.0, 1.0) * (cols - 1) as f32;
     let sv: f32 = v.clamp(0.0, 1.0) * (rows - 1) as f32;
-    let iu: isize = (su.floor() as isize).min((cols - 2) as isize);
-    let iv: isize = (sv.floor() as isize).min((rows - 2) as isize);
+    let iu: usize = (su.floor() as usize).min(cols - 2);
+    let iv: usize = (sv.floor() as usize).min(rows - 2);
     let tu: f32 = (su - iu as f32).clamp(0.0, 1.0);
     let tv: f32 = (sv - iv as f32).clamp(0.0, 1.0);
     let wu: [f32; 4] = catmull_rom_weights(tu);
     let wv: [f32; 4] = catmull_rom_weights(tv);
-    let mut ox: f32 = 0.0;
-    let mut oy: f32 = 0.0;
-    for (dy, &wy) in wv.iter().enumerate() {
-        let r: usize = (iv + dy as isize - 1).clamp(0, (rows - 1) as isize) as usize;
-        for (dx, &wx) in wu.iter().enumerate() {
-            let c: usize = (iu + dx as isize - 1).clamp(0, (cols - 1) as isize) as usize;
-            let wt: f32 = wy * wx;
-            let p: (f32, f32) = pts[r * cols + c];
-            ox += p.0 * wt;
-            oy += p.1 * wt;
-        }
-    }
-    (ox, oy)
+    let q0: (f32, f32) = eval_mesh_row(iv, iu, wu, cols, pts);
+    let q1: (f32, f32) = eval_mesh_row(iv + 1, iu, wu, cols, pts);
+    let qm1: (f32, f32) = if iv > 0 {
+        eval_mesh_row(iv - 1, iu, wu, cols, pts)
+    } else {
+        (2.0 * q0.0 - q1.0, 2.0 * q0.1 - q1.1)
+    };
+    let q2: (f32, f32) = if iv + 2 < rows {
+        eval_mesh_row(iv + 2, iu, wu, cols, pts)
+    } else {
+        (2.0 * q1.0 - q0.0, 2.0 * q1.1 - q0.1)
+    };
+    (
+        qm1.0 * wv[0] + q0.0 * wv[1] + q1.0 * wv[2] + q2.0 * wv[3],
+        qm1.1 * wv[0] + q0.1 * wv[1] + q1.1 * wv[2] + q2.1 * wv[3],
+    )
 }
 
 /// Evaluates the 1D Mitchell-Netravali bicubic kernel weight at distance `x`.

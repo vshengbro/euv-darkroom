@@ -483,3 +483,46 @@ fn wave2_edge_zero_one_by_one_and_non_finite_hardening() {
     let blurred_edge: f32 = bblur.render().get_pixel(11, 12).0[0];
     assert!(blurred_edge > 0.05 && blurred_edge < 0.95);
 }
+
+#[test]
+fn mesh_warp_identity_uniform_grid_is_exact_without_boundary_distortion() {
+    let w: u32 = 128;
+    let h: u32 = 128;
+    let ramp: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        Rgba([
+            x as f32 / (w - 1) as f32,
+            y as f32 / (h - 1) as f32,
+            0.5,
+            1.0,
+        ])
+    });
+    for dim in [2_u32, 4_u32] {
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        for r in 0..dim {
+            for c in 0..dim {
+                pts.push((
+                    c as f32 * (w - 1) as f32 / (dim - 1) as f32,
+                    r as f32 * (h - 1) as f32 / (dim - 1) as f32,
+                ));
+            }
+        }
+        let mut doc: Document = Document::new(ramp.clone()).unwrap();
+        doc.edit(Edit::MeshWarp(dim, dim, pts, ResampleFilter::Bilinear))
+            .unwrap();
+        let out: Rgba32FImage = doc.render();
+        let mut max_err: f32 = 0.0;
+        for y in 0..h {
+            for x in 0..w {
+                let a: [f32; 4] = ramp.get_pixel(x, y).0;
+                let b: [f32; 4] = out.get_pixel(x, y).0;
+                for c in 0..4 {
+                    max_err = max_err.max((a[c] - b[c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_err < 1.0e-4,
+            "identity {dim}x{dim} mesh warp max_err={max_err}"
+        );
+    }
+}
