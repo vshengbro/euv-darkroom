@@ -134,3 +134,17 @@ pub enum BayerPattern {
     /// Green at `(0, 0)` and `(1, 1)`, Blue at `(1, 0)`, Red at `(0, 1)`.
     Gbrg,
 }
+
+/// Narrowband color mapping palette used by [`Astro::blend_narrowband`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum NarrowbandPalette {
+    /// Classic Hubble palette mapping SII to Red, Ha to Green and OIII to Blue.
+    #[default]
+    ShoHubble,
+    /// Bi-color emission palette mapping Ha to Red and OIII to Green and Blue.
+    HooBicolor,
+    /// Dynamic nonlinear Foraxx palette weighting SII, Ha and OIII by local ionized strength.
+    Foraxx,
+    /// Continuum-subtracted Ha emission injected into broadband RGB Red.
+    HaRgbContinuum,
+}

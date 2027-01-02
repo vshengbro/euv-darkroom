@@ -129,6 +129,51 @@ pub(crate) fn stack_frames(
     )
 }
 
+/// Validates, registers, quality-selects and combines frames while emitting low and high rejection maps.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Input frames in original order.
+/// - `&StackOptions` - Registration, selection and combination settings.
+///
+/// # Returns
+///
+/// - `Result<(StackResult, Rgba32FImage, Rgba32FImage), String>` - Stack result plus low and high rejection fraction maps.
+pub(crate) fn stack_frames_with_rejection_maps(
+    frames: &[&Rgba32FImage],
+    options: &StackOptions,
+) -> Result<(StackResult, Rgba32FImage, Rgba32FImage), String> {
+    let evaluated: StackResult<(Rgba32FImage, Rgba32FImage, Rgba32FImage)> = evaluate_stack(
+        frames,
+        options,
+        None,
+        None,
+        |selected: &[usize], offsets: &[Offset], quality: &[f32]| {
+            render_stack_with_maps(frames, options, selected, offsets, quality)
+        },
+    )?;
+    let StackResult {
+        image: (combined, low_map, high_map),
+        used,
+        rejected,
+        quality,
+        decisions,
+        offsets,
+    }: StackResult<(Rgba32FImage, Rgba32FImage, Rgba32FImage)> = evaluated;
+    Ok((
+        StackResult {
+            image: combined,
+            used,
+            rejected,
+            quality,
+            decisions,
+            offsets,
+        },
+        low_map,
+        high_map,
+    ))
+}
+
 /// Computes global offsets for every frame against frame zero.
 ///
 /// # Arguments
@@ -244,10 +289,8 @@ fn render_stack(
     let (width, height): (u32, u32) = frames[0].dimensions();
     let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let no_norm: bool = options.get_sky_norm() == SkyNormalization::None;
-    if options.get_combine() == Combine::Mean
-        && options.get_registration() == Registration::None
-        && no_norm
-    {
+    let is_identity: bool = options.get_registration() == Registration::None;
+    if options.get_combine() == Combine::Mean && is_identity && no_norm {
         let planes: Vec<&[[f32; 4]]> = selected
             .iter()
             .map(|&i: &usize| frames[i].as_raw().as_chunks::<4>().0)
@@ -263,6 +306,8 @@ fn render_stack(
             });
         return output;
     }
+    let w_usize: usize = width as usize;
+    let count_px: usize = w_usize * height as usize;
     let refine: bool = options.get_local()
         && matches!(
             options.get_registration(),
@@ -274,7 +319,7 @@ fn render_stack(
         None
     };
     let sky_adjust: Vec<FrameAdjust> = build_frame_adjustments(frames, options, selected, offsets);
-    let refs: Vec<(&Rgba32FImage, Field, FrameAdjust, f64)> = selected
+    let refs: Vec<StackRef<'_>> = selected
         .par_iter()
         .enumerate()
         .map(|(sel_idx, &index): (usize, &usize)| {
@@ -287,56 +332,264 @@ fn render_stack(
             } else {
                 Vec::new()
             };
-            (
-                frames[index],
-                Field::new(global, grid, options.get_grid_size(), width, height),
-                sky_adjust[sel_idx],
-                f64::from(quality[index]).max(0.05),
-            )
+            let plane: &[[f32; 4]] = &frames[index].as_raw().as_chunks::<4>().0[..count_px];
+            StackRef {
+                frame: frames[index],
+                plane,
+                field: Field::new(global, grid, options.get_grid_size(), width, height),
+                adjust: sky_adjust[sel_idx],
+                weight: f64::from(quality[index]).max(0.05),
+            }
         })
         .collect();
-    let stride: usize = width as usize * 4;
+    let num_frames: usize = refs.len();
+    let apply_adj: bool = !no_norm || options.get_combine() == Combine::LinearFit;
     let filter: ResampleFilter = options.get_resample();
     let kappa_low: f64 = f64::from(options.get_kappa_low());
     let kappa_high: f64 = f64::from(options.get_kappa_high());
     let combine_mode: Combine = options.get_combine();
-    output
-        .as_mut()
-        .par_chunks_mut(stride)
+    let tile_w: usize = 64;
+    let out_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count_px];
+    out_px
+        .par_chunks_exact_mut(w_usize)
         .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let mut samples: Vec<[f32; 4]> = Vec::with_capacity(refs.len());
-            let mut weights: Vec<f64> = Vec::with_capacity(refs.len());
-            let mut values: Vec<f64> = if matches!(combine_mode, Combine::Mean | Combine::Trail) {
-                Vec::new()
-            } else {
-                Vec::with_capacity(refs.len())
-            };
-            for x in 0..width as usize {
-                samples.clear();
-                weights.clear();
-                for (frame, field, adj, q_weight) in &refs {
-                    let mut p: [f32; 4] = mapped(frame, field, x as u32, y as u32, filter);
-                    if p[3] > 0.0 {
-                        for ch in 0..3 {
-                            p[ch] = p[ch] * adj.slope[ch] + adj.offset[ch];
+        .for_each_init(
+            || TileWorkspace {
+                tile_samples: vec![[0.0; 4]; tile_w * num_frames],
+                samples: Vec::with_capacity(num_frames),
+                weights: Vec::with_capacity(num_frames),
+                values: Vec::with_capacity(num_frames * 2),
+            },
+            |ws: &mut TileWorkspace, (y, row): (usize, &mut [[f32; 4]])| {
+                let row_off: usize = y * w_usize;
+                let mut x0: usize = 0;
+                while x0 < w_usize {
+                    let len: usize = tile_w.min(w_usize - x0);
+                    if is_identity {
+                        for (f_idx, item) in refs.iter().enumerate() {
+                            let src_slice: &[[f32; 4]] =
+                                &item.plane[row_off + x0..row_off + x0 + len];
+                            if apply_adj {
+                                let adj: FrameAdjust = item.adjust;
+                                for (lx, &raw_p) in src_slice.iter().enumerate() {
+                                    let mut p: [f32; 4] = raw_p;
+                                    if p[3] > 0.0 {
+                                        p[0] = p[0] * adj.slope[0] + adj.offset[0];
+                                        p[1] = p[1] * adj.slope[1] + adj.offset[1];
+                                        p[2] = p[2] * adj.slope[2] + adj.offset[2];
+                                    }
+                                    ws.tile_samples[lx * num_frames + f_idx] = p;
+                                }
+                            } else {
+                                for (lx, &raw_p) in src_slice.iter().enumerate() {
+                                    ws.tile_samples[lx * num_frames + f_idx] = raw_p;
+                                }
+                            }
+                        }
+                    } else {
+                        for (f_idx, item) in refs.iter().enumerate() {
+                            let adj: FrameAdjust = item.adjust;
+                            for lx in 0..len {
+                                let mut p: [f32; 4] = mapped(
+                                    item.frame,
+                                    &item.field,
+                                    (x0 + lx) as u32,
+                                    y as u32,
+                                    filter,
+                                );
+                                if apply_adj && p[3] > 0.0 {
+                                    p[0] = p[0] * adj.slope[0] + adj.offset[0];
+                                    p[1] = p[1] * adj.slope[1] + adj.offset[1];
+                                    p[2] = p[2] * adj.slope[2] + adj.offset[2];
+                                }
+                                ws.tile_samples[lx * num_frames + f_idx] = p;
+                            }
                         }
                     }
-                    samples.push(p);
-                    weights.push(*q_weight);
+                    for lx in 0..len {
+                        let base: usize = lx * num_frames;
+                        ws.samples.clear();
+                        ws.samples
+                            .extend_from_slice(&ws.tile_samples[base..base + num_frames]);
+                        ws.weights.clear();
+                        for item in &refs {
+                            ws.weights.push(item.weight);
+                        }
+                        row[x0 + lx] = combine::pixel(
+                            &mut ws.samples,
+                            &mut ws.weights,
+                            &mut ws.values,
+                            combine_mode,
+                            kappa_low,
+                            kappa_high,
+                        )
+                        .0;
+                    }
+                    x0 += len;
                 }
-                let pixel: Rgba<f32> = combine::pixel(
-                    &mut samples,
-                    &mut weights,
-                    &mut values,
-                    combine_mode,
-                    kappa_low,
-                    kappa_high,
-                );
-                row[x * 4..x * 4 + 4].copy_from_slice(&pixel.0);
-            }
-        });
+            },
+        );
     output
+}
+
+/// Renders the combined stack together with per-pixel low and high rejection fraction maps.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Validated frames in original order.
+/// - `&StackOptions` - Alignment grid and combination settings.
+/// - `&[usize]` - Indices of retained frames, ordered by quality.
+/// - `&[Offset]` - Global transforms in original order, including excluded frames.
+/// - `&[f32]` - Per-frame relative quality scores in original order.
+///
+/// # Returns
+///
+/// - `(Rgba32FImage, Rgba32FImage, Rgba32FImage)` - Combined stack, low rejection map and high rejection map.
+fn render_stack_with_maps(
+    frames: &[&Rgba32FImage],
+    options: &StackOptions,
+    selected: &[usize],
+    offsets: &[Offset],
+    quality: &[f32],
+) -> (Rgba32FImage, Rgba32FImage, Rgba32FImage) {
+    let (width, height): (u32, u32) = frames[0].dimensions();
+    let w_usize: usize = width as usize;
+    let count_px: usize = w_usize * height as usize;
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+    let mut low_map: Rgba32FImage = Rgba32FImage::new(width, height);
+    let mut high_map: Rgba32FImage = Rgba32FImage::new(width, height);
+    let no_norm: bool = options.get_sky_norm() == SkyNormalization::None;
+    let is_identity: bool = options.get_registration() == Registration::None;
+    let refine: bool = options.get_local()
+        && matches!(
+            options.get_registration(),
+            Registration::Planet | Registration::Surface
+        );
+    let ref_texture: Option<Vec<f32>> = if refine {
+        Some(texture(frames[0]))
+    } else {
+        None
+    };
+    let sky_adjust: Vec<FrameAdjust> = build_frame_adjustments(frames, options, selected, offsets);
+    let refs: Vec<StackRef<'_>> = selected
+        .par_iter()
+        .enumerate()
+        .map(|(sel_idx, &index): (usize, &usize)| {
+            let global: Offset = offsets[index];
+            let grid: Vec<GridPoint> = if refine && index != 0 {
+                match &ref_texture {
+                    Some(tex) => local_grid_with_ref(tex, frames[index], global, options),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let plane: &[[f32; 4]] = &frames[index].as_raw().as_chunks::<4>().0[..count_px];
+            StackRef {
+                frame: frames[index],
+                plane,
+                field: Field::new(global, grid, options.get_grid_size(), width, height),
+                adjust: sky_adjust[sel_idx],
+                weight: f64::from(quality[index]).max(0.05),
+            }
+        })
+        .collect();
+    let num_frames: usize = refs.len();
+    let apply_adj: bool = !no_norm || options.get_combine() == Combine::LinearFit;
+    let filter: ResampleFilter = options.get_resample();
+    let kappa_low: f64 = f64::from(options.get_kappa_low());
+    let kappa_high: f64 = f64::from(options.get_kappa_high());
+    let combine_mode: Combine = options.get_combine();
+    let tile_w: usize = 64;
+    let out_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count_px];
+    let lo_px: &mut [[f32; 4]] = &mut low_map.as_mut().as_chunks_mut::<4>().0[..count_px];
+    let hi_px: &mut [[f32; 4]] = &mut high_map.as_mut().as_chunks_mut::<4>().0[..count_px];
+    out_px
+        .par_chunks_exact_mut(w_usize)
+        .zip(lo_px.par_chunks_exact_mut(w_usize))
+        .zip(hi_px.par_chunks_exact_mut(w_usize))
+        .enumerate()
+        .for_each_init(
+            || TileWorkspace {
+                tile_samples: vec![[0.0; 4]; tile_w * num_frames],
+                samples: Vec::with_capacity(num_frames),
+                weights: Vec::with_capacity(num_frames),
+                values: Vec::with_capacity(num_frames * 2),
+            },
+            |ws: &mut TileWorkspace,
+             (y, ((out_row, lo_row), hi_row)): (usize, MapRowTriple<'_>)| {
+                let row_off: usize = y * w_usize;
+                let mut x0: usize = 0;
+                while x0 < w_usize {
+                    let len: usize = tile_w.min(w_usize - x0);
+                    if is_identity {
+                        for (f_idx, item) in refs.iter().enumerate() {
+                            let src_slice: &[[f32; 4]] =
+                                &item.plane[row_off + x0..row_off + x0 + len];
+                            if apply_adj {
+                                let adj: FrameAdjust = item.adjust;
+                                for (lx, &raw_p) in src_slice.iter().enumerate() {
+                                    let mut p: [f32; 4] = raw_p;
+                                    if p[3] > 0.0 {
+                                        p[0] = p[0] * adj.slope[0] + adj.offset[0];
+                                        p[1] = p[1] * adj.slope[1] + adj.offset[1];
+                                        p[2] = p[2] * adj.slope[2] + adj.offset[2];
+                                    }
+                                    ws.tile_samples[lx * num_frames + f_idx] = p;
+                                }
+                            } else {
+                                for (lx, &raw_p) in src_slice.iter().enumerate() {
+                                    ws.tile_samples[lx * num_frames + f_idx] = raw_p;
+                                }
+                            }
+                        }
+                    } else {
+                        for (f_idx, item) in refs.iter().enumerate() {
+                            let adj: FrameAdjust = item.adjust;
+                            for lx in 0..len {
+                                let mut p: [f32; 4] = mapped(
+                                    item.frame,
+                                    &item.field,
+                                    (x0 + lx) as u32,
+                                    y as u32,
+                                    filter,
+                                );
+                                if apply_adj && p[3] > 0.0 {
+                                    p[0] = p[0] * adj.slope[0] + adj.offset[0];
+                                    p[1] = p[1] * adj.slope[1] + adj.offset[1];
+                                    p[2] = p[2] * adj.slope[2] + adj.offset[2];
+                                }
+                                ws.tile_samples[lx * num_frames + f_idx] = p;
+                            }
+                        }
+                    }
+                    for lx in 0..len {
+                        let base: usize = lx * num_frames;
+                        ws.samples.clear();
+                        ws.samples
+                            .extend_from_slice(&ws.tile_samples[base..base + num_frames]);
+                        ws.weights.clear();
+                        for item in &refs {
+                            ws.weights.push(item.weight);
+                        }
+                        let (combined, lo_r, hi_r): (Rgba<f32>, [f32; 4], [f32; 4]) =
+                            combine::pixel_with_rejections(
+                                &mut ws.samples,
+                                &mut ws.weights,
+                                &mut ws.values,
+                                combine_mode,
+                                kappa_low,
+                                kappa_high,
+                            );
+                        out_row[x0 + lx] = combined.0;
+                        lo_row[x0 + lx] = lo_r;
+                        hi_row[x0 + lx] = hi_r;
+                    }
+                    x0 += len;
+                }
+            },
+        );
+    (output, low_map, high_map)
 }
 
 /// Computes per-selected-frame radiometric adjustments for sky normalization or LinearFit.
@@ -463,11 +716,7 @@ fn linear_fit_frame(
     let step: usize = (total / SKY_SAMPLES).max(1);
     let ref_field: Field = Field::new(ref_offset, Vec::new(), DEFAULT_GRID, width, height);
     let tgt_field: Field = Field::new(frame_offset, Vec::new(), DEFAULT_GRID, width, height);
-    let mut sx: [f64; 3] = [0.0; 3];
-    let mut sy: [f64; 3] = [0.0; 3];
-    let mut sxx: [f64; 3] = [0.0; 3];
-    let mut sxy: [f64; 3] = [0.0; 3];
-    let mut count: f64 = 0.0;
+    let mut pairs: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut idx: usize = 0;
     while idx < total {
         let x: u32 = (idx % width as usize) as u32;
@@ -475,14 +724,8 @@ fn linear_fit_frame(
         let r: [f32; 4] = mapped(reference, &ref_field, x, y, ResampleFilter::Bilinear);
         let t: [f32; 4] = mapped(frame, &tgt_field, x, y, ResampleFilter::Bilinear);
         if r[3] > 0.5 && t[3] > 0.5 {
-            count += 1.0;
             for ch in 0..3 {
-                let xv: f64 = f64::from(t[ch]);
-                let yv: f64 = f64::from(r[ch]);
-                sx[ch] += xv;
-                sy[ch] += yv;
-                sxx[ch] += xv * xv;
-                sxy[ch] += xv * yv;
+                pairs[ch].push((f64::from(t[ch]), f64::from(r[ch])));
             }
         }
         idx += step;
@@ -491,14 +734,57 @@ fn linear_fit_frame(
         slope: [1.0; 3],
         offset: [0.0; 3],
     };
-    if count < 4.0 {
+    if pairs[0].len() < 4 {
         return adj;
     }
     for ch in 0..3 {
-        let mean_x: f64 = sx[ch] / count;
-        let mean_y: f64 = sy[ch] / count;
-        let var_x: f64 = sxx[ch] - count * mean_x * mean_x;
-        let cov: f64 = sxy[ch] - count * mean_x * mean_y;
+        let mut xs: Vec<f64> = pairs[ch].iter().map(|&(x, _): &(f64, f64)| x).collect();
+        let mut ys: Vec<f64> = pairs[ch].iter().map(|&(_, y): &(f64, f64)| y).collect();
+        let med_x: f64 = combine::median(&mut xs);
+        let med_y: f64 = combine::median(&mut ys);
+        for v in &mut xs {
+            *v = (*v - med_x).abs();
+        }
+        for v in &mut ys {
+            *v = (*v - med_y).abs();
+        }
+        let mad_x: f64 = combine::median(&mut xs) * 1.4826;
+        let mad_y: f64 = combine::median(&mut ys) * 1.4826;
+        let s0: f64 = if mad_x > 1.0e-6 {
+            (mad_y / mad_x).clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        let b0: f64 = med_y - s0 * med_x;
+        let mut res: Vec<f64> = pairs[ch]
+            .iter()
+            .map(|&(x, y): &(f64, f64)| (y - (s0 * x + b0)).abs())
+            .collect();
+        let res_mad: f64 = combine::median(&mut res) * 1.4826;
+        let limit: f64 = (3.5 * res_mad).max(1.0e-3);
+        let mut sx: f64 = 0.0;
+        let mut sy: f64 = 0.0;
+        let mut sxx: f64 = 0.0;
+        let mut sxy: f64 = 0.0;
+        let mut cnt: f64 = 0.0;
+        for &(xv, yv) in &pairs[ch] {
+            if (yv - (s0 * xv + b0)).abs() <= limit {
+                sx += xv;
+                sy += yv;
+                sxx += xv * xv;
+                sxy += xv * yv;
+                cnt += 1.0;
+            }
+        }
+        if cnt < 4.0 {
+            adj.slope[ch] = s0 as f32;
+            adj.offset[ch] = b0 as f32;
+            continue;
+        }
+        let mean_x: f64 = sx / cnt;
+        let mean_y: f64 = sy / cnt;
+        let var_x: f64 = sxx - cnt * mean_x * mean_x;
+        let cov: f64 = sxy - cnt * mean_x * mean_y;
         let slope: f64 = if var_x > 1.0e-9 {
             (cov / var_x).clamp(0.1, 10.0)
         } else {

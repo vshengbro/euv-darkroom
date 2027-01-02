@@ -17,6 +17,7 @@ mod lucky;
 mod luma_wavelets;
 mod masters;
 mod mosaic;
+mod narrowband;
 mod psf_deconv;
 mod registration;
 mod selection;

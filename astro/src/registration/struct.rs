@@ -70,3 +70,18 @@ pub(crate) struct StarPair {
     pub(crate) dx: f32,
     pub(crate) dy: f32,
 }
+
+pub(crate) struct StackRef<'a> {
+    pub(crate) frame: &'a Rgba32FImage,
+    pub(crate) plane: &'a [[f32; 4]],
+    pub(crate) field: Field,
+    pub(crate) adjust: FrameAdjust,
+    pub(crate) weight: f64,
+}
+
+pub(crate) struct TileWorkspace {
+    pub(crate) tile_samples: Vec<[f32; 4]>,
+    pub(crate) samples: Vec<[f32; 4]>,
+    pub(crate) weights: Vec<f64>,
+    pub(crate) values: Vec<f64>,
+}

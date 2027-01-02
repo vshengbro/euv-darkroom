@@ -94,7 +94,13 @@ pub(crate) fn local_normalize(
             let src_base: usize = y * w;
             for (x, slot) in out_row.iter_mut().enumerate() {
                 let p: [f32; 4] = tgt_px[src_base + x];
-                if p[3] <= 0.0 || !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                let p_fin: bool =
+                    p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite();
+                if !p_fin {
+                    *slot = [0.0; 4];
+                    continue;
+                }
+                if p[3] <= 0.0 {
                     continue;
                 }
                 let fx: f32 = (x as f32 * x_scale).clamp(0.0, (gx_count - 1) as f32);

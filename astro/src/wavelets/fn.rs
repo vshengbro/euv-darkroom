@@ -39,7 +39,7 @@ pub(crate) fn apply_wavelets(image: &Rgba32FImage, gains: [f32; 6], denoise: f32
     target_init.par_chunks_mut(count).enumerate().for_each(
         |(ch, ch_plane): (usize, &mut [f32])| {
             for (slot, p) in ch_plane.iter_mut().zip(src_pixels.iter()) {
-                *slot = p[ch];
+                *slot = if p[ch].is_finite() { p[ch] } else { 0.0 };
             }
         },
     );

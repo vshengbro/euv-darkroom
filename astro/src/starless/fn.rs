@@ -54,12 +54,23 @@ pub(crate) fn extract_starless(
     let mut mask: Vec<f32> =
         build_star_mask(image, &luma, &support, w, h, sigma, dilation as usize)?;
     if !mask.iter().any(|v: &f32| *v > 0.0) {
+        let mut starless: Rgba32FImage = Rgba32FImage::new(width, height);
         let mut stars_only: Rgba32FImage = Rgba32FImage::new(width, height);
-        let dst: &mut [[f32; 4]] = &mut stars_only.as_mut().as_chunks_mut::<4>().0[..count];
-        for (o, s) in dst.iter_mut().zip(src_pixels.iter()) {
-            *o = [0.0, 0.0, 0.0, s[3]];
+        let sl_dst: &mut [[f32; 4]] = &mut starless.as_mut().as_chunks_mut::<4>().0[..count];
+        let st_dst: &mut [[f32; 4]] = &mut stars_only.as_mut().as_chunks_mut::<4>().0[..count];
+        for ((sl, st), s) in sl_dst
+            .iter_mut()
+            .zip(st_dst.iter_mut())
+            .zip(src_pixels.iter())
+        {
+            let a: f32 = if s[3].is_finite() { s[3] } else { 0.0 };
+            let r: f32 = if s[0].is_finite() { s[0] } else { 0.0 };
+            let g: f32 = if s[1].is_finite() { s[1] } else { 0.0 };
+            let b: f32 = if s[2].is_finite() { s[2] } else { 0.0 };
+            *sl = [r, g, b, a];
+            *st = [0.0, 0.0, 0.0, a];
         }
-        return Ok((image.clone(), stars_only));
+        return Ok((starless, stars_only));
     }
     let mut rgb_a: Vec<[f32; 3]> = src_pixels
         .par_iter()
@@ -83,11 +94,15 @@ pub(crate) fn extract_starless(
         .enumerate()
         .for_each(|(idx, (sl, st)): (usize, (&mut [f32; 4], &mut [f32; 4]))| {
             let orig: [f32; 4] = src_pixels[idx];
-            if orig[3] <= 0.0
-                || !orig[0].is_finite()
-                || !orig[1].is_finite()
-                || !orig[2].is_finite()
-            {
+            let finite_rgb: bool =
+                orig[0].is_finite() && orig[1].is_finite() && orig[2].is_finite();
+            if !orig[3].is_finite() || !finite_rgb {
+                let a: f32 = if orig[3].is_finite() { orig[3] } else { 0.0 };
+                *sl = [0.0, 0.0, 0.0, a];
+                *st = [0.0, 0.0, 0.0, a];
+                return;
+            }
+            if orig[3] <= 0.0 {
                 *sl = orig;
                 *st = [0.0, 0.0, 0.0, orig[3]];
                 return;
@@ -147,18 +162,23 @@ pub(crate) fn recompose_stars(
         .for_each(|(idx, dst): (usize, &mut [f32; 4])| {
             let a_px: [f32; 4] = base_px[idx];
             let b_px: [f32; 4] = star_px[idx];
-            if a_px[3] <= 0.0 {
-                *dst = a_px;
+            let a_ok: bool = a_px[0].is_finite()
+                && a_px[1].is_finite()
+                && a_px[2].is_finite()
+                && a_px[3].is_finite();
+            if !a_ok {
+                *dst = [0.0; 4];
                 return;
             }
-            if strength == 0.0 {
+            if a_px[3] <= 0.0 || strength == 0.0 {
                 *dst = a_px;
                 return;
             }
             let mut out: [f32; 4] = [0.0, 0.0, 0.0, a_px[3]];
             for ch in 0..3 {
                 let a: f32 = a_px[ch];
-                let s: f32 = (b_px[ch] * strength).max(0.0);
+                let star_c: f32 = if b_px[ch].is_finite() { b_px[ch] } else { 0.0 };
+                let s: f32 = (star_c * strength).max(0.0);
                 out[ch] = match mode {
                     StarRecomposeMode::LinearAdd => a + s,
                     StarRecomposeMode::Screen => {

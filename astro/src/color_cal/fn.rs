@@ -59,7 +59,15 @@ pub(crate) fn neutralize_background(
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
     dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
         |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
+            let finite_all: bool = src[0].is_finite()
+                && src[1].is_finite()
+                && src[2].is_finite()
+                && src[3].is_finite();
+            if !finite_all {
+                *dst = [0.0; 4];
+                return;
+            }
+            if src[3] <= 0.0 {
                 return;
             }
             dst[0] = (src[0] + delta[0]).max(0.0);
@@ -145,7 +153,15 @@ pub(crate) fn photometric_color_calibrate(
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
     dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
         |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
+            let finite_all: bool = src[0].is_finite()
+                && src[1].is_finite()
+                && src[2].is_finite()
+                && src[3].is_finite();
+            if !finite_all {
+                *dst = [0.0; 4];
+                return;
+            }
+            if src[3] <= 0.0 {
                 return;
             }
             for ch in 0..3 {

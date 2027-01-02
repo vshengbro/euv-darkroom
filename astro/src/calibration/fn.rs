@@ -53,6 +53,18 @@ pub(crate) fn cosmetic_correct(
     }
     let mut output: Rgba32FImage = image.clone();
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    for px in dst_px.iter_mut() {
+        let all_fin: bool =
+            px[0].is_finite() && px[1].is_finite() && px[2].is_finite() && px[3].is_finite();
+        if !all_fin {
+            *px = [
+                if px[0].is_finite() { px[0] } else { 0.0 },
+                if px[1].is_finite() { px[1] } else { 0.0 },
+                if px[2].is_finite() { px[2] } else { 0.0 },
+                if px[3].is_finite() { px[3] } else { 0.0 },
+            ];
+        }
+    }
     let has_lines: bool = bad_col.iter().any(|b: &bool| *b) || bad_row.iter().any(|b: &bool| *b);
     if has_lines {
         let snap: Vec<[f32; 4]> = dst_px.to_vec();
@@ -158,7 +170,13 @@ pub(crate) fn calibrate_optimized(
         .enumerate()
         .for_each(|(idx, dst): (usize, &mut [f32; 4])| {
             let lp: [f32; 4] = light_px[idx];
-            if lp[3] <= 0.0 || !lp[0].is_finite() || !lp[1].is_finite() || !lp[2].is_finite() {
+            let l_fin: bool =
+                lp[0].is_finite() && lp[1].is_finite() && lp[2].is_finite() && lp[3].is_finite();
+            if !l_fin {
+                *dst = [0.0; 4];
+                return;
+            }
+            if lp[3] <= 0.0 {
                 return;
             }
             let bp: [f32; 4] = match bias_px {
@@ -174,10 +192,13 @@ pub(crate) fn calibrate_optimized(
                 None => [1.0; 4],
             };
             for ch in 0..3 {
-                let thermal: f32 = dp[ch] - bp[ch];
-                let mut val: f32 = lp[ch] - bp[ch] - read_pedestal - dark_k[ch] * thermal;
+                let bc: f32 = if bp[ch].is_finite() { bp[ch] } else { 0.0 };
+                let dc: f32 = if dp[ch].is_finite() { dp[ch] } else { 0.0 };
+                let fc: f32 = if fp[ch].is_finite() { fp[ch] } else { 1.0 };
+                let thermal: f32 = dc - bc;
+                let mut val: f32 = lp[ch] - bc - read_pedestal - dark_k[ch] * thermal;
                 if flat_px.is_some() {
-                    let f_val: f32 = (fp[ch] * flat_norm[ch]).max(MIN_FLAT_FLOOR);
+                    let f_val: f32 = (fc * flat_norm[ch]).max(MIN_FLAT_FLOOR);
                     val /= f_val;
                 }
                 dst[ch] = (val + output_pedestal).max(0.0);

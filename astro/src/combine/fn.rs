@@ -55,8 +55,37 @@ pub(crate) fn pixel(
     kappa_low: f64,
     kappa_high: f64,
 ) -> Rgba<f32> {
+    let (combined, _, _): (Rgba<f32>, [f32; 4], [f32; 4]) =
+        pixel_with_rejections(samples, frame_weights, values, mode, kappa_low, kappa_high);
+    combined
+}
+
+/// Combines visible samples and reports per-channel low and high rejection fractions.
+///
+/// # Arguments
+///
+/// - `&mut Vec<[f32; 4]>` - Reusable samples for one output pixel.
+/// - `&mut Vec<f64>` - Reusable per-sample frame quality weights matching `samples`.
+/// - `&mut Vec<f64>` - Temporary channel storage reused across the row.
+/// - `Combine` - Integration rule.
+/// - `f64` - Lower kappa clipping multiplier.
+/// - `f64` - Upper kappa clipping multiplier.
+///
+/// # Returns
+///
+/// - `(Rgba<f32>, [f32; 4], [f32; 4])` - Combined pixel, low rejection fraction RGBA and high rejection fraction RGBA.
+pub(crate) fn pixel_with_rejections(
+    samples: &mut Vec<[f32; 4]>,
+    frame_weights: &mut Vec<f64>,
+    values: &mut Vec<f64>,
+    mode: Combine,
+    kappa_low: f64,
+    kappa_high: f64,
+) -> (Rgba<f32>, [f32; 4], [f32; 4]) {
     if mode == Combine::Mean {
-        return mean(samples.iter().copied());
+        let out: Rgba<f32> = mean(samples.iter().copied());
+        let alpha: f32 = out.0[3];
+        return (out, [0.0, 0.0, 0.0, alpha], [0.0, 0.0, 0.0, alpha]);
     }
     let count: usize = samples.len();
     let mut coverage: f64 = 0.0;
@@ -77,15 +106,34 @@ pub(crate) fn pixel(
         frame_weights.truncate(write_idx);
     }
     if samples.is_empty() {
-        return Rgba([0.0; 4]);
+        return (Rgba([0.0; 4]), [0.0; 4], [0.0; 4]);
     }
     let coverage: f64 = coverage / count as f64;
+    let valid_f: f32 = samples.len() as f32;
+    let mut low_rej: [f32; 4] = [0.0, 0.0, 0.0, coverage as f32];
+    let mut high_rej: [f32; 4] = [0.0, 0.0, 0.0, coverage as f32];
     if samples.len() >= 3 && mode == Combine::Sigma {
         let mut bounds: [(f64, f64); COLOR_CHANNELS] = [(0.0, 0.0); COLOR_CHANNELS];
         for (channel, bound) in bounds.iter_mut().enumerate() {
             *bound = channel_bounds(samples, channel, values);
         }
         if samples.iter().any(|p: &[f32; 4]| within_bounds(p, &bounds)) {
+            let mut lo_cnt: [u32; COLOR_CHANNELS] = [0; COLOR_CHANNELS];
+            let mut hi_cnt: [u32; COLOR_CHANNELS] = [0; COLOR_CHANNELS];
+            for p in samples.iter() {
+                for ch in 0..COLOR_CHANNELS {
+                    let v: f64 = f64::from(p[ch]);
+                    if v < bounds[ch].0 - bounds[ch].1 {
+                        lo_cnt[ch] += 1;
+                    } else if v > bounds[ch].0 + bounds[ch].1 {
+                        hi_cnt[ch] += 1;
+                    }
+                }
+            }
+            for ch in 0..COLOR_CHANNELS {
+                low_rej[ch] = lo_cnt[ch] as f32 / valid_f;
+                high_rej[ch] = hi_cnt[ch] as f32 / valid_f;
+            }
             samples.retain(|p: &[f32; 4]| within_bounds(p, &bounds));
         }
     }
@@ -95,7 +143,9 @@ pub(crate) fn pixel(
         Combine::Median | Combine::Maximum => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
                 if samples.len() >= 3 {
-                    clip_channel(samples, channel, values);
+                    let (lo_c, hi_c): (u32, u32) = clip_channel_rej(samples, channel, values);
+                    low_rej[channel] = lo_c as f32 / valid_f;
+                    high_rej[channel] = hi_c as f32 / valid_f;
                 } else {
                     fill_channel(samples, channel, values);
                 }
@@ -116,22 +166,34 @@ pub(crate) fn pixel(
         }
         Combine::Winsorized => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
-                *output = winsorized_channel(samples, channel, values, kappa_low, kappa_high);
+                let (val, lo_c, hi_c): (f32, u32, u32) =
+                    winsorized_channel(samples, channel, values, kappa_low, kappa_high);
+                *output = val;
+                low_rej[channel] = lo_c as f32 / valid_f;
+                high_rej[channel] = hi_c as f32 / valid_f;
             }
         }
         Combine::KappaSigma => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
-                *output = kappa_sigma_channel(samples, channel, values, kappa_low, kappa_high);
+                let (val, lo_c, hi_c): (f32, u32, u32) =
+                    kappa_sigma_channel(samples, channel, values, kappa_low, kappa_high);
+                *output = val;
+                low_rej[channel] = lo_c as f32 / valid_f;
+                high_rej[channel] = hi_c as f32 / valid_f;
             }
         }
         Combine::LinearFit => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
-                *output = linear_fit_channel(samples, channel, values, kappa_low, kappa_high);
+                let (val, lo_c, hi_c): (f32, u32, u32) =
+                    linear_fit_channel(samples, channel, values, kappa_low, kappa_high);
+                *output = val;
+                low_rej[channel] = lo_c as f32 / valid_f;
+                high_rej[channel] = hi_c as f32 / valid_f;
             }
         }
         Combine::WeightedMean => {
             for (channel, output) in rgba.iter_mut().enumerate().take(COLOR_CHANNELS) {
-                *output = weighted_channel(
+                let (val, lo_c, hi_c): (f32, u32, u32) = weighted_channel(
                     samples,
                     frame_weights,
                     channel,
@@ -139,14 +201,17 @@ pub(crate) fn pixel(
                     kappa_low,
                     kappa_high,
                 );
+                *output = val;
+                low_rej[channel] = lo_c as f32 / valid_f;
+                high_rej[channel] = hi_c as f32 / valid_f;
             }
         }
     }
     rgba[3] = coverage as f32;
-    Rgba(rgba)
+    (Rgba(rgba), low_rej, high_rej)
 }
 
-/// Computes iterative Winsorized sigma-clipped mean for one RGB channel.
+/// Computes iterative Winsorized sigma-clipped mean and rejection counts for one RGB channel.
 ///
 /// # Arguments
 ///
@@ -158,14 +223,14 @@ pub(crate) fn pixel(
 ///
 /// # Returns
 ///
-/// - `f32` - Robust channel estimate.
+/// - `(f32, u32, u32)` - Robust channel estimate, low rejected count and high rejected count.
 fn winsorized_channel(
     samples: &[[f32; 4]],
     channel: usize,
     values: &mut Vec<f64>,
     kappa_low: f64,
     kappa_high: f64,
-) -> f32 {
+) -> (f32, u32, u32) {
     if samples.len() < 3 {
         return weighted_mean_channel(samples, &[], channel, None);
     }
@@ -205,7 +270,7 @@ fn winsorized_channel(
     weighted_mean_channel(samples, &[], channel, Some((lo, hi)))
 }
 
-/// Computes iterative asymmetric kappa-sigma clipped mean for one RGB channel.
+/// Computes iterative asymmetric kappa-sigma clipped mean and rejection counts for one RGB channel.
 ///
 /// # Arguments
 ///
@@ -217,14 +282,14 @@ fn winsorized_channel(
 ///
 /// # Returns
 ///
-/// - `f32` - Clipped channel mean.
+/// - `(f32, u32, u32)` - Clipped channel mean, low rejected count and high rejected count.
 fn kappa_sigma_channel(
     samples: &[[f32; 4]],
     channel: usize,
     values: &mut Vec<f64>,
     kappa_low: f64,
     kappa_high: f64,
-) -> f32 {
+) -> (f32, u32, u32) {
     if samples.len() < 3 {
         return weighted_mean_channel(samples, &[], channel, None);
     }
@@ -258,7 +323,7 @@ fn kappa_sigma_channel(
     weighted_mean_channel(samples, &[], channel, Some((lo, hi)))
 }
 
-/// Computes quality-weighted mean with optional asymmetric kappa-sigma rejection.
+/// Computes quality-weighted mean with optional asymmetric kappa-sigma rejection and counts.
 ///
 /// # Arguments
 ///
@@ -271,7 +336,7 @@ fn kappa_sigma_channel(
 ///
 /// # Returns
 ///
-/// - `f32` - Quality-weighted channel estimate.
+/// - `(f32, u32, u32)` - Quality-weighted channel estimate, low rejected count and high rejected count.
 fn weighted_channel(
     samples: &[[f32; 4]],
     frame_weights: &[f64],
@@ -279,7 +344,7 @@ fn weighted_channel(
     values: &mut Vec<f64>,
     kappa_low: f64,
     kappa_high: f64,
-) -> f32 {
+) -> (f32, u32, u32) {
     if samples.len() < 3 {
         return weighted_mean_channel(samples, frame_weights, channel, None);
     }
@@ -302,21 +367,28 @@ fn weighted_channel(
 ///
 /// # Returns
 ///
-/// - `f32` - Weighted channel mean, falling back to unclipped mean if all rejected.
+/// - `(f32, u32, u32)` - Weighted channel mean, low rejected count and high rejected count.
 fn weighted_mean_channel(
     samples: &[[f32; 4]],
     frame_weights: &[f64],
     channel: usize,
     bounds: Option<(f64, f64)>,
-) -> f32 {
+) -> (f32, u32, u32) {
     let mut sum: f64 = 0.0;
     let mut weight_sum: f64 = 0.0;
+    let mut lo_rej: u32 = 0;
+    let mut hi_rej: u32 = 0;
     for (idx, sample) in samples.iter().enumerate() {
         let val: f64 = f64::from(sample[channel]);
-        if let Some((lo, hi)) = bounds
-            && (val < lo || val > hi)
-        {
-            continue;
+        if let Some((lo, hi)) = bounds {
+            if val < lo {
+                lo_rej += 1;
+                continue;
+            }
+            if val > hi {
+                hi_rej += 1;
+                continue;
+            }
         }
         let q: f64 = frame_weights.get(idx).copied().unwrap_or(1.0).max(0.05);
         let w: f64 = f64::from(sample[3].clamp(0.0, 1.0)) * q;
@@ -324,15 +396,15 @@ fn weighted_mean_channel(
         weight_sum += w;
     }
     if weight_sum > 0.0 {
-        return (sum / weight_sum) as f32;
+        return ((sum / weight_sum) as f32, lo_rej, hi_rej);
     }
     if bounds.is_some() {
         return weighted_mean_channel(samples, frame_weights, channel, None);
     }
-    0.0
+    (0.0, 0, 0)
 }
 
-/// Computes per-pixel iterative linear-fit residual clipped mean for one RGB channel.
+/// Computes per-pixel iterative linear-fit residual clipped mean and rejection counts for one channel.
 ///
 /// # Arguments
 ///
@@ -344,14 +416,14 @@ fn weighted_mean_channel(
 ///
 /// # Returns
 ///
-/// - `f32` - Robust residual-clipped channel mean.
+/// - `(f32, u32, u32)` - Robust residual-clipped channel mean, low rejected count and high rejected count.
 fn linear_fit_channel(
     samples: &[[f32; 4]],
     channel: usize,
     values: &mut Vec<f64>,
     kappa_low: f64,
     kappa_high: f64,
-) -> f32 {
+) -> (f32, u32, u32) {
     if samples.len() < 4 {
         return kappa_sigma_channel(samples, channel, values, kappa_low, kappa_high);
     }
@@ -458,10 +530,6 @@ fn mad_sigma_scratch(values: &mut Vec<f64>, center: f64) -> f64 {
 /// - `&[[f32; 4]]` - Straight RGBA samples from the selected frames.
 /// - `usize` - Color channel index.
 /// - `&mut Vec<f64>` - Temporary channel storage reused across the row.
-///
-/// # Returns
-///
-/// - `()` - The buffer contains the requested channel values.
 fn fill_channel(samples: &[[f32; 4]], channel: usize, values: &mut Vec<f64>) {
     values.clear();
     values.extend(samples.iter().map(|p: &[f32; 4]| f64::from(p[channel])));
@@ -493,7 +561,7 @@ fn channel_bounds(samples: &[[f32; 4]], channel: usize, values: &mut Vec<f64>) -
     (center, radius)
 }
 
-/// Retains one channel's values inside its robust rejection radius.
+/// Retains one channel's values inside its robust rejection radius and counts clipped samples.
 ///
 /// # Arguments
 ///
@@ -503,16 +571,29 @@ fn channel_bounds(samples: &[[f32; 4]], channel: usize, values: &mut Vec<f64>) -
 ///
 /// # Returns
 ///
-/// - `()` - The buffer contains only accepted values for the requested channel.
-fn clip_channel(samples: &[[f32; 4]], channel: usize, values: &mut Vec<f64>) {
+/// - `(u32, u32)` - Count of samples rejected low and rejected high.
+fn clip_channel_rej(samples: &[[f32; 4]], channel: usize, values: &mut Vec<f64>) -> (u32, u32) {
     let (center, radius): (f64, f64) = channel_bounds(samples, channel, values);
+    let lo: f64 = center - radius;
+    let hi: f64 = center + radius;
     values.clear();
-    values.extend(
-        samples
-            .iter()
-            .map(|p: &[f32; 4]| f64::from(p[channel]))
-            .filter(|value: &f64| (*value - center).abs() <= radius),
-    );
+    let mut lo_c: u32 = 0;
+    let mut hi_c: u32 = 0;
+    for p in samples {
+        let v: f64 = f64::from(p[channel]);
+        if v < lo {
+            lo_c += 1;
+        } else if v > hi {
+            hi_c += 1;
+        } else {
+            values.push(v);
+        }
+    }
+    if values.is_empty() {
+        fill_channel(samples, channel, values);
+        return (0, 0);
+    }
+    (lo_c, hi_c)
 }
 
 /// Reports whether a sample lies inside every RGB rejection bound.
@@ -604,6 +685,24 @@ pub(crate) fn median(values: &mut [f64]) -> f64 {
             return v[1].min(v[3]);
         }
         return v[2].min(v[4]);
+    }
+    if n <= 12 {
+        let mut buf: [f64; 12] = [0.0; 12];
+        buf[..n].copy_from_slice(values);
+        for i in 1..n {
+            let key: f64 = buf[i];
+            let mut j: usize = i;
+            while j > 0 && buf[j - 1] > key {
+                buf[j] = buf[j - 1];
+                j -= 1;
+            }
+            buf[j] = key;
+        }
+        return if n.is_multiple_of(2) {
+            buf[n / 2 - 1].midpoint(buf[n / 2])
+        } else {
+            buf[n / 2]
+        };
     }
     let (lower, middle, _): (&mut [f64], &mut f64, &mut [f64]) =
         values.select_nth_unstable_by(n / 2, f64::total_cmp);
