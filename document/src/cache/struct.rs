@@ -135,6 +135,8 @@ pub(crate) struct CompositeCacheKey {
 
 /// Cached full-frame rasterized [`VectorMask`] plane.
 pub(crate) struct VectorMaskCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Target document dimensions.
     pub(crate) dims: (u32, u32),
     /// Exact vector mask definition.
@@ -147,6 +149,8 @@ pub(crate) struct VectorMaskCacheEntry {
 
 /// Cached full-frame feathered raster mask plane.
 pub(crate) struct FeatheredMaskCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Backing raw mask allocation identity.
     pub(crate) src_arc: Arc<[f32]>,
     /// Document dimensions.
@@ -161,6 +165,8 @@ pub(crate) struct FeatheredMaskCacheEntry {
 
 /// Cached rasterized [`ShapeLayer`] image.
 pub(crate) struct ShapeCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Target dimensions.
     pub(crate) dims: (u32, u32),
     /// Exact shape definition.
@@ -173,6 +179,8 @@ pub(crate) struct ShapeCacheEntry {
 
 /// Cached rasterized [`TextLayerData`] image.
 pub(crate) struct TextCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Target dimensions.
     pub(crate) dims: (u32, u32),
     /// Exact typography definition.
@@ -185,6 +193,8 @@ pub(crate) struct TextCacheEntry {
 
 /// Cached rendered [`SmartObject`] canvas image.
 pub(crate) struct SmartCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Immutable source image allocation identity.
     pub(crate) source_arc: Arc<Rgba32FImage>,
     /// Target canvas dimensions.
@@ -203,6 +213,8 @@ pub(crate) struct SmartCacheEntry {
 
 /// Cached full-frame [`CachedStyleHalos`] entry.
 pub(crate) struct StyleHalosCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Exact silhouette and style key.
     pub(crate) key: StyleHalosKey,
     /// Cached halo planes.
@@ -211,6 +223,8 @@ pub(crate) struct StyleHalosCacheEntry {
 
 /// Cached rendered full-document or bottom-prefix composite image.
 pub(crate) struct CompositeCacheEntry {
+    /// Owning document identifier.
+    pub(crate) doc_id: u64,
     /// Exact stack fingerprint key.
     pub(crate) key: CompositeCacheKey,
     /// Rendered linear RGBA32F composite.
@@ -219,9 +233,30 @@ pub(crate) struct CompositeCacheEntry {
     pub(crate) bytes: usize,
 }
 
-/// Bounded LRU process-wide render cache holding revision-keyed raster, mask, style-halo, and composite buffers.
+/// Per-document byte footprint and hit/miss counters stored inside one cache shard.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DocCacheStats {
+    /// Live cached bytes owned by this document.
+    pub(crate) bytes: usize,
+    /// Live cached entries owned by this document.
+    pub(crate) entries: usize,
+    /// Cumulative cache hits for this document.
+    pub(crate) hits: u64,
+    /// Cumulative cache misses for this document.
+    pub(crate) misses: u64,
+}
+
+/// RAII ownership handle isolating a document's sharded cache partition and reclaiming it on final drop.
+#[derive(Debug, Getter)]
+pub(crate) struct DocCacheGuard {
+    /// Unique monotonic document identifier.
+    #[get(pub(crate), type(copy))]
+    pub(crate) doc_id: u64,
+}
+
+/// One independent shard of the 16-way sharded bounded LRU render cache.
 #[derive(Default)]
-pub(crate) struct RenderCache {
+pub(crate) struct CacheShard {
     /// Cached vector mask planes.
     pub(crate) vector_masks: VecDeque<VectorMaskCacheEntry>,
     /// Cached feathered raster mask planes.
@@ -236,6 +271,68 @@ pub(crate) struct RenderCache {
     pub(crate) style_halos: VecDeque<StyleHalosCacheEntry>,
     /// Cached full-frame and prefix layer-stack composites.
     pub(crate) composites: VecDeque<CompositeCacheEntry>,
-    /// Running approximate memory footprint across all cached payloads.
-    pub(crate) total_bytes: usize,
+    /// Per-document byte accounting and telemetry inside this shard.
+    pub(crate) doc_stats: BTreeMap<u64, DocCacheStats>,
+    /// Running approximate memory footprint across all entries in this shard.
+    pub(crate) shard_bytes: usize,
+    /// Total live entry count across all tables in this shard.
+    pub(crate) shard_entries: usize,
+}
+
+/// Process-wide 16-way sharded render cache with per-document fairness quotas and atomic telemetry.
+pub(crate) struct ShardedRenderCache {
+    /// Independent cache shards indexed by `doc_id & 15`.
+    pub(crate) shards: [Mutex<CacheShard>; RENDER_CACHE_SHARDS],
+    /// Configurable global memory budget in bytes.
+    pub(crate) budget_bytes: AtomicUsize,
+    /// Exact total cached bytes across all shards.
+    pub(crate) global_bytes: AtomicUsize,
+    /// Exact total cached entries across all shards.
+    pub(crate) global_entries: AtomicUsize,
+    /// Number of documents currently holding nonzero cached bytes.
+    pub(crate) active_docs: AtomicUsize,
+    /// Cumulative cache hits across all shards.
+    pub(crate) global_hits: AtomicU64,
+    /// Cumulative cache misses across all shards.
+    pub(crate) global_misses: AtomicU64,
+    /// Cumulative cache evictions across all shards.
+    pub(crate) global_evictions: AtomicU64,
+}
+
+/// Snapshot of global and per-document sharded render cache memory usage and telemetry.
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, PartialEq)]
+pub struct RenderCacheStats {
+    /// Total cached bytes across all 16 render cache shards.
+    #[get(type(copy))]
+    pub(crate) global_bytes: usize,
+    /// Cumulative cache hits across all shards.
+    #[get(type(copy))]
+    pub(crate) global_hits: u64,
+    /// Cumulative cache misses across all shards.
+    #[get(type(copy))]
+    pub(crate) global_misses: u64,
+    /// Cumulative entry evictions across all shards.
+    #[get(type(copy))]
+    pub(crate) global_evictions: u64,
+    /// Total live cached entries across all shards.
+    #[get(type(copy))]
+    pub(crate) global_entries: usize,
+    /// Number of documents currently holding nonzero cached bytes.
+    #[get(type(copy))]
+    pub(crate) active_documents: usize,
+    /// Unique identifier of the queried document.
+    #[get(type(copy))]
+    pub(crate) doc_id: u64,
+    /// Cached bytes currently attributed to `doc_id`.
+    #[get(type(copy))]
+    pub(crate) doc_bytes: usize,
+    /// Cumulative cache hits recorded for `doc_id`.
+    #[get(type(copy))]
+    pub(crate) doc_hits: u64,
+    /// Cumulative cache misses recorded for `doc_id`.
+    #[get(type(copy))]
+    pub(crate) doc_misses: u64,
+    /// Live cached entries currently attributed to `doc_id`.
+    #[get(type(copy))]
+    pub(crate) doc_entries: usize,
 }

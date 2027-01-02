@@ -66,3 +66,11 @@ impl GroupFingerprint {
         }
     }
 }
+
+/// Automatic sharded cache partition cleanup when the final clone of a document drops.
+impl Drop for DocCacheGuard {
+    /// Evicts any cached render buffers and telemetry owned by this document identifier.
+    fn drop(&mut self) {
+        release_doc_render_cache(self.get_doc_id());
+    }
+}

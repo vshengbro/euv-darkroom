@@ -605,6 +605,7 @@ impl Document {
             cursor: 0,
         };
         Ok(Document {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         })
@@ -786,6 +787,7 @@ impl Document {
             cursor: 0,
         };
         Ok(Document {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         })

@@ -21,6 +21,7 @@ mod vector;
 
 pub use {
     brush::{BrushPreset, MixerBrushConfig, TonalRange},
+    cache::RenderCacheStats,
     comp::{LayerComp, LayerCompEntry},
     darkroom_core::{BlendMode, ResampleFilter},
     document::{
@@ -79,11 +80,15 @@ use {
     rayon::prelude::*,
     serde::{Deserialize, Serialize},
     std::{
-        collections::{BTreeMap, VecDeque},
+        array::from_fn,
+        collections::{BTreeMap, HashSet, VecDeque},
         f32::consts::{PI, TAU},
         io::{Read, Write},
-        mem::swap,
+        mem::{size_of, swap},
         num::{ParseFloatError, ParseIntError},
-        sync::{Arc, Mutex, MutexGuard, OnceLock},
+        sync::{
+            Arc, Mutex, MutexGuard, OnceLock,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
     },
 };

@@ -1043,6 +1043,7 @@ pub(crate) fn tree_has_feathered_masks(nodes: &[RenderNode], state: &State) -> b
 ///
 /// # Arguments
 ///
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `&State` - Document state.
 /// - `RenderRect` - Working rectangle in global coordinates.
 /// - `(u32, u32)` - Full document dimensions.
@@ -1052,6 +1053,7 @@ pub(crate) fn tree_has_feathered_masks(nodes: &[RenderNode], state: &State) -> b
 ///
 /// - `Vec<PreparedLayer>` - Precomputed per-layer caches indexed by layer index.
 pub(crate) fn prepare_layers_for_rect_from(
+    doc_id: u64,
     state: &State,
     work: RenderRect,
     doc_dims: (u32, u32),
@@ -1094,10 +1096,12 @@ pub(crate) fn prepare_layers_for_rect_from(
                 let feather: f32 = layer.get_mask_feather();
                 if full_frame {
                     (
-                        Some(cached_feathered_mask(raw_arc, doc_dims, feather)),
+                        Some(cached_feathered_mask(doc_id, raw_arc, doc_dims, feather)),
                         None,
                     )
-                } else if let Some(hit) = lookup_feathered_mask_cached(raw_arc, doc_dims, feather) {
+                } else if let Some(hit) =
+                    lookup_feathered_mask_cached(doc_id, raw_arc, doc_dims, feather)
+                {
                     (Some(hit), None)
                 } else {
                     let mut cropped: Vec<f32> = vec![0.0; ww * wh];
@@ -1125,8 +1129,8 @@ pub(crate) fn prepare_layers_for_rect_from(
                         .filter(|vm: &&VectorMask| vm.get_enabled())
                 {
                     if full_frame {
-                        (Some(cached_vector_mask(vm, doc_dims)), None)
-                    } else if let Some(hit) = lookup_vector_mask_cached(vm, doc_dims) {
+                        (Some(cached_vector_mask(doc_id, vm, doc_dims)), None)
+                    } else if let Some(hit) = lookup_vector_mask_cached(doc_id, vm, doc_dims) {
                         (Some(hit), None)
                     } else {
                         (
@@ -1251,6 +1255,7 @@ pub(crate) fn crossfade_straight_rgba(base: [f32; 4], target: [f32; 4], eff: f32
 ///
 /// # Arguments
 ///
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `&[RenderNode]` - Hierarchical render tree.
 /// - `&State` - Document snapshot.
 /// - `&[PreparedLayer]` - Precomputed per-layer caches.
@@ -1261,6 +1266,7 @@ pub(crate) fn crossfade_straight_rgba(base: [f32; 4], target: [f32; 4], eff: f32
 ///
 /// - `Rgba32FImage` - Rendered straight-alpha linear HDR pixels for `work`.
 pub(crate) fn render_tree_for_rect(
+    doc_id: u64,
     nodes: &[RenderNode],
     state: &State,
     prepared: &[PreparedLayer],
@@ -1268,6 +1274,7 @@ pub(crate) fn render_tree_for_rect(
     doc_dims: (u32, u32),
 ) -> Rgba32FImage {
     let ctx: RenderContext<'_> = RenderContext {
+        doc_id,
         state,
         prepared,
         work,
@@ -1289,6 +1296,7 @@ pub(crate) fn render_tree_for_rect(
 ///
 /// # Arguments
 ///
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `&[RenderNode]` - Suffix render nodes ordered bottom-to-top.
 /// - `&State` - Document snapshot.
 /// - `&[PreparedLayer]` - Precomputed per-layer caches.
@@ -1300,6 +1308,7 @@ pub(crate) fn render_tree_for_rect(
 ///
 /// - `Rgba32FImage` - Rendered pixels for `work`.
 pub(crate) fn render_tree_from_prefix(
+    doc_id: u64,
     nodes: &[RenderNode],
     state: &State,
     prepared: &[PreparedLayer],
@@ -1323,7 +1332,7 @@ pub(crate) fn render_tree_from_prefix(
         )
         .to_image()
     };
-    render_tree_onto_canvas(nodes, state, prepared, work, doc_dims, &mut output);
+    render_tree_onto_canvas(doc_id, nodes, state, prepared, work, doc_dims, &mut output);
     output
 }
 
@@ -1331,6 +1340,7 @@ pub(crate) fn render_tree_from_prefix(
 ///
 /// # Arguments
 ///
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `&[RenderNode]` - Suffix render nodes ordered bottom-to-top.
 /// - `&State` - Document snapshot.
 /// - `&[PreparedLayer]` - Precomputed per-layer caches.
@@ -1338,6 +1348,7 @@ pub(crate) fn render_tree_from_prefix(
 /// - `(u32, u32)` - Full document dimensions.
 /// - `&mut Rgba32FImage` - Pre-rendered prefix canvas updated in place.
 pub(crate) fn render_tree_onto_canvas(
+    doc_id: u64,
     nodes: &[RenderNode],
     state: &State,
     prepared: &[PreparedLayer],
@@ -1346,6 +1357,7 @@ pub(crate) fn render_tree_onto_canvas(
     output: &mut Rgba32FImage,
 ) {
     let ctx: RenderContext<'_> = RenderContext {
+        doc_id,
         state,
         prepared,
         work,
@@ -1845,7 +1857,7 @@ fn render_nodes_styled(
                 let style_halos: Option<ResolvedStyleHalos> = if let Some(style) = style_opt {
                     if !clipped {
                         let halo_key: StyleHalosKey = build_style_halos_key(layer, style, doc_dims);
-                        if let Some(hit) = lookup_style_halos_full(&halo_key) {
+                        if let Some(hit) = lookup_style_halos_full(ctx.doc_id, &halo_key) {
                             Some(ResolvedStyleHalos {
                                 halos: hit,
                                 halo_dims: doc_dims,
@@ -1880,7 +1892,7 @@ fn render_nodes_styled(
                                     style,
                                 ));
                             if full_frame {
-                                store_style_halos_full(halo_key, Arc::clone(&computed));
+                                store_style_halos_full(ctx.doc_id, halo_key, Arc::clone(&computed));
                             }
                             Some(ResolvedStyleHalos {
                                 halos: computed,
@@ -2613,11 +2625,15 @@ fn scan_nontransparent_row(y: usize, scan: &LayerAlphaScan<'_>) -> Option<(usize
 /// # Arguments
 ///
 /// - `&Layer` - Layer to inspect.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
 /// - `Option<(u32, u32, u32, u32)>` - Tight `(min_x, min_y, width, height)` or `None` when fully transparent.
-pub(crate) fn layer_nontransparent_bounds(layer: &Layer) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn layer_nontransparent_bounds(
+    layer: &Layer,
+    doc_id: u64,
+) -> Option<(u32, u32, u32, u32)> {
     let image: &Rgba32FImage = layer.get_image();
     let dims: (u32, u32) = image.dimensions();
     let w: usize = dims.0 as usize;
@@ -2631,10 +2647,9 @@ pub(crate) fn layer_nontransparent_bounds(layer: &Layer) -> Option<(u32, u32, u3
         .filter(|adj: &&LayerAdjustment| adj.is_fill_layer());
     let has_raster_mask: bool = layer.get_mask_enabled() && layer.mask.is_some();
     let feathered_mask: Option<Arc<[f32]>> = if has_raster_mask && layer.get_mask_feather() > 0.0 {
-        layer
-            .mask
-            .as_ref()
-            .map(|arc: &Arc<[f32]>| cached_feathered_mask(arc, dims, layer.get_mask_feather()))
+        layer.mask.as_ref().map(|arc: &Arc<[f32]>| {
+            cached_feathered_mask(doc_id, arc, dims, layer.get_mask_feather())
+        })
     } else {
         None
     };
@@ -2649,7 +2664,7 @@ pub(crate) fn layer_nontransparent_bounds(layer: &Layer) -> Option<(u32, u32, u3
         .vector_mask
         .as_ref()
         .filter(|vm: &&VectorMask| vm.get_enabled())
-        .map(|vm: &VectorMask| cached_vector_mask(vm, dims));
+        .map(|vm: &VectorMask| cached_vector_mask(doc_id, vm, dims));
     let vector_mask: Option<&[f32]> = vector_mask_arc.as_deref();
     let scan: LayerAlphaScan<'_> = LayerAlphaScan {
         dims,
@@ -2698,4 +2713,116 @@ pub(crate) fn layer_nontransparent_bounds(layer: &Layer) -> Option<(u32, u32, u3
         (max_x - min_x + 1) as u32,
         (max_y - min_y + 1) as u32,
     ))
+}
+
+/// Accumulates deduplicated heap and structural memory bytes owned by one [`State`] snapshot.
+///
+/// # Arguments
+///
+/// - `&State` - Document snapshot to account for.
+/// - `&mut HashSet<usize>` - Already-counted state pointer addresses.
+/// - `&mut HashSet<usize>` - Already-counted `Arc<Rgba32FImage>` pointer addresses.
+/// - `&mut HashSet<usize>` - Already-counted `Arc<[f32]>` plane pointer addresses.
+///
+/// # Returns
+///
+/// - `usize` - Newly counted bytes not shared with previously visited snapshots.
+fn accumulate_state_memory_bytes(
+    state: &State,
+    seen_states: &mut HashSet<usize>,
+    seen_images: &mut HashSet<usize>,
+    seen_planes: &mut HashSet<usize>,
+) -> usize {
+    let state_ptr: usize = (state as *const State) as usize;
+    if !seen_states.insert(state_ptr) {
+        return 0;
+    }
+    let mut total: usize = size_of::<State>()
+        + state.get_layers().len() * size_of::<Layer>()
+        + state.get_groups().len() * size_of::<LayerGroup>();
+    for layer in state.get_layers() {
+        let img_arc: &Arc<Rgba32FImage> = layer.get_image();
+        let img_ptr: usize = Arc::as_ptr(img_arc) as usize;
+        if seen_images.insert(img_ptr) {
+            total = total.saturating_add(img_arc.as_raw().len() * size_of::<f32>());
+        }
+        if let Some(mask_arc) = layer.mask.as_ref() {
+            let ptr: usize = Arc::as_ptr(mask_arc) as *const f32 as usize;
+            if seen_planes.insert(ptr) {
+                total = total.saturating_add(mask_arc.len() * size_of::<f32>());
+            }
+        }
+        if let Some(smart) = layer.get_smart_object() {
+            let src_arc: &Arc<Rgba32FImage> = smart.get_source();
+            let src_ptr: usize = Arc::as_ptr(src_arc) as usize;
+            if seen_images.insert(src_ptr) {
+                total = total.saturating_add(src_arc.as_raw().len() * size_of::<f32>());
+            }
+            for filter in smart.get_filters() {
+                if let SmartFilterKind::DisplacementMap { map_rg, .. } = filter.get_kind() {
+                    total = total.saturating_add(map_rg.len() * size_of::<[f32; 2]>());
+                }
+            }
+        }
+    }
+    if let Some(sel_arc) = state.selection.as_ref() {
+        let ptr: usize = Arc::as_ptr(sel_arc) as *const f32 as usize;
+        if seen_planes.insert(ptr) {
+            total = total.saturating_add(sel_arc.len() * size_of::<f32>());
+        }
+    }
+    for chan_arc in state.get_channels().values() {
+        let ptr: usize = Arc::as_ptr(chan_arc) as *const f32 as usize;
+        if seen_planes.insert(ptr) {
+            total = total.saturating_add(chan_arc.len() * size_of::<f32>());
+        }
+    }
+    for group in state.get_groups() {
+        if let Some(gmask_arc) = group.mask.as_ref() {
+            let ptr: usize = Arc::as_ptr(gmask_arc) as *const f32 as usize;
+            if seen_planes.insert(ptr) {
+                total = total.saturating_add(gmask_arc.len() * size_of::<f32>());
+            }
+        }
+    }
+    total
+}
+
+/// Computes deduplicated live RAM footprint in bytes across the active state and retained history snapshots.
+///
+/// # Arguments
+///
+/// - `&State` - Active document snapshot.
+/// - `&History` - Retained undo and redo snapshot history.
+///
+/// # Returns
+///
+/// - `usize` - Approximate deduplicated memory footprint in bytes.
+pub(crate) fn document_memory_footprint_bytes(state: &State, history: &History) -> usize {
+    let mut seen_states: HashSet<usize> = HashSet::new();
+    let mut seen_images: HashSet<usize> = HashSet::new();
+    let mut seen_planes: HashSet<usize> = HashSet::new();
+    let mut total: usize = size_of::<Document>()
+        + size_of::<History>()
+        + history.get_states().len() * size_of::<Arc<State>>()
+        + history
+            .get_labels()
+            .iter()
+            .map(|label: &String| size_of::<String>() + label.capacity())
+            .sum::<usize>();
+    total = total.saturating_add(accumulate_state_memory_bytes(
+        state,
+        &mut seen_states,
+        &mut seen_images,
+        &mut seen_planes,
+    ));
+    for snap in history.get_states() {
+        total = total.saturating_add(accumulate_state_memory_bytes(
+            snap.as_ref(),
+            &mut seen_states,
+            &mut seen_images,
+            &mut seen_planes,
+        ));
+    }
+    total
 }

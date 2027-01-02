@@ -250,6 +250,7 @@ impl Document {
             cursor: 0,
         };
         Self {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         }

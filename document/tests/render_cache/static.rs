@@ -1,3 +1,3 @@
 use super::*;
 
-pub(super) static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());

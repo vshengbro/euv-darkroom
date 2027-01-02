@@ -373,6 +373,7 @@ impl Document {
             cursor: 0,
         };
         Ok(Self {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         })
@@ -426,6 +427,7 @@ impl Document {
             cursor: 0,
         };
         Ok(Self {
+            cache_owner: allocate_doc_cache_owner(),
             state,
             history: Arc::new(history),
         })
@@ -443,7 +445,7 @@ impl Document {
     ///
     /// - `Rgba32FImage` - The rendered straight-alpha linear HDR image.
     pub fn render(&self) -> Rgba32FImage {
-        self.get_state().render_all()
+        self.get_state().render_all_for_doc(self.doc_id())
     }
 
     /// Composites only the requested dirty rectangle `(x, y, width, height)` in global coordinates.
@@ -471,7 +473,9 @@ impl Document {
     ) -> Result<Rgba32FImage, String> {
         let dims: (u32, u32) = self.get_state().dimensions();
         let _: (u32, u32) = rect_bounds(x, y, width, height, dims)?;
-        Ok(self.get_state().render_region_inner(x, y, width, height))
+        Ok(self
+            .get_state()
+            .render_region_for_doc(self.doc_id(), x, y, width, height))
     }
 
     /// Returns all hierarchical layer groups defined in this document.
@@ -667,6 +671,141 @@ impl Document {
         clear_global_render_cache();
     }
 
+    /// Returns this document's unique monotonic identifier used for sharded cache isolation.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Unique document identifier.
+    pub fn doc_id(&self) -> u64 {
+        self.get_cache_owner().get_doc_id()
+    }
+
+    /// Evicts all render cache entries belonging exclusively to this document.
+    pub fn evict_render_cache(&self) {
+        evict_doc_render_cache(self.doc_id());
+    }
+
+    /// Returns global and per-document sharded render cache telemetry for this document.
+    ///
+    /// # Returns
+    ///
+    /// - `RenderCacheStats` - Current cache bytes, entries, hits, misses, and evictions.
+    pub fn render_cache_stats(&self) -> RenderCacheStats {
+        query_render_cache_stats(self.doc_id())
+    }
+
+    /// Configures the global single-process render cache byte budget and trims over-quota owners.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum global render cache footprint in bytes.
+    pub fn set_render_cache_budget_bytes(max_bytes: usize) {
+        set_global_render_cache_budget(max_bytes);
+    }
+
+    /// Returns the active global single-process render cache byte budget.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Global render cache byte limit.
+    pub fn render_cache_budget_bytes() -> usize {
+        get_global_render_cache_budget()
+    }
+
+    /// Creates an O(1) copy-on-write fork sharing immutable pixel buffers under a distinct [`Document::doc_id`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Independent CoW forked document.
+    pub fn fork_cow(&self) -> Self {
+        Self {
+            cache_owner: allocate_doc_cache_owner(),
+            state: Arc::clone(self.get_state()),
+            history: Arc::clone(self.get_history()),
+        }
+    }
+
+    /// Computes deduplicated live RAM footprint in bytes across the active state and retained history snapshots.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Approximate deduplicated memory footprint in bytes.
+    pub fn memory_footprint_bytes(&self) -> usize {
+        document_memory_footprint_bytes(self.get_state(), self.get_history())
+    }
+
+    /// Compacts redo and oldest undo snapshots until deduplicated memory stays within `max_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Target maximum footprint in bytes while always preserving the live state.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of history snapshots pruned.
+    pub fn compact_history_to_budget(&mut self, max_bytes: usize) -> usize {
+        if document_memory_footprint_bytes(self.get_state(), self.get_history()) <= max_bytes {
+            return 0;
+        }
+        let state_ref: Arc<State> = Arc::clone(self.get_state());
+        let history: &mut History = Arc::make_mut(self.get_mut_history());
+        let mut pruned: usize = 0;
+        while history.get_states().len() > history.get_cursor() + 1
+            && document_memory_footprint_bytes(&state_ref, history) > max_bytes
+        {
+            history.get_mut_states().pop();
+            history.get_mut_labels().pop();
+            pruned += 1;
+        }
+        while history.get_cursor() > 0
+            && document_memory_footprint_bytes(&state_ref, history) > max_bytes
+        {
+            history.get_mut_states().remove(0);
+            history.get_mut_labels().remove(0);
+            let next_cursor: usize = history.get_cursor() - 1;
+            history.set_cursor(next_cursor);
+            pruned += 1;
+        }
+        pruned
+    }
+
+    /// Renders multiple documents in parallel across their isolated sharded caches in input order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Document]` - Slice of documents to render concurrently.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Rgba32FImage>` - Rendered linear HDR images matching input order.
+    pub fn render_batch_parallel(docs: &[&Document]) -> Vec<Rgba32FImage> {
+        docs.par_iter()
+            .map(|doc: &&Document| doc.render())
+            .collect()
+    }
+
+    /// Renders multiple `(document, x, y, width, height)` dirty regions in parallel in input order.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&Document, u32, u32, u32, u32)]` - Ordered batch of region render requests.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<Result<Rgba32FImage, String>>` - Per-request rendered tile or bounds error in input order.
+    pub fn render_region_batch_parallel(
+        requests: &[(&Document, u32, u32, u32, u32)],
+    ) -> Vec<Result<Rgba32FImage, String>> {
+        requests
+            .par_iter()
+            .map(
+                |&(doc, x, y, width, height): &(&Document, u32, u32, u32, u32)| {
+                    doc.render_region(x, y, width, height)
+                },
+            )
+            .collect()
+    }
+
     /// Computes the tight axis-aligned bounding box `(x, y, width, height)` of all non-transparent pixels on a layer.
     ///
     /// # Arguments
@@ -684,7 +823,7 @@ impl Document {
         let Some(layer) = layers.get(layer_index) else {
             return Err(ERROR_LAYER_INDEX.to_owned());
         };
-        Ok(layer_nontransparent_bounds(layer))
+        Ok(layer_nontransparent_bounds(layer, self.doc_id()))
     }
 
     /// Sample the visible composite without allocating a canvas or changing history.
@@ -707,7 +846,7 @@ impl Document {
         }
         Some(
             self.get_state()
-                .composite_at(y as usize * width as usize + x as usize),
+                .composite_at(y as usize * width as usize + x as usize, self.doc_id()),
         )
     }
 
@@ -850,7 +989,7 @@ impl Document {
     pub fn edit(&mut self, edit: Edit) -> Result<(), String> {
         let label: String = describe_edit(&edit);
         let mut next: State = self.get_state().as_ref().clone();
-        next.apply(edit)?;
+        next.apply(edit, self.doc_id())?;
         let previous: &State = self.get_state();
         let channels_eq: bool = next.channels.len() == previous.channels.len()
             && next.channels.iter().all(|(k, v): (&String, &Arc<[f32]>)| {
@@ -1438,14 +1577,28 @@ impl State {
     ///
     /// - `Rgba32FImage` - Rendered straight-alpha linear HDR image.
     pub(crate) fn render_all(&self) -> Rgba32FImage {
-        let (width, height): (u32, u32) = self.dimensions();
-        self.render_region_inner(0, 0, width, height)
+        self.render_all_for_doc(SHARED_ANON_DOC_ID)
     }
 
-    /// Render a validated dirty rectangle `(rx, ry, rw, rh)` using L1-cached tiled compositing.
+    /// Render all visible layers using the sharded render cache partition owned by `doc_id`.
     ///
     /// # Arguments
     ///
+    /// - `u64` - Owning document identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Rendered straight-alpha linear HDR image.
+    pub(crate) fn render_all_for_doc(&self, doc_id: u64) -> Rgba32FImage {
+        let (width, height): (u32, u32) = self.dimensions();
+        self.render_region_for_doc(doc_id, 0, 0, width, height)
+    }
+
+    /// Render a validated dirty rectangle `(rx, ry, rw, rh)` using the sharded render cache partition owned by `doc_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier.
     /// - `u32` - Region left column.
     /// - `u32` - Region top row.
     /// - `u32` - Region width.
@@ -1454,18 +1607,25 @@ impl State {
     /// # Returns
     ///
     /// - `Rgba32FImage` - Rendered straight-alpha linear HDR tile.
-    pub(crate) fn render_region_inner(&self, rx: u32, ry: u32, rw: u32, rh: u32) -> Rgba32FImage {
+    pub(crate) fn render_region_for_doc(
+        &self,
+        doc_id: u64,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Rgba32FImage {
         let dims: (u32, u32) = self.dimensions();
         let full_frame: bool = rx == 0 && ry == 0 && rw == dims.0 && rh == dims.1;
         let full_key: CompositeCacheKey = build_composite_key(self, dims);
-        if let Some(hit) = lookup_composite_cache(&full_key) {
+        if let Some(hit) = lookup_composite_cache(doc_id, &full_key) {
             if full_frame {
                 return hit.as_ref().clone();
             }
             return crop_imm(hit.as_ref(), rx, ry, rw, rh).to_image();
         }
         let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
-        if let Some((prefix_len, prefix_img)) = lookup_prefix_composite(&full_key) {
+        if let Some((prefix_len, prefix_img)) = lookup_prefix_composite(doc_id, &full_key) {
             let suffix: &[RenderNode] = &tree[prefix_len..];
             let pad: u32 = if full_frame {
                 0
@@ -1483,11 +1643,18 @@ impl State {
                 h: wy2 - wy,
             };
             let prepared: Vec<PreparedLayer> =
-                prepare_layers_for_rect_from(self, work, dims, prefix_len);
-            let rendered: Rgba32FImage =
-                render_tree_from_prefix(suffix, self, &prepared, work, dims, prefix_img.as_ref());
+                prepare_layers_for_rect_from(doc_id, self, work, dims, prefix_len);
+            let rendered: Rgba32FImage = render_tree_from_prefix(
+                doc_id,
+                suffix,
+                self,
+                &prepared,
+                work,
+                dims,
+                prefix_img.as_ref(),
+            );
             if full_frame {
-                store_composite_cache(full_key, Arc::new(rendered.clone()));
+                store_composite_cache(doc_id, full_key, Arc::new(rendered.clone()));
                 return rendered;
             }
             if wx == rx && wy == ry && work.get_w() == rw && work.get_h() == rh {
@@ -1502,26 +1669,36 @@ impl State {
                 w: dims.0,
                 h: dims.1,
             };
-            let prepared: Vec<PreparedLayer> = prepare_layers_for_rect_from(self, work, dims, 0);
+            let prepared: Vec<PreparedLayer> =
+                prepare_layers_for_rect_from(doc_id, self, work, dims, 0);
             let can_checkpoint: bool = self.get_groups().is_empty()
                 && tree.len() >= 2
                 && !self.get_layers()[self.get_layers().len() - 1].get_clipped();
             if can_checkpoint {
                 let split: usize = tree.len() - 1;
                 let mut canvas: Rgba32FImage =
-                    render_tree_for_rect(&tree[..split], self, &prepared, work, dims);
+                    render_tree_for_rect(doc_id, &tree[..split], self, &prepared, work, dims);
                 let prefix_key: CompositeCacheKey = CompositeCacheKey {
                     layers: full_key.layers[..split].to_vec(),
                     groups: Vec::new(),
                     doc_dims: dims,
                 };
-                store_composite_cache(prefix_key, Arc::new(canvas.clone()));
-                render_tree_onto_canvas(&tree[split..], self, &prepared, work, dims, &mut canvas);
-                store_composite_cache(full_key, Arc::new(canvas.clone()));
+                store_composite_cache(doc_id, prefix_key, Arc::new(canvas.clone()));
+                render_tree_onto_canvas(
+                    doc_id,
+                    &tree[split..],
+                    self,
+                    &prepared,
+                    work,
+                    dims,
+                    &mut canvas,
+                );
+                store_composite_cache(doc_id, full_key, Arc::new(canvas.clone()));
                 return canvas;
             }
-            let rendered: Rgba32FImage = render_tree_for_rect(&tree, self, &prepared, work, dims);
-            store_composite_cache(full_key, Arc::new(rendered.clone()));
+            let rendered: Rgba32FImage =
+                render_tree_for_rect(doc_id, &tree, self, &prepared, work, dims);
+            store_composite_cache(doc_id, full_key, Arc::new(rendered.clone()));
             return rendered;
         }
         let pad: u32 = max_render_halo(&tree, self);
@@ -1535,8 +1712,10 @@ impl State {
             w: wx2 - wx,
             h: wy2 - wy,
         };
-        let prepared: Vec<PreparedLayer> = prepare_layers_for_rect_from(self, work, dims, 0);
-        let rendered: Rgba32FImage = render_tree_for_rect(&tree, self, &prepared, work, dims);
+        let prepared: Vec<PreparedLayer> =
+            prepare_layers_for_rect_from(doc_id, self, work, dims, 0);
+        let rendered: Rgba32FImage =
+            render_tree_for_rect(doc_id, &tree, self, &prepared, work, dims);
         if wx == rx && wy == ry && work.get_w() == rw && work.get_h() == rh {
             return rendered;
         }
@@ -1548,17 +1727,18 @@ impl State {
     /// # Arguments
     ///
     /// - `usize` - Row-major offset in the shared layer dimensions.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `[f32; 4]` - Linear, straight-alpha pixel.
-    fn composite_at(&self, index: usize) -> [f32; 4] {
+    fn composite_at(&self, index: usize, doc_id: u64) -> [f32; 4] {
         let dims: (u32, u32) = self.dimensions();
         let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
         if tree_has_active_styles(&tree, self) || tree_has_feathered_masks(&tree, self) {
             let x: u32 = (index % dims.0 as usize) as u32;
             let y: u32 = (index / dims.0 as usize) as u32;
-            let tile: Rgba32FImage = self.render_region_inner(x, y, 1, 1);
+            let tile: Rgba32FImage = self.render_region_for_doc(doc_id, x, y, 1, 1);
             return tile.get_pixel(0, 0).0;
         }
         let tables: Vec<Option<[Tone; 4]>> =
@@ -1701,20 +1881,15 @@ impl State {
 
     /// Dispatches an edit to the corresponding snapshot operation.
     ///
-    /// - `Edit` - The edit to apply.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<(), String>` - Success or a validation error.
-    ///
     /// # Arguments
     ///
-    /// - `Edit` - A `Edit` parameter.
+    /// - `Edit` - The edit to apply.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Result of the operation; an `Err` variant on failure.
-    fn apply(&mut self, edit: Edit) -> Result<(), String> {
+    fn apply(&mut self, edit: Edit, doc_id: u64) -> Result<(), String> {
         match edit {
             Edit::Add(name, image) => self.add(&name, image)?,
             Edit::Stack(name, image) => {
@@ -1766,18 +1941,18 @@ impl State {
                     .get_mut_name()
                     .clone_from(&name);
             }
-            Edit::Flatten => self.flatten(),
-            Edit::MergeDown => self.merge_down()?,
-            Edit::Rotate => self.rotate()?,
-            Edit::FlipX => self.flip(true)?,
-            Edit::FlipY => self.flip(false)?,
-            Edit::Resize(width, height) => self.resize(width, height)?,
-            Edit::Crop(x, y, width, height) => self.crop(x, y, width, height)?,
+            Edit::Flatten => self.flatten(doc_id),
+            Edit::MergeDown => self.merge_down(doc_id)?,
+            Edit::Rotate => self.rotate(doc_id)?,
+            Edit::FlipX => self.flip(true, doc_id)?,
+            Edit::FlipY => self.flip(false, doc_id)?,
+            Edit::Resize(width, height) => self.resize(width, height, doc_id)?,
+            Edit::Crop(x, y, width, height) => self.crop(x, y, width, height, doc_id)?,
             Edit::TrimOpaque => {
                 let layer: &Layer = &self.get_layers()[self.get_active()];
                 let (x, y, width, height): (u32, u32, u32, u32) = opaque_bounds(layer)?;
                 if (width, height) != self.dimensions() {
-                    self.crop(x, y, width, height)?;
+                    self.crop(x, y, width, height, doc_id)?;
                 }
             }
             Edit::Rect(x, y, width, height) => self.rect(x, y, width, height)?,
@@ -1825,7 +2000,7 @@ impl State {
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].curves = curves;
             }
-            Edit::Move(dx, dy) => self.translate(dx, dy)?,
+            Edit::Move(dx, dy) => self.translate(dx, dy, doc_id)?,
             Edit::Stroke(points, radius, color, tool) => {
                 if !matches!(tool, PaintTool::Mask | PaintTool::Reveal) {
                     self.ensure_pixels_unlocked()?;
@@ -2052,7 +2227,7 @@ impl State {
                     return Err(ERROR_LAYER_LIMIT.into());
                 }
                 let dims: (u32, u32) = self.dimensions();
-                let img: Rgba32FImage = shape.rasterize(dims);
+                let img: Rgba32FImage = shape.rasterize_for_doc(doc_id, dims);
                 self.add(&name, img)?;
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].set_shape(Some(shape));
@@ -2077,7 +2252,7 @@ impl State {
                     return Err(ERROR_LAYER_LIMIT.into());
                 }
                 let dims: (u32, u32) = self.dimensions();
-                let img: Rgba32FImage = text_data.rasterize(dims);
+                let img: Rgba32FImage = text_data.rasterize_for_doc(doc_id, dims);
                 self.add(&name, img)?;
                 let active: usize = self.get_active();
                 self.get_mut_layers()[active].set_text_layer(Some(text_data));
@@ -2092,7 +2267,7 @@ impl State {
                     return Err(ERROR_NOT_TEXT_LAYER.into());
                 }
                 let dims: (u32, u32) = self.dimensions();
-                let img: Rgba32FImage = text_data.rasterize(dims);
+                let img: Rgba32FImage = text_data.rasterize_for_doc(doc_id, dims);
                 let layer: &mut Layer = &mut self.get_mut_layers()[active];
                 layer.set_image(Arc::new(img));
                 layer.set_text_layer(Some(text_data));
@@ -2124,7 +2299,7 @@ impl State {
                     return Err(ERROR_SMART_FILTER_LIMIT.into());
                 }
                 smart.get_mut_filters().push(filter);
-                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                let rendered: Rgba32FImage = smart.render_to_canvas_for_doc(doc_id, dims)?;
                 self.get_mut_layers()[active].set_image(Arc::new(rendered));
             }
             Edit::UpdateSmartFilter(index, filter) => {
@@ -2138,7 +2313,7 @@ impl State {
                     return Err(ERROR_SMART_FILTER_INDEX.into());
                 }
                 smart.get_mut_filters()[index] = filter;
-                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                let rendered: Rgba32FImage = smart.render_to_canvas_for_doc(doc_id, dims)?;
                 self.get_mut_layers()[active].set_image(Arc::new(rendered));
             }
             Edit::RemoveSmartFilter(index) => {
@@ -2151,7 +2326,7 @@ impl State {
                     return Err(ERROR_SMART_FILTER_INDEX.into());
                 }
                 smart.get_mut_filters().remove(index);
-                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                let rendered: Rgba32FImage = smart.render_to_canvas_for_doc(doc_id, dims)?;
                 self.get_mut_layers()[active].set_image(Arc::new(rendered));
             }
             Edit::RasterizeSmartObject => {
@@ -2883,15 +3058,15 @@ impl State {
     }
 
     /// Replaces all layers with one rendered layer.
-    fn flatten(&mut self) {
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier for sharded cache lookups.
+    fn flatten(&mut self, doc_id: u64) {
         let selection: Option<Arc<[f32]>> = self.get_mut_selection().take();
         self.set_selection(None);
         let dims: (u32, u32) = self.dimensions();
-        let document: Document = Document {
-            state: Arc::new(self.clone()),
-            history: Arc::new(History::default()),
-        };
-        let image: Rgba32FImage = document.render();
+        let image: Rgba32FImage = self.render_all_for_doc(doc_id);
         self.set_layers(vec![Layer {
             name: LAYER_FLATTENED_NAME.into(),
             visible: true,
@@ -2931,32 +3106,33 @@ impl State {
 
     /// Composites the active layer onto the layer below it.
     ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier for sharded cache lookups.
+    ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success or a missing-below-layer error.
-    fn merge_down(&mut self) -> Result<(), String> {
+    fn merge_down(&mut self, doc_id: u64) -> Result<(), String> {
         let active: usize = self.get_active();
         if active == 0 {
             return Err("no layer below the active layer".into());
         }
         let below: Layer = self.get_layers()[active - 1].clone();
         let active_layer: Layer = self.get_layers()[active].clone();
-        let document: Document = Document {
-            state: Arc::new(State {
-                layers: vec![below, active_layer],
-                active: 1,
-                selection: None,
-                channels: BTreeMap::new(),
-                groups: Vec::new(),
-                guides: Vec::new(),
-                grid: GridConfig::default(),
-                artboards: Vec::new(),
-                slices: Vec::new(),
-                layer_comps: Vec::new(),
-            }),
-            history: Arc::new(History::default()),
+        let merged: State = State {
+            layers: vec![below, active_layer],
+            active: 1,
+            selection: None,
+            channels: BTreeMap::new(),
+            groups: Vec::new(),
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
+            layer_comps: Vec::new(),
         };
-        let image: Rgba32FImage = document.render();
+        let image: Rgba32FImage = merged.render_all_for_doc(doc_id);
         let below_index: usize = active - 1;
         let below: &mut Layer = &mut self.get_mut_layers()[below_index];
         below.set_image(Arc::new(image));
@@ -3021,10 +3197,14 @@ impl State {
 
     /// Rotates every layer by ninety degrees and clears the selection.
     ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier for sharded cache lookups.
+    ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success.
-    fn rotate(&mut self) -> Result<(), String> {
+    fn rotate(&mut self, doc_id: u64) -> Result<(), String> {
         let dims: (u32, u32) = self.dimensions();
         let new_dims: (u32, u32) = (dims.1, dims.0);
         let rot_mat: [[f64; 3]; 3] = [
@@ -3036,7 +3216,7 @@ impl State {
             let rotated: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
                 let combined: [[f64; 3]; 3] = mat3_mul(rot_mat, smart.get_transform());
                 smart.set_transform(combined);
-                smart.render_to_canvas(new_dims)?
+                smart.render_to_canvas_for_doc(doc_id, new_dims)?
             } else {
                 rotate90(layer.get_image().as_ref())
             };
@@ -3060,11 +3240,12 @@ impl State {
     /// # Arguments
     ///
     /// - `bool` - Whether to flip horizontally rather than vertically.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success.
-    fn flip(&mut self, horizontal: bool) -> Result<(), String> {
+    fn flip(&mut self, horizontal: bool, doc_id: u64) -> Result<(), String> {
         self.ensure_pixels_unlocked()?;
         let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
@@ -3085,7 +3266,7 @@ impl State {
             if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
                 let combined: [[f64; 3]; 3] = mat3_mul(flip_mat, smart.get_transform());
                 smart.set_transform(combined);
-                smart.render_to_canvas(dims)?
+                smart.render_to_canvas_for_doc(doc_id, dims)?
             } else if horizontal {
                 flip_horizontal(self.get_layers()[active].get_image().as_ref())
             } else {
@@ -3111,11 +3292,12 @@ impl State {
     ///
     /// - `u32` - The new width.
     /// - `u32` - The new height.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success or a dimension error.
-    fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+    fn resize(&mut self, width: u32, height: u32, doc_id: u64) -> Result<(), String> {
         validate_dimensions(width, height)?;
         let dims: (u32, u32) = self.dimensions();
         let sx: f64 = f64::from(width) / f64::from(dims.0);
@@ -3129,7 +3311,7 @@ impl State {
             let resized: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
                 let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
                 smart.set_transform(combined);
-                smart.render_to_canvas((width, height))?
+                smart.render_to_canvas_for_doc(doc_id, (width, height))?
             } else {
                 Resampler::resize(
                     layer.get_image().as_ref(),
@@ -3163,11 +3345,12 @@ impl State {
     /// - `u32` - The crop origin y coordinate.
     /// - `u32` - The crop width.
     /// - `u32` - The crop height.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success or a dimension error.
-    fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
+    fn crop(&mut self, x: u32, y: u32, width: u32, height: u32, doc_id: u64) -> Result<(), String> {
         validate_dimensions(width, height)?;
         let dims: (u32, u32) = self.dimensions();
         if u64::from(x) + u64::from(width) > u64::from(dims.0)
@@ -3184,7 +3367,7 @@ impl State {
             let cropped: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
                 let combined: [[f64; 3]; 3] = mat3_mul(crop_mat, smart.get_transform());
                 smart.set_transform(combined);
-                smart.render_to_canvas((width, height))?
+                smart.render_to_canvas_for_doc(doc_id, (width, height))?
             } else {
                 crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image()
             };
@@ -3702,11 +3885,12 @@ impl State {
     ///
     /// - `i32` - The horizontal displacement.
     /// - `i32` - The vertical displacement.
+    /// - `u64` - Owning document identifier for sharded cache lookups.
     ///
     /// # Returns
     ///
     /// - `Result<(), String>` - Success.
-    fn translate(&mut self, dx: i32, dy: i32) -> Result<(), String> {
+    fn translate(&mut self, dx: i32, dy: i32, doc_id: u64) -> Result<(), String> {
         self.ensure_pixels_unlocked()?;
         let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
@@ -3719,7 +3903,7 @@ impl State {
             if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
                 let combined: [[f64; 3]; 3] = mat3_mul(move_mat, smart.get_transform());
                 smart.set_transform(combined);
-                smart.render_to_canvas(dims)?
+                smart.render_to_canvas_for_doc(doc_id, dims)?
             } else {
                 let source: &Rgba32FImage = self.get_layers()[active].get_image();
                 let mut shifted: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);

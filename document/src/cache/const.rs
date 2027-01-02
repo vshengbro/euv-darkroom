@@ -1,3 +1,5 @@
+pub(crate) const RENDER_CACHE_SHARDS: usize = 16;
+pub(crate) const SHARED_ANON_DOC_ID: u64 = 0;
 pub(crate) const MAX_VECTOR_MASK_CACHE: usize = 32;
 pub(crate) const MAX_FEATHERED_MASK_CACHE: usize = 32;
 pub(crate) const MAX_SHAPE_CACHE: usize = 32;

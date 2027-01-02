@@ -113,6 +113,20 @@ impl TextLayerData {
     ///
     /// - `Rgba32FImage` - Rendered transparent-background text layer image.
     pub fn rasterize(&self, dims: (u32, u32)) -> Rgba32FImage {
-        cached_text_raster(self, dims)
+        self.rasterize_for_doc(SHARED_ANON_DOC_ID, dims)
+    }
+
+    /// Rasterizes this text specification using the sharded render cache partition for `doc_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier.
+    /// - `(u32, u32)` - Target canvas `(width, height)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Rendered transparent-background text layer image.
+    pub(crate) fn rasterize_for_doc(&self, doc_id: u64, dims: (u32, u32)) -> Rgba32FImage {
+        cached_text_raster(doc_id, self, dims)
     }
 }
