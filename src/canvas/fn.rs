@@ -1328,13 +1328,15 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
             opacity: 1.0,
         });
     }
-    if cmp_mode == CompareMode::SplitWipe && !comparing && rect.get_width() > 20.0 {
+    let split_active: bool =
+        cmp_mode == CompareMode::SplitWipe && !comparing && rect.get_width() > 20.0;
+    let wipe_x: f32 = if split_active {
         let frac: f32 = d.extras.split_wipe_x.get_untracked().clamp(0.05, 0.95);
-        let wipe_x: f32 = rect.get_x() + rect.get_width() * frac;
+        let wx: f32 = rect.get_x() + rect.get_width() * frac;
         let left_clip: Rect = Rect::new(
             rect.get_x(),
             rect.get_y(),
-            (wipe_x - rect.get_x()).max(0.0),
+            (wx - rect.get_x()).max(0.0),
             rect.get_height(),
         );
         list.push(DrawCommand::PushClip(left_clip));
@@ -1345,6 +1347,41 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
             opacity: 1.0,
         });
         list.push(DrawCommand::PopClip);
+        wx
+    } else {
+        0.0
+    };
+    let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
+    if !comparing {
+        if d.extras.quick_mask.get_untracked() {
+            if let Some(ruby) = &snap.rubylith_texture {
+                list.push(DrawCommand::Image {
+                    rect,
+                    buffer: ruby.clone(),
+                    radius: CornerRadius::all(0.0),
+                    opacity: 1.0,
+                });
+            } else {
+                list.push(DrawCommand::FillRoundedRect {
+                    rect,
+                    color: Color::rgba(220, 38, 38, 42),
+                    radius: CornerRadius::all(0.0),
+                    border: Border::new(1.5, Color::rgba(248, 113, 113, 210)),
+                });
+            }
+        }
+        if (!data || (w >= 32 && h >= 32))
+            && let Some(ants) = &snap.ants_texture
+        {
+            list.push(DrawCommand::Image {
+                rect,
+                buffer: ants.clone(),
+                radius: CornerRadius::all(0.0),
+                opacity: 1.0,
+            });
+        }
+    }
+    if split_active {
         stroke(
             list,
             Point::new(wipe_x, rect.get_y()),
@@ -1391,34 +1428,6 @@ fn draw(d: Desk, bounds: Rect, list: &mut DisplayList) {
             Color::hex(0x6ee7d8),
         );
     }
-    if !comparing {
-        if d.extras.quick_mask.get_untracked() {
-            if let Some(ruby) = &snap.rubylith_texture {
-                list.push(DrawCommand::Image {
-                    rect,
-                    buffer: ruby.clone(),
-                    radius: CornerRadius::all(0.0),
-                    opacity: 1.0,
-                });
-            } else {
-                list.push(DrawCommand::FillRoundedRect {
-                    rect,
-                    color: Color::rgba(220, 38, 38, 42),
-                    radius: CornerRadius::all(0.0),
-                    border: Border::new(1.5, Color::rgba(248, 113, 113, 210)),
-                });
-            }
-        }
-        if !data && let Some(ants) = &snap.ants_texture {
-            list.push(DrawCommand::Image {
-                rect,
-                buffer: ants.clone(),
-                radius: CornerRadius::all(0.0),
-                opacity: 1.0,
-            });
-        }
-    }
-    let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
     draw_guides(list, rect, d.extras.guide_mode.get_untracked(), (w, h));
     if let Some(cb) = d.extras.crop_box.get_untracked() {
         draw_crop_overlay(list, rect, cb);

@@ -386,14 +386,17 @@ pub(crate) fn rasterize_zones_texture(scopes: &ImageScopes) -> ImageBuffer {
     let mut bytes: Vec<u8> = dark_scope_surface(w, h);
     let zones: [f32; 11] = scopes.get_zones();
     let peak: f32 = zones.iter().copied().fold(0.01_f32, f32::max);
+    let bottom_pad: usize = 4;
+    let y_base: usize = h.saturating_sub(bottom_pad);
+    let inner_w: usize = w.saturating_sub(6);
     for (i, &frac) in zones.iter().enumerate() {
-        let x0: usize = (i * w / 11) + 2;
-        let x1: usize = (((i + 1) * w) / 11).saturating_sub(2);
-        let bar_h: usize = ((frac / peak * (h.saturating_sub(6)) as f32).round() as usize)
-            .clamp(3, h.saturating_sub(2));
-        let y0: usize = h.saturating_sub(bar_h);
+        let x0: usize = 3 + (i * inner_w / 11) + 2;
+        let x1: usize = 3 + (((i + 1) * inner_w) / 11).saturating_sub(2);
+        let bar_h: usize = ((frac / peak * (y_base.saturating_sub(6)) as f32).round() as usize)
+            .clamp(3, y_base.saturating_sub(2));
+        let y0: usize = y_base.saturating_sub(bar_h);
         let tone: u8 = ((i as f32 / 10.0) * 225.0 + 25.0) as u8;
-        for y in y0..h {
+        for y in y0..y_base {
             for x in x0..x1 {
                 blend_pixel(&mut bytes, w, h, x, y, [tone, tone, tone, 255]);
             }
@@ -739,7 +742,7 @@ pub(crate) fn refresh_diagnostic_overlay(d: Desk) {
         },
         move |tex: Option<ImageBuffer>| {
             let _: bool = d.extras.diag_texture.set(tex);
-            d.message(DIAG_READY_MSG);
+            d.message(i18n::t_untracked(d, i18n::L_DIAG_READY));
         },
         move |err: String| d.message(&err),
     );
@@ -812,7 +815,7 @@ pub(crate) fn refresh_scopes(d: Desk) {
         move |(scopes, textures): (Arc<ImageScopes>, Arc<ScopeTextures>)| {
             d.extras.scopes.set(Some(scopes));
             d.extras.scope_textures.set(Some(textures));
-            d.message(SCOPES_READY);
+            d.message(i18n::t_untracked(d, i18n::L_SCOPES_READY));
         },
         move |err: String| d.message(&err),
     );
@@ -838,7 +841,7 @@ pub(crate) fn refresh_video_scopes(d: Desk) {
         move |(scopes, textures): (Arc<ImageScopes>, Arc<ScopeTextures>)| {
             d.extras.scopes.set(Some(scopes));
             d.extras.scope_textures.set(Some(textures));
-            d.message(SCOPES_READY);
+            d.message(i18n::t_untracked(d, i18n::L_SCOPES_READY));
         },
         move |err: String| d.message(&err),
     );
@@ -855,14 +858,14 @@ pub(crate) fn run_star_diagnostics(d: Desk) {
     };
     run_cancellable_job(
         d,
-        SCOPES_MEASURE_STARS,
+        i18n::t_untracked(d, i18n::L_SCOPES_STARS),
         move |_cancel: Arc<AtomicBool>| {
             let report: StarFieldReport = Astro::measure_stars(snap.doc.active_image(), 4.5)?;
             Ok(Arc::new(report))
         },
         move |report: Arc<StarFieldReport>| {
             d.extras.stars_report.set(Some(report));
-            d.message(STARS_DIAG_READY);
+            d.message(i18n::t_untracked(d, i18n::L_STARS_DIAG_READY));
         },
     );
 }
@@ -931,26 +934,80 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
     if d.extras.scope_textures.get_untracked().is_none() {
         refresh_scopes(d);
     }
+    let header_and_controls: NodeId = dynamic(move || {
+        let loc: StudioLocale = d.extras.locale.get();
+        let active: DiagnosticOverlay = d.extras.diag_overlay.get();
+        vec![
+            title(i18n::tr(loc, i18n::L_SCOPES_HDR)),
+            equal_row(vec![
+                button(i18n::tr(loc, i18n::L_PHOTO), false, move || {
+                    d.extras.workspace.set(WorkspaceMode::Photo);
+                }),
+                button(i18n::tr(loc, i18n::L_SCOPES_REF), true, move || {
+                    refresh_scopes(d);
+                }),
+                button(i18n::tr(loc, i18n::L_SCOPES_STARS), false, move || {
+                    run_star_diagnostics(d);
+                }),
+            ]),
+            equal_row(vec![
+                button(
+                    i18n::tr(loc, i18n::L_DIAG_OFF),
+                    active == DiagnosticOverlay::None,
+                    move || {
+                        toggle_diagnostic_overlay(d, DiagnosticOverlay::None);
+                    },
+                ),
+                button(
+                    i18n::tr(loc, i18n::L_DIAG_IRE),
+                    active == DiagnosticOverlay::FalseColorIre,
+                    move || toggle_diagnostic_overlay(d, DiagnosticOverlay::FalseColorIre),
+                ),
+                button(
+                    i18n::tr(loc, i18n::L_DIAG_ZEBRA),
+                    active == DiagnosticOverlay::Zebra,
+                    move || toggle_diagnostic_overlay(d, DiagnosticOverlay::Zebra),
+                ),
+                button(
+                    i18n::tr(loc, i18n::L_DIAG_PEAK),
+                    active == DiagnosticOverlay::FocusPeaking,
+                    move || toggle_diagnostic_overlay(d, DiagnosticOverlay::FocusPeaking),
+                ),
+                button(
+                    i18n::tr(loc, i18n::L_DIAG_GAMUT),
+                    active == DiagnosticOverlay::GamutWarning,
+                    move || toggle_diagnostic_overlay(d, DiagnosticOverlay::GamutWarning),
+                ),
+            ]),
+        ]
+    });
     let body: NodeId = dynamic(move || {
+        let loc: StudioLocale = d.extras.locale.get();
         let mut nodes: Vec<NodeId> = Vec::new();
         if let Some(scopes) = d.extras.scopes.get() {
             let p: [f32; 7] = scopes.get_percentiles_luma();
             let lr: LinearRange = scopes.get_linear_range();
-            nodes.push(title(TELEMETRY_TITLE));
+            nodes.push(title(i18n::tr(loc, i18n::L_TELEMETRY_HDR)));
             if let Some(snap) = d.shot.try_get() {
                 let (dw, dh): (u32, u32) = snap.doc.active_image().dimensions();
-                nodes.push(scope_metric(
-                    LABEL_DOC_DIM,
-                    &format!(
+                let dim_val: String = if loc == StudioLocale::En {
+                    format!(
+                        "{dw}×{dh} ({:.1}MP) · {}L",
+                        f64::from(dw) * f64::from(dh) / 1e6,
+                        snap.doc.layers().len()
+                    )
+                } else {
+                    format!(
                         "{dw}×{dh} ({:.1}MP) · {} 层",
                         f64::from(dw) * f64::from(dh) / 1e6,
                         snap.doc.layers().len()
-                    ),
-                ));
+                    )
+                };
+                nodes.push(scope_metric(i18n::tr(loc, i18n::L_DOC_DIM), &dim_val));
             }
             nodes.extend([
                 scope_metric(
-                    LABEL_DR_EV,
+                    i18n::tr(loc, i18n::L_DR_EV),
                     &format!("{:.2} EV", scopes.get_dynamic_range_ev()),
                 ),
                 scope_metric(
@@ -958,7 +1015,7 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                     &format!("{:.3} / {:.3} / {:.3}", p[0], p[3], p[6]),
                 ),
                 scope_metric(
-                    LABEL_CHROMA_HUE,
+                    i18n::tr(loc, i18n::L_CHROMA_HUE),
                     &format!(
                         "{:.1}% · {:.0}°",
                         scopes.get_mean_chroma() * 100.0,
@@ -966,19 +1023,19 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                     ),
                 ),
                 scope_metric(
-                    LABEL_HDR_CLIP,
+                    i18n::tr(loc, i18n::L_HDR_CLIP),
                     &format!("{} / {} px", lr.get_shadows(), lr.get_highlights()),
                 ),
-                title(WAVEFORM_TITLE),
+                title(i18n::tr(loc, i18n::L_WAVEFORM_HDR)),
                 waveform_canvas(d, 64.0),
-                title(PARADE_TITLE),
+                title(i18n::tr(loc, i18n::L_PARADE_HDR)),
                 parade_canvas(d, 64.0),
-                dual_square_scopes(d),
-                title(ZONES_TITLE),
+                dual_square_scopes(d, loc),
+                title(i18n::tr(loc, i18n::L_ZONES_HDR)),
                 zones_canvas(d, 42.0),
             ]);
         } else {
-            nodes.push(label(SCOPES_EMPTY));
+            nodes.push(label(i18n::tr(loc, i18n::L_SCOPES_EMPTY_MSG)));
         }
         if let Some((x, y)) = d.probe.get()
             && let Some(snap) = d.shot.try_get()
@@ -988,15 +1045,18 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                 .sample_composite(x, y)
                 .unwrap_or_else(|| snap.doc.active_image().get_pixel(x, y).0);
             let sample: ColorSample = ColorSample::from_linear(pixel);
-            nodes.push(title(PROBE_MULTI_TITLE));
+            nodes.push(title(i18n::tr(loc, i18n::L_PROBE_HDR)));
             nodes.extend(color_sample_rows(sample));
         }
         if let Some(stars) = d.extras.stars_report.get() {
             nodes.extend([
-                title(STAR_DIAG_TITLE),
-                scope_metric(LABEL_STAR_COUNT, &stars.get_count().to_string()),
+                title(i18n::tr(loc, i18n::L_STAR_HDR)),
                 scope_metric(
-                    LABEL_STAR_FWHM,
+                    i18n::tr(loc, i18n::L_STAR_COUNT),
+                    &stars.get_count().to_string(),
+                ),
+                scope_metric(
+                    i18n::tr(loc, i18n::L_STAR_FWHM),
                     &format!(
                         "{:.2} px / {:.2} px",
                         stars.get_median_fwhm(),
@@ -1004,7 +1064,7 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                     ),
                 ),
                 scope_metric(
-                    LABEL_STAR_ECC,
+                    i18n::tr(loc, i18n::L_STAR_ECC),
                     &format!(
                         "{:.3} / {:.5}",
                         stars.get_median_eccentricity(),
@@ -1015,47 +1075,7 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
         }
         nodes
     });
-    let diag_bar: NodeId = dynamic(move || {
-        let active: DiagnosticOverlay = d.extras.diag_overlay.get();
-        vec![equal_row(vec![
-            button(DIAG_OFF_BTN, active == DiagnosticOverlay::None, move || {
-                toggle_diagnostic_overlay(d, DiagnosticOverlay::None);
-            }),
-            button(
-                DIAG_FALSE_COLOR_BTN,
-                active == DiagnosticOverlay::FalseColorIre,
-                move || toggle_diagnostic_overlay(d, DiagnosticOverlay::FalseColorIre),
-            ),
-            button(
-                DIAG_ZEBRA_BTN,
-                active == DiagnosticOverlay::Zebra,
-                move || toggle_diagnostic_overlay(d, DiagnosticOverlay::Zebra),
-            ),
-            button(
-                DIAG_PEAKING_BTN,
-                active == DiagnosticOverlay::FocusPeaking,
-                move || toggle_diagnostic_overlay(d, DiagnosticOverlay::FocusPeaking),
-            ),
-            button(
-                DIAG_GAMUT_BTN,
-                active == DiagnosticOverlay::GamutWarning,
-                move || toggle_diagnostic_overlay(d, DiagnosticOverlay::GamutWarning),
-            ),
-        ])]
-    });
-    vec![
-        title(SCOPES_TITLE),
-        equal_row(vec![
-            button(SCOPES_BACK, false, move || {
-                d.extras.workspace.set(WorkspaceMode::Photo);
-            }),
-            button(SCOPES_REFRESH, true, move || refresh_scopes(d)),
-            button(SCOPES_MEASURE_STARS, false, move || run_star_diagnostics(d)),
-        ]),
-        diag_bar,
-        histogram_canvas(d, 54.0),
-        body,
-    ]
+    vec![header_and_controls, histogram_canvas(d, 54.0), body]
 }
 
 /// Renders the compact horizontal dockable broadcast scopes drawer beneath the main viewport.
@@ -1071,6 +1091,7 @@ pub(crate) fn dockable_scopes_drawer(d: Desk) -> NodeId {
     if d.extras.scope_textures.get_untracked().is_none() {
         refresh_scopes(d);
     }
+    let loc: StudioLocale = d.extras.locale.get_untracked();
     let card_style: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::Grow(FlexFactor::One)
@@ -1078,14 +1099,10 @@ pub(crate) fn dockable_scopes_drawer(d: Desk) -> NodeId {
         Width::Min(Length::Number(0.0))
         Space::Gap(Length::Number(3.0))
     };
-    let hist_card: NodeId =
-        view! { column{style:card_style {label(DOCK_HIST_LABEL)} {histogram_canvas(d, 88.0)}} };
-    let wave_card: NodeId =
-        view! { column{style:card_style {label(DOCK_WAVE_LABEL)} {waveform_canvas(d, 88.0)}} };
-    let parade_card: NodeId =
-        view! { column{style:card_style {label(DOCK_PARADE_LABEL)} {parade_canvas(d, 88.0)}} };
-    let vec_card: NodeId =
-        view! { column{style:card_style {label(DOCK_VEC_LABEL)} {vectorscope_canvas(d, 88.0)}} };
+    let hist_card: NodeId = view! { column{style:card_style {label(i18n::tr(loc, i18n::L_DOCK_HIST))} {histogram_canvas(d, 88.0)}} };
+    let wave_card: NodeId = view! { column{style:card_style {label(i18n::tr(loc, i18n::L_DOCK_WAVE))} {waveform_canvas(d, 88.0)}} };
+    let parade_card: NodeId = view! { column{style:card_style {label(i18n::tr(loc, i18n::L_DOCK_PARADE))} {parade_canvas(d, 88.0)}} };
+    let vec_card: NodeId = view! { column{style:card_style {label(i18n::tr(loc, i18n::L_DOCK_VEC))} {vectorscope_canvas(d, 88.0)}} };
     let strip_style: Style = style! {
         Flex::Direction(FlexDirection::Row)
         Flex::AlignItems(AlignItems::Stretch)
@@ -1278,11 +1295,12 @@ pub(crate) fn cie1931_canvas(d: Desk, height: f32) -> NodeId {
 /// # Arguments
 ///
 /// - `Desk` - Active editor signals.
+/// - `StudioLocale` - Active UI language.
 ///
 /// # Returns
 ///
 /// - `NodeId`: Side-by-side dual square scope container.
-fn dual_square_scopes(d: Desk) -> NodeId {
+fn dual_square_scopes(d: Desk, loc: StudioLocale) -> NodeId {
     let col_style: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::Grow(FlexFactor::One)
@@ -1290,10 +1308,8 @@ fn dual_square_scopes(d: Desk) -> NodeId {
         Width::Min(Length::Number(0.0))
         Space::Gap(Length::Number(3.0))
     };
-    let left: NodeId =
-        view! { column{style:col_style {title(VECTORSCOPE_TITLE)} {vectorscope_canvas(d, 102.0)}} };
-    let right: NodeId =
-        view! { column{style:col_style {title(CIE_TITLE)} {cie1931_canvas(d, 102.0)}} };
+    let left: NodeId = view! { column{style:col_style {title(i18n::tr(loc, i18n::L_VECTOR_HDR))} {vectorscope_canvas(d, 102.0)}} };
+    let right: NodeId = view! { column{style:col_style {title(i18n::tr(loc, i18n::L_CIE_HDR))} {cie1931_canvas(d, 102.0)}} };
     row(vec![left, right])
 }
 

@@ -315,3 +315,119 @@ fn r87_r89_responsive_tablet_mobile_pwa_and_19_rule_visual_qa() -> Result<(), St
     }
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn audit_w2_video_multitrack(light: bool) -> Result<(), String> {
+    let img: Rgba32FImage = Rgba32FImage::from_fn(96, 64, |x: u32, y: u32| {
+        Rgba([x as f32 / 96.0, y as f32 / 64.0, 0.35, 1.0])
+    });
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, Document::new(img)?)?;
+    let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+    ui.step_frames(6).map_err(map_w2_err)?;
+    if light {
+        click_w2(&mut ui, "浅色")?;
+    }
+    click_w2(&mut ui, "多轨视频")?;
+    click_w2(&mut ui, "+色块片段")?;
+    click_w2(&mut ui, "+视频轨")?;
+    click_w2(&mut ui, "+文字标题")?;
+    click_w2(&mut ui, "叠化转场")?;
+    ui.step_frames(6).map_err(map_w2_err)?;
+    let rep: UiAnomalyReport = ui.audit_ui_anomalies_default();
+    assert_eq!(
+        rep.get_error_count(),
+        0,
+        "video multitrack light={light} errors: {:?}",
+        rep.get_findings()
+    );
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(not(target_env = "ohos"))]
+    if light && let Some(shot_dir) = var_os("DARKROOM_W2_SCREENSHOT_DIR") {
+        let base: PathBuf = PathBuf::from(shot_dir);
+        save_w2_png(&ui, &base, "w2_video_multitrack_light_1440x900.png")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn audit_w2_crop_quickmask_and_en() -> Result<(), String> {
+    let img: Rgba32FImage = Rgba32FImage::from_fn(128, 96, |x: u32, y: u32| {
+        Rgba([x as f32 / 128.0, y as f32 / 96.0, 0.4, 1.0])
+    });
+    let mut doc: Document = Document::new(img)?;
+    doc.edit(Edit::Rect(24, 18, 72, 54))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w2_err)?;
+        click_w2(&mut ui, "裁")?;
+        assert!(ui.exists(&UiSelector::ByText("应用裁切".into())));
+        assert!(ui.exists(&UiSelector::ByText("选".into())));
+        assert!(ui.exists(&UiSelector::ByText("笔".into())));
+        assert!(ui.exists(&UiSelector::ByText("手".into())));
+        assert!(ui.exists(&UiSelector::ByText("100%".into())));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W2_SCREENSHOT_DIR") {
+            let base: PathBuf = PathBuf::from(shot_dir);
+            save_w2_png(&ui, &base, "w2_crop_box_1440x900.png")?;
+        }
+        click_w2(&mut ui, "取消裁切")?;
+        click_w2(&mut ui, "分屏")?;
+    }
+    send_w2_key(&mut studio, KeyCode::Character('q'), Modifiers::default());
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(5).map_err(map_w2_err)?;
+        let qm_rep: UiAnomalyReport = ui.audit_ui_anomalies_default();
+        assert_eq!(
+            qm_rep.get_error_count(),
+            0,
+            "quick_mask + split_wipe errors: {:?}",
+            qm_rep.get_findings()
+        );
+        click_w2(&mut ui, "分屏")?;
+        click_w2(&mut ui, "浅色")?;
+        click_w2(&mut ui, "EN")?;
+        for en_lbl in ["Tone", "Split", "Side", "Rulers", "Grid", "Nav", "Fit"] {
+            assert!(
+                ui.exists(&UiSelector::ByText(en_lbl.into())),
+                "missing EN canvas/tab label: {en_lbl}"
+            );
+        }
+        click_w2(&mut ui, "Scopes")?;
+        wait_w2_text(&mut ui, "Dynamic Range")?;
+        for sc_lbl in ["Off", "IRE", "Zebra", "Peak", "Gamut"] {
+            assert!(
+                ui.exists(&UiSelector::ByText(sc_lbl.into())),
+                "missing EN scope diag button: {sc_lbl}"
+            );
+        }
+        click_w2(&mut ui, "Zebra")?;
+        wait_w2_text(&mut ui, "Diagnostic overlay updated")?;
+        ui.step_frames(6).map_err(map_w2_err)?;
+        let en_rep: UiAnomalyReport = ui.audit_ui_anomalies_default();
+        assert_eq!(
+            en_rep.get_error_count(),
+            0,
+            "EN light scopes errors: {:?}",
+            en_rep.get_findings()
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W2_SCREENSHOT_DIR") {
+            let base: PathBuf = PathBuf::from(shot_dir);
+            save_w2_png(&ui, &base, "w2_scopes_light_en_1440x900.png")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w2_bounce_regression_zorder_crop_dock_en_and_themes() -> Result<(), String> {
+    audit_w2_video_multitrack(false)?;
+    audit_w2_video_multitrack(true)?;
+    audit_w2_crop_quickmask_and_en()?;
+    Ok(())
+}

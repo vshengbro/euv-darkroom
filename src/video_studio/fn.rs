@@ -263,7 +263,40 @@ fn timeline_window(d: Desk, total_dur: f64) -> (f64, f64) {
     (start, span)
 }
 
-/// Mount a compact single-letter track header toggle button (`V`/`L`/`M`/`S`).
+/// Compute a non-overlapping start time on `tid` (appending after existing clips if `desired` overlaps).
+///
+/// # Arguments
+///
+/// - `&VideoSession` - Active multi-track video session.
+/// - `u64` - Target video track ID.
+/// - `f64` - Desired playhead insertion timestamp in seconds.
+///
+/// # Returns
+///
+/// - `f64`: Non-overlapping timeline insertion timestamp in seconds.
+fn next_free_track_start(vs: &VideoSession, tid: u64, desired: f64) -> f64 {
+    let Some(track) = vs
+        .get_project()
+        .get_video_tracks()
+        .iter()
+        .find(|t: &&VideoTrack| t.get_id() == tid)
+    else {
+        return desired.max(0.0);
+    };
+    let overlaps: bool = track.get_clips().iter().any(|c: &VideoClip| {
+        desired + 0.05 > c.get_timeline_start_sec() && desired < c.timeline_end_sec() - 0.01
+    });
+    if !overlaps {
+        return desired.max(0.0);
+    }
+    track
+        .get_clips()
+        .iter()
+        .map(|c: &VideoClip| c.timeline_end_sec())
+        .fold(0.0_f64, f64::max)
+}
+
+/// Mount a compact centered single-letter track header toggle button (`V`/`L`/`M`/`S`).
 ///
 /// # Arguments
 ///
@@ -279,11 +312,14 @@ where
     F: Fn() + 'static,
 {
     let btn_style: Style = style! {
-        Width::Size(Length::Number(20.0))
+        Width::Size(Length::Number(22.0))
         Height::Size(Length::Number(18.0))
+        Flex::JustifyContent(JustifyContent::Center)
+        Flex::AlignItems(AlignItems::Center)
+        Text::Align(TextAlign::Center)
         Space::Padding(Edges::all(0.0))
     };
-    let base: EuvButton = EuvButton::new(caption.to_owned(), theme())
+    let base: EuvButton = EuvButton::new(caption.to_owned(), live_theme())
         .small()
         .style(btn_style)
         .on_click(move |_: &Event| cb());
@@ -294,7 +330,7 @@ where
     }
 }
 
-/// Build the left track header column (`V1`/`ADJ`/`A1` with clickable Visible/Lock/Mute/Solo).
+/// Build the left track header column (`V1`/`ADJ`/`A1` with theme-matched Visible/Lock/Mute/Solo).
 ///
 /// # Arguments
 ///
@@ -308,28 +344,57 @@ fn timeline_track_headers(d: Desk) -> NodeId {
         Flex::Direction(FlexDirection::Column)
         Flex::AlignItems(AlignItems::Stretch)
         Flex::Shrink(FlexFactor::Number(0.0))
-        Width::Size(Length::Number(94.0))
+        Width::Size(Length::Number(96.0))
         Space::Gap(Length::Number(0.0))
     };
     let host: NodeId = view! { column{style:col_style} };
     Context::current().bind_children(host, move || {
+        let _: StudioTheme = d.extras.studio_theme.get();
         let vs: VideoSession = d.extras.video.get();
         let proj: &TimelineProject = vs.get_project();
         let tok: ThemeTokens = live_theme();
+        let is_light: bool = tok.get_mode() == ThemeMode::Light;
+        let hdr_bg: Color = if is_light {
+            Color::hex(0xe2e8f0)
+        } else {
+            Color::hex(0x161b24)
+        };
+        let tc_fg: Color = if is_light {
+            Color::hex(0x334155)
+        } else {
+            Color::hex(0x94a3b8)
+        };
+        let v_badge_fg: Color = if is_light {
+            Color::hex(0x0369a1)
+        } else {
+            Color::hex(0x7dd3fc)
+        };
+        let a_badge_fg: Color = if is_light {
+            Color::hex(0xb45309)
+        } else {
+            Color::hex(0xfbbf24)
+        };
         let ruler_hdr_style: Style = style! {
             Flex::Direction(FlexDirection::Row)
             Flex::AlignItems(AlignItems::Center)
             Height::Size(Length::Number(VS_RULER_H))
             Width::Size(Length::Percent(100.0))
             Space::Padding(Edges::symmetric(0.0, 6.0))
-            Paint::Background(Color::hex(0x161b24))
-            Paint::Border(Border::new(1.0, Color::rgba(100, 116, 139, 90)))
+            Paint::Background(hdr_bg)
+            Paint::Border(Border::new(1.0, tok.get_palette().get_border()))
         };
-        let tc_text: NodeId = Context::current().text(
-            VS_RULER_TITLE.to_owned(),
-            label_style(10.0, Color::hex(0x94a3b8)),
+        let tc_text: NodeId =
+            Context::current().text(VS_RULER_TITLE.to_owned(), label_style(10.0, tc_fg));
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[tc_text]),
+            (),
         );
-        let mut rows: Vec<NodeId> = vec![view! { row{style:ruler_hdr_style {tc_text}} }];
+        let ruler_row: NodeId = view! { row{style:ruler_hdr_style {tc_text}} };
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[ruler_row]),
+            (),
+        );
+        let mut rows: Vec<NodeId> = vec![ruler_row];
         for (ti, track) in proj.get_video_tracks().iter().enumerate() {
             let badge_txt: String = if track.get_adjustment_track() {
                 VS_TRACK_ADJ_BADGE.to_owned()
@@ -338,6 +403,17 @@ fn timeline_track_headers(d: Desk) -> NodeId {
             };
             let vis: bool = track.get_visible();
             let locked: bool = track.get_locked();
+            let lane_bg: Color = if is_light {
+                if ti.is_multiple_of(2) {
+                    Color::hex(0xf1f5f9)
+                } else {
+                    Color::hex(0xf8fafc)
+                }
+            } else if ti.is_multiple_of(2) {
+                Color::hex(0x131720)
+            } else {
+                Color::hex(0x10141c)
+            };
             let row_style: Style = style! {
                 Flex::Direction(FlexDirection::Row)
                 Flex::AlignItems(AlignItems::Center)
@@ -345,15 +421,10 @@ fn timeline_track_headers(d: Desk) -> NodeId {
                 Width::Size(Length::Percent(100.0))
                 Space::Padding(Edges::symmetric(0.0, 4.0))
                 Space::Gap(Length::Number(3.0))
-                Paint::Background(if ti.is_multiple_of(2) {
-                    Color::hex(0x131720)
-                    } else {
-                        Color::hex(0x10141c)
-                })
+                Paint::Background(lane_bg)
                 Paint::Border(Border::new(1.0, tok.get_palette().get_border()))
             };
-            let badge: NodeId =
-                Context::current().text(badge_txt, label_style(11.0, Color::hex(0x7dd3fc)));
+            let badge: NodeId = Context::current().text(badge_txt, label_style(11.0, v_badge_fg));
             let vis_btn: NodeId = track_flag_btn(VS_TRACK_VIS, vis, move || {
                 let mut cur: VideoSession = d.extras.video.get_untracked();
                 if let Some(vt) = cur.get_mut_project().get_mut_video_tracks().get_mut(ti) {
@@ -372,12 +443,22 @@ fn timeline_track_headers(d: Desk) -> NodeId {
                 }
             });
             let sp: NodeId = spacer();
-            rows.push(view! { row{style:row_style {badge} {sp} {vis_btn} {lock_btn}} });
+            let row_node: NodeId = view! { row{style:row_style {badge} {sp} {vis_btn} {lock_btn}} };
+            Context::current().get_scene().with_write(
+                |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[row_node, badge]),
+                (),
+            );
+            rows.push(row_node);
         }
         for (ai, atrack) in proj.get_audio_tracks().iter().enumerate() {
             let badge_txt: String = format!("A{}", ai + 1);
             let muted: bool = atrack.get_muted();
             let solo: bool = atrack.get_solo();
+            let audio_bg: Color = if is_light {
+                Color::hex(0xfef3c7)
+            } else {
+                Color::hex(0x16141a)
+            };
             let row_style: Style = style! {
                 Flex::Direction(FlexDirection::Row)
                 Flex::AlignItems(AlignItems::Center)
@@ -385,11 +466,10 @@ fn timeline_track_headers(d: Desk) -> NodeId {
                 Width::Size(Length::Percent(100.0))
                 Space::Padding(Edges::symmetric(0.0, 4.0))
                 Space::Gap(Length::Number(3.0))
-                Paint::Background(Color::hex(0x16141a))
+                Paint::Background(audio_bg)
                 Paint::Border(Border::new(1.0, tok.get_palette().get_border()))
             };
-            let badge: NodeId =
-                Context::current().text(badge_txt, label_style(11.0, Color::hex(0xfbbf24)));
+            let badge: NodeId = Context::current().text(badge_txt, label_style(11.0, a_badge_fg));
             let mute_btn: NodeId = track_flag_btn(VS_TRACK_MUTE, muted, move || {
                 let mut cur: VideoSession = d.extras.video.get_untracked();
                 if let Some(at) = cur.get_mut_project().get_mut_audio_tracks().get_mut(ai) {
@@ -407,7 +487,13 @@ fn timeline_track_headers(d: Desk) -> NodeId {
                 }
             });
             let sp: NodeId = spacer();
-            rows.push(view! { row{style:row_style {badge} {sp} {mute_btn} {solo_btn}} });
+            let row_node: NodeId =
+                view! { row{style:row_style {badge} {sp} {mute_btn} {solo_btn}} };
+            Context::current().get_scene().with_write(
+                |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[row_node, badge]),
+                (),
+            );
+            rows.push(row_node);
         }
         rows
     });
@@ -507,13 +593,13 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
             if tx >= b.get_x() - 2.0 && tx <= b.get_x() + b.get_width() + 2.0 {
                 stroke(
                     list,
-                    Point::new(tx, b.get_y() + VS_RULER_H - 7.0),
+                    Point::new(tx, b.get_y() + VS_RULER_H - 9.0),
                     Point::new(tx, b.get_y() + VS_RULER_H),
                     Color::rgba(148, 163, 184, 190),
                     1.0,
                 );
                 list.push(DrawCommand::TextRun {
-                    rect: Rect::new(tx + 3.0, b.get_y() + 3.0, 66.0, 11.0),
+                    rect: Rect::new(tx + 3.0, b.get_y() + 2.0, 66.0, 12.0),
                     text: format_timecode(tick_t.max(0.0), fps),
                     style: tc_style,
                 });
@@ -523,7 +609,7 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
             if mid_x >= b.get_x() && mid_x <= b.get_x() + b.get_width() {
                 stroke(
                     list,
-                    Point::new(mid_x, b.get_y() + VS_RULER_H - 4.0),
+                    Point::new(mid_x, b.get_y() + VS_RULER_H - 5.0),
                     Point::new(mid_x, b.get_y() + VS_RULER_H),
                     Color::rgba(100, 116, 139, 130),
                     1.0,
@@ -553,6 +639,7 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                 border: Border::new(0.5, Color::rgba(51, 65, 85, 110)),
             });
             let dim_alpha: u8 = if track.get_visible() { 215 } else { 95 };
+            let mut labels_pass: Vec<(Rect, f32, String)> = Vec::new();
             for clip in track.get_clips() {
                 let x0: f32 = b.get_x()
                     + ((clip.get_timeline_start_sec() - win_start) / win_span) as f32
@@ -584,13 +671,15 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                     radius: CornerRadius::all(3.0),
                     border,
                 });
+                let mut text_offset: f32 = 5.0;
                 let tr_in: ClipTransition = clip.get_transition_in();
                 if tr_in.get_kind() != TransitionKind::None && tr_in.get_duration_sec() > 0.01 {
                     let tw: f32 = ((tr_in.get_duration_sec() / win_span) as f32 * b.get_width())
-                        .clamp(8.0, clip_w * 0.6);
+                        .clamp(8.0, clip_w * 0.45);
+                    text_offset = tw + 6.0;
                     list.push(DrawCommand::FillRoundedRect {
                         rect: Rect::new(clip_r.get_x(), clip_r.get_y(), tw, clip_r.get_height()),
-                        color: Color::rgba(250, 204, 21, 120),
+                        color: Color::rgba(250, 204, 21, 95),
                         radius: CornerRadius::all(2.0),
                         border: Border::default(),
                     });
@@ -605,11 +694,11 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                 let tr_out: ClipTransition = clip.get_transition_out();
                 if tr_out.get_kind() != TransitionKind::None && tr_out.get_duration_sec() > 0.01 {
                     let tw: f32 = ((tr_out.get_duration_sec() / win_span) as f32 * b.get_width())
-                        .clamp(8.0, clip_w * 0.6);
+                        .clamp(8.0, clip_w * 0.45);
                     let rx: f32 = clip_r.get_x() + clip_w - tw;
                     list.push(DrawCommand::FillRoundedRect {
                         rect: Rect::new(rx, clip_r.get_y(), tw, clip_r.get_height()),
-                        color: Color::rgba(250, 204, 21, 120),
+                        color: Color::rgba(250, 204, 21, 95),
                         radius: CornerRadius::all(2.0),
                         border: Border::default(),
                     });
@@ -621,20 +710,24 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                         1.4,
                     );
                 }
-                if clip_w >= 34.0 {
-                    list.push(DrawCommand::PushClip(clip_r));
-                    list.push(DrawCommand::TextRun {
-                        rect: Rect::new(
-                            clip_r.get_x() + 5.0,
-                            clip_r.get_y() + 3.0,
-                            clip_w - 8.0,
-                            14.0,
-                        ),
-                        text: clip.get_name().clone(),
-                        style: clip_txt_style,
-                    });
-                    list.push(DrawCommand::PopClip);
+                if clip_w - text_offset >= 28.0 {
+                    labels_pass.push((clip_r, text_offset, clip.get_name().clone()));
                 }
+            }
+            for (clip_r, text_offset, name) in labels_pass {
+                let avail_w: f32 = (clip_r.get_width() - text_offset - 4.0).max(8.0);
+                list.push(DrawCommand::PushClip(clip_r));
+                list.push(DrawCommand::TextRun {
+                    rect: Rect::new(
+                        clip_r.get_x() + text_offset,
+                        clip_r.get_y() + 3.0,
+                        avail_w,
+                        14.0,
+                    ),
+                    text: name,
+                    style: clip_txt_style,
+                });
+                list.push(DrawCommand::PopClip);
             }
         }
         for (ai, atrack) in atracks.iter().enumerate() {
@@ -688,14 +781,14 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
             b.get_x() + ((proj.get_playhead_sec() - win_start) / win_span) as f32 * b.get_width();
         if ph_x >= b.get_x() - 2.0 && ph_x <= b.get_x() + b.get_width() + 2.0 {
             list.push(DrawCommand::FillRoundedRect {
-                rect: Rect::new(ph_x - 5.0, b.get_y() + 2.0, 10.0, 12.0),
+                rect: Rect::new(ph_x - 5.0, b.get_y() + 16.0, 10.0, 10.0),
                 color: Color::hex(0xff5a5f),
                 radius: CornerRadius::all(2.0),
                 border: Border::new(1.0, Color::hex(0xfef2f2)),
             });
             stroke(
                 list,
-                Point::new(ph_x, b.get_y() + 14.0),
+                Point::new(ph_x, b.get_y() + VS_RULER_H),
                 Point::new(ph_x, b.get_y() + b.get_height()),
                 Color::hex(0xff5a5f),
                 2.0,
@@ -1272,7 +1365,7 @@ fn open_dvid_project(d: Desk) {
 /// `Vec<NodeId>` - Multi-track, clip, Video PS grading, ChromaKey/Mask, tracking and export controls.
 pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
     if d.extras.video_frame.get_untracked().is_none() {
-        refresh_video_frame(d);
+        refresh_video_frame_sync(d);
     }
     let exp: Signal<f32> = Signal::new(0.0);
     let con: Signal<f32> = Signal::new(0.0);
@@ -1312,12 +1405,16 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             let _: bool = glitch.set_if_changed(grade.get_glitch_amount());
         }
         let mut rows: Vec<NodeId> = Vec::new();
-        for track in vs.get_project().get_video_tracks() {
+        for (ti, track) in vs.get_project().get_video_tracks().iter().enumerate() {
+            let track_tag: String = if track.get_adjustment_track() {
+                VS_TRACK_ADJ_BADGE.to_owned()
+            } else {
+                format!("V{}", ti + 1)
+            };
             for clip in track.get_clips() {
                 let cid: u64 = clip.get_id();
                 let caption: String = format!(
-                    "T{} · #{} {} ({:.1}s–{:.1}s)",
-                    track.get_id(),
+                    "{track_tag} · #{} {} ({:.1}s–{:.1}s)",
                     cid,
                     clip.get_name(),
                     clip.get_timeline_start_sec(),
@@ -1389,7 +1486,8 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     .get_video_tracks()
                     .last()
                     .map_or(1, |t: &VideoTrack| t.get_id());
-                let start: f64 = vs.get_project().get_playhead_sec();
+                let start: f64 =
+                    next_free_track_start(&vs, tid, vs.get_project().get_playhead_sec());
                 let clip: VideoClip = VideoClip::with_kind(
                     0,
                     VS_CLIP_SOLID_NAME.to_owned(),
@@ -1413,7 +1511,8 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     .get_video_tracks()
                     .last()
                     .map_or(1, |t: &VideoTrack| t.get_id());
-                let start: f64 = vs.get_project().get_playhead_sec();
+                let start: f64 =
+                    next_free_track_start(&vs, tid, vs.get_project().get_playhead_sec());
                 let clip: VideoClip = VideoClip::text_clip(
                     0,
                     VS_CLIP_TEXT_NAME.to_owned(),

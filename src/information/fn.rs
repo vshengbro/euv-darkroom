@@ -1200,11 +1200,11 @@ fn sample_pixel(d: Desk, doc: &Document, at: Option<(u32, u32)>) -> Vec<NodeId> 
                     &format!("{} · {:+.2} EV", sample.get_hex(), ev),
                 ),
                 label(&format!(
-                    "Lin {:.3}/{:.3}/{:.3}  sRGB {r8}/{g8}/{b8}  OKL {ol:.2}/{oa:+.2}/{ob:+.2}",
+                    "Lin {:.3}/{:.3}/{:.3} · sRGB {r8}/{g8}/{b8}",
                     rgba[0], rgba[1], rgba[2]
                 )),
                 label(&format!(
-                    "CMYK {:.0}/{:.0}/{:.0}/{:.0}%",
+                    "OKL {ol:.2}/{oa:+.2}/{ob:+.2} · CMYK {:.0}/{:.0}/{:.0}/{:.0}%",
                     cc * 100.0,
                     cm * 100.0,
                     cy * 100.0,
