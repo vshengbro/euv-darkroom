@@ -15,6 +15,8 @@ mod wave4_audio_fuzz;
 mod wave4_cache_fx;
 mod wave5_audio_beats;
 mod wave5_cinema_delivery;
+mod wave6_core_synergy;
+mod wave6_nle_finishing;
 
 use darkroom_core::ColorMath;
 use darkroom_develop::{Adjustments, DenoiseMethod, DenoiseProfile, Develop, ImageScopes};

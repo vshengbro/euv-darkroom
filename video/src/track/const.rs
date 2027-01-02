@@ -2,9 +2,19 @@
 pub(crate) const ERR_TRACK_EMPTY: &str = "tracking requires at least one frame";
 /// Error returned when a tracking patch has invalid normalized dimensions.
 pub(crate) const ERR_TRACK_PATCH: &str = "invalid normalized tracking patch dimensions";
-/// Variance and curvature floor preventing division by zero in NCC and parabolic subpixel fitting.
+/// Error returned when tracking pair frames have zero or mismatched dimensions.
+pub(crate) const ERR_TRACK_DIMS: &str = "tracking frames must share identical non-zero dimensions";
+/// Variance and curvature floor preventing division by zero in NCC and subpixel fitting.
 pub(crate) const TRACK_EPSILON: f64 = 1.0e-8;
-/// Minimum NCC match confidence required for a quadrant patch to contribute to 4-DOF similarity fit.
+/// Minimum luminance standard deviation required for phase-correlation matching.
+pub(crate) const FFT_MIN_STD: f64 = 1.0e-6;
+/// Minimum patch dimension in pixels required for 2D FFT phase correlation.
+pub(crate) const FFT_MIN_PATCH_DIM: usize = 4;
+/// Maximum axis length before box-downsampling coarse FFT phase correlation windows.
+pub(crate) const FFT_MAX_WINDOW_DIM: usize = 192;
+/// Native-resolution centered crop edge used for subpixel FFT refinement after coarse downsampling.
+pub(crate) const FFT_REFINE_WINDOW: usize = 128;
+/// Minimum match confidence required for a quadrant patch to contribute to 4-DOF similarity fit.
 pub(crate) const STAB_MIN_CONFIDENCE: f32 = 0.15;
 /// Fractional quadrant patch edge length relative to frame dimensions for 4-DOF tracking.
 pub(crate) const STAB_QUAD_SIZE_FRAC: f32 = 0.28;

@@ -481,3 +481,35 @@ pub struct VideoSession {
     #[set(skip)]
     pub(crate) stream_pool: Arc<Mutex<StreamingDecoderPool>>,
 }
+
+/// One diagnostic issue uncovered by [`TimelineProject::audit_health`].
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HealthIssue {
+    /// Structured defect category.
+    #[get(type(copy))]
+    pub(crate) kind: HealthIssueKind,
+    /// Warning vs blocking export error severity.
+    #[get(type(copy))]
+    pub(crate) severity: HealthSeverity,
+    /// Optional identifier of the offending clip, track or marker.
+    #[get(skip)]
+    pub(crate) entity_id: Option<u64>,
+    /// Human-readable diagnostic summary.
+    pub(crate) message: String,
+}
+
+/// Complete pre-export timeline health audit report returned by [`TimelineProject::audit_health`].
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ProjectHealthReport {
+    /// True only when zero errors and zero warnings were detected.
+    #[get(type(copy))]
+    pub(crate) healthy: bool,
+    /// Total number of blocking error-level issues.
+    #[get(type(copy))]
+    pub(crate) error_count: usize,
+    /// Total number of non-blocking warning-level issues.
+    #[get(type(copy))]
+    pub(crate) warning_count: usize,
+    /// Ordered diagnostic findings discovered across all tracks and markers.
+    pub(crate) issues: Vec<HealthIssue>,
+}

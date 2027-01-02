@@ -795,6 +795,50 @@ fn apply_dcut_effect(clip: &mut VideoClip, spec: &str, default_strength: f32, cl
         });
         return;
     }
+    if name == DCUT_EFFECT_SKIN_BEAUTY {
+        let mut strength: f32 = 0.7;
+        let mut spatial_sigma: f32 = 6.0;
+        let mut range_sigma: f32 = 0.12;
+        let mut skin_protect: f32 = 0.5;
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(v) = parts
+                .first()
+                .and_then(|s: &&str| s.trim().parse::<f32>().ok())
+                && v.is_finite()
+            {
+                strength = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = parts
+                .get(1)
+                .and_then(|s: &&str| s.trim().parse::<f32>().ok())
+                && v.is_finite()
+            {
+                spatial_sigma = v.clamp(1.0, 32.0);
+            }
+            if let Some(v) = parts
+                .get(2)
+                .and_then(|s: &&str| s.trim().parse::<f32>().ok())
+                && v.is_finite()
+            {
+                range_sigma = v.clamp(0.01, 0.5);
+            }
+            if let Some(v) = parts
+                .get(3)
+                .and_then(|s: &&str| s.trim().parse::<f32>().ok())
+                && v.is_finite()
+            {
+                skin_protect = v.clamp(0.0, 1.0);
+            }
+        }
+        clip.add_effect(VideoEffect::SkinBeautyDenoise {
+            strength,
+            spatial_sigma,
+            range_sigma,
+            skin_protect,
+        });
+        return;
+    }
     let mut scalar_strength: f32 = default_strength.clamp(0.0, 1.0);
     let mut curve: Vec<(f64, f32)> = Vec::new();
     if let Some(p_str) = param_opt {
@@ -1117,6 +1161,16 @@ pub(crate) fn serialize_legacy_dcut(project: &TimelineProject) -> String {
                                 tint[0], tint[1], tint[2]
                             ));
                         }
+                        VideoEffect::SkinBeautyDenoise {
+                            strength,
+                            spatial_sigma,
+                            range_sigma,
+                            skin_protect,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_SKIN_BEAUTY}@{strength:.4}:{spatial_sigma:.4}:{range_sigma:.4}:{skin_protect:.4}\n"
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -1146,4 +1200,369 @@ pub(crate) fn serialize_legacy_dcut(project: &TimelineProject) -> String {
         ));
     }
     out
+}
+
+/// Checks whether a referenced media or proxy file path is non-empty and exists on disk on native platforms.
+///
+/// # Arguments
+/// - `&str` - Candidate filesystem path.
+///
+/// # Returns
+/// - `bool` - True when the path is non-empty and accessible on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+fn media_path_exists(path: &str) -> bool {
+    !path.trim().is_empty() && fs::metadata(path).is_ok()
+}
+
+/// Checks whether a referenced media or proxy file path is non-empty on `wasm32` targets.
+///
+/// # Arguments
+/// - `&str` - Candidate path string.
+///
+/// # Returns
+/// - `bool` - True when the path is non-empty.
+#[cfg(target_arch = "wasm32")]
+fn media_path_exists(path: &str) -> bool {
+    !path.trim().is_empty()
+}
+
+/// Pushes one structured diagnostic issue into `issues`.
+///
+/// # Arguments
+/// - `&mut Vec<HealthIssue>` - Mutable accumulator of health issues.
+/// - `HealthIssueKind` - Issue category.
+/// - `HealthSeverity` - Severity level.
+/// - `Option<u64>` - Optional offending clip or marker ID.
+/// - `&str` - Diagnostic message string.
+fn push_health_issue(
+    issues: &mut Vec<HealthIssue>,
+    kind: HealthIssueKind,
+    severity: HealthSeverity,
+    entity_id: Option<u64>,
+    msg: &str,
+) {
+    issues.push(HealthIssue {
+        kind,
+        severity,
+        entity_id,
+        message: msg.to_string(),
+    });
+}
+
+/// Checks whether a [`KeyframeTrack`] map contains any non-finite timestamp, value or Bezier handle.
+///
+/// # Arguments
+/// - `&BTreeMap<AnimParam, KeyframeTrack>` - Keyframe map to validate.
+///
+/// # Returns
+/// - `bool` - True when at least one keyframe knot contains a non-finite value.
+fn keyframes_have_non_finite(tracks: &BTreeMap<AnimParam, KeyframeTrack>) -> bool {
+    for track in tracks.values() {
+        for kf in track.get_keyframes() {
+            if !kf.get_time_sec().is_finite() || !kf.get_value().is_finite() {
+                return true;
+            }
+            if let KeyframeInterp::Bezier {
+                out_x,
+                out_y,
+                in_x,
+                in_y,
+            } = kf.get_interp()
+            {
+                let finite_bez: bool =
+                    out_x.is_finite() && out_y.is_finite() && in_x.is_finite() && in_y.is_finite();
+                if !finite_bez {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates file-backed media references inside a [`ClipKind`] payload recursively up to `depth`.
+///
+/// # Arguments
+/// - `&ClipKind` - Clip source payload to inspect.
+/// - `u64` - Owning clip identifier.
+/// - `u8` - Recursion guard depth for nested timelines.
+/// - `&mut Vec<HealthIssue>` - Health issue output list.
+fn audit_clip_kind_media(kind: &ClipKind, clip_id: u64, depth: u8, issues: &mut Vec<HealthIssue>) {
+    if depth > 4 {
+        return;
+    }
+    match kind {
+        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
+            if !media_path_exists(path) {
+                push_health_issue(
+                    issues,
+                    HealthIssueKind::MissingMediaFile,
+                    HealthSeverity::Error,
+                    Some(clip_id),
+                    HEALTH_MSG_MISSING_MEDIA,
+                );
+            }
+        }
+        ClipKind::MultiCam { angles, .. } => {
+            for angle in angles {
+                audit_clip_kind_media(angle.get_kind(), clip_id, depth + 1, issues);
+            }
+        }
+        ClipKind::NestedTimeline { project } => {
+            for track in project.get_video_tracks() {
+                for nested_clip in track.get_clips() {
+                    audit_clip_kind_media(
+                        nested_clip.get_kind(),
+                        nested_clip.get_id(),
+                        depth + 1,
+                        issues,
+                    );
+                }
+            }
+        }
+        ClipKind::MemoryFrames { .. } | ClipKind::SolidColor { .. } | ClipKind::TextOverlay(_) => {}
+    }
+}
+
+/// Audits a [`TimelineProject`] for pre-export structural, media, overlap, marker and keyframe defects.
+///
+/// # Arguments
+/// - `&TimelineProject` - Timeline project to audit.
+///
+/// # Returns
+/// - `ProjectHealthReport` - Complete structured health report for pre-export and Agent QA gates.
+pub(crate) fn audit_project_health(project: &TimelineProject) -> ProjectHealthReport {
+    let mut issues: Vec<HealthIssue> = Vec::new();
+    let total_v_clips: usize = project
+        .get_video_tracks()
+        .iter()
+        .map(|t: &VideoTrack| t.get_clips().len())
+        .sum();
+    let total_a_clips: usize = project
+        .get_audio_tracks()
+        .iter()
+        .map(|t: &AudioTrack| t.get_clips().len())
+        .sum();
+    if total_v_clips == 0 && total_a_clips == 0 {
+        push_health_issue(
+            &mut issues,
+            HealthIssueKind::EmptyTimeline,
+            HealthSeverity::Error,
+            None,
+            HEALTH_MSG_EMPTY,
+        );
+    }
+    for track in project.get_video_tracks() {
+        let mut intervals: Vec<(f64, f64, u64, ClipTransition, ClipTransition)> =
+            Vec::with_capacity(track.get_clips().len());
+        for clip in track.get_clips() {
+            let cid: u64 = clip.get_id();
+            let s_in: f64 = clip.get_source_in_sec();
+            let s_out: f64 = clip.get_source_out_sec();
+            let t_start: f64 = clip.get_timeline_start_sec();
+            let spd: f64 = clip.get_speed();
+            let dur: f64 = clip.timeline_duration_sec();
+            let valid_range: bool = s_in.is_finite()
+                && s_out.is_finite()
+                && t_start.is_finite()
+                && spd.is_finite()
+                && dur.is_finite()
+                && s_out > s_in
+                && t_start >= 0.0
+                && spd > 0.0
+                && dur > 1.0e-6;
+            if !valid_range {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::ZeroDurationClip,
+                    HealthSeverity::Error,
+                    Some(cid),
+                    HEALTH_MSG_ZERO_DUR,
+                );
+            } else {
+                intervals.push((
+                    t_start,
+                    t_start + dur,
+                    cid,
+                    clip.get_transition_in(),
+                    clip.get_transition_out(),
+                ));
+            }
+            audit_clip_kind_media(clip.get_kind(), cid, 0, &mut issues);
+            if let Some(proxy) = clip.proxy_path()
+                && !media_path_exists(proxy)
+            {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::MissingProxyFile,
+                    HealthSeverity::Warning,
+                    Some(cid),
+                    HEALTH_MSG_MISSING_PROXY,
+                );
+            }
+            let bad_mask_kf: bool = clip.get_masks().iter().any(|m: &VideoMask| {
+                m.get_keyframes().iter().any(|mk: &MaskKeyframe| {
+                    let ok_pos: bool = mk.get_time_sec().is_finite()
+                        && mk.get_tx().is_finite()
+                        && mk.get_ty().is_finite();
+                    let ok_xform: bool = mk.get_scale_x().is_finite()
+                        && mk.get_scale_y().is_finite()
+                        && mk.get_rotation_deg().is_finite()
+                        && mk.get_opacity().is_finite();
+                    !(ok_pos && ok_xform)
+                })
+            });
+            let bad_ramp: bool =
+                clip.get_speed_ramp()
+                    .get_keyframes()
+                    .iter()
+                    .any(|sk: &SpeedKeyframe| {
+                        !(sk.get_time_sec().is_finite()
+                            && sk.get_speed().is_finite()
+                            && sk.get_speed() > 0.0)
+                    });
+            let bad_kf: bool = !clip.get_opacity().is_finite()
+                || keyframes_have_non_finite(clip.get_keyframes())
+                || bad_mask_kf
+                || bad_ramp;
+            if bad_kf {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::NonFiniteKeyframe,
+                    HealthSeverity::Error,
+                    Some(cid),
+                    HEALTH_MSG_NON_FINITE_KF,
+                );
+            }
+        }
+        intervals.sort_by(
+            |a: &(f64, f64, u64, ClipTransition, ClipTransition),
+             b: &(f64, f64, u64, ClipTransition, ClipTransition)| {
+                a.0.total_cmp(&b.0)
+            },
+        );
+        for pair in intervals.windows(2) {
+            let prev: &(f64, f64, u64, ClipTransition, ClipTransition) = &pair[0];
+            let next: &(f64, f64, u64, ClipTransition, ClipTransition) = &pair[1];
+            if prev.1 > next.0 + 1.0e-4 {
+                let overlap: f64 = prev.1 - next.0;
+                let out_d: f64 = if prev.4.get_kind() != TransitionKind::None
+                    && prev.4.get_duration_sec().is_finite()
+                {
+                    prev.4.get_duration_sec().max(0.0)
+                } else {
+                    0.0
+                };
+                let in_d: f64 = if next.3.get_kind() != TransitionKind::None
+                    && next.3.get_duration_sec().is_finite()
+                {
+                    next.3.get_duration_sec().max(0.0)
+                } else {
+                    0.0
+                };
+                let max_trans: f64 = out_d.max(in_d);
+                if max_trans <= 1.0e-5 || overlap > max_trans + 1.0e-4 {
+                    push_health_issue(
+                        &mut issues,
+                        HealthIssueKind::OverlappingClips,
+                        HealthSeverity::Warning,
+                        Some(next.2),
+                        HEALTH_MSG_OVERLAP,
+                    );
+                }
+            }
+        }
+    }
+    for track in project.get_audio_tracks() {
+        let mut intervals: Vec<(f64, f64, u64)> = Vec::with_capacity(track.get_clips().len());
+        for clip in track.get_clips() {
+            let cid: u64 = clip.get_id();
+            let s_in: f64 = clip.get_source_in_sec();
+            let s_out: f64 = clip.get_source_out_sec();
+            let t_start: f64 = clip.get_timeline_start_sec();
+            let valid_range: bool = s_in.is_finite()
+                && s_out.is_finite()
+                && t_start.is_finite()
+                && s_out > s_in
+                && t_start >= 0.0;
+            if !valid_range {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::ZeroDurationClip,
+                    HealthSeverity::Error,
+                    Some(cid),
+                    HEALTH_MSG_ZERO_DUR,
+                );
+            } else {
+                intervals.push((t_start, t_start + (s_out - s_in), cid));
+            }
+            if !media_path_exists(clip.get_source_path()) {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::MissingMediaFile,
+                    HealthSeverity::Error,
+                    Some(cid),
+                    HEALTH_MSG_MISSING_MEDIA,
+                );
+            }
+            let bad_kf: bool = !clip.get_gain().is_finite()
+                || !clip.get_pan().is_finite()
+                || keyframes_have_non_finite(clip.get_keyframes());
+            if bad_kf {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::NonFiniteKeyframe,
+                    HealthSeverity::Error,
+                    Some(cid),
+                    HEALTH_MSG_NON_FINITE_KF,
+                );
+            }
+        }
+        intervals.sort_by(|a: &(f64, f64, u64), b: &(f64, f64, u64)| a.0.total_cmp(&b.0));
+        for pair in intervals.windows(2) {
+            if pair[0].1 > pair[1].0 + 1.0e-4 {
+                push_health_issue(
+                    &mut issues,
+                    HealthIssueKind::OverlappingClips,
+                    HealthSeverity::Warning,
+                    Some(pair[1].2),
+                    HEALTH_MSG_OVERLAP,
+                );
+            }
+        }
+    }
+    let tl_dur: f64 = project.duration_sec();
+    for marker in project.get_markers() {
+        let t: f64 = marker.get_time_sec();
+        let d: f64 = marker.get_duration_sec();
+        let valid_num: bool = t.is_finite() && d.is_finite() && t >= 0.0 && d >= 0.0;
+        let in_bounds: bool = if tl_dur > 0.0 {
+            t <= tl_dur + 1.0e-4 && (t + d) <= tl_dur + 1.0e-4
+        } else {
+            true
+        };
+        if !valid_num || !in_bounds {
+            push_health_issue(
+                &mut issues,
+                HealthIssueKind::OutOfRangeMarker,
+                HealthSeverity::Warning,
+                Some(marker.get_id()),
+                HEALTH_MSG_MARKER_RANGE,
+            );
+        }
+    }
+    let error_count: usize = issues
+        .iter()
+        .filter(|i: &&HealthIssue| i.get_severity() == HealthSeverity::Error)
+        .count();
+    let warning_count: usize = issues
+        .iter()
+        .filter(|i: &&HealthIssue| i.get_severity() == HealthSeverity::Warning)
+        .count();
+    ProjectHealthReport {
+        healthy: error_count == 0 && warning_count == 0,
+        error_count,
+        warning_count,
+        issues,
+    }
 }

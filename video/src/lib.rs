@@ -18,7 +18,10 @@ pub use darkroom_core::BlendMode;
 
 use interchange::*;
 
-use darkroom_core::{ColorMath, ResampleFilter, Resampler, TransferFunction};
+use darkroom_core::{
+    ColorMath, ConnectedComponent, ConnectedComponentsResult, ImageMath, ResampleFilter, Resampler,
+    TransferFunction,
+};
 use darkroom_develop::{
     Adjustments, ColorGrade, CubeLut, DenoiseMethod, DenoiseProfile, Develop, ImageScopes,
     LensCorrection, UnsharpMask,
@@ -26,7 +29,7 @@ use darkroom_develop::{
 use darkroom_formats::Formats;
 use image::{Rgba, Rgba32FImage};
 use lombok_macros::Data;
-use rayon::prelude::*;
+use rayon::{join, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string_pretty};
 #[cfg(not(target_arch = "wasm32"))]

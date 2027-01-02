@@ -32,3 +32,21 @@ pub(crate) const MAX_ANAMORPHIC_LENGTH_PX: f32 = 512.0;
 pub(crate) const MAX_CHROMA_CHOKE_PX: f32 = 8.0;
 /// Maximum matte edge feather radius in pixels for [`VideoEffect::ChromaKey`].
 pub(crate) const MAX_CHROMA_FEATHER_PX: f32 = 16.0;
+/// Minimum frame dimension required before connected-components matte despeckling activates.
+pub(crate) const CHROMA_DESPECKLE_MIN_DIM: usize = 32;
+/// Maximum connected-component area in pixels eligible for green-screen marker/pinhole despeckling.
+pub(crate) const CHROMA_DESPECKLE_MAX_AREA: u64 = 128;
+/// Frame-area divisor scaling connected-components despeckle threshold across resolutions.
+pub(crate) const CHROMA_DESPECKLE_AREA_DIVISOR: usize = 600;
+/// Minimum spatial sigma in pixels for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const MIN_SKIN_BEAUTY_SPATIAL_SIGMA: f32 = 1.0;
+/// Maximum spatial sigma in pixels for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const MAX_SKIN_BEAUTY_SPATIAL_SIGMA: f32 = 32.0;
+/// Default spatial sigma in pixels for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const DEFAULT_SKIN_BEAUTY_SPATIAL_SIGMA: f32 = 6.0;
+/// Minimum range sigma for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const MIN_SKIN_BEAUTY_RANGE_SIGMA: f32 = 0.01;
+/// Maximum range sigma for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const MAX_SKIN_BEAUTY_RANGE_SIGMA: f32 = 0.5;
+/// Default range sigma for [`VideoEffect::SkinBeautyDenoise`].
+pub(crate) const DEFAULT_SKIN_BEAUTY_RANGE_SIGMA: f32 = 0.12;

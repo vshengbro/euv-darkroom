@@ -134,6 +134,32 @@ pub(crate) const DCUT_EFFECT_CHROMA_KEY: &str = "chroma_key";
 pub(crate) const DCUT_EFFECT_HALATION: &str = "halation";
 /// Extended `.dcut` cinema [`VideoEffect::AnamorphicStreak`] keyword.
 pub(crate) const DCUT_EFFECT_ANAMORPHIC_STREAK: &str = "anamorphic_streak";
+/// Extended `.dcut` bilateral-grid [`VideoEffect::SkinBeautyDenoise`] keyword.
+pub(crate) const DCUT_EFFECT_SKIN_BEAUTY: &str = "skin_beauty";
+/// Undo label for freeze-frame insertion.
+pub(crate) const UNDO_LABEL_FREEZE: &str = "FreezeFrame";
+/// Undo label for clip playback reversal.
+pub(crate) const UNDO_LABEL_REVERSE: &str = "ReverseClip";
+/// Display suffix appended to generated freeze-frame hold clips.
+pub(crate) const FREEZE_CLIP_SUFFIX: &str = " (Freeze)";
+/// Health audit message when a timeline contains no video or audio clips.
+pub(crate) const HEALTH_MSG_EMPTY: &str = "timeline contains no video or audio clips";
+/// Health audit message for unintended same-track clip overlap.
+pub(crate) const HEALTH_MSG_OVERLAP: &str = "overlapping clips on same track without transition";
+/// Health audit message for a zero-duration or non-finite clip range.
+pub(crate) const HEALTH_MSG_ZERO_DUR: &str = "clip has zero or non-finite duration";
+/// Health audit message for a marker falling outside valid timeline bounds.
+pub(crate) const HEALTH_MSG_MARKER_RANGE: &str =
+    "marker timestamp or span is outside timeline bounds";
+/// Health audit message for a clip referencing an empty or missing media file.
+pub(crate) const HEALTH_MSG_MISSING_MEDIA: &str =
+    "clip references a missing or empty media file path";
+/// Health audit message for a clip referencing an empty or missing proxy file.
+pub(crate) const HEALTH_MSG_MISSING_PROXY: &str =
+    "clip references a missing or empty proxy file path";
+/// Health audit message for a clip containing non-finite keyframe, mask or speed-ramp parameters.
+pub(crate) const HEALTH_MSG_NON_FINITE_KF: &str =
+    "clip contains non-finite keyframe, mask or speed-ramp parameter";
 /// Extended `.dcut` directive prefix for persisted motion-graphics [`TitlePreset`] overlays.
 pub(crate) const DCUT_PREFIX_TITLE_PRESET: &str = "title_preset=";
 /// Serialization key for [`TitlePreset::LowerThird`].
