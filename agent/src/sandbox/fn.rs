@@ -129,6 +129,35 @@ fn resolve_write_path_following_symlinks(path: &Path) -> Result<PathBuf, String>
     }
 }
 
+/// Recursively validates all file paths referenced inside one [`ClipKind`] payload.
+///
+/// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy.
+/// - `&ClipKind` - Backing clip media or generator payload.
+///
+/// # Returns
+/// `Result<(), String>` - `Ok(())` when all referenced paths are permitted.
+pub(crate) fn validate_clip_kind_paths(
+    sandbox: &AgentSandboxConfig,
+    kind: &ClipKind,
+) -> Result<(), String> {
+    match kind {
+        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
+            let _: PathBuf = sandbox.validate_read_path(path)?;
+        }
+        ClipKind::NestedTimeline { project } => {
+            validate_timeline_project_paths(sandbox, project)?;
+        }
+        ClipKind::MultiCam { angles, .. } => {
+            for angle in angles {
+                validate_clip_kind_paths(sandbox, angle.get_kind())?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Validates every embedded media file path inside a [`TimelineProject`] against the sandbox read allowlist.
 ///
 /// # Arguments
@@ -136,18 +165,16 @@ fn resolve_write_path_following_symlinks(path: &Path) -> Result<PathBuf, String>
 /// - `&TimelineProject` - Parsed `.dvid` or `.dcut` video project.
 ///
 /// # Returns
-/// `Result<(), String>` - `Ok(())` when all referenced video, image and audio clip paths are permitted.
+/// `Result<(), String>` - `Ok(())` when all referenced video, image, proxy, nested and audio clip paths are permitted.
 pub(crate) fn validate_timeline_project_paths(
     sandbox: &AgentSandboxConfig,
     proj: &TimelineProject,
 ) -> Result<(), String> {
     for track in proj.get_video_tracks() {
         for clip in track.get_clips() {
-            match clip.get_kind() {
-                ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
-                    let _: PathBuf = sandbox.validate_read_path(path)?;
-                }
-                _ => {}
+            validate_clip_kind_paths(sandbox, clip.get_kind())?;
+            if let Some(proxy) = clip.proxy_path() {
+                let _: PathBuf = sandbox.validate_read_path(proxy)?;
             }
         }
     }

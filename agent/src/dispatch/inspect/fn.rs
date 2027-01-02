@@ -642,8 +642,13 @@ fn system_capabilities() -> (Option<String>, u64, Value) {
         Value::String(K_H265.to_string()),
         Value::String("vp9".to_string()),
         Value::String(K_PRORES.to_string()),
+        Value::String("av1".to_string()),
+        Value::String(K_DNXHR.to_string()),
         Value::String("gif".to_string()),
         Value::String(K_PNG_SEQ.to_string()),
+        Value::String(K_AUDIO_WAV.to_string()),
+        Value::String(K_AUDIO_AAC.to_string()),
+        Value::String(K_AUDIO_FLAC.to_string()),
     ];
     let mut out: Map<String, Value> = Map::new();
     out.insert(
@@ -716,6 +721,13 @@ fn inspect_summary(
                 Value::Bool(doc.selection().is_some()),
             );
             out.insert(K_LAYERS.to_string(), photo::layers_json(doc));
+            out.insert(K_GROUP_COUNT.to_string(), Value::from(doc.groups().len()));
+            out.insert(K_GUIDE_COUNT.to_string(), Value::from(doc.guides().len()));
+            out.insert(
+                K_ARTBOARD_COUNT.to_string(),
+                Value::from(doc.artboards().len()),
+            );
+            out.insert(K_SLICE_COUNT.to_string(), Value::from(doc.slices().len()));
             out.insert(K_HISTORY.to_string(), Value::Array(history));
             out.insert(K_CHANNELS.to_string(), Value::Array(channels));
         }
@@ -737,6 +749,18 @@ fn inspect_summary(
             out.insert(
                 K_AUDIO_TRACK_COUNT.to_string(),
                 Value::from(proj.get_audio_tracks().len()),
+            );
+            out.insert(
+                K_SUBTITLE_TRACK_COUNT.to_string(),
+                Value::from(proj.get_subtitle_tracks().len()),
+            );
+            out.insert(
+                K_MARKER_COUNT.to_string(),
+                Value::from(proj.get_markers().len()),
+            );
+            out.insert(
+                K_USE_PROXIES.to_string(),
+                Value::Bool(proj.get_use_proxies()),
             );
             out.insert(K_PROJECT.to_string(), to_value(proj).unwrap_or(Value::Null));
         }

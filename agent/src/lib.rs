@@ -13,26 +13,39 @@ mod validation;
 pub use {catalog::*, engine::*, protocol::*, sandbox::*, ui_bridge::*};
 
 use darkroom_astro::{
-    Astro, Combine, CometOptions, DeconvolveOptions, DerotationOptions, DrizzleOptions,
-    FrameDecision, MasterKind, Offset, Registration, StackOptions, StackResult, StarFieldReport,
+    AdaptiveApOptions, AlignmentPoint, Astro, AutoStfOptions, BayerDrizzleOptions, Combine,
+    CometEphemerisOptions, CometOptions, CosmeticOptions, DeconvolveOptions,
+    DeconvolveRegularizedOptions, DerotationOptions, DrizzleOptions, FrameDecision, GhsOptions,
+    LocalNormOptions, LuckyTelemetry, MasterKind, MosaicOptions, OblateDerotationOptions, Offset,
+    PccOptions, Registration, ScnrChannel, ScnrMethod, StackOptions, StackResult, StarFieldReport,
+    StarRecomposeMode, StarTiltReport, StarlessOptions,
 };
-use darkroom_core::{BlendMode, ColorMath, ColorSample, ResampleFilter, Resampler};
+use darkroom_core::{
+    BlendMode, ColorMath, ColorSample, ResampleFilter, Resampler, WorkingColorSpace,
+};
 use darkroom_develop::{
-    Adjustments, ColorGrade, CubeLut, DenoiseProfile, Develop, ImageScopes, LensCorrection,
+    Adjustments, CameraCalibration, ColorGrade, CubeLut, DenoiseProfile, Develop, ImageScopes,
+    LensCorrection, LocalAdjustment, PanoramaOptions, ParametricCurve, PostCropVignette,
     UnsharpMask,
 };
 use darkroom_document::{
-    Blend, CanvasAnchor, ColorScope, CoverageStats, Document, Edit, GradientFillShape,
-    GradientShape, Layer, LayerAdjustment, LayerStyle, LightMeter, LightStats, LiquifyMode,
-    PaintTool, RetouchBrush, SelectionOp,
+    Artboard, Blend, BlendIfConfig, BrushPreset, CanvasAnchor, ColorScope, CoverageStats, Document,
+    Edit, GradientFillShape, GradientShape, GridConfig, GroupMaskOp, GroupProps, Guide, Layer,
+    LayerAdjustment, LayerGroup, LayerStyle, LightMeter, LightStats, LiquifyMode, MixerBrushConfig,
+    PaintTool, RetouchBrush, SelectionOp, ShapeLayer, Slice, SmartFilter, SmartObject,
+    TextLayerData, VectorMask, VectorPath,
 };
 use darkroom_formats::{
-    ExportOptions, Formats, MediaMetadata, PsdBlend, PsdLayer, RawDevelopOptions,
+    AnimationFrame, ExportBitDepth, ExportOptions, Formats, IccProfileInfo, MediaMetadata,
+    PsdBlend, PsdLayer, RawDevelopOptions, XmpSidecar,
 };
 use darkroom_video::{
-    AspectPreset, AudioClip, AudioTrack, ClipKind, ClipTransform, ClipTransition, CropRect,
-    MaskKeyframe, MediaProbe, TimelineProject, TrackPatch, TrackPoint, VideoClip,
+    AnimParam, AspectPreset, AudioClip, AudioEffects, AudioIo, AudioTrack, ClipKind, ClipTransform,
+    ClipTransition, CropRect, KeyframeInterp, LoudnessReport, MaskKeyframe, MediaProbe, Motion4Dof,
+    MultiCamAngle, RetimingMode, ScalarKeyframe, SpeedKeyframe, SpeedRamp, SubtitleFormat,
+    SubtitleIo, TimelineMarker, TimelineProject, TrackPatch, TrackPoint, VideoClip, VideoEffect,
     VideoExportOptions, VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack, VideoTracker,
+    WaveformPeaks,
 };
 use image::{
     ColorType, ImageEncoder, Rgba, Rgba32FImage,

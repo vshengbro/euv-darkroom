@@ -857,9 +857,13 @@ fn layer_adjustment(
     let name: String = opt_str(args, K_NAME)
         .unwrap_or(K_DEFAULT_ADJ_NAME)
         .to_string();
-    let adj: Option<LayerAdjustment> = match args.get(K_ADJUSTMENT) {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(validation::deserialize_at(v, K_ADJUSTMENT)?),
+    let adj: Option<LayerAdjustment> = if let Some(cube_text) = opt_str(args, K_CUBE_TEXT) {
+        Some(LayerAdjustment::from_cube_str(cube_text)?)
+    } else {
+        match args.get(K_ADJUSTMENT) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(validation::deserialize_at(v, K_ADJUSTMENT)?),
+        }
     };
     mutate_photo(engine, sid, |doc: &mut Document| {
         if add_new {

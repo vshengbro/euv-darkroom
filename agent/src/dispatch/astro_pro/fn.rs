@@ -1,0 +1,698 @@
+use super::*;
+
+/// Dispatches all 18 Wave 4 Astrophotography tools (Starless, SCNR, GHS/Arcsinh/MTF/STF, PCC, Cosmetic, LocalNorm, Mosaic, PSF Deconv, Bayer Drizzle, Lucky Telemetry, Ephemeris Comet, Oblate Derotate, Star Tilt, Adaptive AP).
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&str` - Dotted tool identifier.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Tool arguments object.
+///
+/// # Returns
+/// `Option<DispatchOutcome>` - Dispatched result when handled.
+pub(crate) fn dispatch_astro_pro(
+    engine: &mut AgentEngine,
+    tool: &str,
+    sid: Option<&str>,
+    args: &Value,
+) -> Option<DispatchOutcome> {
+    match tool {
+        TOOL_ASTRO_STARLESS => Some(astro_starless(engine, sid, args)),
+        TOOL_ASTRO_RECOMPOSE_STARS => Some(astro_recompose_stars(engine, sid, args)),
+        TOOL_ASTRO_SCNR => Some(astro_scnr(engine, sid, args)),
+        TOOL_ASTRO_STRETCH_GHS => Some(astro_stretch_ghs(engine, sid, args)),
+        TOOL_ASTRO_STRETCH_ARCSINH => Some(astro_stretch_arcsinh(engine, sid, args)),
+        TOOL_ASTRO_STRETCH_MTF => Some(astro_stretch_mtf(engine, sid, args)),
+        TOOL_ASTRO_AUTO_STF => Some(astro_auto_stf(engine, sid, args)),
+        TOOL_ASTRO_PCC_COLOR_CALIBRATE => Some(astro_pcc_color_calibrate(engine, sid, args)),
+        TOOL_ASTRO_COSMETIC_CORRECT => Some(astro_cosmetic_correct(engine, sid, args)),
+        TOOL_ASTRO_LOCAL_NORMALIZE => Some(astro_local_normalize(engine, sid, args)),
+        TOOL_ASTRO_MOSAIC_STITCH => Some(astro_mosaic_stitch(engine, sid, args)),
+        TOOL_ASTRO_DECONVOLVE_PSF => Some(astro_deconvolve_psf(engine, sid, args)),
+        TOOL_ASTRO_DRIZZLE_BAYER => Some(astro_drizzle_bayer(engine, sid, args)),
+        TOOL_ASTRO_LUCKY_TELEMETRY => Some(astro_lucky_telemetry(engine, sid)),
+        TOOL_ASTRO_COMET_STACK => Some(astro_comet_stack(engine, sid, args)),
+        TOOL_ASTRO_PLANETARY_DEROTATE => Some(astro_planetary_derotate(engine, sid, args)),
+        TOOL_ASTRO_STAR_TILT_DIAGNOSTICS => Some(astro_star_tilt_diagnostics(engine, sid, args)),
+        TOOL_ASTRO_ADAPTIVE_AP_STACK => Some(astro_adaptive_ap_stack(engine, sid, args)),
+        _ => None,
+    }
+}
+
+/// Extracts starless background and star-only layer/session from the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`, `stars_session_id`, `add_stars_layer`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Starless dimensions and optional stars session ID.
+fn astro_starless(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: StarlessOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => StarlessOptions::default(),
+    };
+    let stars_sid_opt: Option<String> = opt_str(args, K_STARS_SESSION_ID).map(str::to_string);
+    let add_stars_layer: bool = opt_bool(args, K_ADD_STARS_LAYER, stars_sid_opt.is_none());
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let (starless_img, stars_img): (Rgba32FImage, Rgba32FImage) = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        Astro::extract_starless(doc.active_image(), &opts)?
+    };
+    let (w, h): (u32, u32) = starless_img.dimensions();
+    let staged_stars_doc: Option<(String, Document)> =
+        if let Some(ref target_stars_sid) = stars_sid_opt {
+            let stars_doc: Document = Document::new(stars_img.clone())?;
+            engine.check_session_budget(
+                target_stars_sid,
+                sandbox::estimate_document_bytes(&stars_doc),
+            )?;
+            Some((target_stars_sid.clone(), stars_doc))
+        } else {
+            None
+        };
+    let (res_sid, rev, _): (Option<String>, u64, Value) =
+        mutate_photo(engine, Some(&src_sid), |doc: &mut Document| {
+            let backup: Document = doc.clone();
+            let outcome: Result<(), String> = (|| -> Result<(), String> {
+                doc.edit(Edit::Filter(starless_img))?;
+                if add_stars_layer {
+                    doc.edit(Edit::Add(V_STARS_LAYER_NAME.to_string(), stars_img))?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = outcome {
+                *doc = backup;
+                return Err(err);
+            }
+            Ok(Value::Null)
+        })?;
+    if let Some((target_stars_sid, stars_doc)) = staged_stars_doc {
+        engine.attach_photo(target_stars_sid, stars_doc);
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    if let Some(ssid) = stars_sid_opt {
+        out.insert(K_STARS_SESSION_ID.to_string(), Value::String(ssid));
+    }
+    Ok((res_sid, rev, Value::Object(out)))
+}
+
+/// Recomposes a starless image with a star-only layer or session using HDR-safe blending.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`stars_session_id`, `stars_layer_index`, `mode`, `strength`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Recomposition confirmation.
+fn astro_recompose_stars(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let mode: StarRecomposeMode = match args.get(K_MODE) {
+        Some(v) => validation::deserialize_at(v, K_MODE)?,
+        None => StarRecomposeMode::Screen,
+    };
+    let strength: f32 = opt_f32(args, K_STRENGTH, 1.0);
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let stars_img: Rgba32FImage = if let Some(ssid) = opt_str(args, K_STARS_SESSION_ID) {
+        let sdoc: &Document = engine
+            .photo_document(ssid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        sdoc.render()
+    } else if let Some(idx) = args
+        .get(K_STARS_LAYER_INDEX)
+        .and_then(Value::as_u64)
+        .map(|n: u64| n as usize)
+    {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        doc.layers()
+            .get(idx)
+            .ok_or_else(|| ERR_STARS_SOURCE.to_string())?
+            .source_image()
+            .clone()
+    } else {
+        return Err(ERR_STARS_SOURCE.to_string());
+    };
+    mutate_photo(engine, Some(&src_sid), |doc: &mut Document| {
+        let recomposed: Rgba32FImage =
+            Astro::recompose_stars(doc.active_image(), &stars_img, mode, strength)?;
+        doc.edit(Edit::Filter(recomposed))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_STRENGTH.to_string(), Value::from(strength));
+        out.insert(K_MODE.to_string(), to_value(mode).unwrap_or(Value::Null));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies Subtractive Chromatic Noise Reduction (SCNR) to suppress color casts.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`channel`, `method`, `amount`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied SCNR summary.
+fn astro_scnr(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let channel: ScnrChannel = match args.get(K_CHANNEL) {
+        Some(v) => validation::deserialize_at(v, K_CHANNEL)?,
+        None => ScnrChannel::Green,
+    };
+    let method: ScnrMethod = match args.get(K_METHOD) {
+        Some(v) => validation::deserialize_at(v, K_METHOD)?,
+        None => ScnrMethod::AverageNeutral,
+    };
+    let amount: f32 = opt_f32(args, K_AMOUNT, 1.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::scnr(doc.active_image(), channel, method, amount)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_CHANNEL.to_string(),
+            to_value(channel).unwrap_or(Value::Null),
+        );
+        out.insert(
+            K_METHOD.to_string(),
+            to_value(method).unwrap_or(Value::Null),
+        );
+        out.insert(K_AMOUNT.to_string(), Value::from(amount));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies Generalized Hyperbolic Stretch (GHS) to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - GHS stretch confirmation.
+fn astro_stretch_ghs(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: GhsOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => GhsOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::stretch_ghs(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_STRETCH_FACTOR.to_string(),
+            Value::from(opts.get_stretch_factor()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies color-preserving Arcsinh stretch to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`stretch_factor`, `black_point`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Arcsinh stretch confirmation.
+fn astro_stretch_arcsinh(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let factor: f32 = opt_f32(args, K_STRETCH_FACTOR, 10.0);
+    let black_point: f32 = opt_f32(args, K_BLACK_POINT, 0.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::stretch_arcsinh(doc.active_image(), factor, black_point)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_STRETCH_FACTOR.to_string(), Value::from(factor));
+        out.insert(K_BLACK_POINT.to_string(), Value::from(black_point));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies Midtones Transfer Function (MTF) stretch to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`shadows`, `midtones`, `highlights`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - MTF stretch confirmation.
+fn astro_stretch_mtf(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let shadows: f32 = opt_f32(args, K_SHADOWS, 0.0);
+    let midtones: f32 = opt_f32(args, K_MIDTONES, 0.5);
+    let highlights: f32 = opt_f32(args, K_HIGHLIGHTS, 1.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage =
+            Astro::stretch_mtf(doc.active_image(), shadows, midtones, highlights)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_SHADOWS.to_string(), Value::from(shadows));
+        out.insert(K_MIDTONES.to_string(), Value::from(midtones));
+        out.insert(K_HIGHLIGHTS.to_string(), Value::from(highlights));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies automatic MAD Screen Transfer Function (STF) stretch with optional background neutralization.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`, `neutralize_background`, `neutralize_upper_limit`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Auto-STF confirmation.
+fn astro_auto_stf(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: AutoStfOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => AutoStfOptions::default(),
+    };
+    let do_neutralize: bool = opt_bool(args, K_NEUTRALIZE_BG, false);
+    let upper_limit: f32 = opt_f32(args, K_NEUTRALIZE_LIMIT, 0.25);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let base: Rgba32FImage = if do_neutralize {
+            Astro::neutralize_background(doc.active_image(), upper_limit)?
+        } else {
+            doc.active_image().clone()
+        };
+        let res: Rgba32FImage = Astro::auto_stf(&base, &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_NEUTRALIZE_BG.to_string(), Value::Bool(do_neutralize));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies Photometric Color Calibration (PCC) using detected unsaturated field stars.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - PCC confirmation.
+fn astro_pcc_color_calibrate(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: PccOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => PccOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::photometric_color_calibrate(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Repairs hot/cold pixels, defect maps, and bad sensor columns/rows.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Cosmetic repair confirmation.
+fn astro_cosmetic_correct(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: CosmeticOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => CosmeticOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::cosmetic_correct(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies 2D local scale and additive gradient normalization against a reference layer or session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`reference_session_id`, `reference_layer_index`, `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Normalization confirmation.
+fn astro_local_normalize(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: LocalNormOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => LocalNormOptions::default(),
+    };
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let ref_img: Rgba32FImage = if let Some(rsid) = opt_str(args, K_REF_SESSION_ID) {
+        let rdoc: &Document = engine
+            .photo_document(rsid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        rdoc.render()
+    } else if let Some(idx) = args
+        .get(K_REF_LAYER_INDEX)
+        .and_then(Value::as_u64)
+        .map(|n: u64| n as usize)
+    {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        doc.layers()
+            .get(idx)
+            .ok_or_else(|| ERR_REF_SOURCE.to_string())?
+            .source_image()
+            .clone()
+    } else {
+        return Err(ERR_REF_SOURCE.to_string());
+    };
+    mutate_photo(engine, Some(&src_sid), |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::local_normalize(&ref_img, doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Stitches multi-panel astrophotography mosaic layers into a new photo session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional source session ID.
+/// - `&Value` - Arguments (`options`, `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Mosaic output session ID and dimensions.
+fn astro_mosaic_stitch(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: MosaicOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => MosaicOptions::default(),
+    };
+    let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let stitched: Rgba32FImage = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        Astro::stitch_mosaic(&refs, &opts)?
+    };
+    let (w, h): (u32, u32) = stitched.dimensions();
+    let new_doc: Document = Document::new(stitched)?;
+    let target_sid: String =
+        output_sid_opt.unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
+    engine.attach_photo(target_sid.clone(), new_doc);
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    Ok((Some(target_sid), 0, Value::Object(out)))
+}
+
+/// Estimates empirical Moffat PSF and applies regularized Richardson-Lucy PSF deconvolution.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`estimate_psf`, `psf_detect_sigma`, `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Deconvolution summary and optional estimated PSF.
+fn astro_deconvolve_psf(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let estimate_psf: bool = opt_bool(args, K_ESTIMATE_PSF, false);
+    let detect_sigma: f32 = opt_f32(args, K_PSF_DETECT_SIGMA, 3.5);
+    let mut opts: DeconvolveRegularizedOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => DeconvolveRegularizedOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let mut est_json: Option<Value> = None;
+        if estimate_psf
+            && opts.try_get_psf().is_none()
+            && let Ok(psf) = Astro::estimate_moffat_psf(doc.active_image(), detect_sigma)
+        {
+            let psf_val: Value = to_value(&psf).unwrap_or(Value::Null);
+            let _: &mut DeconvolveRegularizedOptions = opts.set_psf(Some(psf));
+            est_json = Some(psf_val);
+        }
+        let res: Rgba32FImage = Astro::deconvolve_rl_regularized(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ITERATIONS.to_string(), Value::from(opts.get_iterations()));
+        if let Some(pv) = est_json {
+            out.insert(K_ESTIMATED_PSF.to_string(), pv);
+        }
+        Ok(Value::Object(out))
+    })
+}
+
+/// Runs native Bayer CFA Drizzle supersampling across document layers into a new photo session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional source session ID.
+/// - `&Value` - Arguments (`options`, `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Drizzled session ID and dimensions.
+fn astro_drizzle_bayer(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: BayerDrizzleOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => BayerDrizzleOptions::default(),
+    };
+    let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let drizzled: Rgba32FImage = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        Astro::drizzle_bayer(&refs, &opts)?
+    };
+    let (w, h): (u32, u32) = drizzled.dimensions();
+    let new_doc: Document = Document::new(drizzled)?;
+    let target_sid: String =
+        output_sid_opt.unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
+    engine.attach_photo(target_sid.clone(), new_doc);
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    Ok((Some(target_sid), 0, Value::Object(out)))
+}
+
+/// Analyzes lucky-imaging seeing sharpness across all document layers without mutating pixels.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized [`LuckyTelemetry`] JSON.
+fn astro_lucky_telemetry(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    read_photo(engine, sid, |doc: &Document| {
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        let report: LuckyTelemetry = Astro::analyze_lucky_telemetry(&refs)?;
+        to_value(&report).map_err(|_| ERR_INVALID_ARG.to_string())
+    })
+}
+
+/// Executes timestamped starless-pass ephemeris comet stacking across document layers.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Stacked comet source and layer counts.
+fn astro_comet_stack(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_OPTIONS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_OPTIONS}"))?;
+    let opts: CometEphemerisOptions = validation::deserialize_with_defaults(raw, K_OPTIONS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        let count: usize = refs.len();
+        let stacked: Rgba32FImage = Astro::stack_comet_ephemeris(&refs, &opts)?;
+        doc.edit(Edit::Stack(K_DEFAULT_STACK_NAME.to_string(), stacked))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_SOURCE_COUNT.to_string(), Value::from(count));
+        out.insert(K_LAYER_COUNT.to_string(), Value::from(doc.layers().len()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Executes oblate spheroid mid-epoch planetary derotation across timestamped layers.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Derotated stack summary.
+fn astro_planetary_derotate(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_OPTIONS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_OPTIONS}"))?;
+    let opts: OblateDerotationOptions = validation::deserialize_with_defaults(raw, K_OPTIONS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        let count: usize = refs.len();
+        let derotated: Rgba32FImage = Astro::derotate_planet_oblate(&refs, &opts)?;
+        doc.edit(Edit::Stack(K_DEFAULT_STACK_NAME.to_string(), derotated))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_SOURCE_COUNT.to_string(), Value::from(count));
+        out.insert(K_LAYER_COUNT.to_string(), Value::from(doc.layers().len()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Inspects 3x3 optical sensor tilt and field curvature across the active photo layer.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`sigma`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized [`StarTiltReport`] JSON.
+fn astro_star_tilt_diagnostics(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let sigma: f32 = opt_f32(args, K_SIGMA, 3.5);
+    read_photo(engine, sid, |doc: &Document| {
+        let report: StarTiltReport = Astro::analyze_star_tilt(doc.active_image(), sigma)?;
+        to_value(&report).map_err(|_| ERR_INVALID_ARG.to_string())
+    })
+}
+
+/// Runs AutoStakkert-style adaptive multi-scale Alignment Point placement and optional stacking.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`options`, `analyze_only`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Placed APs and stacking diagnostics.
+fn astro_adaptive_ap_stack(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: AdaptiveApOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => AdaptiveApOptions::default(),
+    };
+    let analyze_only: bool = opt_bool(args, K_ANALYZE_ONLY, false);
+    if analyze_only {
+        return read_photo(engine, sid, |doc: &Document| {
+            let aps: Vec<AlignmentPoint> = Astro::place_adaptive_aps(doc.active_image(), &opts)?;
+            let mut out: Map<String, Value> = Map::new();
+            out.insert(K_AP_COUNT.to_string(), Value::from(aps.len()));
+            out.insert(
+                K_ALIGNMENT_POINTS.to_string(),
+                to_value(&aps).unwrap_or(Value::Null),
+            );
+            Ok(Value::Object(out))
+        });
+    }
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        let aps: Vec<AlignmentPoint> = Astro::place_adaptive_aps(doc.active_image(), &opts)?;
+        let res: StackResult = Astro::stack_adaptive_aps(&refs, &opts)?;
+        let used: usize = res.get_used();
+        let rejected: usize = res.get_rejected();
+        doc.edit(Edit::Stack(
+            K_DEFAULT_STACK_NAME.to_string(),
+            res.into_image(),
+        ))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_AP_COUNT.to_string(), Value::from(aps.len()));
+        out.insert(K_USED.to_string(), Value::from(used));
+        out.insert(K_REJECTED.to_string(), Value::from(rejected));
+        Ok(Value::Object(out))
+    })
+}

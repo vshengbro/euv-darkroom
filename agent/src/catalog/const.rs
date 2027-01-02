@@ -120,6 +120,88 @@ pub(crate) const TOOL_INSPECT_COVERAGE: &str = "inspect.coverage";
 pub(crate) const TOOL_INSPECT_METADATA: &str = "inspect.metadata";
 pub(crate) const TOOL_INSPECT_PREVIEW_IMAGE: &str = "inspect.preview_image";
 pub(crate) const TOOL_INSPECT_COMPARE_SNAPSHOTS: &str = "inspect.compare_snapshots";
+pub(crate) const TOOL_LAYER_CREATE_GROUP: &str = "layer.create_group";
+pub(crate) const TOOL_LAYER_UNGROUP: &str = "layer.ungroup";
+pub(crate) const TOOL_LAYER_SET_GROUP_PROPS: &str = "layer.set_group_props";
+pub(crate) const TOOL_LAYER_SET_BLEND_IF: &str = "layer.set_blend_if";
+pub(crate) const TOOL_MASK_SET_PROPERTIES: &str = "mask.set_properties";
+pub(crate) const TOOL_VECTOR_ADD_SHAPE: &str = "vector.add_shape";
+pub(crate) const TOOL_VECTOR_SET_MASK: &str = "vector.set_mask";
+pub(crate) const TOOL_VECTOR_STROKE_PATH: &str = "vector.stroke_path";
+pub(crate) const TOOL_VECTOR_PATH_TO_SELECTION: &str = "vector.path_to_selection";
+pub(crate) const TOOL_TEXT_ADD_LAYER: &str = "text.add_layer";
+pub(crate) const TOOL_TEXT_UPDATE_LAYER: &str = "text.update_layer";
+pub(crate) const TOOL_TEXT_RASTERIZE_LAYER: &str = "text.rasterize_layer";
+pub(crate) const TOOL_SMART_CONVERT_LAYER: &str = "smart.convert_layer";
+pub(crate) const TOOL_SMART_ADD_FILTER: &str = "smart.add_filter";
+pub(crate) const TOOL_SMART_UPDATE_FILTER: &str = "smart.update_filter";
+pub(crate) const TOOL_SMART_REMOVE_FILTER: &str = "smart.remove_filter";
+pub(crate) const TOOL_SMART_RASTERIZE_LAYER: &str = "smart.rasterize_layer";
+pub(crate) const TOOL_PAINT_BRUSH_PRESET_STROKE: &str = "paint.brush_preset_stroke";
+pub(crate) const TOOL_PAINT_FLOOD_FILL: &str = "paint.flood_fill";
+pub(crate) const TOOL_PAINT_MIXER_BRUSH: &str = "paint.mixer_brush";
+pub(crate) const TOOL_PAINT_PATTERN_STAMP: &str = "paint.pattern_stamp";
+pub(crate) const TOOL_RETOUCH_CONTENT_AWARE_FILL: &str = "retouch.content_aware_fill";
+pub(crate) const TOOL_SELECT_QUICK: &str = "select.quick";
+pub(crate) const TOOL_SELECT_SUBJECT: &str = "select.subject";
+pub(crate) const TOOL_SELECT_EDGE_DECONTAMINATE: &str = "select.edge_decontaminate";
+pub(crate) const TOOL_TRANSFORM_MESH_WARP: &str = "transform.mesh_warp";
+pub(crate) const TOOL_TRANSFORM_PUPPET_WARP: &str = "transform.puppet_warp";
+pub(crate) const TOOL_LAYOUT_SET_GUIDES: &str = "layout.set_guides";
+pub(crate) const TOOL_LAYOUT_ADD_ARTBOARD: &str = "layout.add_artboard";
+pub(crate) const TOOL_LAYOUT_ADD_SLICE: &str = "layout.add_slice";
+pub(crate) const TOOL_DEVELOP_LOCAL_ADJUSTMENTS: &str = "develop.local_adjustments";
+pub(crate) const TOOL_DEVELOP_CAMERA_CALIBRATION: &str = "develop.camera_calibration";
+pub(crate) const TOOL_DEVELOP_TONE_CURVE: &str = "develop.tone_curve";
+pub(crate) const TOOL_DEVELOP_AUTO_WB: &str = "develop.auto_wb";
+pub(crate) const TOOL_DEVELOP_AUTO_TONE: &str = "develop.auto_tone";
+pub(crate) const TOOL_DEVELOP_EXPOSURE_FUSION: &str = "develop.exposure_fusion";
+pub(crate) const TOOL_DEVELOP_STITCH_PANORAMA: &str = "develop.stitch_panorama";
+pub(crate) const TOOL_DEVELOP_DIAGNOSTIC_OVERLAY: &str = "develop.diagnostic_overlay";
+pub(crate) const TOOL_DEVELOP_APPLY_LUT_FILE: &str = "develop.apply_lut_file";
+pub(crate) const TOOL_DEVELOP_POST_CROP_VIGNETTE: &str = "develop.post_crop_vignette";
+pub(crate) const TOOL_FORMATS_RAW_PREVIEW: &str = "formats.raw_preview";
+pub(crate) const TOOL_FORMATS_INSPECT_ICC: &str = "formats.inspect_icc";
+pub(crate) const TOOL_FORMATS_INSPECT_XMP: &str = "formats.inspect_xmp";
+pub(crate) const TOOL_FORMATS_EXPORT_PDF: &str = "formats.export_pdf";
+pub(crate) const TOOL_FORMATS_EXPORT_SVG: &str = "formats.export_svg";
+pub(crate) const TOOL_FORMATS_EXPORT_ANIMATION: &str = "formats.export_animation";
+pub(crate) const TOOL_FORMATS_ENCODE_EXR: &str = "formats.encode_exr";
+pub(crate) const TOOL_ASTRO_STARLESS: &str = "astro.starless";
+pub(crate) const TOOL_ASTRO_RECOMPOSE_STARS: &str = "astro.recompose_stars";
+pub(crate) const TOOL_ASTRO_SCNR: &str = "astro.scnr";
+pub(crate) const TOOL_ASTRO_STRETCH_GHS: &str = "astro.stretch_ghs";
+pub(crate) const TOOL_ASTRO_STRETCH_ARCSINH: &str = "astro.stretch_arcsinh";
+pub(crate) const TOOL_ASTRO_STRETCH_MTF: &str = "astro.stretch_mtf";
+pub(crate) const TOOL_ASTRO_AUTO_STF: &str = "astro.auto_stf";
+pub(crate) const TOOL_ASTRO_PCC_COLOR_CALIBRATE: &str = "astro.pcc_color_calibrate";
+pub(crate) const TOOL_ASTRO_COSMETIC_CORRECT: &str = "astro.cosmetic_correct";
+pub(crate) const TOOL_ASTRO_LOCAL_NORMALIZE: &str = "astro.local_normalize";
+pub(crate) const TOOL_ASTRO_MOSAIC_STITCH: &str = "astro.mosaic_stitch";
+pub(crate) const TOOL_ASTRO_DECONVOLVE_PSF: &str = "astro.deconvolve_psf";
+pub(crate) const TOOL_ASTRO_DRIZZLE_BAYER: &str = "astro.drizzle_bayer";
+pub(crate) const TOOL_ASTRO_LUCKY_TELEMETRY: &str = "astro.lucky_telemetry";
+pub(crate) const TOOL_ASTRO_COMET_STACK: &str = "astro.comet_stack";
+pub(crate) const TOOL_ASTRO_PLANETARY_DEROTATE: &str = "astro.planetary_derotate";
+pub(crate) const TOOL_ASTRO_STAR_TILT_DIAGNOSTICS: &str = "astro.star_tilt_diagnostics";
+pub(crate) const TOOL_ASTRO_ADAPTIVE_AP_STACK: &str = "astro.adaptive_ap_stack";
+pub(crate) const TOOL_VIDEO_SET_KEYFRAME: &str = "video.set_keyframe";
+pub(crate) const TOOL_VIDEO_SET_SPEED_RAMP: &str = "video.set_speed_ramp";
+pub(crate) const TOOL_VIDEO_AUDIO_DSP: &str = "video.audio_dsp";
+pub(crate) const TOOL_VIDEO_MEASURE_LOUDNESS_LUFS: &str = "video.measure_loudness_lufs";
+pub(crate) const TOOL_VIDEO_AUDIO_WAVEFORM: &str = "video.audio_waveform";
+pub(crate) const TOOL_VIDEO_IMPORT_SUBTITLES: &str = "video.import_subtitles";
+pub(crate) const TOOL_VIDEO_EXPORT_SUBTITLES: &str = "video.export_subtitles";
+pub(crate) const TOOL_VIDEO_ADD_EFFECT: &str = "video.add_effect";
+pub(crate) const TOOL_VIDEO_SET_TRANSITION: &str = "video.set_transition";
+pub(crate) const TOOL_VIDEO_CREATE_COMPOUND_CLIP: &str = "video.create_compound_clip";
+pub(crate) const TOOL_VIDEO_ADD_MARKER: &str = "video.add_marker";
+pub(crate) const TOOL_VIDEO_SET_PROXY: &str = "video.set_proxy";
+pub(crate) const TOOL_VIDEO_MULTICAM_SWITCH: &str = "video.multicam_switch";
+pub(crate) const TOOL_VIDEO_SLIP_TRIM: &str = "video.slip_trim";
+pub(crate) const TOOL_VIDEO_SLIDE_TRIM: &str = "video.slide_trim";
+pub(crate) const TOOL_VIDEO_ROLL_TRIM: &str = "video.roll_trim";
+pub(crate) const TOOL_VIDEO_RIPPLE_INSERT: &str = "video.ripple_insert";
 pub(crate) const SCHEMA_EMPTY_OBJECT: &str =
     r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#;
 pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
@@ -189,7 +271,7 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "ExportOptions",
-        r#"{"type":"object","properties":{"jpeg_quality":{"type":"integer","minimum":1,"maximum":100},"bit_depth":{"type":"string","enum":["Bits8","Bits16","Float32"]},"flatten_alpha":{"type":"boolean"},"matte_rgb":{"$ref_schema":"Rgb3"},"color_space":{"$ref_schema":"WorkingColorSpace"}}}"#,
+        r#"{"type":"object","properties":{"jpeg_quality":{"type":"integer","minimum":1,"maximum":100},"webp_quality":{"type":"integer","minimum":1,"maximum":100},"bit_depth":{"type":"string","enum":["Bits8","Bits16","Float16","Float32"]},"png_speed":{"type":"string","enum":["Fast","Default","Best"]},"flatten_alpha":{"type":"boolean"},"matte_rgb":{"$ref_schema":"Rgb3"},"color_space":{"$ref_schema":"WorkingColorSpace"},"xmp_xml":{"type":"string"}}}"#,
     ),
     (
         "RawWhiteBalance",
@@ -197,7 +279,7 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "RawDevelopOptions",
-        r#"{"type":"object","properties":{"white_balance":{"$ref_schema":"RawWhiteBalance"},"exposure_ev":{"type":"number","minimum":-5,"maximum":5},"highlight_mode":{"type":"string","enum":["Clip","Blend","Reconstruct"]},"output_space":{"$ref_schema":"WorkingColorSpace"},"denoise_strength":{"type":"number","minimum":0,"maximum":1},"use_camera_orientation":{"type":"boolean"}}}"#,
+        r#"{"type":"object","properties":{"white_balance":{"$ref_schema":"RawWhiteBalance"},"exposure_ev":{"type":"number","minimum":-5,"maximum":5},"highlight_mode":{"type":"string","enum":["Clip","Blend","Reconstruct","Compress"]},"output_space":{"$ref_schema":"WorkingColorSpace"},"denoise_strength":{"type":"number","minimum":0,"maximum":1},"use_camera_orientation":{"type":"boolean"},"demosaic":{"type":"string","enum":["Auto","Ppg","Ahd","Vng","Rcd","Bilinear","HalfSize"]},"half_size":{"type":"boolean"}}}"#,
     ),
     (
         "Adjustments",
@@ -249,15 +331,51 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "StrokeStyle",
-        r#"{"type":"object","required":["width","color"],"properties":{"width":{"type":"integer","minimum":1,"maximum":64},"color":{"$ref_schema":"Rgba4"}}}"#,
+        r#"{"type":"object","required":["width","color"],"properties":{"width":{"type":"integer","minimum":1,"maximum":64},"color":{"$ref_schema":"Rgba4"},"position":{"type":"string","enum":["inside","center","outside"]}}}"#,
+    ),
+    (
+        "GlobalLight",
+        r#"{"type":"object","properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"altitude_deg":{"type":"number","minimum":0,"maximum":90}}}"#,
+    ),
+    (
+        "InnerShadowStyle",
+        r#"{"type":"object","properties":{"offset_x":{"type":"integer"},"offset_y":{"type":"integer"},"blur_radius":{"type":"integer","minimum":0,"maximum":128},"choke":{"type":"number","minimum":0,"maximum":1},"color":{"$ref_schema":"Rgba4"},"blend":{"$ref_schema":"PhotoBlend"},"use_global_light":{"type":"boolean"},"distance":{"type":"number","minimum":0,"maximum":256}}}"#,
+    ),
+    (
+        "InnerGlowStyle",
+        r#"{"type":"object","required":["blur_radius","choke","color","blend","source_center"],"properties":{"blur_radius":{"type":"integer","minimum":1,"maximum":128},"choke":{"type":"number","minimum":0,"maximum":1},"color":{"$ref_schema":"Rgba4"},"blend":{"$ref_schema":"PhotoBlend"},"source_center":{"type":"boolean"}}}"#,
+    ),
+    (
+        "BevelEmbossStyle",
+        r#"{"type":"object","properties":{"depth":{"type":"number","minimum":0,"maximum":10},"size":{"type":"integer","minimum":1,"maximum":128},"soften":{"type":"integer","minimum":0,"maximum":64},"angle_deg":{"type":"number","minimum":-360,"maximum":360},"altitude_deg":{"type":"number","minimum":0,"maximum":90},"use_global_light":{"type":"boolean"},"highlight_color":{"$ref_schema":"Rgba4"},"shadow_color":{"$ref_schema":"Rgba4"},"highlight_blend":{"$ref_schema":"PhotoBlend"},"shadow_blend":{"$ref_schema":"PhotoBlend"},"inner":{"type":"boolean"}}}"#,
+    ),
+    (
+        "SatinStyle",
+        r#"{"type":"object","required":["offset_x","offset_y","blur_radius","color","blend","invert"],"properties":{"offset_x":{"type":"integer"},"offset_y":{"type":"integer"},"blur_radius":{"type":"integer","minimum":0,"maximum":128},"color":{"$ref_schema":"Rgba4"},"blend":{"$ref_schema":"PhotoBlend"},"invert":{"type":"boolean"}}}"#,
+    ),
+    (
+        "ColorOverlayStyle",
+        r#"{"type":"object","required":["color","blend"],"properties":{"color":{"$ref_schema":"Rgba4"},"blend":{"$ref_schema":"PhotoBlend"}}}"#,
+    ),
+    (
+        "GradientFillShape",
+        r#"{"type":"string","enum":["linear","radial","angle","reflected","diamond"]}"#,
+    ),
+    (
+        "GradientOverlayStyle",
+        r#"{"type":"object","required":["start","end","shape","stops","opacity","blend"],"properties":{"start":{"$ref_schema":"Point2"},"end":{"$ref_schema":"Point2"},"shape":{"$ref_schema":"GradientFillShape"},"stops":{"type":"array","minItems":2,"items":{"type":"array","minItems":2,"maxItems":2}},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"$ref_schema":"PhotoBlend"}}}"#,
+    ),
+    (
+        "PatternOverlayStyle",
+        r#"{"type":"object","required":["width","height","pixels","scale","offset","opacity","blend"],"properties":{"width":{"type":"integer","minimum":1,"maximum":2048},"height":{"type":"integer","minimum":1,"maximum":2048},"pixels":{"type":"array","minItems":1,"items":{"$ref_schema":"Rgba4"}},"scale":{"type":"number","minimum":0.05,"maximum":64},"offset":{"$ref_schema":"Point2"},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"$ref_schema":"PhotoBlend"}}}"#,
     ),
     (
         "LayerStyleNullable",
-        r#"{"oneOf":[{"type":"null"},{"type":"object","properties":{"drop_shadow":{"oneOf":[{"type":"null"},{"$ref_schema":"DropShadowStyle"}]},"outer_glow":{"oneOf":[{"type":"null"},{"$ref_schema":"GlowStyle"}]},"stroke":{"oneOf":[{"type":"null"},{"$ref_schema":"StrokeStyle"}]}}}]}"#,
+        r#"{"oneOf":[{"type":"null"},{"type":"object","properties":{"global_light":{"$ref_schema":"GlobalLight"},"drop_shadow":{"oneOf":[{"type":"null"},{"$ref_schema":"DropShadowStyle"}]},"outer_glow":{"oneOf":[{"type":"null"},{"$ref_schema":"GlowStyle"}]},"stroke":{"oneOf":[{"type":"null"},{"$ref_schema":"StrokeStyle"}]},"inner_shadow":{"oneOf":[{"type":"null"},{"$ref_schema":"InnerShadowStyle"}]},"inner_glow":{"oneOf":[{"type":"null"},{"$ref_schema":"InnerGlowStyle"}]},"bevel_emboss":{"oneOf":[{"type":"null"},{"$ref_schema":"BevelEmbossStyle"}]},"satin":{"oneOf":[{"type":"null"},{"$ref_schema":"SatinStyle"}]},"color_overlay":{"oneOf":[{"type":"null"},{"$ref_schema":"ColorOverlayStyle"}]},"gradient_overlay":{"oneOf":[{"type":"null"},{"$ref_schema":"GradientOverlayStyle"}]},"pattern_overlay":{"oneOf":[{"type":"null"},{"$ref_schema":"PatternOverlayStyle"}]}}}]}"#,
     ),
     (
         "LayerAdjustmentNullable",
-        r#"{"oneOf":[{"type":"null"},{"type":"object","required":["kind","exposure","offset","gamma"],"properties":{"kind":{"const":"exposure"},"exposure":{"type":"number","minimum":-10,"maximum":10},"offset":{"type":"number","minimum":-1,"maximum":1},"gamma":{"type":"number","minimum":0.1,"maximum":10}}},{"type":"object","required":["kind","brightness","contrast"],"properties":{"kind":{"const":"brightness_contrast"},"brightness":{"type":"number","minimum":-1,"maximum":1},"contrast":{"type":"number","minimum":-1,"maximum":1}}},{"type":"object","required":["kind","black","gamma","white","out_black","out_white"],"properties":{"kind":{"const":"levels"},"black":{"type":"number","minimum":0,"maximum":1},"gamma":{"type":"number","minimum":0.1,"maximum":10},"white":{"type":"number","minimum":0,"maximum":1},"out_black":{"type":"number","minimum":0,"maximum":1},"out_white":{"type":"number","minimum":0,"maximum":1}}},{"type":"object","required":["kind","hue","saturation","lightness"],"properties":{"kind":{"const":"hsl"},"hue":{"type":"number","minimum":-180,"maximum":180},"saturation":{"type":"number","minimum":-1,"maximum":1},"lightness":{"type":"number","minimum":-1,"maximum":1}}},{"type":"object","required":["kind","shadows","midtones","highlights"],"properties":{"kind":{"const":"color_balance"},"shadows":{"$ref_schema":"Rgb3"},"midtones":{"$ref_schema":"Rgb3"},"highlights":{"$ref_schema":"Rgb3"}}},{"type":"object","required":["kind","weights"],"properties":{"kind":{"const":"black_and_white"},"weights":{"type":"array","minItems":6,"maxItems":6,"items":{"type":"number","minimum":-2,"maximum":3}}}},{"type":"object","required":["kind","low","mid","high"],"properties":{"kind":{"const":"gradient_map"},"low":{"$ref_schema":"Rgb3"},"mid":{"$ref_schema":"Rgb3"},"high":{"$ref_schema":"Rgb3"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"invert"}}},{"type":"object","required":["kind","level"],"properties":{"kind":{"const":"threshold"},"level":{"type":"number","minimum":0,"maximum":1}}},{"type":"object","required":["kind","levels"],"properties":{"kind":{"const":"posterize"},"levels":{"type":"integer","minimum":2,"maximum":255}}},{"type":"object","required":["kind","vibrance","saturation"],"properties":{"kind":{"const":"vibrance"},"vibrance":{"type":"number","minimum":-1,"maximum":1},"saturation":{"type":"number","minimum":-1,"maximum":1}}}]}"#,
+        r#"{"oneOf":[{"type":"null"},{"type":"object","required":["kind","exposure","offset","gamma"],"properties":{"kind":{"const":"exposure"},"exposure":{"type":"number","minimum":-10,"maximum":10},"offset":{"type":"number","minimum":-1,"maximum":1},"gamma":{"type":"number","minimum":0.1,"maximum":10}}},{"type":"object","required":["kind","brightness","contrast"],"properties":{"kind":{"const":"brightness_contrast"},"brightness":{"type":"number","minimum":-1,"maximum":1},"contrast":{"type":"number","minimum":-1,"maximum":1}}},{"type":"object","required":["kind","black","gamma","white","out_black","out_white"],"properties":{"kind":{"const":"levels"},"black":{"type":"number","minimum":0,"maximum":1},"gamma":{"type":"number","minimum":0.1,"maximum":10},"white":{"type":"number","minimum":0,"maximum":1},"out_black":{"type":"number","minimum":0,"maximum":1},"out_white":{"type":"number","minimum":0,"maximum":1}}},{"type":"object","required":["kind","master","red","green","blue"],"properties":{"kind":{"const":"levels_channels"},"master":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"number"}},"red":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"number"}},"green":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"number"}},"blue":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"number"}}}},{"type":"object","required":["kind","hue","saturation","lightness"],"properties":{"kind":{"const":"hsl"},"hue":{"type":"number","minimum":-180,"maximum":180},"saturation":{"type":"number","minimum":-1,"maximum":1},"lightness":{"type":"number","minimum":-1,"maximum":1}}},{"type":"object","required":["kind","master","bands","colorize"],"properties":{"kind":{"const":"hsl_channels"},"master":{"$ref_schema":"Rgb3"},"bands":{"type":"array","minItems":6,"maxItems":6,"items":{"$ref_schema":"Rgb3"}},"colorize":{"type":"boolean"}}},{"type":"object","required":["kind","shadows","midtones","highlights"],"properties":{"kind":{"const":"color_balance"},"shadows":{"$ref_schema":"Rgb3"},"midtones":{"$ref_schema":"Rgb3"},"highlights":{"$ref_schema":"Rgb3"}}},{"type":"object","required":["kind","shadows","midtones","highlights","preserve_luminosity"],"properties":{"kind":{"const":"color_balance_ex"},"shadows":{"$ref_schema":"Rgb3"},"midtones":{"$ref_schema":"Rgb3"},"highlights":{"$ref_schema":"Rgb3"},"preserve_luminosity":{"type":"boolean"}}},{"type":"object","required":["kind","weights"],"properties":{"kind":{"const":"black_and_white"},"weights":{"type":"array","minItems":6,"maxItems":6,"items":{"type":"number","minimum":-2,"maximum":3}}}},{"type":"object","required":["kind","low","mid","high"],"properties":{"kind":{"const":"gradient_map"},"low":{"$ref_schema":"Rgb3"},"mid":{"$ref_schema":"Rgb3"},"high":{"$ref_schema":"Rgb3"}}},{"type":"object","required":["kind","stops"],"properties":{"kind":{"const":"gradient_map_stops"},"stops":{"type":"array","minItems":2,"items":{"type":"array","minItems":2,"maxItems":2}}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"invert"}}},{"type":"object","required":["kind","level"],"properties":{"kind":{"const":"threshold"},"level":{"type":"number","minimum":0,"maximum":1}}},{"type":"object","required":["kind","levels"],"properties":{"kind":{"const":"posterize"},"levels":{"type":"integer","minimum":2,"maximum":255}}},{"type":"object","required":["kind","vibrance","saturation"],"properties":{"kind":{"const":"vibrance"},"vibrance":{"type":"number","minimum":-1,"maximum":1},"saturation":{"type":"number","minimum":-1,"maximum":1}}},{"type":"object","required":["kind","master","red","green","blue"],"properties":{"kind":{"const":"curves"},"master":{"type":"array","items":{"$ref_schema":"Point2"}},"red":{"type":"array","items":{"$ref_schema":"Point2"}},"green":{"type":"array","items":{"$ref_schema":"Point2"}},"blue":{"type":"array","items":{"$ref_schema":"Point2"}}}},{"type":"object","required":["kind","red","green","blue","monochrome"],"properties":{"kind":{"const":"channel_mixer"},"red":{"$ref_schema":"Rgba4"},"green":{"$ref_schema":"Rgba4"},"blue":{"$ref_schema":"Rgba4"},"monochrome":{"type":"boolean"}}},{"type":"object","required":["kind","method_absolute","adjustments"],"properties":{"kind":{"const":"selective_color"},"method_absolute":{"type":"boolean"},"adjustments":{"type":"array","minItems":9,"maxItems":9,"items":{"$ref_schema":"Rgba4"}}}},{"type":"object","required":["kind","color","density","preserve_luminosity"],"properties":{"kind":{"const":"photo_filter"},"color":{"$ref_schema":"Rgb3"},"density":{"type":"number","minimum":0,"maximum":1},"preserve_luminosity":{"type":"boolean"}}},{"type":"object","required":["kind","title","size","is_3d","domain_min","domain_max","data"],"properties":{"kind":{"const":"color_lookup"},"title":{"type":"string"},"size":{"type":"integer","minimum":2,"maximum":65},"is_3d":{"type":"boolean"},"domain_min":{"$ref_schema":"Rgb3"},"domain_max":{"$ref_schema":"Rgb3"},"data":{"type":"array","minItems":2,"items":{"$ref_schema":"Rgb3"}}}},{"type":"object","required":["kind","color"],"properties":{"kind":{"const":"solid_color_fill"},"color":{"$ref_schema":"Rgba4"}}},{"type":"object","required":["kind","start","end","shape","stops"],"properties":{"kind":{"const":"gradient_fill_layer"},"start":{"$ref_schema":"Point2"},"end":{"$ref_schema":"Point2"},"shape":{"$ref_schema":"GradientFillShape"},"stops":{"type":"array","minItems":2,"items":{"type":"array","minItems":2,"maxItems":2}}}},{"type":"object","required":["kind","width","height","pixels","scale","offset"],"properties":{"kind":{"const":"pattern_fill_layer"},"width":{"type":"integer","minimum":1,"maximum":2048},"height":{"type":"integer","minimum":1,"maximum":2048},"pixels":{"type":"array","minItems":1,"items":{"$ref_schema":"Rgba4"}},"scale":{"type":"number","minimum":0.05,"maximum":64},"offset":{"$ref_schema":"Point2"}}}]}"#,
     ),
     (
         "StackOptions",
@@ -296,8 +414,16 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
         r#"{"type":"object","properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"width":{"type":"number","minimum":0,"maximum":1},"height":{"type":"number","minimum":0,"maximum":1},"aspect":{"$ref_schema":"AspectPreset"}}}"#,
     ),
     (
+        "TransitionKind",
+        r#"{"type":"string","enum":["None","Crossfade","Dissolve","FadeBlack","FadeWhite","DipBlack","DipWhite","WipeLeft","WipeRight","WipeDown","WipeUp","FeatheredWipe","IrisCircle","ClockWipe","LumaMatte","SlideLeft","SlideRight","PushLeft","PushRight","PushUp","PushDown","WhipPan","ZoomIn","ZoomOut"]}"#,
+    ),
+    (
         "ClipTransition",
-        r#"{"type":"object","properties":{"kind":{"type":"string","enum":["None","Crossfade","FadeBlack","FadeWhite","WipeLeft","WipeRight","WipeDown","WipeUp","SlideLeft","SlideRight","ZoomIn","ZoomOut"]},"duration_sec":{"type":"number","minimum":0}}}"#,
+        r#"{"type":"object","properties":{"kind":{"$ref_schema":"TransitionKind"},"duration_sec":{"type":"number","minimum":0}}}"#,
+    ),
+    (
+        "KeyframeInterp",
+        r#"{"oneOf":[{"type":"string","enum":["Linear","Smooth","Hold"]},{"type":"object","required":["Bezier"],"properties":{"Bezier":{"type":"object","required":["out_x","out_y","in_x","in_y"],"properties":{"out_x":{"type":"number","minimum":0,"maximum":1},"out_y":{"type":"number"},"in_x":{"type":"number","minimum":0,"maximum":1},"in_y":{"type":"number"}}}}}]}"#,
     ),
     (
         "VideoPsGrade",
@@ -305,7 +431,7 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "MaskKeyframe",
-        r#"{"type":"object","required":["time_sec"],"properties":{"time_sec":{"type":"number","minimum":0},"tx":{"type":"number"},"ty":{"type":"number"},"scale_x":{"type":"number"},"scale_y":{"type":"number"},"rotation_deg":{"type":"number"},"opacity":{"type":"number","minimum":0,"maximum":1},"interp":{"type":"string","enum":["Linear","Smooth","Hold"]}}}"#,
+        r#"{"type":"object","required":["time_sec"],"properties":{"time_sec":{"type":"number","minimum":0},"tx":{"type":"number"},"ty":{"type":"number"},"scale_x":{"type":"number"},"scale_y":{"type":"number"},"rotation_deg":{"type":"number"},"opacity":{"type":"number","minimum":0,"maximum":1},"interp":{"$ref_schema":"KeyframeInterp"}}}"#,
     ),
     (
         "MaskShape",
@@ -321,7 +447,7 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "VideoExportOptions",
-        r#"{"type":"object","properties":{"codec":{"type":"string","enum":["H264","H265","Vp9","ProRes","Gif","PngSequence"]},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"fps":{"type":"number","minimum":0},"crf":{"type":"integer","minimum":0,"maximum":51},"audio_bitrate_kbps":{"type":"integer","minimum":0},"include_audio":{"type":"boolean"},"start_sec":{"type":["number","null"]},"end_sec":{"type":["number","null"]}}}"#,
+        r#"{"type":"object","properties":{"codec":{"type":"string","enum":["H264","H265","Vp9","ProRes","Av1","DnxHr","Gif","PngSequence","AudioWav","AudioAac","AudioFlac"]},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"fps":{"type":"number","minimum":0},"crf":{"type":"integer","minimum":0,"maximum":51},"audio_bitrate_kbps":{"type":"integer","minimum":0},"include_audio":{"type":"boolean"},"start_sec":{"type":["number","null"]},"end_sec":{"type":["number","null"]},"bit_depth":{"type":"string","enum":["Bit8","Bit10","Bit10Hdr"]},"hw_accel":{"type":"string","enum":["Software","Auto","VideoToolbox","Nvenc","Vaapi"]},"video_bitrate_kbps":{"type":["integer","null"],"minimum":1},"preset":{"type":"string","enum":["Default","Ultrafast","Superfast","Veryfast","Faster","Fast","Medium","Slow","Slower","Veryslow"]}}}"#,
     ),
     (
         "GradientStop",
@@ -342,6 +468,194 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     (
         "AgentMacro",
         r#"{"type":"object","required":["name","steps"],"properties":{"version":{"type":"integer","minimum":1,"maximum":1},"name":{"type":"string","minLength":1},"description":{"type":"string"},"parameters":{"type":"array","items":{"$ref_schema":"MacroParameter"}},"steps":{"type":"array","minItems":1,"items":{"$ref_schema":"MacroStep"}},"guard":{"$ref_schema":"MacroQualityGuard"}}}"#,
+    ),
+    (
+        "BlendIfChannel",
+        r#"{"type":"object","properties":{"this_layer":{"$ref_schema":"Rgba4"},"underlying_layer":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        "BlendIfConfig",
+        r#"{"type":"object","properties":{"gray":{"$ref_schema":"BlendIfChannel"},"red":{"$ref_schema":"BlendIfChannel"},"green":{"$ref_schema":"BlendIfChannel"},"blue":{"$ref_schema":"BlendIfChannel"}}}"#,
+    ),
+    (
+        "BezierNode",
+        r#"{"type":"object","required":["anchor","in_handle","out_handle"],"properties":{"anchor":{"$ref_schema":"Point2"},"in_handle":{"$ref_schema":"Point2"},"out_handle":{"$ref_schema":"Point2"}}}"#,
+    ),
+    (
+        "VectorPath",
+        r#"{"type":"object","required":["nodes","closed"],"properties":{"nodes":{"type":"array","minItems":2,"items":{"$ref_schema":"BezierNode"}},"closed":{"type":"boolean"}}}"#,
+    ),
+    (
+        "VectorPrimitive",
+        r#"{"oneOf":[{"type":"object","required":["kind","x","y","width","height"],"properties":{"kind":{"const":"rect"},"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number","minimum":0.01},"height":{"type":"number","minimum":0.01}}},{"type":"object","required":["kind","cx","cy","rx","ry"],"properties":{"kind":{"const":"ellipse"},"cx":{"type":"number"},"cy":{"type":"number"},"rx":{"type":"number","minimum":0.01},"ry":{"type":"number","minimum":0.01}}},{"type":"object","required":["kind","vertices"],"properties":{"kind":{"const":"polygon"},"vertices":{"type":"array","minItems":2,"items":{"$ref_schema":"Point2"}},"closed":{"type":"boolean"}}}]}"#,
+    ),
+    (
+        "ShapeLayer",
+        r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2}},"fill_color":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]},"stroke_color":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]},"stroke_width":{"type":"number","minimum":0,"maximum":256},"even_odd":{"type":"boolean"}}}"#,
+    ),
+    (
+        "VectorMask",
+        r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2}},"enabled":{"type":"boolean"},"inverted":{"type":"boolean"},"feather":{"type":"number","minimum":0,"maximum":512},"density":{"type":"number","minimum":0,"maximum":1},"even_odd":{"type":"boolean"}}}"#,
+    ),
+    (
+        "TextLayerData",
+        r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"},"origin":{"$ref_schema":"Point2"},"font_size":{"type":"number","minimum":4,"maximum":512},"tracking":{"type":"number","minimum":-128,"maximum":256},"leading":{"type":"number","minimum":0.5,"maximum":4},"align":{"type":"string","enum":["left","center","right"]},"wrap_width":{"type":["number","null"],"minimum":1},"fill_color":{"$ref_schema":"Rgba4"},"stroke_color":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]},"stroke_width":{"type":"number","minimum":0,"maximum":64}}}"#,
+    ),
+    (
+        "SmartFilterKind",
+        r#"{"oneOf":[{"type":"object","required":["gaussian_blur"],"properties":{"gaussian_blur":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["unsharp_mask"],"properties":{"unsharp_mask":{"type":"object","required":["amount","radius","threshold"],"properties":{"amount":{"type":"number","minimum":0,"maximum":5},"radius":{"type":"number","minimum":0.1,"maximum":256},"threshold":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["high_pass"],"properties":{"high_pass":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0.1,"maximum":256}}}}},{"type":"object","required":["motion_blur"],"properties":{"motion_blur":{"type":"object","required":["angle_deg","distance"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"distance":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["radial_blur"],"properties":{"radial_blur":{"type":"object","required":["center","amount","zoom"],"properties":{"center":{"$ref_schema":"Point2"},"amount":{"type":"number","minimum":0,"maximum":100},"zoom":{"type":"boolean"}}}}},{"type":"object","required":["add_noise"],"properties":{"add_noise":{"type":"object","required":["amount","gaussian","monochromatic","seed"],"properties":{"amount":{"type":"number","minimum":0,"maximum":2},"gaussian":{"type":"boolean"},"monochromatic":{"type":"boolean"},"seed":{"type":"integer","minimum":0}}}}},{"type":"object","required":["median"],"properties":{"median":{"type":"object","required":["radius"],"properties":{"radius":{"type":"integer","minimum":1,"maximum":16}}}}},{"type":"object","required":["emboss"],"properties":{"emboss":{"type":"object","required":["angle_deg","height","amount"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"height":{"type":"integer","minimum":1,"maximum":32},"amount":{"type":"number","minimum":0,"maximum":10}}}}}]}"#,
+    ),
+    (
+        "SmartFilter",
+        r#"{"type":"object","required":["kind"],"properties":{"kind":{"$ref_schema":"SmartFilterKind"},"blend":{"$ref_schema":"PhotoBlend"},"opacity":{"type":"number","minimum":0,"maximum":1},"enabled":{"type":"boolean"}}}"#,
+    ),
+    (
+        "BrushPreset",
+        r#"{"type":"object","properties":{"radius":{"type":"number","minimum":0.5,"maximum":256},"hardness":{"type":"number","minimum":0,"maximum":1},"roundness":{"type":"number","minimum":0.05,"maximum":1},"angle_deg":{"type":"number","minimum":-360,"maximum":360},"spacing":{"type":"number","minimum":0.05,"maximum":5},"scatter":{"type":"number","minimum":0,"maximum":5},"size_jitter":{"type":"number","minimum":0,"maximum":1},"opacity_jitter":{"type":"number","minimum":0,"maximum":1},"flow_jitter":{"type":"number","minimum":0,"maximum":1},"opacity":{"type":"number","minimum":0,"maximum":1},"flow":{"type":"number","minimum":0,"maximum":1},"blend":{"$ref_schema":"PhotoBlend"},"tonal_range":{"type":"string","enum":["shadows","midtones","highlights"]},"seed":{"type":"integer","minimum":0}}}"#,
+    ),
+    (
+        "MixerBrushConfig",
+        r#"{"type":"object","properties":{"preset":{"$ref_schema":"BrushPreset"},"wetness":{"type":"number","minimum":0,"maximum":1},"load":{"type":"number","minimum":0,"maximum":1},"mix":{"type":"number","minimum":0,"maximum":1},"pickup_color":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        "Guide",
+        r#"{"type":"object","required":["orientation","position"],"properties":{"orientation":{"type":"string","enum":["horizontal","vertical"]},"position":{"type":"number"},"color":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        "GridConfig",
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"spacing":{"type":"number","minimum":1,"maximum":4096},"subdivisions":{"type":"integer","minimum":1,"maximum":64},"color":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        "Artboard",
+        r#"{"type":"object","required":["id","name","x","y","width","height"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1},"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"background":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]}}}"#,
+    ),
+    (
+        "Slice",
+        r#"{"type":"object","required":["id","name","x","y","width","height"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"url":{"type":"string"}}}"#,
+    ),
+    (
+        "BrushDab",
+        r#"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number","minimum":0.001},"hardness":{"type":"number","minimum":0,"maximum":1},"flow":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        "LocalMask",
+        r#"{"oneOf":[{"type":"object","required":["radial_gradient"],"properties":{"radial_gradient":{"type":"object","required":["center_x","center_y","radius_x","radius_y","rotation_deg","feather","invert","opacity"],"properties":{"center_x":{"type":"number"},"center_y":{"type":"number"},"radius_x":{"type":"number","minimum":0.0001},"radius_y":{"type":"number","minimum":0.0001},"rotation_deg":{"type":"number"},"feather":{"type":"number","minimum":0,"maximum":1},"invert":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["linear_gradient"],"properties":{"linear_gradient":{"type":"object","required":["start_x","start_y","end_x","end_y","feather","invert","opacity"],"properties":{"start_x":{"type":"number"},"start_y":{"type":"number"},"end_x":{"type":"number"},"end_y":{"type":"number"},"feather":{"type":"number","minimum":0,"maximum":1},"invert":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["brush_mask"],"properties":{"brush_mask":{"type":"object","required":["dabs","feather","invert","opacity"],"properties":{"dabs":{"type":"array","items":{"$ref_schema":"BrushDab"}},"feather":{"type":"number","minimum":0,"maximum":1},"invert":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["luminance_range"],"properties":{"luminance_range":{"type":"object","required":["min_luma","max_luma","feather","invert","opacity"],"properties":{"min_luma":{"type":"number","minimum":0,"maximum":1},"max_luma":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":1},"invert":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["color_range"],"properties":{"color_range":{"type":"object","required":["target_rgb","tolerance","feather","invert","opacity"],"properties":{"target_rgb":{"$ref_schema":"Rgb3"},"tolerance":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":1},"invert":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1}}}}}]}"#,
+    ),
+    (
+        "LocalAdjustment",
+        r#"{"type":"object","properties":{"mask":{"$ref_schema":"LocalMask"},"adjustments":{"$ref_schema":"Adjustments"},"color_grade":{"$ref_schema":"ColorGrade"},"enabled":{"type":"boolean"}}}"#,
+    ),
+    (
+        "CameraCalibration",
+        r#"{"type":"object","properties":{"shadow_tint":{"type":"number","minimum":-1,"maximum":1},"red_hue":{"type":"number","minimum":-1,"maximum":1},"red_saturation":{"type":"number","minimum":-1,"maximum":1},"green_hue":{"type":"number","minimum":-1,"maximum":1},"green_saturation":{"type":"number","minimum":-1,"maximum":1},"blue_hue":{"type":"number","minimum":-1,"maximum":1},"blue_saturation":{"type":"number","minimum":-1,"maximum":1}}}"#,
+    ),
+    (
+        "PointCurve",
+        r#"{"type":"object","properties":{"points":{"type":"array","minItems":2,"items":{"$ref_schema":"Point2"}}}}"#,
+    ),
+    (
+        "ParametricCurve",
+        r#"{"type":"object","properties":{"highlights":{"type":"number","minimum":-1,"maximum":1},"lights":{"type":"number","minimum":-1,"maximum":1},"darks":{"type":"number","minimum":-1,"maximum":1},"shadows":{"type":"number","minimum":-1,"maximum":1},"shadow_split":{"type":"number","minimum":0.05,"maximum":0.45},"midtone_split":{"type":"number","minimum":0.25,"maximum":0.75},"highlight_split":{"type":"number","minimum":0.55,"maximum":0.95},"rgb_curve":{"$ref_schema":"PointCurve"},"red_curve":{"$ref_schema":"PointCurve"},"green_curve":{"$ref_schema":"PointCurve"},"blue_curve":{"$ref_schema":"PointCurve"}}}"#,
+    ),
+    (
+        "PanoramaOptions",
+        r#"{"type":"object","properties":{"projection":{"type":"string","enum":["planar","cylindrical","spherical"]},"blend_mode":{"type":"string","enum":["multi_band","feather"]},"focal_length_px":{"type":"number"},"blend_bands":{"type":"integer","minimum":1,"maximum":7},"ransac_threshold_px":{"type":"number","minimum":0.5,"maximum":16},"exposure_compensate":{"type":"boolean"}}}"#,
+    ),
+    (
+        "PostCropVignette",
+        r#"{"type":"object","properties":{"amount":{"type":"number","minimum":-1,"maximum":1},"midpoint":{"type":"number","minimum":0,"maximum":1},"roundness":{"type":"number","minimum":-1,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":1},"highlights":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        "StarlessOptions",
+        r#"{"type":"object","properties":{"sigma":{"type":"number","minimum":2,"maximum":12},"scales":{"type":"integer","minimum":2,"maximum":6},"dilation":{"type":"integer","minimum":1,"maximum":8},"inpaint_iters":{"type":"integer","minimum":2,"maximum":32}}}"#,
+    ),
+    (
+        "GhsOptions",
+        r#"{"type":"object","properties":{"stretch_factor":{"type":"number","minimum":0,"maximum":20},"local_intensity":{"type":"number","minimum":-5,"maximum":15},"symmetry_point":{"type":"number","minimum":0,"maximum":1},"highlight_protect":{"type":"number","minimum":0,"maximum":1},"shadow_protect":{"type":"number","minimum":0,"maximum":1},"color_stretch":{"type":"boolean"}}}"#,
+    ),
+    (
+        "AutoStfOptions",
+        r#"{"type":"object","properties":{"target_background":{"type":"number","minimum":0.01,"maximum":0.5},"shadows_clip":{"type":"number","minimum":-10,"maximum":0},"linked":{"type":"boolean"}}}"#,
+    ),
+    (
+        "PccOptions",
+        r#"{"type":"object","properties":{"white_reference_kelvin":{"type":"number","minimum":2500,"maximum":15000},"star_sigma":{"type":"number","minimum":2,"maximum":12},"saturation_limit":{"type":"number","minimum":0.05},"outlier_sigma":{"type":"number","minimum":1,"maximum":5},"neutralize_background":{"type":"boolean"}}}"#,
+    ),
+    (
+        "CosmeticOptions",
+        r#"{"type":"object","properties":{"hot_sigma":{"type":"number","minimum":0,"maximum":20},"cold_sigma":{"type":"number","minimum":0,"maximum":20},"defect_map":{"oneOf":[{"type":"null"},{"type":"array","items":{"type":"boolean"}}]},"bad_columns":{"type":"array","items":{"type":"integer","minimum":0}},"bad_rows":{"type":"array","items":{"type":"integer","minimum":0}}}}"#,
+    ),
+    (
+        "LocalNormOptions",
+        r#"{"type":"object","properties":{"scale_px":{"type":"integer","minimum":16,"maximum":512},"reject_sigma":{"type":"number","minimum":1.5,"maximum":6},"match_scale":{"type":"boolean"},"min_scale":{"type":"number","minimum":0.1,"maximum":1},"max_scale":{"type":"number","minimum":1,"maximum":10}}}"#,
+    ),
+    (
+        "MosaicOptions",
+        r#"{"type":"object","properties":{"feather_px":{"type":"number","minimum":4,"maximum":512},"match_background":{"type":"boolean"},"min_star_matches":{"type":"integer","minimum":3,"maximum":64},"resample":{"$ref_schema":"ResampleFilter"}}}"#,
+    ),
+    (
+        "MoffatPsf",
+        r#"{"type":"object","required":["alpha","beta","fwhm","axis_ratio","position_angle","stars_used","kernel_size","kernel"],"properties":{"alpha":{"type":"number"},"beta":{"type":"number"},"fwhm":{"type":"number"},"axis_ratio":{"type":"number","minimum":0.2,"maximum":1},"position_angle":{"type":"number"},"stars_used":{"type":"integer","minimum":0},"kernel_size":{"type":"integer","minimum":1},"kernel":{"type":"array","minItems":1,"items":{"type":"number"}}}}"#,
+    ),
+    (
+        "DeconvolveRegularizedOptions",
+        r#"{"type":"object","properties":{"psf":{"oneOf":[{"type":"null"},{"$ref_schema":"MoffatPsf"}]},"psf_sigma":{"type":"number","minimum":0.4,"maximum":6},"iterations":{"type":"integer","minimum":1,"maximum":50},"regularization_weight":{"type":"number","minimum":0,"maximum":1},"regularization":{"type":"string","enum":["TotalVariation","Wavelet"]},"deringing_dark":{"type":"number","minimum":0,"maximum":1},"deringing_bright":{"type":"number","minimum":0,"maximum":1},"luma_only":{"type":"boolean"}}}"#,
+    ),
+    (
+        "BayerDrizzleOptions",
+        r#"{"type":"object","properties":{"scale":{"type":"integer","minimum":1,"maximum":3},"drop_fraction":{"type":"number","minimum":0.1,"maximum":1},"pattern":{"type":"string","enum":["Rggb","Bggr","Grbg","Gbrg"]},"registration":{"$ref_schema":"Registration"},"sky_norm":{"$ref_schema":"SkyNormalization"}}}"#,
+    ),
+    (
+        "AdaptiveApOptions",
+        r#"{"type":"object","properties":{"min_ap_size":{"type":"integer","minimum":8,"maximum":256},"max_ap_size":{"type":"integer","minimum":8,"maximum":256},"min_contrast":{"type":"number","minimum":0,"maximum":1},"max_points":{"type":"integer","minimum":1,"maximum":1024},"search_radius":{"type":"integer","minimum":1,"maximum":64},"keep":{"type":"number","minimum":0,"maximum":1},"combine":{"$ref_schema":"Combine"}}}"#,
+    ),
+    (
+        "CometEphemerisOptions",
+        r#"{"type":"object","required":["timestamps_sec"],"properties":{"timestamps_sec":{"type":"array","minItems":1,"items":{"type":"number"}},"rate_dx_per_sec":{"type":"number"},"rate_dy_per_sec":{"type":"number"},"epoch_sec":{"type":["number","null"]},"registration":{"$ref_schema":"Registration"},"combine":{"$ref_schema":"Combine"},"kappa":{"type":"number","minimum":0.5,"maximum":10},"starless":{"$ref_schema":"StarlessOptions"},"recompose_mode":{"type":"string","enum":["Screen","LinearAdd","Unscreen"]}}}"#,
+    ),
+    (
+        "OblateDerotationOptions",
+        r#"{"type":"object","required":["timestamps_sec","rotation_period_sec"],"properties":{"timestamps_sec":{"type":"array","minItems":1,"items":{"type":"number"}},"target_epoch_sec":{"type":["number","null"]},"rotation_period_sec":{"type":"number"},"axial_tilt_rad":{"type":"number"},"sub_earth_lat_rad":{"type":"number"},"flattening":{"type":"number","minimum":0,"maximum":0.3},"limb_softness":{"type":"number","minimum":0,"maximum":0.5},"combine":{"$ref_schema":"Combine"}}}"#,
+    ),
+    (
+        "AnimParam",
+        r#"{"type":"string","enum":["Opacity","Tx","Ty","ScaleX","ScaleY","RotationDeg","CropX","CropY","CropWidth","CropHeight","Volume","Exposure","Saturation","BlurRadius","Pan"]}"#,
+    ),
+    (
+        "SpeedKeyframe",
+        r#"{"type":"object","required":["time_sec","speed"],"properties":{"time_sec":{"type":"number","minimum":0},"speed":{"type":"number","minimum":0.05,"maximum":16}}}"#,
+    ),
+    (
+        "EqBand",
+        r#"{"type":"object","properties":{"freq_hz":{"type":"number","minimum":20,"maximum":20000},"gain_db":{"type":"number","minimum":-24,"maximum":24},"q":{"type":"number","minimum":0.1,"maximum":12}}}"#,
+    ),
+    (
+        "CompressorSettings",
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"threshold_db":{"type":"number","minimum":-60,"maximum":0},"ratio":{"type":"number","minimum":1,"maximum":20},"attack_ms":{"type":"number","minimum":0.01,"maximum":2000},"release_ms":{"type":"number","minimum":0.01,"maximum":9000},"makeup_db":{"type":"number","minimum":0,"maximum":36}}}"#,
+    ),
+    (
+        "LimiterSettings",
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"limit_db":{"type":"number","minimum":-24,"maximum":0},"attack_ms":{"type":"number","minimum":0.1,"maximum":80},"release_ms":{"type":"number","minimum":1,"maximum":8000}}}"#,
+    ),
+    (
+        "NoiseGateSettings",
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"threshold_db":{"type":"number","minimum":-80,"maximum":0},"ratio":{"type":"number","minimum":1,"maximum":20},"attack_ms":{"type":"number","minimum":0.01,"maximum":2000},"release_ms":{"type":"number","minimum":0.01,"maximum":9000}}}"#,
+    ),
+    (
+        "SidechainDucking",
+        r#"{"type":"object","properties":{"enabled":{"type":"boolean"},"key_track_id":{"type":"integer","minimum":0},"threshold_db":{"type":"number","minimum":-60,"maximum":0},"ratio":{"type":"number","minimum":1,"maximum":20},"attack_ms":{"type":"number","minimum":0.01,"maximum":2000},"release_ms":{"type":"number","minimum":0.01,"maximum":9000}}}"#,
+    ),
+    (
+        "AudioEffects",
+        r#"{"type":"object","properties":{"eq_low":{"$ref_schema":"EqBand"},"eq_mid":{"$ref_schema":"EqBand"},"eq_high":{"$ref_schema":"EqBand"},"compressor":{"$ref_schema":"CompressorSettings"},"limiter":{"$ref_schema":"LimiterSettings"},"noise_gate":{"$ref_schema":"NoiseGateSettings"},"sidechain":{"$ref_schema":"SidechainDucking"}}}"#,
+    ),
+    (
+        "VideoEffectSpec",
+        r#"{"oneOf":[{"type":"object","required":["GaussianBlur"],"properties":{"GaussianBlur":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0,"maximum":128}}}}},{"type":"object","required":["MotionBlur"],"properties":{"MotionBlur":{"type":"object","required":["angle_deg","distance_px","samples"],"properties":{"angle_deg":{"type":"number"},"distance_px":{"type":"number","minimum":0},"samples":{"type":"integer","minimum":2,"maximum":64}}}}},{"type":"object","required":["RadialBlur"],"properties":{"RadialBlur":{"type":"object","required":["center_x","center_y","strength","spin","samples"],"properties":{"center_x":{"type":"number","minimum":0,"maximum":1},"center_y":{"type":"number","minimum":0,"maximum":1},"strength":{"type":"number"},"spin":{"type":"boolean"},"samples":{"type":"integer","minimum":2,"maximum":64}}}}},{"type":"object","required":["Bloom"],"properties":{"Bloom":{"type":"object","required":["threshold","radius","intensity"],"properties":{"threshold":{"type":"number","minimum":0},"radius":{"type":"number","minimum":0},"intensity":{"type":"number","minimum":0}}}}},{"type":"object","required":["Halation"],"properties":{"Halation":{"type":"object","required":["threshold","radius","intensity","warmth"],"properties":{"threshold":{"type":"number","minimum":0},"radius":{"type":"number","minimum":0},"intensity":{"type":"number","minimum":0},"warmth":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["Vignette"],"properties":{"Vignette":{"type":"object","required":["amount","midpoint","feather","roundness"],"properties":{"amount":{"type":"number","minimum":-1,"maximum":1},"midpoint":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":1},"roundness":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["ChromaticAberration"],"properties":{"ChromaticAberration":{"type":"object","required":["strength","radial"],"properties":{"strength":{"type":"number","minimum":-0.5,"maximum":0.5},"radial":{"type":"boolean"}}}}},{"type":"object","required":["LensDistortion"],"properties":{"LensDistortion":{"type":"object","required":["k1","k2","zoom"],"properties":{"k1":{"type":"number"},"k2":{"type":"number"},"zoom":{"type":"number","minimum":0.1,"maximum":10}}}}},{"type":"object","required":["DropShadow"],"properties":{"DropShadow":{"type":"object","required":["offset_x","offset_y","blur_radius","color"],"properties":{"offset_x":{"type":"number"},"offset_y":{"type":"number"},"blur_radius":{"type":"number","minimum":0},"color":{"$ref_schema":"Rgba4"}}}}},{"type":"object","required":["CornerPin"],"properties":{"CornerPin":{"type":"object","required":["top_left","top_right","bottom_right","bottom_left"],"properties":{"top_left":{"$ref_schema":"Point2"},"top_right":{"$ref_schema":"Point2"},"bottom_right":{"$ref_schema":"Point2"},"bottom_left":{"$ref_schema":"Point2"}}}}},{"type":"object","required":["Pixelate"],"properties":{"Pixelate":{"type":"object","required":["size"],"properties":{"size":{"type":"integer","minimum":0,"maximum":256}}}}},{"type":"object","required":["Glitch"],"properties":{"Glitch":{"type":"object","required":["amount"],"properties":{"amount":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["Stabilizer"],"properties":{"Stabilizer":{"type":"object","properties":{"smooth_radius":{"type":"integer","minimum":1,"maximum":32},"search_radius":{"type":"integer","minimum":1,"maximum":64},"frame_count":{"type":"integer","minimum":2,"maximum":120},"apply":{"type":"boolean"}}}}}]}"#,
+    ),
+    (
+        "MultiCamAngle",
+        r#"{"type":"object","required":["name","kind"],"properties":{"name":{"type":"string","minLength":1},"kind":{"$ref_schema":"ClipKind"},"sync_offset_sec":{"type":"number"}}}"#,
     ),
 ];
 pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
@@ -636,13 +950,13 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
     (
         TOOL_LAYER_ADD_ADJUSTMENT,
         "layer",
-        "Add a non-destructive adjustment layer or set/clear adjustment on the active layer (11 PS adjustment types).",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"name":{"type":"string"},"add_new":{"type":"boolean"},"adjustment":{"$ref_schema":"LayerAdjustmentNullable"}}}"#,
+        "Add a non-destructive adjustment or fill layer or set/clear adjustment on the active layer (23 commercial PS adjustment & fill types, plus optional inline cube_text).",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"name":{"type":"string"},"add_new":{"type":"boolean"},"cube_text":{"type":"string","minLength":4},"adjustment":{"$ref_schema":"LayerAdjustmentNullable"}}}"#,
     ),
     (
         TOOL_LAYER_SET_STYLE,
         "layer",
-        "Attach or clear non-destructive LayerStyle (drop_shadow, outer_glow, stroke) on the active layer.",
+        "Attach or clear full non-destructive LayerStyle (global_light, drop_shadow, outer_glow, stroke, inner_shadow, inner_glow, bevel_emboss, satin, color/gradient/pattern overlays) on the active layer.",
         r#"{"type":"object","properties":{"session_id":{"type":"string"},"style":{"$ref_schema":"LayerStyleNullable"}}}"#,
     ),
     (
@@ -840,14 +1154,14 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
     (
         TOOL_DEVELOP_HDR_MERGE,
         "develop",
-        "Merge all layers in the photo session into a single scene-linear HDR image using EV offsets or exposure fusion.",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"ev_offsets":{"type":"array","items":{"type":"number"}},"fusion":{"type":"boolean"}}}"#,
+        "Merge all layers in the photo session into a single scene-linear HDR image using EV offsets, optional deghosting, or exposure fusion.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"ev_offsets":{"type":"array","items":{"type":"number"}},"fusion":{"type":"boolean"},"deghost_strength":{"type":"number","minimum":0,"maximum":1}}}"#,
     ),
     (
         TOOL_DEVELOP_FOCUS_STACK,
         "develop",
-        "Focus-stack all layers in the photo session using local sharpness pyramids.",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"radius":{"type":"integer","minimum":1}}}"#,
+        "Focus-stack all layers in the photo session using local sharpness pyramids with optional sub-pixel alignment.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"radius":{"type":"integer","minimum":1},"align":{"type":"boolean"}}}"#,
     ),
     (
         TOOL_DEVELOP_RAW_OPEN,
@@ -1076,5 +1390,497 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "inspect",
         "Compute exact quantitative visual QA metrics (PSNR dB, SSIM, MSE, MAE, Max Delta, CIEDE2000 mean & P95) between any two sessions or checkpoints.",
         r#"{"type":"object","properties":{"source_session_id":{"type":"string"},"source_checkpoint":{"type":"string","minLength":1},"target_session_id":{"type":"string"},"target_checkpoint":{"type":"string","minLength":1},"time_sec":{"type":"number","minimum":0},"include_alpha":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_LAYER_CREATE_GROUP,
+        "layer",
+        "Create a hierarchical LayerGroup containing specified layer indices with optional parent group.",
+        r#"{"type":"object","required":["name"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"layer_indices":{"type":"array","items":{"type":"integer","minimum":0}},"parent_group_id":{"type":["integer","null"],"minimum":1}}}"#,
+    ),
+    (
+        TOOL_LAYER_UNGROUP,
+        "layer",
+        "Dissolve a hierarchical LayerGroup and reparent its child layers and subgroups to its parent.",
+        r#"{"type":"object","required":["group_id"],"properties":{"session_id":{"type":"string"},"group_id":{"type":"integer","minimum":1}}}"#,
+    ),
+    (
+        TOOL_LAYER_SET_GROUP_PROPS,
+        "layer",
+        "Update LayerGroup properties (name, parent_group_id, visible, opacity, blend, clipped, toggle_expanded, mask_action).",
+        r#"{"type":"object","required":["group_id"],"properties":{"session_id":{"type":"string"},"group_id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1},"parent_group_id":{"type":["integer","null"],"minimum":1},"visible":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"$ref_schema":"BlendMode"},"clipped":{"type":"boolean"},"toggle_expanded":{"type":"boolean"},"mask_action":{"type":"string","enum":["reveal_all","hide_all","reveal_selection","hide_selection","toggle","invert","remove"]}}}"#,
+    ),
+    (
+        TOOL_LAYER_SET_BLEND_IF,
+        "layer",
+        "Set or clear full Photoshop source + underlying Gray/R/G/B Blend-If configuration on the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"config":{"oneOf":[{"type":"null"},{"$ref_schema":"BlendIfConfig"}]},"gray_this_layer":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]}}}"#,
+    ),
+    (
+        TOOL_MASK_SET_PROPERTIES,
+        "layer",
+        "Set non-destructive mask density (0..=1), feather radius (0..=512) and mask-linked flag on the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"density":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":512},"linked":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VECTOR_ADD_SHAPE,
+        "vector",
+        "Append a non-destructive cubic Bezier vector shape layer from an explicit ShapeLayer or ergonomic rect/ellipse/polygon primitive.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"shape":{"$ref_schema":"ShapeLayer"},"primitive":{"$ref_schema":"VectorPrimitive"},"fill_color":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]},"stroke_color":{"oneOf":[{"type":"null"},{"$ref_schema":"Rgba4"}]},"stroke_width":{"type":"number","minimum":0,"maximum":256},"even_odd":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VECTOR_SET_MASK,
+        "vector",
+        "Set or clear a resolution-independent vector mask on the active layer using a VectorMask object or primitive path.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"mask":{"oneOf":[{"type":"null"},{"$ref_schema":"VectorMask"}]},"primitive":{"$ref_schema":"VectorPrimitive"},"enabled":{"type":"boolean"},"inverted":{"type":"boolean"},"feather":{"type":"number","minimum":0,"maximum":512},"density":{"type":"number","minimum":0,"maximum":1},"even_odd":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VECTOR_STROKE_PATH,
+        "vector",
+        "Stroke a cubic Bezier VectorPath or primitive outline onto the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"path":{"$ref_schema":"VectorPath"},"primitive":{"$ref_schema":"VectorPrimitive"},"width":{"type":"number","minimum":0.1,"maximum":256},"color":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        TOOL_VECTOR_PATH_TO_SELECTION,
+        "vector",
+        "Convert a closed cubic Bezier VectorPath or primitive shape into an anti-aliased soft selection.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"path":{"$ref_schema":"VectorPath"},"primitive":{"$ref_schema":"VectorPrimitive"},"op":{"$ref_schema":"SelectionOp"}}}"#,
+    ),
+    (
+        TOOL_TEXT_ADD_LAYER,
+        "text",
+        "Append a non-destructive editable typography text layer with alignment, wrapping, tracking, leading and outline stroke.",
+        r#"{"type":"object","required":["text"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"text":{"$ref_schema":"TextLayerData"}}}"#,
+    ),
+    (
+        TOOL_TEXT_UPDATE_LAYER,
+        "text",
+        "Re-render the active editable text layer with updated typography, copy, alignment or fill/stroke colors.",
+        r#"{"type":"object","required":["text"],"properties":{"session_id":{"type":"string"},"text":{"$ref_schema":"TextLayerData"}}}"#,
+    ),
+    (
+        TOOL_TEXT_RASTERIZE_LAYER,
+        "text",
+        "Permanently rasterize the active editable text layer into standard pixels.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_SMART_CONVERT_LAYER,
+        "smart",
+        "Convert the active layer into a non-destructive Smart Object preserving immutable source pixels.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_SMART_ADD_FILTER,
+        "smart",
+        "Append a re-editable non-destructive Smart Filter (GaussianBlur, UnsharpMask, HighPass, MotionBlur, RadialBlur, AddNoise, Median, Emboss) to the active Smart Object.",
+        r#"{"type":"object","required":["filter"],"properties":{"session_id":{"type":"string"},"filter":{"$ref_schema":"SmartFilter"}}}"#,
+    ),
+    (
+        TOOL_SMART_UPDATE_FILTER,
+        "smart",
+        "Update an existing Smart Filter at zero-based index on the active Smart Object layer.",
+        r#"{"type":"object","required":["index","filter"],"properties":{"session_id":{"type":"string"},"index":{"type":"integer","minimum":0},"filter":{"$ref_schema":"SmartFilter"}}}"#,
+    ),
+    (
+        TOOL_SMART_REMOVE_FILTER,
+        "smart",
+        "Remove a Smart Filter at zero-based index from the active Smart Object layer.",
+        r#"{"type":"object","required":["index"],"properties":{"session_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"#,
+    ),
+    (
+        TOOL_SMART_RASTERIZE_LAYER,
+        "smart",
+        "Permanently bake the active Smart Object and its Smart Filter stack into a standard raster layer.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_PAINT_BRUSH_PRESET_STROKE,
+        "paint",
+        "Paint a stroke along points using a commercial BrushPreset (roundness, angle, spacing, scatter, dynamics jitter, tonal range) and RetouchBrush mode.",
+        r#"{"type":"object","required":["points"],"properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"color":{"$ref_schema":"Rgba4"},"tool":{"type":"string","enum":["brush","eraser","dodge","burn","blur","sharpen","smudge","sponge_saturate","sponge_desaturate","mask","reveal"]},"preset":{"$ref_schema":"BrushPreset"}}}"#,
+    ),
+    (
+        TOOL_PAINT_FLOOD_FILL,
+        "paint",
+        "Flood-fill matching pixels from seed (x, y) within tolerance with contiguous/global mode, opacity and 27 blend modes.",
+        r#"{"type":"object","required":["x","y","color"],"properties":{"session_id":{"type":"string"},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"color":{"$ref_schema":"Rgba4"},"tolerance":{"type":"number","minimum":0,"maximum":1},"contiguous":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"$ref_schema":"PhotoBlend"}}}"#,
+    ),
+    (
+        TOOL_PAINT_MIXER_BRUSH,
+        "paint",
+        "Paint with a wet paint-reservoir Mixer Brush picking up and blending canvas pigments along a path.",
+        r#"{"type":"object","required":["points"],"properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"config":{"$ref_schema":"MixerBrushConfig"}}}"#,
+    ),
+    (
+        TOOL_PAINT_PATTERN_STAMP,
+        "paint",
+        "Stamp a repeating linear RGBA tile pattern through a BrushPreset stroke along points.",
+        r#"{"type":"object","required":["points","width","height","pixels"],"properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"preset":{"$ref_schema":"BrushPreset"},"width":{"type":"integer","minimum":1,"maximum":2048},"height":{"type":"integer","minimum":1,"maximum":2048},"pixels":{"type":"array","minItems":1,"items":{"$ref_schema":"Rgba4"}},"scale":{"type":"number","minimum":0.05,"maximum":64},"offset":{"$ref_schema":"Point2"}}}"#,
+    ),
+    (
+        TOOL_RETOUCH_CONTENT_AWARE_FILL,
+        "paint",
+        "Synthesize and Poisson-blend replacement texture inside the current selection via PatchMatch Content-Aware Fill.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_SELECT_QUICK,
+        "selection",
+        "Run stroke-seeded OKLab edge-aware Quick Selection region growing.",
+        r#"{"type":"object","required":["points"],"properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"radius":{"type":"number","minimum":0.5,"maximum":256},"op":{"$ref_schema":"SelectionOp"}}}"#,
+    ),
+    (
+        TOOL_SELECT_SUBJECT,
+        "selection",
+        "Automatically segment and select the foreground subject via border-prior saliency and GrabCut/GMM.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_SELECT_EDGE_DECONTAMINATE,
+        "selection",
+        "Remove background color fringe along semi-transparent or masked edges on the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"amount":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_TRANSFORM_MESH_WARP,
+        "transform",
+        "Warp the active layer via a bicubic Catmull-Rom control point grid.",
+        r#"{"type":"object","required":["cols","rows","control_points"],"properties":{"session_id":{"type":"string"},"cols":{"type":"integer","minimum":2,"maximum":16},"rows":{"type":"integer","minimum":2,"maximum":16},"control_points":{"type":"array","minItems":4,"items":{"$ref_schema":"Point2"}},"filter":{"$ref_schema":"ResampleFilter"}}}"#,
+    ),
+    (
+        TOOL_TRANSFORM_PUPPET_WARP,
+        "transform",
+        "Deform the active layer via Rigid Moving Least Squares control pins.",
+        r#"{"type":"object","required":["pins"],"properties":{"session_id":{"type":"string"},"pins":{"type":"array","minItems":1,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref_schema":"Point2"}}},"stiffness":{"type":"number","minimum":0.1,"maximum":10},"filter":{"$ref_schema":"ResampleFilter"}}}"#,
+    ),
+    (
+        TOOL_LAYOUT_SET_GUIDES,
+        "layout",
+        "Configure document alignment guides (clear/remove/add) and optional non-printing grid overlay.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"clear":{"type":"boolean"},"remove_index":{"type":"integer","minimum":0},"guides":{"type":"array","items":{"$ref_schema":"Guide"}},"grid":{"$ref_schema":"GridConfig"}}}"#,
+    ),
+    (
+        TOOL_LAYOUT_ADD_ARTBOARD,
+        "layout",
+        "Add or remove a named artboard frame on the document canvas.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"artboard":{"$ref_schema":"Artboard"},"remove_id":{"type":"integer","minimum":1}}}"#,
+    ),
+    (
+        TOOL_LAYOUT_ADD_SLICE,
+        "layout",
+        "Add or remove an export slice rectangle on the document canvas.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"slice":{"$ref_schema":"Slice"},"remove_id":{"type":"integer","minimum":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_LOCAL_ADJUSTMENTS,
+        "develop",
+        "Apply non-destructive local adjustment masks (Radial, Linear, Brush, LuminanceRange, ColorRange) with Develop and ColorGrade deltas.",
+        r#"{"type":"object","required":["layers"],"properties":{"session_id":{"type":"string"},"layers":{"type":"array","minItems":1,"items":{"$ref_schema":"LocalAdjustment"}}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_CAMERA_CALIBRATION,
+        "develop",
+        "Apply Adobe-style Camera Calibration (shadow tint and RGB primary hue/saturation matrices) to the active layer.",
+        r#"{"type":"object","required":["calibration"],"properties":{"session_id":{"type":"string"},"calibration":{"$ref_schema":"CameraCalibration"}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_TONE_CURVE,
+        "develop",
+        "Apply a Lightroom-style 4-region ParametricCurve combined with master RGB and per-channel cubic Hermite PointCurves.",
+        r#"{"type":"object","required":["curve"],"properties":{"session_id":{"type":"string"},"curve":{"$ref_schema":"ParametricCurve"}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_AUTO_WB,
+        "develop",
+        "Estimate automatic neutral white balance [temperature, tint] and optionally apply it to the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"apply":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_AUTO_TONE,
+        "develop",
+        "Estimate optimal automatic tone Adjustments from image luminance telemetry and optionally apply them.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"apply":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_EXPOSURE_FUSION,
+        "develop",
+        "Merge bracketed document layers via Mertens exposure fusion into a natural dynamic-range composite.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_DEVELOP_STITCH_PANORAMA,
+        "develop",
+        "Stitch overlapping document layers into a Planar, Cylindrical, or Spherical panorama with multi-band or feather blending.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"PanoramaOptions"},"output_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_DIAGNOSTIC_OVERLAY,
+        "develop",
+        "Render pro display diagnostics (false_color_ire, zebra, focus_peaking, gamut_warning, soft_proof) into the session or a new output session.",
+        r#"{"type":"object","required":["mode"],"properties":{"session_id":{"type":"string"},"mode":{"type":"string","enum":["false_color_ire","zebra","focus_peaking","gamut_warning","soft_proof"]},"threshold_ire":{"type":"number","minimum":0,"maximum":110},"threshold":{"type":"number","minimum":0,"maximum":1},"overlay_rgb":{"$ref_schema":"Rgb3"},"source_space":{"$ref_schema":"WorkingColorSpace"},"target_space":{"$ref_schema":"WorkingColorSpace"},"black_point_lift":{"type":"number","minimum":0,"maximum":0.5},"output_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_APPLY_LUT_FILE,
+        "develop",
+        "Apply a .cube, .3dl, or HaldCLUT image LUT from a sandboxed file path (or inline text) to the active layer.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"path":{"type":"string","minLength":1},"text":{"type":"string","minLength":4},"format":{"type":"string","enum":["auto","cube","3dl","hald"]},"strength":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_POST_CROP_VIGNETTE,
+        "develop",
+        "Apply a creative PostCropVignette with roundness, midpoint, feather and highlight recovery protection.",
+        r#"{"type":"object","required":["vignette"],"properties":{"session_id":{"type":"string"},"vignette":{"$ref_schema":"PostCropVignette"}}}"#,
+    ),
+    (
+        TOOL_FORMATS_RAW_PREVIEW,
+        "formats",
+        "Extract and decode an embedded RAW preview thumbnail (ultra-fast without full demosaic), returning base64 PNG or opening a new photo session.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1},"max_edge":{"type":"integer","minimum":16,"maximum":4096},"output_session_id":{"type":"string","minLength":1},"include_base64":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_FORMATS_INSPECT_ICC,
+        "formats",
+        "Extract and parse an ICC v2/v4 color profile (description, color space, PCS, white point, primaries, TRC gamma) from an image or .icc file.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_INSPECT_XMP,
+        "formats",
+        "Extract and parse Adobe XMP metadata and Camera Raw settings from a standalone .xmp sidecar or embedded image packet.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_EXPORT_PDF,
+        "formats",
+        "Export the rendered photo session as a standalone print-ready PDF document.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_EXPORT_SVG,
+        "formats",
+        "Export the rendered photo session wrapped in a clean standalone SVG container.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_EXPORT_ANIMATION,
+        "formats",
+        "Encode ordered photo document layers as an Animated GIF or APNG file.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"format":{"type":"string","enum":["gif","apng"]},"delay_ms":{"type":"integer","minimum":10,"maximum":60000},"delays_ms":{"type":"array","minItems":1,"items":{"type":"integer","minimum":10,"maximum":60000}},"loop_count":{"type":"integer","minimum":0}}}"#,
+    ),
+    (
+        TOOL_FORMATS_ENCODE_EXR,
+        "formats",
+        "Encode the scene-linear HDR photo composite as a 16-bit half-float (Float16) or 32-bit float (Float32) OpenEXR file.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"bit_depth":{"type":"string","enum":["Float16","Float32"]},"color_space":{"$ref_schema":"WorkingColorSpace"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STARLESS,
+        "astro",
+        "Separate stars from nebulosity via multi-scale wavelets and harmonic inpainting, saving the extracted stars layer or session.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"StarlessOptions"},"stars_session_id":{"type":"string","minLength":1},"add_stars_layer":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_RECOMPOSE_STARS,
+        "astro",
+        "Recompose a starless image with a separate stars image using Screen, LinearAdd, or Unscreen HDR-safe blending.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"stars_session_id":{"type":"string","minLength":1},"stars_layer_index":{"type":"integer","minimum":0},"mode":{"type":"string","enum":["Screen","LinearAdd","Unscreen"]},"strength":{"type":"number","minimum":0,"maximum":4}}}"#,
+    ),
+    (
+        TOOL_ASTRO_SCNR,
+        "astro",
+        "Suppress unwanted green/red/blue astrophotography color cast using Subtractive Chromatic Noise Reduction (SCNR).",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"channel":{"type":"string","enum":["Red","Green","Blue"]},"method":{"type":"string","enum":["AverageNeutral","MaximumNeutral","MinimumNeutral"]},"amount":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STRETCH_GHS,
+        "astro",
+        "Apply Generalized Hyperbolic Stretch (GHS) non-linear astrophotography tone mapping with highlight/shadow protection.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"GhsOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STRETCH_ARCSINH,
+        "astro",
+        "Apply color-preserving inverse hyperbolic sine (Arcsinh) astrophotography stretch.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"stretch_factor":{"type":"number","minimum":0.1,"maximum":1000},"black_point":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STRETCH_MTF,
+        "astro",
+        "Apply PixInsight-style Midtones Transfer Function (MTF) shadows/midtones/highlights stretch.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"shadows":{"type":"number","minimum":0,"maximum":1},"midtones":{"type":"number","minimum":0.0001,"maximum":0.9999},"highlights":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_AUTO_STF,
+        "astro",
+        "Apply automatic MAD-based Screen Transfer Function (STF) stretch with optional sky background neutralization.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"AutoStfOptions"},"neutralize_background":{"type":"boolean"},"neutralize_upper_limit":{"type":"number","minimum":0.01,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_PCC_COLOR_CALIBRATE,
+        "astro",
+        "Run Photometric Color Calibration (PCC) fitting white-balance gains to detected unsaturated field stars.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"PccOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_COSMETIC_CORRECT,
+        "astro",
+        "Repair hot/cold pixels, custom defect maps, and defective sensor columns or rows.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"CosmeticOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_LOCAL_NORMALIZE,
+        "astro",
+        "Normalize local 2D sky gradients and multiplicative transmission scale against a reference layer or session.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"reference_session_id":{"type":"string","minLength":1},"reference_layer_index":{"type":"integer","minimum":0},"options":{"$ref_schema":"LocalNormOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_MOSAIC_STITCH,
+        "astro",
+        "Register and feather-blend multi-panel astrophotography mosaic frames into a new seamless photo session.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"MosaicOptions"},"output_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_DECONVOLVE_PSF,
+        "astro",
+        "Estimate empirical elliptical Moffat PSF from field stars and apply TotalVariation or Wavelet regularized Richardson-Lucy deconvolution.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"estimate_psf":{"type":"boolean"},"psf_detect_sigma":{"type":"number","minimum":1,"maximum":12},"options":{"$ref_schema":"DeconvolveRegularizedOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_DRIZZLE_BAYER,
+        "astro",
+        "Run native Bayer CFA Drizzle supersampling without prior demosaicing into a new photo session.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"BayerDrizzleOptions"},"output_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_LUCKY_TELEMETRY,
+        "astro",
+        "Analyze lucky-imaging seeing sharpness curves across all document layers and return recommended retention fraction.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_ASTRO_COMET_STACK,
+        "astro",
+        "Execute timestamped starless-pass ephemeris comet stacking eliminating star trails while preserving sharp stars.",
+        r#"{"type":"object","required":["options"],"properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"CometEphemerisOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_PLANETARY_DEROTATE,
+        "astro",
+        "Execute WinJUPOS-style oblate spheroid mid-epoch planetary derotation with sub-Earth latitude geometry.",
+        r#"{"type":"object","required":["options"],"properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"OblateDerotationOptions"}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STAR_TILT_DIAGNOSTICS,
+        "astro",
+        "Inspect 3x3 optical sensor tilt and field curvature (FWHM, HFR, eccentricity across 9 zones).",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"sigma":{"type":"number","minimum":1,"maximum":12}}}"#,
+    ),
+    (
+        TOOL_ASTRO_ADAPTIVE_AP_STACK,
+        "astro",
+        "Run AutoStakkert-style adaptive multi-scale Alignment Point placement and local planetary/lunar stacking.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"AdaptiveApOptions"},"analyze_only":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SET_KEYFRAME,
+        "video",
+        "Set or remove an animated scalar keyframe (Hold, Linear, Smooth, Cubic Bezier) on a video or audio clip parameter.",
+        r#"{"type":"object","required":["clip_id","param","time_sec"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"audio_clip":{"type":"boolean"},"param":{"$ref_schema":"AnimParam"},"time_sec":{"type":"number","minimum":0},"value":{"type":"number"},"interp":{"$ref_schema":"KeyframeInterp"},"remove":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SET_SPEED_RAMP,
+        "video",
+        "Configure variable piecewise-linear SpeedRamp keyframes and temporal RetimingMode (Nearest, FrameBlend, OpticalFlow) on a video clip.",
+        r#"{"type":"object","required":["clip_id"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"keyframes":{"type":"array","items":{"$ref_schema":"SpeedKeyframe"}},"retiming":{"type":"string","enum":["Nearest","FrameBlend","OpticalFlow"]},"clear":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_AUDIO_DSP,
+        "video",
+        "Configure non-destructive audio DSP rack (3-band parametric EQ, compressor, brickwall limiter, noise gate, sidechain ducking) on an audio track or clip.",
+        r#"{"type":"object","required":["effects"],"properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"audio_clip_id":{"type":"integer","minimum":1},"effects":{"$ref_schema":"AudioEffects"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_MEASURE_LOUDNESS_LUFS,
+        "video",
+        "Measure EBU R128 / ITU-R BS.1770-4 integrated LUFS, short-term, momentary, LRA, RMS, sample peak and 4x True-Peak from a media file or PCM samples.",
+        r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"pcm_samples":{"type":"array","minItems":1,"items":{"type":"number"}},"channels":{"type":"integer","minimum":1,"maximum":16},"sample_rate":{"type":"integer","minimum":8000,"maximum":384000}}}"#,
+    ),
+    (
+        TOOL_VIDEO_AUDIO_WAVEFORM,
+        "video",
+        "Extract multi-resolution audio waveform peak envelopes (min/max/RMS buckets or pyramid) from a media file or PCM samples.",
+        r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"pcm_samples":{"type":"array","minItems":1,"items":{"type":"number"}},"channels":{"type":"integer","minimum":1,"maximum":16},"sample_rate":{"type":"integer","minimum":8000,"maximum":384000},"bucket_count":{"type":"integer","minimum":1,"maximum":16384},"bucket_counts":{"type":"array","minItems":1,"items":{"type":"integer","minimum":1,"maximum":16384}}}}"#,
+    ),
+    (
+        TOOL_VIDEO_IMPORT_SUBTITLES,
+        "video",
+        "Import SRT, WebVTT, or ASS/SSA subtitles from inline content or a sandboxed file onto a new timeline subtitle track.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"content":{"type":"string"},"path":{"type":"string","minLength":1},"format":{"type":"string","enum":["Auto","Srt","Vtt","Ass"]}}}"#,
+    ),
+    (
+        TOOL_VIDEO_EXPORT_SUBTITLES,
+        "video",
+        "Serialize a timeline subtitle track to SRT, WebVTT, or ASS format and optionally write it to a sandboxed path.",
+        r#"{"type":"object","required":["track_id","format"],"properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"format":{"type":"string","enum":["Srt","Vtt","Ass"]},"output_path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_ADD_EFFECT,
+        "video",
+        "Attach any of 12 linear RGBA32F video effects (GaussianBlur, MotionBlur, RadialBlur, Bloom, Halation, Vignette, ChromaticAberration, LensDistortion, DropShadow, CornerPin, Pixelate, Glitch) or 4-DOF Stabilizer to a clip.",
+        r#"{"type":"object","required":["clip_id"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"effect":{"$ref_schema":"VideoEffectSpec"},"clear":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SET_TRANSITION,
+        "video",
+        "Set head/tail clip transitions across all 24 built-in styles including true A-to-B Dissolve, DipBlack, DipWhite, FeatheredWipe, IrisCircle, ClockWipe, LumaMatte, Push and WhipPan.",
+        r#"{"type":"object","required":["clip_id"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"transition_in":{"$ref_schema":"ClipTransition"},"transition_out":{"$ref_schema":"ClipTransition"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_CREATE_COMPOUND_CLIP,
+        "video",
+        "Encapsulate selected timeline clips into a reusable nested TimelineProject compound clip on a video track.",
+        r#"{"type":"object","required":["name","clip_ids"],"properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1},"clip_ids":{"type":"array","minItems":1,"items":{"type":"integer","minimum":1}},"start_sec":{"type":"number","minimum":0}}}"#,
+    ),
+    (
+        TOOL_VIDEO_ADD_MARKER,
+        "video",
+        "Add, update, remove, or list editorial timeline markers and chapter spans.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"action":{"type":"string","enum":["add","update","remove","list"]},"marker_id":{"type":"integer","minimum":1},"time_sec":{"type":"number","minimum":0},"duration_sec":{"type":"number","minimum":0},"name":{"type":"string"},"comment":{"type":"string"},"color":{"$ref_schema":"Rgba4"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SET_PROXY,
+        "video",
+        "Attach or clear a low-resolution proxy media path on a video clip and optionally toggle project-wide proxy playback.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"proxy_path":{"type":["string","null"]},"use_proxies":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_MULTICAM_SWITCH,
+        "video",
+        "Create a synchronized MultiCam clip from camera angles and/or schedule non-destructive angle switches at timeline_sec.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":1},"start_sec":{"type":"number","minimum":0},"duration_sec":{"type":"number","minimum":0.001},"angles":{"type":"array","minItems":2,"items":{"$ref_schema":"MultiCamAngle"}},"active_angle":{"type":"integer","minimum":0},"timeline_sec":{"type":"number","minimum":0},"angle_index":{"type":"integer","minimum":0}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SLIP_TRIM,
+        "video",
+        "Slip a clip's source in/out window by delta_source_sec without moving its timeline position or duration.",
+        r#"{"type":"object","required":["clip_id","delta_source_sec"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"delta_source_sec":{"type":"number"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SLIDE_TRIM,
+        "video",
+        "Slide a clip along its track by delta_timeline_sec while symmetrically adjusting adjacent neighbor clips.",
+        r#"{"type":"object","required":["clip_id","delta_timeline_sec"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"delta_timeline_sec":{"type":"number"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_ROLL_TRIM,
+        "video",
+        "Roll the edit cut point between two adjacent clips (left_clip_id, right_clip_id) by delta_sec.",
+        r#"{"type":"object","required":["left_clip_id","right_clip_id","delta_sec"],"properties":{"session_id":{"type":"string"},"left_clip_id":{"type":"integer","minimum":1},"right_clip_id":{"type":"integer","minimum":1},"delta_sec":{"type":"number"}}}"#,
+    ),
+    (
+        TOOL_VIDEO_RIPPLE_INSERT,
+        "video",
+        "Ripple-insert a new video clip onto a track, automatically shifting downstream clips forward to preserve timing.",
+        r#"{"type":"object","required":["kind","start_sec","duration_sec"],"properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"name":{"type":"string"},"kind":{"$ref_schema":"ClipKind"},"start_sec":{"type":"number","minimum":0},"source_in_sec":{"type":"number","minimum":0},"duration_sec":{"type":"number","minimum":0.001}}}"#,
     ),
 ];

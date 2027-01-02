@@ -19,13 +19,25 @@ pub(crate) fn route_tool(
     if let Some(res) = photo::dispatch_photo(engine, tool, sid, args) {
         return res;
     }
+    if let Some(res) = document_pro::dispatch_document_pro(engine, tool, sid, args) {
+        return res;
+    }
     if let Some(res) = develop::dispatch_develop(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = formats::dispatch_formats(engine, tool, sid, args) {
         return res;
     }
     if let Some(res) = astro::dispatch_astro(engine, tool, sid, args) {
         return res;
     }
+    if let Some(res) = astro_pro::dispatch_astro_pro(engine, tool, sid, args) {
+        return res;
+    }
     if let Some(res) = video::dispatch_video(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = video_pro::dispatch_video_pro(engine, tool, sid, args) {
         return res;
     }
     if let Some(res) = inspect::dispatch_inspect(engine, tool, sid, args) {

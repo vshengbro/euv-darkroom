@@ -28,6 +28,16 @@ pub(crate) fn dispatch_develop(
         TOOL_DEVELOP_HDR_MERGE => Some(develop_hdr_merge(engine, sid, args)),
         TOOL_DEVELOP_FOCUS_STACK => Some(develop_focus_stack(engine, sid, args)),
         TOOL_DEVELOP_RAW_OPEN => Some(develop_raw_open(engine, sid, args)),
+        TOOL_DEVELOP_LOCAL_ADJUSTMENTS => Some(develop_local_adjustments(engine, sid, args)),
+        TOOL_DEVELOP_CAMERA_CALIBRATION => Some(develop_camera_calibration(engine, sid, args)),
+        TOOL_DEVELOP_TONE_CURVE => Some(develop_tone_curve(engine, sid, args)),
+        TOOL_DEVELOP_AUTO_WB => Some(develop_auto_wb(engine, sid, args)),
+        TOOL_DEVELOP_AUTO_TONE => Some(develop_auto_tone(engine, sid, args)),
+        TOOL_DEVELOP_EXPOSURE_FUSION => Some(develop_exposure_fusion(engine, sid)),
+        TOOL_DEVELOP_STITCH_PANORAMA => Some(develop_stitch_panorama(engine, sid, args)),
+        TOOL_DEVELOP_DIAGNOSTIC_OVERLAY => Some(develop_diagnostic_overlay(engine, sid, args)),
+        TOOL_DEVELOP_APPLY_LUT_FILE => Some(develop_apply_lut_file(engine, sid, args)),
+        TOOL_DEVELOP_POST_CROP_VIGNETTE => Some(develop_post_crop_vignette(engine, sid, args)),
         _ => None,
     }
 }
@@ -326,6 +336,7 @@ fn develop_hdr_merge(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let fusion: bool = opt_bool(args, K_FUSION, false);
+    let deghost: f32 = opt_f32(args, K_DEGHOST_STRENGTH, 0.0);
     let ev_offsets: Vec<f32> = match args.get(K_EV_OFFSETS) {
         Some(v) => validation::deserialize_at(v, K_EV_OFFSETS)?,
         None => Vec::new(),
@@ -337,6 +348,8 @@ fn develop_hdr_merge(
         }
         let merged: Rgba32FImage = if fusion || ev_offsets.is_empty() {
             Develop::exposure_fusion(&refs)?
+        } else if deghost > 0.0 {
+            Develop::hdr_merge_deghosted(&refs, &ev_offsets, deghost)?
         } else {
             Develop::hdr_merge(&refs, &ev_offsets)?
         };
@@ -349,12 +362,12 @@ fn develop_hdr_merge(
     })
 }
 
-/// Focus-stacks all layers in the photo session using local sharpness pyramids.
+/// Focus-stacks all layers in the photo session using local sharpness pyramids with optional alignment.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
 /// - `Option<&str>` - Optional session ID.
-/// - `&Value` - Tool arguments (`radius`).
+/// - `&Value` - Tool arguments (`radius`, optional `align`).
 ///
 /// # Returns
 /// `Result<(Option<String>, u64, Value), String>` - Focus-stacked summary.
@@ -364,17 +377,23 @@ fn develop_focus_stack(
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
     let radius: u32 = opt_u32(args, K_RADIUS, 3).max(1);
+    let align: bool = opt_bool(args, K_ALIGN, false);
     mutate_photo(engine, sid, |doc: &mut Document| {
         let refs: Vec<&Rgba32FImage> = doc.images();
         if refs.is_empty() {
             return Err(ERR_NEED_LAYERS.to_string());
         }
         let count: usize = refs.len();
-        let stacked: Rgba32FImage = Develop::focus_stack(&refs, radius)?;
+        let stacked: Rgba32FImage = if align {
+            Develop::focus_stack_aligned(&refs, radius)?
+        } else {
+            Develop::focus_stack(&refs, radius)?
+        };
         doc.edit(Edit::Stack(K_DEFAULT_STACK_NAME.to_string(), stacked))?;
         let mut out: Map<String, Value> = Map::new();
         out.insert(K_SOURCE_COUNT.to_string(), Value::from(count));
         out.insert(K_RADIUS.to_string(), Value::from(radius));
+        out.insert(K_ALIGN.to_string(), Value::Bool(align));
         Ok(Value::Object(out))
     })
 }
@@ -415,4 +434,426 @@ fn develop_raw_open(
     out.insert(K_WIDTH.to_string(), Value::from(w));
     out.insert(K_HEIGHT.to_string(), Value::from(h));
     Ok((Some(id), 0, Value::Object(out)))
+}
+
+/// Applies one or more local adjustment mask layers to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`layers`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Count of applied local adjustment layers.
+fn develop_local_adjustments(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_arr: &Vec<Value> = args
+        .get(K_LAYERS)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_LAYERS}"))?;
+    let mut layers: Vec<LocalAdjustment> = Vec::with_capacity(raw_arr.len());
+    for (idx, item) in raw_arr.iter().enumerate() {
+        let layer: LocalAdjustment =
+            validation::deserialize_with_defaults(item, &format!("{K_LAYERS}[{idx}]"))?;
+        layers.push(layer);
+    }
+    let count: usize = layers.len();
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::apply_local_adjustments(doc.active_image(), &layers);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_COUNT.to_string(), Value::from(count));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies Adobe-style [`CameraCalibration`] primary hue/saturation matrices to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`calibration`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied calibration confirmation.
+fn develop_camera_calibration(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_CALIBRATION)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CALIBRATION}"))?;
+    let cal: CameraCalibration = validation::deserialize_with_defaults(raw, K_CALIBRATION)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::apply_camera_calibration(doc.active_image(), &cal);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies a 4-region [`ParametricCurve`] and per-channel Hermite [`PointCurve`] stack.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`curve`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied curve confirmation.
+fn develop_tone_curve(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_CURVE)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CURVE}"))?;
+    let curve: ParametricCurve = validation::deserialize_with_defaults(raw, K_CURVE)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::apply_tone_curve(doc.active_image(), &curve);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Estimates automatic neutral white balance and optionally applies it to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`apply`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Estimated `temperature`, `tint`, and `applied`.
+fn develop_auto_wb(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let apply: bool = opt_bool(args, K_APPLY, true);
+    if !apply {
+        return read_photo(engine, sid, |doc: &Document| {
+            let [temp, tint]: [f32; 2] = Develop::auto_white_balance(doc.active_image());
+            let mut out: Map<String, Value> = Map::new();
+            out.insert(K_TEMPERATURE.to_string(), Value::from(temp));
+            out.insert(K_TINT.to_string(), Value::from(tint));
+            out.insert(K_APPLIED.to_string(), Value::Bool(false));
+            Ok(Value::Object(out))
+        });
+    }
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let [temp, tint]: [f32; 2] = Develop::auto_white_balance(doc.active_image());
+        let mut adj: Adjustments = Adjustments::default();
+        adj.set_temperature(temp).set_tint(tint);
+        let out_img: Rgba32FImage = Develop::develop(doc.active_image(), &adj);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_TEMPERATURE.to_string(), Value::from(temp));
+        out.insert(K_TINT.to_string(), Value::from(tint));
+        out.insert(K_APPLIED.to_string(), Value::Bool(true));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Estimates automatic tone [`Adjustments`] and optionally applies them to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`apply`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Computed `adjustments` and `applied` flag.
+fn develop_auto_tone(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let apply: bool = opt_bool(args, K_APPLY, true);
+    if !apply {
+        return read_photo(engine, sid, |doc: &Document| {
+            let adj: Adjustments = Develop::auto_tone(doc.active_image());
+            let mut out: Map<String, Value> = Map::new();
+            out.insert(
+                K_ADJUSTMENTS.to_string(),
+                to_value(adj).unwrap_or(Value::Null),
+            );
+            out.insert(K_APPLIED.to_string(), Value::Bool(false));
+            Ok(Value::Object(out))
+        });
+    }
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let adj: Adjustments = Develop::auto_tone(doc.active_image());
+        let out_img: Rgba32FImage = Develop::develop(doc.active_image(), &adj);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_ADJUSTMENTS.to_string(),
+            to_value(adj).unwrap_or(Value::Null),
+        );
+        out.insert(K_APPLIED.to_string(), Value::Bool(true));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Merges all document layers via Mertens exposure fusion into one stacked layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Fusion source and layer counts.
+fn develop_exposure_fusion(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        if refs.is_empty() {
+            return Err(ERR_NEED_LAYERS.to_string());
+        }
+        let count: usize = refs.len();
+        let fused: Rgba32FImage = Develop::exposure_fusion(&refs)?;
+        doc.edit(Edit::Stack(K_DEFAULT_STACK_NAME.to_string(), fused))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_SOURCE_COUNT.to_string(), Value::from(count));
+        out.insert(K_LAYER_COUNT.to_string(), Value::from(doc.layers().len()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Stitches overlapping document layers into a Planar, Cylindrical, or Spherical panorama.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional source session ID.
+/// - `&Value` - Arguments (`options`, optional `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Output panorama session ID and dimensions.
+fn develop_stitch_panorama(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: PanoramaOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => PanoramaOptions::default(),
+    };
+    let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let stitched: Rgba32FImage = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        if refs.is_empty() {
+            return Err(ERR_NEED_LAYERS.to_string());
+        }
+        Develop::stitch_panorama(&refs, &opts)?
+    };
+    let (w, h): (u32, u32) = stitched.dimensions();
+    let new_doc: Document = Document::new(stitched)?;
+    let target_sid: String =
+        output_sid_opt.unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
+    engine.attach_photo(target_sid.clone(), new_doc);
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    Ok((Some(target_sid), 0, Value::Object(out)))
+}
+
+/// Evaluates one display diagnostic overlay mode over a linear image.
+///
+/// # Arguments
+/// - `&str` - Diagnostic mode (`false_color_ire`, `zebra`, `focus_peaking`, `gamut_warning`, `soft_proof`).
+/// - `&Rgba32FImage` - Source linear image.
+/// - `&Value` - Tool arguments object holding thresholds, overlay color and color spaces.
+///
+/// # Returns
+/// `Result<Rgba32FImage, String>` - Rendered diagnostic overlay or invalid-mode error.
+fn render_diagnostic_image(
+    mode: &str,
+    img: &Rgba32FImage,
+    args: &Value,
+) -> Result<Rgba32FImage, String> {
+    let threshold_ire: f32 = opt_f32(args, K_THRESHOLD_IRE, 95.0);
+    let threshold: f32 = opt_f32(args, K_THRESHOLD, 0.15);
+    let overlay_rgb: [f32; 3] = match args.get(K_OVERLAY_RGB) {
+        Some(v) => validation::deserialize_at(v, K_OVERLAY_RGB)?,
+        None => DEFAULT_OVERLAY_RGB,
+    };
+    let src_space: WorkingColorSpace = parse_working_color_space(opt_str(args, K_SOURCE_SPACE));
+    let dst_space: WorkingColorSpace = parse_working_color_space(opt_str(args, K_TARGET_SPACE));
+    let black_lift: f32 = opt_f32(args, K_BLACK_POINT_LIFT, 0.0);
+    match mode {
+        V_FALSE_COLOR_IRE => Ok(Develop::render_false_color_ire(img)),
+        V_ZEBRA => Ok(Develop::render_zebra(img, threshold_ire)),
+        V_FOCUS_PEAKING => Ok(Develop::render_focus_peaking(img, threshold, overlay_rgb)),
+        V_GAMUT_WARNING => Ok(Develop::render_gamut_warning(
+            img,
+            src_space,
+            dst_space,
+            overlay_rgb,
+        )),
+        V_SOFT_PROOF => Ok(Develop::soft_proof(img, src_space, dst_space, black_lift)),
+        other => Err(format!("{ERR_INVALID_ARG}: {other}")),
+    }
+}
+
+/// Renders display diagnostic overlays (`false_color_ire`, `zebra`, `focus_peaking`, `gamut_warning`, `soft_proof`).
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`mode`, thresholds, color spaces, optional `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Resulting session ID, mode and dimensions.
+fn develop_diagnostic_overlay(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let mode: &str = req_str(args, K_MODE)?;
+    let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    if let Some(target_sid) = output_sid_opt {
+        let src_sid: String = engine.resolve_session_id(sid)?;
+        let diag: Rgba32FImage = {
+            let doc: &Document = engine
+                .photo_document(&src_sid)
+                .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+            let rendered: Rgba32FImage = doc.render();
+            render_diagnostic_image(mode, &rendered, args)?
+        };
+        let (w, h): (u32, u32) = diag.dimensions();
+        let new_doc: Document = Document::new(diag)?;
+        engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
+        engine.attach_photo(target_sid.clone(), new_doc);
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            KEY_SESSION_ID.to_string(),
+            Value::String(target_sid.clone()),
+        );
+        out.insert(K_MODE.to_string(), Value::String(mode.to_string()));
+        out.insert(K_WIDTH.to_string(), Value::from(w));
+        out.insert(K_HEIGHT.to_string(), Value::from(h));
+        return Ok((Some(target_sid), 0, Value::Object(out)));
+    }
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let diag: Rgba32FImage = render_diagnostic_image(mode, doc.active_image(), args)?;
+        let (w, h): (u32, u32) = diag.dimensions();
+        doc.edit(Edit::Filter(diag))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_MODE.to_string(), Value::String(mode.to_string()));
+        out.insert(K_WIDTH.to_string(), Value::from(w));
+        out.insert(K_HEIGHT.to_string(), Value::from(h));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies a `.cube`, `.3dl`, or HaldCLUT image LUT from disk or inline text.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`path` or `text`, optional `format`, `strength`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied LUT format and strength.
+fn develop_apply_lut_file(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let strength: f32 = opt_f32(args, K_STRENGTH, 1.0);
+    let requested_fmt: String = opt_str(args, K_FORMAT)
+        .unwrap_or(V_AUTO)
+        .to_ascii_lowercase();
+    let (lut, used_fmt): (CubeLut, String) = if let Some(inline) = opt_str(args, K_TEXT) {
+        if requested_fmt == "3dl" {
+            (CubeLut::parse_3dl(inline)?, "3dl".to_string())
+        } else {
+            (CubeLut::parse_cube(inline)?, V_CUBE.to_string())
+        }
+    } else if let Some(path) = opt_str(args, K_PATH) {
+        let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
+        let ext: String = Path::new(path)
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let resolved_fmt: &str = if requested_fmt != V_AUTO {
+            requested_fmt.as_str()
+        } else if ext == "3dl" {
+            "3dl"
+        } else if ext == V_CUBE {
+            V_CUBE
+        } else {
+            V_HALD
+        };
+        if resolved_fmt == "3dl" {
+            let txt: String = String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?;
+            (CubeLut::parse_3dl(&txt)?, "3dl".to_string())
+        } else if resolved_fmt == V_CUBE {
+            let txt: String = String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?;
+            (CubeLut::parse_cube(&txt)?, V_CUBE.to_string())
+        } else {
+            let frames: Vec<Rgba32FImage> = Formats::decode(&bytes, &ext)?;
+            let first: &Rgba32FImage =
+                frames.first().ok_or_else(|| ERR_EMPTY_FRAMES.to_string())?;
+            (CubeLut::from_hald_clut(first)?, V_HALD.to_string())
+        }
+    } else {
+        return Err(ERR_LUT_FILE_INPUT.to_string());
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::apply_lut(doc.active_image(), &lut, strength);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_LUT_FORMAT.to_string(), Value::String(used_fmt));
+        out.insert(K_STRENGTH.to_string(), Value::from(strength));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies a creative [`PostCropVignette`] to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`vignette`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied vignette confirmation.
+fn develop_post_crop_vignette(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_VIGNETTE)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_VIGNETTE}"))?;
+    let vig: PostCropVignette = validation::deserialize_with_defaults(raw, K_VIGNETTE)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::apply_post_crop_vignette(doc.active_image(), &vig);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
 }
