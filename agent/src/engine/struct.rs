@@ -191,9 +191,11 @@ pub struct AgentEngine {
     /// Currently selected default session ID.
     #[get(skip)]
     pub(crate) active_session: Option<String>,
-    /// Monotonic counter for generated session IDs.
-    #[get(type(copy))]
-    pub(crate) next_session_num: u64,
+    /// Shared atomic monotonic counter for generated session IDs.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) next_session_num: Arc<AtomicU64>,
     /// Security sandbox allowlist and resource budget policy.
     pub(crate) sandbox: AgentSandboxConfig,
     /// Saved multi-step pipeline presets/macros keyed by preset name.

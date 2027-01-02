@@ -96,6 +96,9 @@ pub(crate) struct EngineLaneCtx {
     /// Shared Studio UI bridge handle.
     #[get(pub(crate))]
     pub(crate) ui_bridge: Arc<Mutex<Box<dyn AgentUiBridge>>>,
+    /// Shared monotonic session ID counter preventing auto-ID collisions across parallel lanes.
+    #[get(pub(crate))]
+    pub(crate) next_session_num: Arc<AtomicU64>,
     /// Optional cooperative job cancellation flag.
     #[get(skip)]
     pub(crate) parent_cancel: Option<Arc<AtomicBool>>,

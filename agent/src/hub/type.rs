@@ -1,7 +1,7 @@
 use super::*;
 
-/// Reference-counted per-session read-write lock enabling concurrent access across disjoint projects.
-pub(crate) type SessionArc = Arc<RwLock<SessionEntry>>;
+/// Reference-counted per-session read-write lock storing `None` once closed or temporarily moved out.
+pub(crate) type SessionArc = Arc<RwLock<Option<SessionEntry>>>;
 
 /// Registry mapping stable session IDs to independently locked [`SessionArc`] handles.
 pub(crate) type SessionRegistryMap = BTreeMap<String, SessionArc>;

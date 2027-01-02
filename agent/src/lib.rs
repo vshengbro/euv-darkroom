@@ -73,7 +73,7 @@ use std::{
     f32::consts::{FRAC_PI_2, PI},
     ffi::OsStr,
     fmt::Debug,
-    mem::{replace, take},
+    mem::take,
     path::{Component, Path, PathBuf},
     str::from_utf8,
     sync::{

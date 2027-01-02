@@ -1105,6 +1105,7 @@ fn execute_engine_lane(
     worker.set_macros(ctx.get_macros().clone());
     worker.set_mcp_log_level(ctx.get_log_level().clone());
     *worker.get_mut_ui_bridge() = Arc::clone(ctx.get_ui_bridge());
+    worker.set_next_session_num_arc(Arc::clone(ctx.get_next_session_num()));
     worker.set_cancel_flag_arc(parent_cancel.clone());
     worker.get_mut_sessions().insert(sid.clone(), entry);
     worker.set_active_session(Some(sid.clone()));
@@ -1304,6 +1305,7 @@ fn execute_tasks_on_engine(
         macros: engine.get_macros().clone(),
         log_level: engine.mcp_log_level().to_string(),
         ui_bridge: Arc::clone(engine.get_ui_bridge()),
+        next_session_num: engine.next_session_num_arc(),
         parent_cancel: engine.cancel_flag_arc(),
         fail_flag: AtomicBool::new(false),
         active_ctr: AtomicUsize::new(0),
@@ -1368,16 +1370,39 @@ fn execute_tasks_on_engine(
         all_rows.extend(rows);
     }
     let parent_cancel_seq: Option<Arc<AtomicBool>> = engine.cancel_flag_arc();
+    let mut seq_backups: BTreeMap<String, Option<SessionEntry>> = BTreeMap::new();
+    let mut seq_failed_sids: BTreeSet<String> = BTreeSet::new();
+    let mut seq_rows_by_sid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for task in &sequential_tasks {
-        let cancelled: bool = parent_cancel_seq
-            .as_ref()
-            .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
-        if cancelled || (fail_fast && ctx.get_fail_flag().load(Ordering::SeqCst)) {
+        let task_sid_opt: Option<&str> = task.session_id();
+        if atomic_per_session
+            && let Some(sid) = task_sid_opt
+            && seq_failed_sids.contains(sid)
+        {
             all_rows.push(ParallelTaskRow {
                 index: task.get_index(),
                 id: task.get_id().clone(),
                 tool: task.get_tool().clone(),
-                session_id: task.session_id().map(str::to_string),
+                session_id: Some(sid.to_string()),
+                ok: false,
+                revision: 0,
+                result: Value::Null,
+                error: Some(ERR_TASK_ROLLED_BACK.to_string()),
+                rolled_back: true,
+                elapsed_ms: 0.0,
+            });
+            continue;
+        }
+        let cancelled: bool = parent_cancel_seq
+            .as_ref()
+            .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
+        if cancelled || (fail_fast && ctx.get_fail_flag().load(Ordering::SeqCst)) {
+            let row_idx: usize = all_rows.len();
+            all_rows.push(ParallelTaskRow {
+                index: task.get_index(),
+                id: task.get_id().clone(),
+                tool: task.get_tool().clone(),
+                session_id: task_sid_opt.map(str::to_string),
                 ok: false,
                 revision: 0,
                 result: Value::Null,
@@ -1385,7 +1410,42 @@ fn execute_tasks_on_engine(
                 rolled_back: false,
                 elapsed_ms: 0.0,
             });
+            if atomic_per_session && let Some(sid) = task_sid_opt {
+                seq_rows_by_sid
+                    .entry(sid.to_string())
+                    .or_default()
+                    .push(row_idx);
+                seq_failed_sids.insert(sid.to_string());
+                if let Some(backup) = seq_backups.remove(sid) {
+                    engine.evict_scopes_for_session(sid);
+                    match backup {
+                        Some(orig) => {
+                            let _: Option<SessionEntry> =
+                                engine.get_mut_sessions().insert(sid.to_string(), orig);
+                        }
+                        None => {
+                            let _: Option<SessionEntry> = engine.get_mut_sessions().remove(sid);
+                        }
+                    }
+                }
+                if let Some(indices) = seq_rows_by_sid.get(sid) {
+                    for &ridx in indices {
+                        all_rows[ridx].set_rolled_back(true);
+                    }
+                }
+            }
             continue;
+        }
+        if atomic_per_session
+            && let Some(sid) = task_sid_opt
+            && !seq_backups.contains_key(sid)
+        {
+            let mutates: bool = task.recipe().is_some()
+                || !ToolCatalog::annotations_for(task.get_tool()).get_read_only_hint();
+            if mutates {
+                let snap: Option<SessionEntry> = engine.get_sessions().get(sid).cloned();
+                seq_backups.insert(sid.to_string(), snap);
+            }
         }
         let t0: BenchTimer = bench_start();
         let resp: AgentResponse = execute_single_task_on_engine(engine, task);
@@ -1393,6 +1453,7 @@ fn execute_tasks_on_engine(
         if !resp.get_ok() && fail_fast {
             ctx.get_fail_flag().store(true, Ordering::SeqCst);
         }
+        let row_idx: usize = all_rows.len();
         all_rows.push(ParallelTaskRow {
             index: task.get_index(),
             id: task.get_id().clone(),
@@ -1400,7 +1461,7 @@ fn execute_tasks_on_engine(
             session_id: resp
                 .session_id()
                 .map(str::to_string)
-                .or_else(|| task.session_id().map(str::to_string)),
+                .or_else(|| task_sid_opt.map(str::to_string)),
             ok: resp.get_ok(),
             revision: resp.get_revision(),
             result: resp.get_result().clone(),
@@ -1408,6 +1469,32 @@ fn execute_tasks_on_engine(
             rolled_back: false,
             elapsed_ms: elapsed,
         });
+        if let Some(sid) = task_sid_opt {
+            seq_rows_by_sid
+                .entry(sid.to_string())
+                .or_default()
+                .push(row_idx);
+            if !resp.get_ok() && atomic_per_session {
+                seq_failed_sids.insert(sid.to_string());
+                if let Some(backup) = seq_backups.remove(sid) {
+                    engine.evict_scopes_for_session(sid);
+                    match backup {
+                        Some(orig) => {
+                            let _: Option<SessionEntry> =
+                                engine.get_mut_sessions().insert(sid.to_string(), orig);
+                        }
+                        None => {
+                            let _: Option<SessionEntry> = engine.get_mut_sessions().remove(sid);
+                        }
+                    }
+                }
+                if let Some(indices) = seq_rows_by_sid.get(sid) {
+                    for &ridx in indices {
+                        all_rows[ridx].set_rolled_back(true);
+                    }
+                }
+            }
+        }
     }
     all_rows.sort_by_key(|r: &ParallelTaskRow| r.get_index());
     let wall_ms: f64 = bench_elapsed_ms(wall_start);
@@ -1910,7 +1997,7 @@ fn jobs_submit_engine(
     worker.set_macros(engine.get_macros().clone());
     worker.set_mcp_log_level(engine.mcp_log_level().to_string());
     *worker.get_mut_ui_bridge() = Arc::clone(engine.get_ui_bridge());
-    worker.set_next_session_num(engine.get_next_session_num());
+    worker.set_next_session_num_arc(engine.next_session_num_arc());
     let mut initial_revs: BTreeMap<String, u64> = BTreeMap::new();
     let copy_all: bool = tool_needs_all_sessions(&inner_tool, &inner_args, 0);
     if copy_all {

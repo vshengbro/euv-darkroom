@@ -580,7 +580,7 @@ impl Drop for SessionRestoreGuard<'_> {
             restored,
         } = self;
         if !*restored && let Some(entry) = engine.get_mut_sessions().remove(sid.as_str()) {
-            let _: SessionEntry = replace(&mut **guard, entry);
+            **guard = Some(entry);
             *restored = true;
         }
     }
@@ -600,7 +600,7 @@ impl Drop for MultiSessionRestoreGuard<'_> {
                 if let OrderedSessionGuard::Write(wg) = guard
                     && let Some(entry) = engine.get_mut_sessions().remove(gsid.as_str())
                 {
-                    let _: SessionEntry = replace(&mut **wg, entry);
+                    **wg = Some(entry);
                 }
             }
             *restored = true;
@@ -738,7 +738,7 @@ impl Default for ConcurrentAgentHub {
             inner: Arc::new(HubInner {
                 sessions: RwLock::new(BTreeMap::new()),
                 active_session: RwLock::new(None),
-                next_session_num: AtomicU64::new(0),
+                next_session_num: Arc::new(AtomicU64::new(0)),
                 sandbox: RwLock::new(AgentSandboxConfig::default()),
                 presets: RwLock::new(BTreeMap::new()),
                 macros: RwLock::new(BTreeMap::new()),
@@ -788,7 +788,7 @@ impl ConcurrentAgentHub {
         let mut reg: RwLockWriteGuard<'_, SessionRegistryMap> =
             write_lock_unpoisoned(hub.get_inner().get_sessions());
         for (sid, entry) in engine.get_sessions() {
-            reg.insert(sid.clone(), Arc::new(RwLock::new(entry.clone())));
+            reg.insert(sid.clone(), Arc::new(RwLock::new(Some(entry.clone()))));
         }
         drop(reg);
         hub.set_active_session(engine.active_session().map(str::to_string));
@@ -838,10 +838,14 @@ impl ConcurrentAgentHub {
     /// # Returns
     /// `Vec<String>` - Sorted open session identifiers.
     pub fn session_ids(&self) -> Vec<String> {
-        read_lock_unpoisoned(self.get_inner().get_sessions())
-            .keys()
-            .cloned()
-            .collect()
+        let handles: Vec<(String, SessionArc)> = self.snapshot_session_handles();
+        let mut ids: Vec<String> = Vec::with_capacity(handles.len());
+        for (sid, arc) in handles {
+            if read_lock_unpoisoned(&arc).is_some() {
+                ids.push(sid);
+            }
+        }
+        ids
     }
 
     /// Returns the currently selected default session ID.
@@ -892,7 +896,7 @@ impl ConcurrentAgentHub {
         };
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&id);
         write_lock_unpoisoned(self.get_inner().get_sessions())
-            .insert(id.clone(), Arc::new(RwLock::new(entry)));
+            .insert(id.clone(), Arc::new(RwLock::new(Some(entry))));
         self.set_active_session(Some(id));
     }
 
@@ -912,7 +916,7 @@ impl ConcurrentAgentHub {
         };
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&id);
         write_lock_unpoisoned(self.get_inner().get_sessions())
-            .insert(id.clone(), Arc::new(RwLock::new(entry)));
+            .insert(id.clone(), Arc::new(RwLock::new(Some(entry))));
         self.set_active_session(Some(id));
     }
 
@@ -929,8 +933,8 @@ impl ConcurrentAgentHub {
         F: FnOnce(&Document) -> R,
     {
         let arc: SessionArc = self.get_session_arc(id)?;
-        let guard: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
-        match guard.get_payload() {
+        let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+        match guard.as_ref()?.get_payload() {
             SessionPayload::Photo(doc) => Some(f(doc)),
             SessionPayload::Video(_) => None,
         }
@@ -949,8 +953,8 @@ impl ConcurrentAgentHub {
         F: FnOnce(&VideoSession) -> R,
     {
         let arc: SessionArc = self.get_session_arc(id)?;
-        let guard: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
-        match guard.get_payload() {
+        let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+        match guard.as_ref()?.get_payload() {
             SessionPayload::Video(vs) => Some(f(vs)),
             SessionPayload::Photo(_) => None,
         }
@@ -964,8 +968,10 @@ impl ConcurrentAgentHub {
         let handles: Vec<(String, SessionArc)> = self.snapshot_session_handles();
         let mut total: usize = 0;
         for (_, arc) in handles {
-            let guard: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
-            total = total.saturating_add(estimate_entry_total_bytes(&guard));
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            if let Some(entry) = guard.as_ref() {
+                total = total.saturating_add(estimate_entry_total_bytes(entry));
+            }
         }
         total
     }
@@ -1104,11 +1110,7 @@ impl ConcurrentAgentHub {
         eng.set_presets(read_lock_unpoisoned(self.get_inner().get_presets()).clone());
         eng.set_macros(read_lock_unpoisoned(self.get_inner().get_macros()).clone());
         eng.set_mcp_log_level(self.mcp_log_level());
-        eng.set_next_session_num(
-            self.get_inner()
-                .get_next_session_num()
-                .load(Ordering::SeqCst),
-        );
+        eng.set_next_session_num_arc(Arc::clone(self.get_inner().get_next_session_num()));
         *eng.get_mut_ui_bridge() = Arc::clone(self.get_inner().get_ui_bridge());
         eng.set_job_manager_arc(Arc::clone(self.get_inner().get_job_manager()));
         eng.set_active_progress_token(progress_token);
@@ -1134,11 +1136,15 @@ impl ConcurrentAgentHub {
         let mut reg: RwLockWriteGuard<'_, SessionRegistryMap> =
             write_lock_unpoisoned(self.get_inner().get_sessions());
         let mut current_total: usize = 0;
+        let mut live_count: usize = 0;
         let mut existing_bytes: BTreeMap<String, usize> = BTreeMap::new();
         for (sid, arc) in reg.iter() {
-            let bytes: usize = estimate_entry_total_bytes(&read_lock_unpoisoned(arc));
-            current_total = current_total.saturating_add(bytes);
-            existing_bytes.insert(sid.clone(), bytes);
+            if let Some(entry) = read_lock_unpoisoned(arc).as_ref() {
+                let bytes: usize = estimate_entry_total_bytes(entry);
+                current_total = current_total.saturating_add(bytes);
+                existing_bytes.insert(sid.clone(), bytes);
+                live_count += 1;
+            }
         }
         let mut dedup_new: BTreeMap<&str, usize> = BTreeMap::new();
         for (sid, entry) in &new_entries {
@@ -1155,7 +1161,7 @@ impl ConcurrentAgentHub {
             }
         }
         let max_sessions: usize = sandbox_cfg.get_max_sessions();
-        if reg.len().saturating_add(new_count) > max_sessions {
+        if live_count.saturating_add(new_count) > max_sessions {
             return Err(format!(
                 "{ERR_BUDGET_SESSIONS} (max_sessions={max_sessions})"
             ));
@@ -1171,7 +1177,7 @@ impl ConcurrentAgentHub {
         }
         for (sid, entry) in new_entries {
             mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&sid);
-            reg.insert(sid, Arc::new(RwLock::new(entry)));
+            reg.insert(sid, Arc::new(RwLock::new(Some(entry))));
         }
         Ok(())
     }
@@ -1326,9 +1332,15 @@ impl ConcurrentAgentHub {
                 ),
             );
         };
-        let cloned_entry: SessionEntry = {
-            let read_guard: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
-            read_guard.clone()
+        let Some(cloned_entry) = read_lock_unpoisoned(&arc).as_ref().cloned() else {
+            return (
+                Vec::new(),
+                AgentResponse::failure(
+                    tool.to_string(),
+                    Some(sid.to_string()),
+                    ERR_NO_SESSION.to_string(),
+                ),
+            );
         };
         let mut eng: AgentEngine = self.build_ephemeral_engine(progress_token, None);
         let uses_cache: bool = tool == TOOL_INSPECT_PREVIEW_IMAGE || tool == TOOL_INSPECT_SCOPES;
@@ -1378,15 +1390,23 @@ impl ConcurrentAgentHub {
                 ),
             );
         };
-        let (notifs, resp, aux_sessions, eng_next_num): (
+        let (notifs, resp, aux_sessions): (
             Vec<String>,
             AgentResponse,
             BTreeMap<String, SessionEntry>,
-            u64,
         ) = {
-            let mut write_guard: RwLockWriteGuard<'_, SessionEntry> = write_lock_unpoisoned(&arc);
-            let placeholder: SessionEntry = make_placeholder_entry(HK_PLACEHOLDER_SID);
-            let owned_entry: SessionEntry = replace(&mut *write_guard, placeholder);
+            let mut write_guard: RwLockWriteGuard<'_, Option<SessionEntry>> =
+                write_lock_unpoisoned(&arc);
+            let Some(owned_entry) = write_guard.take() else {
+                return (
+                    Vec::new(),
+                    AgentResponse::failure(
+                        tool.to_string(),
+                        Some(sid.to_string()),
+                        ERR_NO_SESSION.to_string(),
+                    ),
+                );
+            };
             let mut eng: AgentEngine = self.build_ephemeral_engine(progress_token, cancel_flag);
             eng.get_mut_sessions().insert(sid.to_string(), owned_entry);
             eng.set_active_session(Some(sid.to_string()));
@@ -1402,18 +1422,13 @@ impl ConcurrentAgentHub {
                 args.clone(),
             ));
             let ns: Vec<String> = restore_guard.engine.drain_notifications();
-            let next_num: u64 = restore_guard.engine.get_next_session_num();
             if let Some(updated) = restore_guard.engine.get_mut_sessions().remove(sid) {
-                let _: SessionEntry = replace(&mut *restore_guard.guard, updated);
+                *restore_guard.guard = Some(updated);
                 restore_guard.restored = true;
             }
             let aux: BTreeMap<String, SessionEntry> = restore_guard.engine.get_sessions().clone();
-            (ns, resp, aux, next_num)
+            (ns, resp, aux)
         };
-        let _: u64 = self
-            .get_inner()
-            .get_next_session_num()
-            .fetch_max(eng_next_num, Ordering::SeqCst);
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(sid);
         if !aux_sessions.is_empty() {
             let entries: Vec<(String, SessionEntry)> = aux_sessions.into_iter().collect();
@@ -1478,14 +1493,16 @@ impl ConcurrentAgentHub {
             for (gsid, guard) in &mut guards {
                 match guard {
                     OrderedSessionGuard::Read(rg) => {
-                        initial_revs.insert(gsid.clone(), rg.get_revision());
-                        eng.get_mut_sessions().insert(gsid.clone(), (**rg).clone());
+                        if let Some(entry) = rg.as_ref() {
+                            initial_revs.insert(gsid.clone(), entry.get_revision());
+                            eng.get_mut_sessions().insert(gsid.clone(), entry.clone());
+                        }
                     }
                     OrderedSessionGuard::Write(wg) => {
-                        initial_revs.insert(gsid.clone(), wg.get_revision());
-                        let owned: SessionEntry =
-                            replace(&mut **wg, make_placeholder_entry(HK_PLACEHOLDER_SID));
-                        eng.get_mut_sessions().insert(gsid.clone(), owned);
+                        if let Some(owned) = wg.take() {
+                            initial_revs.insert(gsid.clone(), owned.get_revision());
+                            eng.get_mut_sessions().insert(gsid.clone(), owned);
+                        }
                     }
                 }
             }
@@ -1500,51 +1517,25 @@ impl ConcurrentAgentHub {
                 engine: eng,
                 restored: false,
             };
-            let effective_args: Value = if tool == TOOL_SESSION_CLONE
-                && args.get(HK_DST_SESSION).is_none()
-                && let Some(src_sid) = sid
-                    .or(active_snap.as_deref())
-                    .filter(|s: &&str| restore_guard.engine.get_sessions().contains_key(*s))
-            {
-                let is_photo: bool = restore_guard
-                    .engine
-                    .get_sessions()
-                    .get(src_sid)
-                    .is_some_and(|e: &SessionEntry| {
-                        matches!(e.get_payload(), SessionPayload::Photo(_))
-                    });
-                let prefix: &str = if is_photo {
-                    PREFIX_PHOTO_SESSION
-                } else {
-                    PREFIX_VIDEO_SESSION
-                };
-                let fresh_sid: String = self.allocate_session_id(prefix);
-                let mut patched: Value = args.clone();
-                if let Some(obj) = patched.as_object_mut() {
-                    obj.insert(HK_DST_SESSION.to_string(), Value::String(fresh_sid));
-                }
-                patched
-            } else {
-                args.clone()
-            };
             let resp: AgentResponse = restore_guard.engine.call(AgentRequest::new(
                 tool.to_string(),
                 sid.map(str::to_string),
-                effective_args,
+                args.clone(),
             ));
             let ns: Vec<String> = restore_guard.engine.drain_notifications();
-            let eng_next_num: u64 = restore_guard.engine.get_next_session_num();
             let mut mutated: Vec<String> = Vec::new();
             let mut closed_sids: BTreeSet<String> = BTreeSet::new();
             for (gsid, guard) in &mut restore_guard.guards {
-                if let OrderedSessionGuard::Write(wg) = guard {
+                if let OrderedSessionGuard::Write(wg) = guard
+                    && initial_revs.contains_key(gsid)
+                {
                     if let Some(updated) = restore_guard
                         .engine
                         .get_mut_sessions()
                         .remove(gsid.as_str())
                     {
                         mutated.push(gsid.clone());
-                        let _: SessionEntry = replace(&mut **wg, updated);
+                        **wg = Some(updated);
                     } else {
                         closed_sids.insert(gsid.clone());
                     }
@@ -1584,7 +1575,6 @@ impl ConcurrentAgentHub {
                 aux_sessions: aux,
                 mutated_sids: mutated,
                 closed_sids,
-                next_session_num: eng_next_num,
                 presets_before,
                 presets_after,
                 macros_before,
@@ -1592,10 +1582,6 @@ impl ConcurrentAgentHub {
                 activated_aux_sid,
             }
         };
-        let _: u64 = self
-            .get_inner()
-            .get_next_session_num()
-            .fetch_max(outcome.next_session_num, Ordering::SeqCst);
         for msid in &outcome.mutated_sids {
             mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(msid);
         }
@@ -1738,10 +1724,6 @@ impl ConcurrentAgentHub {
             args.clone(),
         ));
         let ns: Vec<String> = eng.drain_notifications();
-        let _: u64 = self
-            .get_inner()
-            .get_next_session_num()
-            .fetch_max(eng.get_next_session_num(), Ordering::SeqCst);
         if !resp.get_ok() {
             return (ns, resp);
         }
@@ -1775,7 +1757,10 @@ impl ConcurrentAgentHub {
         let handles: Vec<(String, SessionArc)> = self.snapshot_session_handles();
         let mut items: Vec<Value> = Vec::with_capacity(handles.len());
         for (_, arc) in handles {
-            let entry: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            let Some(entry) = guard.as_ref() else {
+                continue;
+            };
             let mut m: Map<String, Value> = Map::new();
             m.insert(
                 KEY_SESSION_ID.to_string(),
@@ -1838,10 +1823,13 @@ impl ConcurrentAgentHub {
             .map(str::to_string)
             .or_else(|| self.active_session())
             .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-        let removed: bool = write_lock_unpoisoned(self.get_inner().get_sessions())
-            .remove(&target)
-            .is_some();
-        if !removed {
+        let removed_arc: Option<SessionArc> =
+            write_lock_unpoisoned(self.get_inner().get_sessions()).remove(&target);
+        let Some(arc) = removed_arc else {
+            return Err(ERR_NO_SESSION.to_string());
+        };
+        let existed: bool = write_lock_unpoisoned(&arc).take().is_some();
+        if !existed {
             return Err(ERR_NO_SESSION.to_string());
         }
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&target);
@@ -1998,10 +1986,11 @@ impl ConcurrentAgentHub {
         let handles: Vec<(String, SessionArc)> = self.snapshot_session_handles();
         let mut domain_map: BTreeMap<String, bool> = BTreeMap::new();
         for (sid, arc) in handles {
-            let is_photo: bool = matches!(
-                read_lock_unpoisoned(&arc).get_payload(),
-                SessionPayload::Photo(_)
-            );
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            let Some(entry) = guard.as_ref() else {
+                continue;
+            };
+            let is_photo: bool = matches!(entry.get_payload(), SessionPayload::Photo(_));
             domain_map.insert(sid, is_photo);
         }
         let target_sids: Vec<String> = dispatch::resolve_map_session_ids(&domain_map, args)?;
@@ -2161,16 +2150,39 @@ impl ConcurrentAgentHub {
         for group_rows in nested_rows {
             all_rows.extend(group_rows);
         }
+        let mut seq_backups: BTreeMap<String, Option<SessionEntry>> = BTreeMap::new();
+        let mut seq_failed_sids: BTreeSet<String> = BTreeSet::new();
+        let mut seq_rows_by_sid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for task in &sequential_tasks {
-            let cancelled: bool = cancel_flag
-                .as_ref()
-                .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
-            if cancelled || (fail_fast && ctx.get_fail_flag().load(Ordering::SeqCst)) {
+            let task_sid_opt: Option<&str> = task.session_id();
+            if atomic_per_session
+                && let Some(sid) = task_sid_opt
+                && seq_failed_sids.contains(sid)
+            {
                 all_rows.push(dispatch::ParallelTaskRow {
                     index: task.get_index(),
                     id: task.get_id().clone(),
                     tool: task.get_tool().clone(),
-                    session_id: task.session_id().map(str::to_string),
+                    session_id: Some(sid.to_string()),
+                    ok: false,
+                    revision: 0,
+                    result: Value::Null,
+                    error: Some(ERR_LANE_ROLLED_BACK.to_string()),
+                    rolled_back: true,
+                    elapsed_ms: 0.0,
+                });
+                continue;
+            }
+            let cancelled: bool = cancel_flag
+                .as_ref()
+                .is_some_and(|f: &Arc<AtomicBool>| f.load(Ordering::SeqCst));
+            if cancelled || (fail_fast && ctx.get_fail_flag().load(Ordering::SeqCst)) {
+                let row_idx: usize = all_rows.len();
+                all_rows.push(dispatch::ParallelTaskRow {
+                    index: task.get_index(),
+                    id: task.get_id().clone(),
+                    tool: task.get_tool().clone(),
+                    session_id: task_sid_opt.map(str::to_string),
                     ok: false,
                     revision: 0,
                     result: Value::Null,
@@ -2178,22 +2190,44 @@ impl ConcurrentAgentHub {
                     rolled_back: false,
                     elapsed_ms: 0.0,
                 });
+                if atomic_per_session && let Some(sid) = task_sid_opt {
+                    seq_rows_by_sid
+                        .entry(sid.to_string())
+                        .or_default()
+                        .push(row_idx);
+                    seq_failed_sids.insert(sid.to_string());
+                    if let Some(backup) = seq_backups.remove(sid) {
+                        self.restore_session_snapshot(sid, backup);
+                    }
+                    if let Some(indices) = seq_rows_by_sid.get(sid) {
+                        for &ridx in indices {
+                            all_rows[ridx].set_rolled_back(true);
+                        }
+                    }
+                }
                 continue;
             }
+            if atomic_per_session
+                && let Some(sid) = task_sid_opt
+                && !seq_backups.contains_key(sid)
+            {
+                let mutates: bool = task.recipe().is_some()
+                    || !ToolCatalog::annotations_for(task.get_tool()).get_read_only_hint();
+                if mutates {
+                    let snap: Option<SessionEntry> = self
+                        .get_session_arc(sid)
+                        .and_then(|arc: SessionArc| read_lock_unpoisoned(&arc).as_ref().cloned());
+                    seq_backups.insert(sid.to_string(), snap);
+                }
+            }
             let t0: BenchTimer = bench_start();
-            let (_, resp): (Vec<String>, AgentResponse) = self.call_internal(
-                AgentRequest::new(
-                    task.get_tool().clone(),
-                    task.session_id().map(str::to_string),
-                    task.get_args().clone(),
-                ),
-                None,
-                cancel_flag.clone(),
-            );
+            let resp: AgentResponse =
+                self.execute_sequential_task_on_hub(task, cancel_flag.clone());
             let elapsed: f64 = bench_elapsed_ms(t0);
             if !resp.get_ok() && fail_fast {
                 ctx.get_fail_flag().store(true, Ordering::SeqCst);
             }
+            let row_idx: usize = all_rows.len();
             all_rows.push(dispatch::ParallelTaskRow {
                 index: task.get_index(),
                 id: task.get_id().clone(),
@@ -2201,7 +2235,7 @@ impl ConcurrentAgentHub {
                 session_id: resp
                     .session_id()
                     .map(str::to_string)
-                    .or_else(|| task.session_id().map(str::to_string)),
+                    .or_else(|| task_sid_opt.map(str::to_string)),
                 ok: resp.get_ok(),
                 revision: resp.get_revision(),
                 result: resp.get_result().clone(),
@@ -2209,6 +2243,23 @@ impl ConcurrentAgentHub {
                 rolled_back: false,
                 elapsed_ms: elapsed,
             });
+            if let Some(sid) = task_sid_opt {
+                seq_rows_by_sid
+                    .entry(sid.to_string())
+                    .or_default()
+                    .push(row_idx);
+                if !resp.get_ok() && atomic_per_session {
+                    seq_failed_sids.insert(sid.to_string());
+                    if let Some(backup) = seq_backups.remove(sid) {
+                        self.restore_session_snapshot(sid, backup);
+                    }
+                    if let Some(indices) = seq_rows_by_sid.get(sid) {
+                        for &ridx in indices {
+                            all_rows[ridx].set_rolled_back(true);
+                        }
+                    }
+                }
+            }
         }
         all_rows.sort_by_key(|r: &dispatch::ParallelTaskRow| r.get_index());
         let wall_ms: f64 = bench_elapsed_ms(wall_start);
@@ -2231,6 +2282,98 @@ impl ConcurrentAgentHub {
             mapped_sessions,
         );
         Ok((None, 0, out))
+    }
+
+    /// Executes one sequentially-ordered task (regular tool or recipe plan + pipeline) against [`ConcurrentAgentHub`].
+    ///
+    /// # Arguments
+    /// - `&dispatch::ParsedParallelTask` - Parsed task descriptor.
+    /// - `Option<Arc<AtomicBool>>` - Optional cooperative job cancellation flag.
+    ///
+    /// # Returns
+    /// `AgentResponse` - Resulting execution envelope.
+    fn execute_sequential_task_on_hub(
+        &self,
+        task: &dispatch::ParsedParallelTask,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> AgentResponse {
+        if let Some(recipe_name) = task.recipe() {
+            let mut plan_args: Map<String, Value> = Map::new();
+            plan_args.insert(
+                dispatch::KP_GOAL.to_string(),
+                Value::String(recipe_name.to_string()),
+            );
+            plan_args.insert(
+                dispatch::KP_INTENSITY.to_string(),
+                Value::from(task.get_recipe_intensity()),
+            );
+            plan_args.insert(dispatch::KP_VALIDATE.to_string(), Value::Bool(true));
+            let (_, plan_resp): (Vec<String>, AgentResponse) = self.call_internal(
+                AgentRequest::new(
+                    TOOL_AGENT_PLAN_RECIPE.to_string(),
+                    task.session_id().map(str::to_string),
+                    Value::Object(plan_args),
+                ),
+                None,
+                cancel_flag.clone(),
+            );
+            if !plan_resp.get_ok() {
+                return plan_resp;
+            }
+            let steps_val: Value = plan_resp
+                .get_result()
+                .get(KEY_STEPS)
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            let mut pipe_args: Map<String, Value> = Map::new();
+            pipe_args.insert(KEY_STEPS.to_string(), steps_val);
+            let (_, pipe_resp): (Vec<String>, AgentResponse) = self.call_internal(
+                AgentRequest::new(
+                    TOOL_PIPELINE_RUN.to_string(),
+                    task.session_id().map(str::to_string),
+                    Value::Object(pipe_args),
+                ),
+                None,
+                cancel_flag,
+            );
+            return pipe_resp;
+        }
+        let (_, resp): (Vec<String>, AgentResponse) = self.call_internal(
+            AgentRequest::new(
+                task.get_tool().clone(),
+                task.session_id().map(str::to_string),
+                task.get_args().clone(),
+            ),
+            None,
+            cancel_flag,
+        );
+        resp
+    }
+
+    /// Restores a single session slot on [`ConcurrentAgentHub`] from a pre-mutation snapshot during sequential rollback.
+    ///
+    /// # Arguments
+    /// - `&str` - Session identifier to roll back.
+    /// - `Option<SessionEntry>` - Pre-mutation snapshot (`None` removes a newly created session).
+    fn restore_session_snapshot(&self, sid: &str, snapshot: Option<SessionEntry>) {
+        match snapshot {
+            Some(orig) => {
+                if let Some(arc) = self.get_session_arc(sid) {
+                    *write_lock_unpoisoned(&arc) = Some(orig);
+                } else {
+                    write_lock_unpoisoned(self.get_inner().get_sessions())
+                        .insert(sid.to_string(), Arc::new(RwLock::new(Some(orig))));
+                }
+            }
+            None => {
+                if let Some(arc) =
+                    write_lock_unpoisoned(self.get_inner().get_sessions()).remove(sid)
+                {
+                    let _: Option<SessionEntry> = write_lock_unpoisoned(&arc).take();
+                }
+            }
+        }
+        mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(sid);
     }
 
     /// Executes one isolated per-session parallel lane on [`ConcurrentAgentHub`].
@@ -2275,7 +2418,24 @@ impl ConcurrentAgentHub {
             t.recipe().is_none() && ToolCatalog::annotations_for(t.get_tool()).get_read_only_hint()
         });
         if all_ro {
-            let cloned_entry: SessionEntry = read_lock_unpoisoned(&arc).clone();
+            let Some(cloned_entry) = read_lock_unpoisoned(&arc).as_ref().cloned() else {
+                for task in &group {
+                    rows.push(dispatch::ParallelTaskRow {
+                        index: task.get_index(),
+                        id: task.get_id().clone(),
+                        tool: task.get_tool().clone(),
+                        session_id: Some(lane_sid.clone()),
+                        ok: false,
+                        revision: 0,
+                        result: Value::Null,
+                        error: Some(ERR_NO_SESSION.to_string()),
+                        rolled_back: false,
+                        elapsed_ms: 0.0,
+                    });
+                }
+                let _: usize = ctx.get_active_ctr().fetch_sub(1, Ordering::SeqCst);
+                return rows;
+            };
             let mut worker: AgentEngine = self.build_ephemeral_engine(None, cancel_flag.clone());
             worker
                 .get_mut_sessions()
@@ -2323,17 +2483,32 @@ impl ConcurrentAgentHub {
             let _: usize = ctx.get_active_ctr().fetch_sub(1, Ordering::SeqCst);
             return rows;
         }
-        let (aux_sessions, worker_next_num): (BTreeMap<String, SessionEntry>, u64) = {
-            let mut write_guard: RwLockWriteGuard<'_, SessionEntry> = write_lock_unpoisoned(&arc);
+        let aux_sessions: BTreeMap<String, SessionEntry> = {
+            let mut write_guard: RwLockWriteGuard<'_, Option<SessionEntry>> =
+                write_lock_unpoisoned(&arc);
+            let Some(owned_entry) = write_guard.take() else {
+                for task in &group {
+                    rows.push(dispatch::ParallelTaskRow {
+                        index: task.get_index(),
+                        id: task.get_id().clone(),
+                        tool: task.get_tool().clone(),
+                        session_id: Some(lane_sid.clone()),
+                        ok: false,
+                        revision: 0,
+                        result: Value::Null,
+                        error: Some(ERR_NO_SESSION.to_string()),
+                        rolled_back: false,
+                        elapsed_ms: 0.0,
+                    });
+                }
+                let _: usize = ctx.get_active_ctr().fetch_sub(1, Ordering::SeqCst);
+                return rows;
+            };
             let backup: Option<SessionEntry> = if atomic_per_session {
-                Some((*write_guard).clone())
+                Some(owned_entry.clone())
             } else {
                 None
             };
-            let owned_entry: SessionEntry = replace(
-                &mut *write_guard,
-                make_placeholder_entry(HK_PLACEHOLDER_SID),
-            );
             let mut worker: AgentEngine = self.build_ephemeral_engine(None, cancel_flag.clone());
             worker
                 .get_mut_sessions()
@@ -2431,23 +2606,18 @@ impl ConcurrentAgentHub {
                     row.set_rolled_back(true);
                 }
                 if let Some(orig) = backup {
-                    let _: SessionEntry = replace(&mut *restore_guard.guard, orig);
+                    *restore_guard.guard = Some(orig);
                     restore_guard.restored = true;
                 }
-                (BTreeMap::new(), 0)
+                BTreeMap::new()
             } else {
-                let next_num: u64 = restore_guard.engine.get_next_session_num();
                 if let Some(updated) = restore_guard.engine.get_mut_sessions().remove(&lane_sid) {
-                    let _: SessionEntry = replace(&mut *restore_guard.guard, updated);
+                    *restore_guard.guard = Some(updated);
                     restore_guard.restored = true;
                 }
-                (restore_guard.engine.get_sessions().clone(), next_num)
+                restore_guard.engine.get_sessions().clone()
             }
         };
-        let _: u64 = self
-            .get_inner()
-            .get_next_session_num()
-            .fetch_max(worker_next_num, Ordering::SeqCst);
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&lane_sid);
         if !aux_sessions.is_empty() {
             let entries: Vec<(String, SessionEntry)> = aux_sessions.into_iter().collect();
@@ -2595,7 +2765,10 @@ impl ConcurrentAgentHub {
         let mut video_count: usize = 0;
         let mut total_bytes: usize = 0;
         for (_, arc) in handles {
-            let entry: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            let Some(entry) = guard.as_ref() else {
+                continue;
+            };
             let is_photo: bool = matches!(entry.get_payload(), SessionPayload::Photo(_));
             let keep: bool = match filter_kind {
                 dispatch::KP_PHOTO => is_photo,
@@ -2611,7 +2784,7 @@ impl ConcurrentAgentHub {
                 video_count += 1;
             }
             let active_jobs: usize = self.active_job_count_for_session(entry.get_id());
-            let row: Value = dispatch::format_project_row(&entry, active_jobs);
+            let row: Value = dispatch::format_project_row(entry, active_jobs);
             total_bytes = total_bytes
                 .saturating_add(row[dispatch::KP_ESTIMATED_BYTES].as_u64().unwrap_or(0) as usize);
             projects.push(row);
@@ -2648,7 +2821,10 @@ impl ConcurrentAgentHub {
         let mut per_project: Vec<(String, String, usize, usize, u64)> =
             Vec::with_capacity(handles.len());
         for (_, arc) in handles {
-            let entry: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            let Some(entry) = guard.as_ref() else {
+                continue;
+            };
             let kind: String = match entry.get_payload() {
                 SessionPayload::Photo(_) => dispatch::KP_PHOTO.to_string(),
                 SessionPayload::Video(_) => dispatch::KP_VIDEO.to_string(),
@@ -2714,8 +2890,9 @@ impl ConcurrentAgentHub {
             let dst_arc_check: SessionArc = self
                 .get_session_arc(&dst_sid)
                 .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-            let g: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&dst_arc_check);
-            match g.get_payload() {
+            let g: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&dst_arc_check);
+            let dst_entry: &SessionEntry = g.as_ref().ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            match dst_entry.get_payload() {
                 SessionPayload::Photo(doc) => {
                     let (w, h): (u32, u32) = doc.active_image().dimensions();
                     sandbox::estimate_image_bytes(w, h)
@@ -2728,18 +2905,20 @@ impl ConcurrentAgentHub {
             let arc: SessionArc = self
                 .get_session_arc(&dst_sid)
                 .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-            let mut guard: RwLockWriteGuard<'_, SessionEntry> = write_lock_unpoisoned(&arc);
-            let src_clone: Document = match guard.get_payload() {
+            let mut guard: RwLockWriteGuard<'_, Option<SessionEntry>> = write_lock_unpoisoned(&arc);
+            let entry_mut: &mut SessionEntry =
+                guard.as_mut().ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let src_clone: Document = match entry_mut.get_payload() {
                 SessionPayload::Photo(doc) => doc.clone(),
                 SessionPayload::Video(_) => return Err(ERR_NOT_PHOTO.to_string()),
             };
-            let SessionPayload::Photo(dst_doc) = guard.get_mut_payload() else {
+            let SessionPayload::Photo(dst_doc) = entry_mut.get_mut_payload() else {
                 return Err(ERR_NOT_PHOTO.to_string());
             };
             let (src_idx, resampled, w, h, layers_v): (usize, bool, u32, u32, Value) =
                 dispatch::transfer_layer_between_docs(&src_clone, dst_doc, args)?;
             let layer_count: usize = dst_doc.layers().len();
-            let rev: u64 = guard.bump_revision();
+            let rev: u64 = entry_mut.bump_revision();
             drop(guard);
             mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&dst_sid);
             let mut out: Map<String, Value> = Map::new();
@@ -2791,8 +2970,8 @@ impl ConcurrentAgentHub {
             let (first_id, first_g): (String, OrderedSessionGuard<'_>) = guards.remove(0);
             let (_, second_g): (String, OrderedSessionGuard<'_>) = guards.remove(0);
             let (src_guard, mut dst_guard): (
-                RwLockReadGuard<'_, SessionEntry>,
-                RwLockWriteGuard<'_, SessionEntry>,
+                RwLockReadGuard<'_, Option<SessionEntry>>,
+                RwLockWriteGuard<'_, Option<SessionEntry>>,
             ) = if first_id == src_sid {
                 match (first_g, second_g) {
                     (OrderedSessionGuard::Read(s), OrderedSessionGuard::Write(d)) => (s, d),
@@ -2804,16 +2983,22 @@ impl ConcurrentAgentHub {
                     _ => return Err(ERR_HUB_LOCK_POISONED.to_string()),
                 }
             };
-            let SessionPayload::Photo(src_doc) = src_guard.get_payload() else {
+            let src_entry: &SessionEntry = src_guard
+                .as_ref()
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let dst_entry: &mut SessionEntry = dst_guard
+                .as_mut()
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let SessionPayload::Photo(src_doc) = src_entry.get_payload() else {
                 return Err(ERR_NOT_PHOTO.to_string());
             };
-            let SessionPayload::Photo(dst_doc) = dst_guard.get_mut_payload() else {
+            let SessionPayload::Photo(dst_doc) = dst_entry.get_mut_payload() else {
                 return Err(ERR_NOT_PHOTO.to_string());
             };
             let (src_idx, resampled, w, h, layers_v): (usize, bool, u32, u32, Value) =
                 dispatch::transfer_layer_between_docs(src_doc, dst_doc, args)?;
             let layer_count: usize = dst_doc.layers().len();
-            let rev: u64 = dst_guard.bump_revision();
+            let rev: u64 = dst_entry.bump_revision();
             let mut out: Map<String, Value> = Map::new();
             out.insert(
                 dispatch::K_SOURCE_SESSION_ID.to_string(),
@@ -2864,11 +3049,12 @@ impl ConcurrentAgentHub {
             let arc: SessionArc = self
                 .get_session_arc(&dst_sid)
                 .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-            let mut guard: RwLockWriteGuard<'_, SessionEntry> = write_lock_unpoisoned(&arc);
-            let src_clone: SessionEntry = (*guard).clone();
-            let val: Value =
-                dispatch::transfer_grade_between_entries(&src_clone, &mut guard, args)?;
-            let rev: u64 = guard.bump_revision();
+            let mut guard: RwLockWriteGuard<'_, Option<SessionEntry>> = write_lock_unpoisoned(&arc);
+            let entry_mut: &mut SessionEntry =
+                guard.as_mut().ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let src_clone: SessionEntry = entry_mut.clone();
+            let val: Value = dispatch::transfer_grade_between_entries(&src_clone, entry_mut, args)?;
+            let rev: u64 = entry_mut.bump_revision();
             drop(guard);
             mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&dst_sid);
             return Ok((Some(dst_sid), rev, val));
@@ -2899,8 +3085,8 @@ impl ConcurrentAgentHub {
             let (first_id, first_g): (String, OrderedSessionGuard<'_>) = guards.remove(0);
             let (_, second_g): (String, OrderedSessionGuard<'_>) = guards.remove(0);
             let (src_guard, mut dst_guard): (
-                RwLockReadGuard<'_, SessionEntry>,
-                RwLockWriteGuard<'_, SessionEntry>,
+                RwLockReadGuard<'_, Option<SessionEntry>>,
+                RwLockWriteGuard<'_, Option<SessionEntry>>,
             ) = if first_id == src_sid {
                 match (first_g, second_g) {
                     (OrderedSessionGuard::Read(s), OrderedSessionGuard::Write(d)) => (s, d),
@@ -2912,9 +3098,14 @@ impl ConcurrentAgentHub {
                     _ => return Err(ERR_HUB_LOCK_POISONED.to_string()),
                 }
             };
-            let res: Value =
-                dispatch::transfer_grade_between_entries(&src_guard, &mut dst_guard, args)?;
-            let rev: u64 = dst_guard.bump_revision();
+            let src_entry: &SessionEntry = src_guard
+                .as_ref()
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let dst_entry: &mut SessionEntry = dst_guard
+                .as_mut()
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let res: Value = dispatch::transfer_grade_between_entries(src_entry, dst_entry, args)?;
+            let rev: u64 = dst_entry.bump_revision();
             (rev, res)
         };
         mutex_lock_unpoisoned(self.get_inner().get_cache()).evict_session(&dst_sid);
@@ -3076,7 +3267,10 @@ impl ConcurrentAgentHub {
         let arc: SessionArc = self
             .get_session_arc(sid)
             .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-        let cloned: SessionEntry = read_lock_unpoisoned(&arc).clone();
+        let cloned: SessionEntry = read_lock_unpoisoned(&arc)
+            .as_ref()
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?
+            .clone();
         let mut eng: AgentEngine = self.build_ephemeral_engine(None, None);
         mutex_lock_unpoisoned(self.get_inner().get_cache()).hydrate_engine(&mut eng);
         eng.get_mut_sessions().insert(sid.to_string(), cloned);
@@ -3096,9 +3290,12 @@ impl ConcurrentAgentHub {
         let mut eng: AgentEngine = self.build_ephemeral_engine(None, None);
         let handles: Vec<(String, SessionArc)> = self.snapshot_session_handles();
         for (sid, arc) in handles {
-            let guard: RwLockReadGuard<'_, SessionEntry> = read_lock_unpoisoned(&arc);
+            let guard: RwLockReadGuard<'_, Option<SessionEntry>> = read_lock_unpoisoned(&arc);
+            let Some(entry) = guard.as_ref() else {
+                continue;
+            };
             let mut placeholder: SessionEntry = make_placeholder_entry(&sid);
-            for cp_name in guard.get_checkpoints().keys() {
+            for cp_name in entry.get_checkpoints().keys() {
                 placeholder.get_mut_checkpoints().insert(
                     cp_name.clone(),
                     SessionCheckpoint {

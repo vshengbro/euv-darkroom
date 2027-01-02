@@ -32,8 +32,8 @@ pub(crate) enum HubRouteKind {
 
 /// Held per-session lock guard variant acquired in strict lexicographical session-ID order.
 pub(crate) enum OrderedSessionGuard<'a> {
-    /// Shared read lock on a source/reference session.
-    Read(RwLockReadGuard<'a, SessionEntry>),
-    /// Exclusive write lock on a mutated session.
-    Write(RwLockWriteGuard<'a, SessionEntry>),
+    /// Shared read lock on a source/reference session slot.
+    Read(RwLockReadGuard<'a, Option<SessionEntry>>),
+    /// Exclusive write lock on a mutated session slot.
+    Write(RwLockWriteGuard<'a, Option<SessionEntry>>),
 }

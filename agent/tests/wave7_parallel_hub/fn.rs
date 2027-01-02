@@ -1801,3 +1801,250 @@ fn wave7_bounce_295_dry_run_workspace_transfers_and_engine_jobs_list_projects() 
         "standalone AgentEngine jobs.submit(workspace.list_projects) must see all open sessions"
     );
 }
+
+#[test]
+fn wave7_bounce_307_concurrent_readers_never_observe_placeholder_on_pipeline_close() {
+    let hub: Arc<ConcurrentAgentHub> = Arc::new(ConcurrentAgentHub::new());
+    for iter in 0..40_usize {
+        let sid: String = format!("closable_{iter}");
+        hub.attach_photo(
+            sid.clone(),
+            Document::new(make_gradient_pattern_w7(32, 32, iter as u32 + 1)).expect("closable"),
+        );
+        let barrier: Arc<Barrier> = Arc::new(Barrier::new(4));
+        let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(4);
+        for _ in 0..3 {
+            let h: Arc<ConcurrentAgentHub> = Arc::clone(&hub);
+            let b: Arc<Barrier> = Arc::clone(&barrier);
+            let s: String = sid.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..25 {
+                    let resp: AgentResponse = h.call(AgentRequest::new(
+                        "inspect.summary".to_string(),
+                        Some(s.clone()),
+                        json!({}),
+                    ));
+                    if resp.get_ok() {
+                        let res: &Value = resp.get_result();
+                        assert_eq!(
+                            res["kind"].as_str(),
+                            Some("photo"),
+                            "concurrent reader observed non-photo placeholder zombie: {res}"
+                        );
+                        assert_eq!(res["width"].as_u64(), Some(32));
+                        assert_eq!(res["height"].as_u64(), Some(32));
+                        assert_ne!(resp.session_id(), Some("__hub_placeholder__"));
+                    }
+                    let listed: AgentResponse = h.call(AgentRequest::new(
+                        "workspace.list_projects".to_string(),
+                        None,
+                        json!({}),
+                    ));
+                    assert!(listed.get_ok());
+                    if let Some(arr) = listed.get_result()["projects"].as_array() {
+                        for p in arr {
+                            assert_ne!(
+                                p["session_id"].as_str(),
+                                Some("__hub_placeholder__"),
+                                "list_projects leaked placeholder zombie: {p}"
+                            );
+                            if p["session_id"].as_str() == Some(s.as_str()) {
+                                assert_eq!(
+                                    p["kind"].as_str(),
+                                    Some("photo"),
+                                    "list_projects leaked video placeholder for {s}: {p}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        let h_w: Arc<ConcurrentAgentHub> = Arc::clone(&hub);
+        let b_w: Arc<Barrier> = Arc::clone(&barrier);
+        let s_w: String = sid.clone();
+        handles.push(thread::spawn(move || {
+            b_w.wait();
+            let close_resp: AgentResponse = h_w.call(AgentRequest::new(
+                "pipeline.run".to_string(),
+                None,
+                json!({
+                    "steps": [
+                        {"tool": "filter.high_pass", "args": {"session_id": s_w, "radius": 2.0}},
+                        {"tool": "session.close", "args": {"session_id": s_w}}
+                    ]
+                }),
+            ));
+            assert!(
+                close_resp.get_ok(),
+                "pipeline close failed: {:?}",
+                close_resp.error()
+            );
+        }));
+        for handle in handles {
+            handle.join().expect("thread panicked");
+        }
+        assert!(
+            !hub.session_ids().contains(&sid),
+            "closed session {sid} remained in hub"
+        );
+    }
+}
+
+#[test]
+fn wave7_bounce_307_concurrent_disjoint_pipeline_auto_ids_never_collide() {
+    let hub: Arc<ConcurrentAgentHub> = Arc::new(ConcurrentAgentHub::new());
+    for i in 0..8_usize {
+        let sid: String = format!("src_{i}");
+        hub.attach_photo(
+            sid,
+            Document::new(make_gradient_pattern_w7(24, 24, i as u32 + 1)).expect("src"),
+        );
+    }
+    let barrier: Arc<Barrier> = Arc::new(Barrier::new(8));
+    let mut handles: Vec<thread::JoinHandle<String>> = Vec::with_capacity(8);
+    for i in 0..8_usize {
+        let h: Arc<ConcurrentAgentHub> = Arc::clone(&hub);
+        let b: Arc<Barrier> = Arc::clone(&barrier);
+        let src_sid: String = format!("src_{i}");
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let resp: AgentResponse = h.call(AgentRequest::new(
+                "pipeline.run".to_string(),
+                None,
+                json!({
+                    "steps": [
+                        {"tool": "filter.high_pass", "args": {"session_id": src_sid, "radius": 2.0}},
+                        {"tool": "session.clone", "args": {"session_id": src_sid}}
+                    ]
+                }),
+            ));
+            assert!(
+                resp.get_ok(),
+                "concurrent pipeline clone failed for {src_sid}: {:?}",
+                resp.error()
+            );
+            resp.session_id().expect("cloned session_id").to_string()
+        }));
+    }
+    let mut returned_ids: Vec<String> = Vec::with_capacity(8);
+    for handle in handles {
+        returned_ids.push(handle.join().expect("worker"));
+    }
+    let unique_ids: BTreeSet<String> = returned_ids.iter().cloned().collect();
+    assert_eq!(
+        unique_ids.len(),
+        8,
+        "concurrent pipeline.run auto-IDs collided: returned={returned_ids:?}"
+    );
+    assert_eq!(
+        hub.session_ids().len(),
+        16,
+        "expected 8 sources + 8 unique clones, got {:?}",
+        hub.session_ids()
+    );
+    for cid in &unique_ids {
+        assert!(
+            hub.with_photo_document(cid, |d: &Document| d.active_image().dimensions())
+                == Some((24, 24)),
+            "cloned session {cid} missing or corrupted"
+        );
+    }
+}
+
+#[test]
+fn wave7_bounce_307_parallel_execute_sequential_tasks_atomic_rollback() {
+    let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    let mut engine: AgentEngine = AgentEngine::new();
+    let orig_img: Rgba32FImage = make_gradient_pattern_w7(32, 32, 5);
+    hub.attach_photo(
+        "p1".to_string(),
+        Document::new(orig_img.clone()).expect("h"),
+    );
+    engine.attach_photo("p1".to_string(), Document::new(orig_img).expect("e"));
+    let hub_before: Rgba32FImage = hub
+        .with_photo_document("p1", |d: &Document| d.render())
+        .expect("hub before");
+    let eng_before: Rgba32FImage = engine.photo_document("p1").expect("eng before").render();
+    let payload: Value = json!({
+        "concurrency": 4,
+        "atomic_per_session": true,
+        "fail_fast": false,
+        "tasks": [
+            {"id": "t0", "tool": "workspace.list_projects", "args": {}},
+            {"id": "t1", "tool": "develop.adjust", "session_id": "p1", "args": {"adjustments": {"exposure": 2.0}}},
+            {"id": "t2", "tool": "filter.high_pass", "session_id": "p1", "args": {"radius": 999999.0}},
+            {"id": "t3", "tool": "develop.adjust", "session_id": "p1", "args": {"adjustments": {"exposure": 0.5}}}
+        ]
+    });
+    let h_resp: AgentResponse = hub.call(AgentRequest::new(
+        "parallel.execute".to_string(),
+        None,
+        payload.clone(),
+    ));
+    let e_resp: AgentResponse = engine.call(AgentRequest::new(
+        "parallel.execute".to_string(),
+        None,
+        payload,
+    ));
+    for (label, resp) in [("hub", h_resp), ("engine", e_resp)] {
+        assert!(
+            resp.get_ok(),
+            "{label} parallel.execute failed: {:?}",
+            resp.error()
+        );
+        let res: &Value = resp.get_result();
+        assert_eq!(res["total"].as_u64(), Some(4), "{label} total must be 4");
+        let rows: &Vec<Value> = res["results"].as_array().expect("rows");
+        assert_eq!(rows.len(), 4, "{label} results must have 4 rows");
+        assert_eq!(rows[0]["id"].as_str(), Some("t0"));
+        assert_eq!(rows[0]["ok"].as_bool(), Some(true));
+        assert_eq!(rows[0]["rolled_back"].as_bool(), Some(false));
+        assert_eq!(rows[1]["id"].as_str(), Some("t1"));
+        assert_eq!(
+            rows[1]["rolled_back"].as_bool(),
+            Some(true),
+            "{label} t1 must be rolled_back"
+        );
+        assert_eq!(rows[2]["id"].as_str(), Some("t2"));
+        assert_eq!(rows[2]["ok"].as_bool(), Some(false));
+        assert_eq!(
+            rows[2]["rolled_back"].as_bool(),
+            Some(true),
+            "{label} t2 must be rolled_back"
+        );
+        assert_eq!(rows[3]["id"].as_str(), Some("t3"));
+        assert_eq!(rows[3]["ok"].as_bool(), Some(false));
+        assert_eq!(
+            rows[3]["rolled_back"].as_bool(),
+            Some(true),
+            "{label} t3 must be rolled_back"
+        );
+    }
+    let hub_rev_after: u64 = hub
+        .call(AgentRequest::new(
+            "inspect.summary".to_string(),
+            Some("p1".to_string()),
+            json!({}),
+        ))
+        .get_revision();
+    let eng_rev_after: u64 = engine
+        .call(AgentRequest::new(
+            "inspect.summary".to_string(),
+            Some("p1".to_string()),
+            json!({}),
+        ))
+        .get_revision();
+    assert_eq!(hub_rev_after, 0, "hub p1 revision must be rolled back to 0");
+    assert_eq!(
+        eng_rev_after, 0,
+        "engine p1 revision must be rolled back to 0"
+    );
+    let hub_after: Rgba32FImage = hub
+        .with_photo_document("p1", |d: &Document| d.render())
+        .expect("hub after");
+    let eng_after: Rgba32FImage = engine.photo_document("p1").expect("eng after").render();
+    assert_images_bit_exact(&hub_after, &hub_before, "hub sequential atomic rollback");
+    assert_images_bit_exact(&eng_after, &eng_before, "engine sequential atomic rollback");
+}

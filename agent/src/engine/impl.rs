@@ -121,7 +121,7 @@ impl Default for AgentEngine {
         Self {
             sessions: BTreeMap::new(),
             active_session: None,
-            next_session_num: 0,
+            next_session_num: Arc::new(AtomicU64::new(0)),
             sandbox: AgentSandboxConfig::default(),
             presets: BTreeMap::new(),
             macros: BTreeMap::new(),
@@ -287,6 +287,54 @@ impl AgentEngine {
         active_session.as_deref()
     }
 
+    /// Reads the current monotonic session ID counter value.
+    ///
+    /// # Returns
+    /// `u64` - Latest allocated session sequence number.
+    pub(crate) fn get_next_session_num(&self) -> u64 {
+        let Self {
+            next_session_num, ..
+        } = self;
+        next_session_num.load(Ordering::SeqCst)
+    }
+
+    /// Updates the monotonic session ID counter, rewinding only when owned exclusively by one standalone engine.
+    ///
+    /// # Arguments
+    /// - `u64` - Target session counter value.
+    pub(crate) fn set_next_session_num(&mut self, val: u64) {
+        let Self {
+            next_session_num, ..
+        } = self;
+        if Arc::strong_count(next_session_num) == 1 {
+            next_session_num.store(val, Ordering::SeqCst);
+        } else {
+            let _: u64 = next_session_num.fetch_max(val, Ordering::SeqCst);
+        }
+    }
+
+    /// Clones the shared atomic monotonic session ID counter handle.
+    ///
+    /// # Returns
+    /// `Arc<AtomicU64>` - Shared atomic counter used by [`Self::allocate_session_id`].
+    pub(crate) fn next_session_num_arc(&self) -> Arc<AtomicU64> {
+        let Self {
+            next_session_num, ..
+        } = self;
+        Arc::clone(next_session_num)
+    }
+
+    /// Binds this engine to a shared atomic session ID counter for collision-free concurrent allocations.
+    ///
+    /// # Arguments
+    /// - `Arc<AtomicU64>` - Shared monotonic counter handle.
+    pub(crate) fn set_next_session_num_arc(&mut self, counter: Arc<AtomicU64>) {
+        let Self {
+            next_session_num, ..
+        } = self;
+        *next_session_num = counter;
+    }
+
     /// Allocates a unique session ID with the given prefix.
     ///
     /// # Arguments
@@ -295,8 +343,7 @@ impl AgentEngine {
     /// # Returns
     /// `String` - Unique session identifier.
     pub fn allocate_session_id(&mut self, prefix: &str) -> String {
-        let next: u64 = self.get_next_session_num() + 1;
-        self.set_next_session_num(next);
+        let next: u64 = self.next_session_num_arc().fetch_add(1, Ordering::SeqCst) + 1;
         format!("{prefix}{next}")
     }
 

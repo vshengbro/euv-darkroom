@@ -97,9 +97,9 @@ pub(crate) struct HubInner {
     /// Currently selected default session ID.
     #[get(pub(crate))]
     pub(crate) active_session: RwLock<Option<String>>,
-    /// Atomic monotonic counter for allocating unique session IDs.
+    /// Shared atomic monotonic counter for allocating unique session IDs across all hub and ephemeral engines.
     #[get(pub(crate))]
-    pub(crate) next_session_num: AtomicU64,
+    pub(crate) next_session_num: Arc<AtomicU64>,
     /// Security sandbox allowlist and resource budget policy.
     #[get(pub(crate))]
     pub(crate) sandbox: RwLock<AgentSandboxConfig>,
@@ -143,8 +143,8 @@ pub struct SharedMcpServer;
 
 /// Panic-safe RAII guard temporarily moving a [`SessionEntry`] into an ephemeral [`AgentEngine`] with zero pixel copies.
 pub(crate) struct SessionRestoreGuard<'a> {
-    /// Held exclusive per-session write lock guard.
-    pub(crate) guard: RwLockWriteGuard<'a, SessionEntry>,
+    /// Held exclusive per-session write lock guard (`None` while moved out or closed).
+    pub(crate) guard: RwLockWriteGuard<'a, Option<SessionEntry>>,
     /// Ephemeral single-session engine executing the tool call.
     pub(crate) engine: AgentEngine,
     /// Session identifier moved out of `guard`.
@@ -175,8 +175,6 @@ pub(crate) struct MultiSessionRunOutcome {
     pub(crate) mutated_sids: Vec<String>,
     /// Locked sessions closed during execution to remove from the hub registry after lock release.
     pub(crate) closed_sids: BTreeSet<String>,
-    /// Final monotonic session counter observed on the ephemeral engine.
-    pub(crate) next_session_num: u64,
     /// Pre-call preset map snapshot for delta merging when presets changed.
     pub(crate) presets_before: BTreeMap<String, AgentPreset>,
     /// Post-call preset map snapshot when presets changed on success.
