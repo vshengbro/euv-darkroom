@@ -64,3 +64,30 @@ pub(crate) const QUANTILE_RADIX_BINS: usize = 2_048;
 pub(crate) const QUANTILE_SUB_BINS: usize = 256;
 /// Maximum unique top-level radix buckets refined in a single Pass 2 scan.
 pub(crate) const QUANTILE_MAX_BATCH_SLOTS: usize = 16;
+/// Error reported when a Laplacian pyramid level has invalid or mismatched dimensions.
+pub(crate) const ERROR_PYRAMID_INVALID: &str =
+    "pyramid levels must have positive dimensions matching 2x decimation";
+/// Error reported when two images passed to a binary operation have mismatched or empty dimensions.
+pub(crate) const ERROR_IMAGE_DIM_MISMATCH: &str =
+    "images must be non-empty and have matching dimensions";
+/// Error reported when an optical flow field does not match the target image dimensions.
+pub(crate) const ERROR_FLOW_MISMATCH: &str =
+    "flow field dimensions and buffers must match image dimensions";
+/// Output row strip height keeping fused 5-tap Burt-Adelson pyramid passes L2-resident.
+pub(crate) const PYR_STRIP_ROWS: usize = 32;
+/// Half-width of the sliding 9x9 window used by `ssim_rgba`.
+pub(crate) const SSIM_RADIUS: usize = 4;
+/// Output row strip height keeping fused 5-moment SSIM accumulators L2-resident with balanced P/E scheduling.
+pub(crate) const SSIM_STRIP_ROWS: usize = 48;
+/// Wang et al. SSIM luminance stability constant `C1 = (0.01)^2`.
+pub(crate) const SSIM_C1: f64 = 1.0e-4;
+/// Wang et al. SSIM contrast stability constant `C2 = (0.03)^2`.
+pub(crate) const SSIM_C2: f64 = 9.0e-4;
+/// Luminance threshold triggering exact 9-row column recomputation on vertical ring exit to prevent HDR cancellation.
+pub(crate) const SSIM_HDR_RECOMPUTE_LUMA: f64 = 1.0e3;
+/// Squared-moment threshold triggering exact 9-column window recomputation on horizontal slider exit.
+pub(crate) const SSIM_HDR_RECOMPUTE_SQ: f64 = 1.0e6;
+/// Finite PSNR cap in dB returned for identical images (`MSE <= 1e-100`).
+pub(crate) const PSNR_IDENTICAL_DB: f32 = 999.0;
+/// Pixels per Rayon chunk for 4K planar/RGBA swizzles and premul/unpremul passes.
+pub(crate) const SWIZZLE_PAR_CHUNK: usize = 65_536;

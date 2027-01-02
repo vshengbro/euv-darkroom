@@ -130,3 +130,86 @@ pub(crate) const VS_TRACK_VIS: &str = "V";
 pub(crate) const VS_TRACK_LOCK: &str = "L";
 pub(crate) const VS_TRACK_MUTE: &str = "M";
 pub(crate) const VS_TRACK_SOLO: &str = "S";
+pub(crate) const VS_SECTION_TRANS: (&str, &str) = (
+    "12 种商业 A/B 转场  /  TRANSITIONS",
+    "12 A-TO-B TRANSITIONS",
+);
+pub(crate) const VS_SECTION_KEYFRAMES: (&str, &str) =
+    ("贝塞尔关键帧动画  /  BEZIER KEYFRAMES", "BEZIER KEYFRAMES");
+pub(crate) const VS_SECTION_MARKERS: (&str, &str) =
+    ("时间线标记与代理  /  MARKERS & PROXY", "MARKERS & PROXY");
+pub(crate) const VS_SECTION_FX: (&str, &str) = (
+    "12 种可组合视频特效与防抖  /  VIDEO FX",
+    "12 COMPOSABLE FX & STABILIZER",
+);
+pub(crate) const VS_SECTION_AUDIO: (&str, &str) = (
+    "多轨调音台与 EBU R128 响度  /  AUDIO MIXER",
+    "AUDIO MIXER & EBU R128",
+);
+pub(crate) const VS_SECTION_SUBS: (&str, &str) = (
+    "字幕编辑器 (SRT/VTT/ASS)  /  SUBTITLES",
+    "SUBTITLE EDITOR (SRT/VTT/ASS)",
+);
+pub(crate) const VS_TR_CUT: &str = "硬切";
+pub(crate) const VS_TR_DISSOLVE: &str = "电影叠化";
+pub(crate) const VS_TR_DIP_BLACK: &str = "黑场淡变";
+pub(crate) const VS_TR_DIP_WHITE: &str = "白场淡变";
+pub(crate) const VS_TR_FEATHER_WIPE: &str = "羽化划像";
+pub(crate) const VS_TR_IRIS: &str = "光圈划像";
+pub(crate) const VS_TR_CLOCK: &str = "时钟划像";
+pub(crate) const VS_TR_LUMA: &str = "亮度遮罩";
+pub(crate) const VS_TR_PUSH: &str = "推画左入";
+pub(crate) const VS_TR_WHIP: &str = "甩镜推画";
+pub(crate) const VS_KF_PARAMS: [&str; 4] = ["Opacity", "ScaleX", "Rotation", "PanX"];
+pub(crate) const VS_KF_EASINGS: [&str; 4] = ["Linear", "Smooth", "Hold", "Bezier"];
+pub(crate) const VS_FX_GAUSS: &str = "高斯模糊";
+pub(crate) const VS_FX_MOTION: &str = "动感模糊";
+pub(crate) const VS_FX_RADIAL_Z: &str = "径向缩放";
+pub(crate) const VS_FX_RADIAL_S: &str = "径向旋转";
+pub(crate) const VS_FX_BLOOM: &str = "高光辉光";
+pub(crate) const VS_FX_HALATION: &str = "胶片光晕";
+pub(crate) const VS_FX_VIGNETTE: &str = "光学暗角";
+pub(crate) const VS_FX_CA: &str = "色差色散";
+pub(crate) const VS_FX_LENS: &str = "镜头畸变";
+pub(crate) const VS_FX_SHADOW: &str = "投影特效";
+pub(crate) const VS_FX_CORNER: &str = "四角定位";
+pub(crate) const VS_FX_GAUSS_PAIR: (&str, &str) = (VS_FX_GAUSS, "Gaussian Blur");
+pub(crate) const VS_FX_MOTION_PAIR: (&str, &str) = (VS_FX_MOTION, "Motion Blur");
+pub(crate) const VS_FX_RADIAL_Z_PAIR: (&str, &str) = (VS_FX_RADIAL_Z, "Radial Zoom");
+pub(crate) const VS_FX_RADIAL_S_PAIR: (&str, &str) = (VS_FX_RADIAL_S, "Radial Spin");
+pub(crate) const VS_FX_BLOOM_PAIR: (&str, &str) = (VS_FX_BLOOM, "Bloom");
+pub(crate) const VS_FX_HALATION_PAIR: (&str, &str) = (VS_FX_HALATION, "Halation");
+pub(crate) const VS_FX_VIGNETTE_PAIR: (&str, &str) = (VS_FX_VIGNETTE, "Vignette");
+pub(crate) const VS_FX_CA_PAIR: (&str, &str) = (VS_FX_CA, "Chromatic Ab");
+pub(crate) const VS_FX_LENS_PAIR: (&str, &str) = (VS_FX_LENS, "Lens Distort");
+pub(crate) const VS_FX_SHADOW_PAIR: (&str, &str) = (VS_FX_SHADOW, "Drop Shadow");
+pub(crate) const VS_FX_CORNER_PAIR: (&str, &str) = (VS_FX_CORNER, "Corner Pin");
+pub(crate) const VS_FX_TDN_PAIR: (&str, &str) = ("时域降噪", "Temporal Denoise");
+pub(crate) const VS_FX_TC_PAIR: (&str, &str) = ("时间码烧录", "Timecode Burn-In");
+pub(crate) const VS_FX_CKEY_PAIR: (&str, &str) = ("色度抠像", "Chroma Key");
+pub(crate) const VS_FX_STREAK_PAIR: (&str, &str) = ("变形拉丝眩光", "Anamorphic Streak");
+pub(crate) const VS_AUDIO_TRACK_NEW: &str = "Audio Track";
+pub(crate) const VS_AUDIO_GAIN: (&str, &str) = ("轨道增益", "Track Gain");
+pub(crate) const VS_AUDIO_PAN: (&str, &str) = ("立体声像 Pan", "Stereo Pan");
+pub(crate) const VS_DSP_EQ: &str = "3段EQ";
+pub(crate) const VS_DSP_COMP: &str = "压缩器";
+pub(crate) const VS_DSP_LIM: &str = "限制器";
+pub(crate) const VS_DSP_GATE: &str = "噪声门";
+pub(crate) const VS_DSP_DUCK: &str = "侧链闪避";
+pub(crate) const VS_SUB_TRACK_NAME: &str = "Subtitles 1";
+pub(crate) const VS_SUB_HINT: &str = "输入字幕文本内容";
+pub(crate) const VS_SUB_FORMATS: [&str; 3] = ["SRT", "VTT", "ASS"];
+pub(crate) const VS_SUB_SAMPLE_SRT: &str = "1\n00:00:00,200 --> 00:00:02,400\nDARKROOM STUDIO\n\n2\n00:00:02,600 --> 00:00:04,500\nPRO VIDEO TIMELINE\n";
+pub(crate) const VS_MARKER_PREFIX: &str = "Marker";
+pub(crate) const VS_STAB_SRC_ID: &str = "stabilized-seq";
+pub(crate) const VS_STAB_DONE: (&str, &str) =
+    ("4-DOF 画面防抖完成", "4-DOF stabilization complete");
+pub(crate) const VS_LUFS_DONE: (&str, &str) =
+    ("EBU R128 响度测算完成", "EBU R128 loudness measured");
+pub(crate) const VS_LUFS_INT_LBL: &str = "Integrated LUFS";
+pub(crate) const VS_LUFS_TP_LBL: &str = "True Peak / RMS";
+pub(crate) const VS_PROXY_ON_MSG: (&str, &str) =
+    ("已开启低码率代理剪辑模式", "Proxy editing mode enabled");
+pub(crate) const VS_PROXY_OFF_MSG: (&str, &str) =
+    ("已切回原片全分辨率模式", "Full-resolution master mode");
+pub(crate) const VS_NO_SUB_TRACK: &str = "暂无字幕轨道";

@@ -458,7 +458,7 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
 /// `bool` - True when borrowing `layers()[0].source_image()` avoids a full `Document::render` copy safely.
 pub(crate) fn is_single_layer_identity(doc: &Document) -> bool {
     let layers: &[Layer] = doc.layers();
-    if layers.len() != 1 {
+    if layers.len() != 1 || !doc.groups().is_empty() {
         return false;
     }
     let layer: &Layer = &layers[0];
@@ -467,9 +467,11 @@ pub(crate) fn is_single_layer_identity(doc: &Document) -> bool {
         && (layer.get_fill_opacity() - 1.0).abs() <= 1.0e-6
         && layer.get_blend() == Blend::Normal
         && (layer.mask().is_none() || !layer.get_mask_enabled())
+        && layer.get_vector_mask().is_none()
         && layer.get_adjustment().is_none()
         && layer.get_style().is_none()
         && layer.try_get_blend_if().is_none()
+        && layer.try_get_blend_if_config().is_none()
         && layer.curves() == IDENTITY_CURVES
 }
 
@@ -1474,4 +1476,51 @@ where
     entry.set_revision(vrev);
     engine.evict_scopes_for_session(&sid);
     Ok((Some(sid), vrev, val))
+}
+
+/// Executes a read-only closure against the resolved [`VideoSession`].
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine instance.
+/// - `Option<&str>` - Requested session ID.
+/// - `F` - Inspection closure returning JSON.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Session ID, current revision and JSON result.
+pub(crate) fn read_video<F>(
+    engine: &AgentEngine,
+    requested_sid: Option<&str>,
+    op: F,
+) -> Result<(Option<String>, u64, Value), String>
+where
+    F: FnOnce(&VideoSession) -> Result<Value, String>,
+{
+    let sid: String = engine.resolve_session_id(requested_sid)?;
+    let entry: &SessionEntry = engine
+        .get_sessions()
+        .get(&sid)
+        .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+    let rev: u64 = entry.get_revision();
+    let val: Value = match entry.get_payload() {
+        SessionPayload::Video(vs) => op(vs)?,
+        SessionPayload::Photo(_) => return Err(ERR_NOT_VIDEO.to_string()),
+    };
+    Ok((Some(sid), rev, val))
+}
+
+/// Parses a [`WorkingColorSpace`] identifier string.
+///
+/// # Arguments
+/// - `Option<&str>` - Optional color space name.
+///
+/// # Returns
+/// `WorkingColorSpace` - Matched working space with `LinearSrgb` default.
+pub(crate) fn parse_working_color_space(raw: Option<&str>) -> WorkingColorSpace {
+    match raw.unwrap_or(K_LINEAR_SRGB).to_ascii_lowercase().as_str() {
+        K_DISPLAY_P3 => WorkingColorSpace::DisplayP3,
+        K_ADOBE_RGB => WorkingColorSpace::AdobeRgb,
+        K_ACES_CG => WorkingColorSpace::AcesCg,
+        K_REC_2020 | K_REC2020_COMPACT => WorkingColorSpace::Rec2020,
+        _ => WorkingColorSpace::LinearSrgb,
+    }
 }

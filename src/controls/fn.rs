@@ -268,24 +268,27 @@ pub(crate) fn inspector(d: Desk) -> NodeId {
 ///
 /// - `Vec<NodeId>`: Adjustment controls.
 fn grade(d: Desk) -> Vec<NodeId> {
+    let loc: StudioLocale = d.extras.locale.get();
     let mut nodes: Vec<NodeId> = vec![
         group(vec![
-            button(GRADE, false, move || d.preview_grade()),
-            button(RESTORE, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_PREVIEW), false, move || {
+                d.preview_grade()
+            }),
+            button(i18n::tr(loc, i18n::L_GRADE_RESTORE), false, move || {
                 d.clear_draft();
                 d.message(DONE);
             }),
-            button(APPLY, true, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_APPLY), true, move || {
                 let params: Adjustments = d.settings();
                 d.filter(move |image: &Rgba32FImage| Develop::develop(image, &params));
             }),
         ]),
         equal_row(vec![
-            button(OPEN_CURVES, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_CURVES), false, move || {
                 d.clear_draft();
                 d.curve_panel.set(true);
             }),
-            button(HOT_PREVIEW, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_HOT), false, move || {
                 for ((_, key, _, _, _), param) in TRACKS.into_iter().zip(d.params) {
                     if key == HOT_KEY {
                         param.set(1.0);
@@ -293,7 +296,7 @@ fn grade(d: Desk) -> Vec<NodeId> {
                 }
                 d.preview_grade();
             }),
-            button(HIGH_ISO, false, move || {
+            button(i18n::tr(loc, i18n::L_GRADE_HIGH_ISO), false, move || {
                 for ((_, _, _, _, preset), param) in TRACKS.into_iter().zip(d.params) {
                     if let Some(value) = preset {
                         param.set(value);
@@ -301,17 +304,52 @@ fn grade(d: Desk) -> Vec<NodeId> {
                 }
             }),
         ]),
+        equal_row(vec![
+            button(i18n::tr(loc, i18n::L_AUTO_WB), false, move || {
+                let Some(snap) = d.shot.try_get_untracked() else {
+                    return;
+                };
+                let [temp, tint]: [f32; 2] = Develop::auto_white_balance(snap.doc.active_image());
+                let _: bool = d.params[6].set(temp);
+                let _: bool = d.params[7].set(tint);
+                let mut adj: Adjustments = Adjustments::default();
+                adj.set_temperature(temp).set_tint(tint);
+                d.filter(move |image: &Rgba32FImage| Develop::develop(image, &adj));
+            }),
+            button(i18n::tr(loc, i18n::L_AUTO_TONE), false, move || {
+                let Some(snap) = d.shot.try_get_untracked() else {
+                    return;
+                };
+                let auto: Adjustments = Develop::auto_tone(snap.doc.active_image());
+                let _: bool = d.params[0].set(auto.get_exposure());
+                let _: bool = d.params[1].set(auto.get_contrast());
+                let _: bool = d.params[2].set(auto.get_highlights());
+                let _: bool = d.params[3].set(auto.get_shadows());
+                let _: bool = d.params[4].set(auto.get_whites());
+                let _: bool = d.params[5].set(auto.get_blacks());
+                let _: bool = d.params[9].set(auto.get_vibrance());
+                d.filter(move |image: &Rgba32FImage| Develop::develop(image, &auto));
+            }),
+            button(i18n::tr(loc, i18n::L_PRO_GRADE), false, move || {
+                d.clear_draft();
+                d.extras.pro_grade.set(true);
+            }),
+        ]),
         graph(d),
-        title(LIGHT),
+        title(i18n::tr(loc, i18n::L_LIGHT_HDR)),
     ];
     for (i, (name, _, (a, b), _, _)) in TRACKS.into_iter().enumerate() {
         if i == 6 {
-            nodes.push(title(CHROMA));
+            nodes.push(title(i18n::tr(loc, i18n::L_CHROMA_HDR)));
         }
         if i == 10 {
-            nodes.push(title(PRESENCE));
+            nodes.push(title(i18n::tr(loc, i18n::L_PRESENCE_HDR)));
         }
-        nodes.push(control(name, d.params[i], a, b));
+        let lbl: &str = match loc {
+            StudioLocale::Zh => name,
+            StudioLocale::En => i18n::L_TRACK_EN[i],
+        };
+        nodes.push(control(lbl, d.params[i], a, b));
     }
     nodes.push(group(vec![
         button(AUTO, false, move || d.filter(Develop::auto_levels)),
@@ -329,10 +367,6 @@ fn grade(d: Desk) -> Vec<NodeId> {
             doc.edit(Edit::Add(EXPOSURE_FUSION.into(), result))?;
             Ok(DONE.into())
         });
-    }));
-    nodes.push(button(pro_panels::PRO_GRADE_BTN, false, move || {
-        d.clear_draft();
-        d.extras.pro_grade.set(true);
     }));
     nodes
 }
@@ -1043,6 +1077,7 @@ fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
         let Some(shot) = d.shot.try_get() else {
             return Vec::new();
         };
+        let loc: StudioLocale = d.extras.locale.get();
         let active: usize = shot.doc.active();
         let layer: &Layer = &shot.doc.layers()[active];
         let opacity: Signal<f32> = Signal::new(layer.get_opacity());
@@ -1050,46 +1085,84 @@ fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
         let mask_section: NodeId = if layer.mask().is_some() {
             let enabled: bool = layer.get_mask_enabled();
             let actions: Vec<NodeId> = vec![
-                button(if enabled { MASK_OFF } else { MASK_ON }, false, move || {
-                    d.edit(Edit::ToggleMask)
+                button(
+                    i18n::tr(
+                        loc,
+                        if enabled {
+                            i18n::L_LYR_MASK_OFF
+                        } else {
+                            i18n::L_LYR_MASK_ON
+                        },
+                    ),
+                    false,
+                    move || d.edit(Edit::ToggleMask),
+                ),
+                button(i18n::tr(loc, i18n::L_LYR_MASK_INV), false, move || {
+                    d.edit(Edit::ReverseMask)
                 }),
-                button(INVERT_MASK, false, move || d.edit(Edit::ReverseMask)),
-                button(NO_MASK, false, move || d.edit(Edit::RemoveMask)),
+                button(i18n::tr(loc, i18n::L_LYR_MASK_DEL), false, move || {
+                    d.edit(Edit::RemoveMask)
+                }),
             ];
             let mut block: Vec<NodeId> = vec![group(actions)];
             let mut extra: Vec<NodeId> = Vec::new();
             if selected {
-                extra.push(button(MASK_REPLACE, false, move || d.edit(Edit::LayerMask)));
+                extra.push(button(
+                    i18n::tr(loc, i18n::L_LYR_MASK_REP),
+                    false,
+                    move || d.edit(Edit::LayerMask),
+                ));
             }
             if enabled {
-                extra.push(button(MASK_APPLY, false, move || d.edit(Edit::ApplyMask)));
+                extra.push(button(
+                    i18n::tr(loc, i18n::L_LYR_MASK_APPLY),
+                    false,
+                    move || d.edit(Edit::ApplyMask),
+                ));
             }
             if !extra.is_empty() {
                 block.push(group(extra));
             }
-            let mut transfer: Vec<NodeId> = vec![button(MASK_TO_SELECTION, false, move || {
-                exchange_mask(d, true)
-            })];
+            let mut transfer: Vec<NodeId> = vec![button(
+                i18n::tr(loc, i18n::L_LYR_MASK_TO_SEL),
+                false,
+                move || exchange_mask(d, true),
+            )];
             if selected {
-                transfer.push(button(MASK_SHOW_REPLACE, false, move || {
-                    exchange_mask(d, false)
-                }));
+                transfer.push(button(
+                    i18n::tr(loc, i18n::L_LYR_MASK_SHOW_REP),
+                    false,
+                    move || exchange_mask(d, false),
+                ));
             }
             block.push(group(transfer));
-            block.push(label(if enabled { MASK_GUIDE } else { MASK_HIDDEN }));
+            block.push(label(i18n::tr(
+                loc,
+                if enabled {
+                    i18n::L_LYR_MASK_GUIDE
+                } else {
+                    i18n::L_LYR_MASK_HIDDEN
+                },
+            )));
             stack_panel(block)
         } else if selected {
             stack_panel(vec![
                 group(vec![
-                    button(MASK_SHOW, true, move || exchange_mask(d, false)),
-                    button(MASK_BUTTON, false, move || d.edit(Edit::LayerMask)),
+                    button(i18n::tr(loc, i18n::L_LYR_MASK_SHOW), true, move || {
+                        exchange_mask(d, false)
+                    }),
+                    button(i18n::tr(loc, i18n::L_LYR_MASK_BTN), false, move || {
+                        d.edit(Edit::LayerMask)
+                    }),
                 ]),
-                label(MASK_SELECTION_HINT),
+                label(i18n::tr(loc, i18n::L_LYR_MASK_SEL_HINT)),
             ])
         } else {
             stack_panel(vec![
-                button(MASK_WHITE, false, move || d.edit(Edit::LayerMask)),
-                label(MASK_GUIDE),
+                button(i18n::tr(loc, i18n::L_LYR_MASK_WHITE), false, move || {
+                    d.edit(Edit::LayerMask)
+                }),
+                label(i18n::tr(loc, i18n::L_LYR_MASK_GUIDE)),
             ])
         };
         let choices: [Blend; 12] = [
@@ -1108,9 +1181,14 @@ fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
         ];
         let blend_buttons: Vec<NodeId> = SURFACES
             .split_whitespace()
+            .enumerate()
             .zip(choices)
-            .map(|(label, mode): (&str, Blend)| {
-                button(label, mode == layer.get_blend(), move || {
+            .map(|((idx, zh_lbl), mode): ((usize, &str), Blend)| {
+                let caption: &str = match loc {
+                    StudioLocale::Zh => zh_lbl,
+                    StudioLocale::En => i18n::L_SURFACES_EN[idx],
+                };
+                button(caption, mode == layer.get_blend(), move || {
                     d.edit(Edit::Blend(mode))
                 })
             })
@@ -1123,54 +1201,76 @@ fn layers(d: Desk, channels: Signal<bool>) -> Vec<NodeId> {
         );
         let mut nodes: Vec<NodeId> = vec![
             equal_row(vec![
-                button(CHANNEL_PANEL, false, move || {
+                button(i18n::tr(loc, i18n::L_LYR_CHANNEL), false, move || {
                     d.selection_op.set(SelectionOp::Replace);
                     channels.set(true);
                 }),
-                button(ADD_LAYER, true, move || {
+                button(i18n::tr(loc, i18n::L_LYR_ADD), true, move || {
                     d.change(|doc: &mut Document| {
                         let (w, h): (u32, u32) = doc.active_image().dimensions();
                         doc.edit(Edit::Add(LAYER_NAME.into(), Rgba32FImage::new(w, h)))?;
                         Ok(DONE.into())
                     })
                 }),
-                button(CLONE, false, move || d.edit(Edit::Duplicate)),
-                button(DELETE_LAYER, false, move || d.edit(Edit::Delete)),
-            ]),
-            group(vec![
-                button(RAISE, false, move || d.edit(Edit::Up)),
-                button(LOWER, false, move || d.edit(Edit::Down)),
-                button(VISIBLE, false, move || d.edit(Edit::Toggle)),
-                button(CLIP, layer.get_clipped(), move || {
-                    d.edit(Edit::ToggleClipping)
+                button(i18n::tr(loc, i18n::L_LYR_CLONE), false, move || {
+                    d.edit(Edit::Duplicate)
+                }),
+                button(i18n::tr(loc, i18n::L_LYR_DEL), false, move || {
+                    d.edit(Edit::Delete)
                 }),
             ]),
-            title(MASK_TITLE),
+            group(vec![
+                button(i18n::tr(loc, i18n::L_LYR_UP), false, move || {
+                    d.edit(Edit::Up)
+                }),
+                button(i18n::tr(loc, i18n::L_LYR_DOWN), false, move || {
+                    d.edit(Edit::Down)
+                }),
+                button(i18n::tr(loc, i18n::L_LYR_VIS), false, move || {
+                    d.edit(Edit::Toggle)
+                }),
+                button(
+                    i18n::tr(loc, i18n::L_LYR_CLIP),
+                    layer.get_clipped(),
+                    move || d.edit(Edit::ToggleClipping),
+                ),
+            ]),
+            title(i18n::tr(loc, i18n::L_LYR_MASK_TITLE)),
             mask_section,
-            control(OPACITY, opacity, 0.0, 1.0),
-            button(APPLY, false, move || {
+            control(i18n::tr(loc, i18n::L_LYR_OPACITY), opacity, 0.0, 1.0),
+            button(i18n::tr(loc, i18n::L_GRADE_APPLY), false, move || {
                 d.edit(Edit::Opacity(opacity.get_untracked()))
             }),
-            title(BLENDING),
+            title(i18n::tr(loc, i18n::L_LYR_BLENDING)),
             modes,
-            stack_panel(pro_panels::pro_layer_extras(d, layer)),
-            button(MERGE_DOWN, false, move || d.edit(Edit::MergeDown)),
+            stack_panel(pro_panels::pro_layer_extras(d, &shot.doc, layer)),
+            button(i18n::tr(loc, i18n::L_LYR_MERGE), false, move || {
+                d.edit(Edit::MergeDown)
+            }),
             group(vec![
-                button(NEW_INPUT, false, move || open_dialog(d, 1)),
-                button(FLATTEN, false, move || d.edit(Edit::Flatten)),
+                button(i18n::tr(loc, i18n::L_ADD_LAYER), false, move || {
+                    open_dialog(d, 1)
+                }),
+                button(i18n::tr(loc, i18n::L_LYR_FLATTEN), false, move || {
+                    d.edit(Edit::Flatten)
+                }),
             ]),
-            field(d.label, TEXT_HINT),
-            button(NAME_BUTTON, false, move || {
+            field(d.label, i18n::tr(loc, i18n::L_LYR_TEXT_HINT)),
+            button(i18n::tr(loc, i18n::L_LYR_RENAME), false, move || {
                 d.edit(Edit::Rename(d.label.get_untracked()))
             }),
-            title(LAYER_HINT),
+            title(i18n::tr(loc, i18n::L_LYR_HINT)),
         ];
         if shot.doc.layers().len() > 1 {
             nodes.insert(
                 2,
                 group(vec![
-                    button(SOLO, false, move || isolate_layer(d, true)),
-                    button(SHOW_OTHERS, false, move || isolate_layer(d, false)),
+                    button(i18n::tr(loc, i18n::L_LYR_SOLO), false, move || {
+                        isolate_layer(d, true)
+                    }),
+                    button(i18n::tr(loc, i18n::L_LYR_OTHERS), false, move || {
+                        isolate_layer(d, false)
+                    }),
                 ]),
             );
         }
@@ -1719,9 +1819,13 @@ fn astro(d: Desk, stellar: Signal<bool>) -> Vec<NodeId> {
         }),
         tabs(&pro_panels::PRO_SKY_NORMS, d.extras.sky_norm),
         tabs(&pro_panels::PRO_RESAMPLERS, d.extras.resample),
-        button(pro_panels::PRO_ASTRO_BTN, false, move || {
-            d.extras.pro_astro.set(true);
-        }),
+        button(
+            i18n::tr(d.extras.locale.get(), i18n::L_PRO_ASTRO_BTN),
+            false,
+            move || {
+                d.extras.pro_astro.set(true);
+            },
+        ),
     ]
 }
 

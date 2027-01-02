@@ -1036,7 +1036,80 @@ fn push_exr_attr(header: &mut Vec<u8>, name: &[u8], kind: &[u8], value: &[u8]) {
     header.extend_from_slice(value);
 }
 
-/// Encode one 16-scanline OpenEXR ZIP block with byte separation, delta prediction, and zlib.
+/// Apply OpenEXR byte separation and horizontal delta prediction to a planar scanline block.
+///
+/// # Arguments
+/// - `&[u8]` - Raw planar scanline bytes in little-endian sample order.
+///
+/// # Returns
+/// `Vec<u8>` - Byte-separated and delta-predicted buffer ready for RLE or zlib compression.
+fn exr_predict_bytes(raw: &[u8]) -> Vec<u8> {
+    let raw_len: usize = raw.len();
+    let half_len: usize = raw_len.div_ceil(2);
+    let mut pre: Vec<u8> = vec![0; raw_len];
+    let mut t1: usize = 0;
+    let mut t2: usize = half_len;
+    let mut src_idx: usize = 0;
+    while src_idx + 1 < raw_len {
+        pre[t1] = raw[src_idx];
+        pre[t2] = raw[src_idx + 1];
+        t1 += 1;
+        t2 += 1;
+        src_idx += 2;
+    }
+    if src_idx < raw_len {
+        pre[t1] = raw[src_idx];
+    }
+    for i in (1..raw_len).rev() {
+        pre[i] = pre[i].wrapping_sub(pre[i - 1]).wrapping_add(128);
+    }
+    pre
+}
+
+/// Pack byte-separated delta-predicted bytes using OpenEXR signed run-length encoding.
+///
+/// # Arguments
+/// - `&[u8]` - Delta-predicted single-scanline bytes.
+///
+/// # Returns
+/// `Vec<u8>` - OpenEXR RLE token stream.
+fn exr_rle_compress(data: &[u8]) -> Vec<u8> {
+    let len: usize = data.len();
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut run_start: usize = 0;
+    let mut run_end: usize = 1;
+    while run_start < len {
+        while run_end < len
+            && data[run_start] == data[run_end]
+            && ((run_end - run_start) as i32) - 1 < 127
+        {
+            run_end += 1;
+        }
+        if run_end - run_start >= 3 {
+            out.push((((run_end - run_start) as i32) - 1) as u8);
+            out.push(data[run_start]);
+            run_start = run_end;
+            run_end += 1;
+        } else {
+            while run_end < len && run_end - run_start < 127 {
+                let starts_run: bool = run_end + 2 < len
+                    && data[run_end] == data[run_end + 1]
+                    && data[run_end + 1] == data[run_end + 2];
+                if starts_run {
+                    break;
+                }
+                run_end += 1;
+            }
+            out.push(((run_start as i32) - (run_end as i32)) as u8);
+            out.extend_from_slice(&data[run_start..run_end]);
+            run_start = run_end;
+            run_end += 1;
+        }
+    }
+    out
+}
+
+/// Encode one OpenEXR scanline chunk with the requested compression (`None`, `Rle`, or `Zip`).
 ///
 /// # Arguments
 /// - `&[[f32; 4]]` - Complete linear RGBA32F pixel buffer.
@@ -1044,15 +1117,17 @@ fn push_exr_attr(header: &mut Vec<u8>, name: &[u8], kind: &[u8], value: &[u8]) {
 /// - `usize` - Starting scanline index `y0`.
 /// - `usize` - Exclusive ending scanline index `y1`.
 /// - `bool` - True for IEEE-754 `Float16` HALF channels, false for `Float32`.
+/// - `ExrCompression` - OpenEXR compression codec.
 ///
 /// # Returns
 /// `Result<(i32, Vec<u8>), String>` - Chunk starting `y` and compressed (or raw fallback) bytes.
-fn encode_exr_zip_block(
+fn encode_exr_block(
     pixels: &[[f32; 4]],
     width: usize,
     y0: usize,
     y1: usize,
     half_float: bool,
+    compression: ExrCompression,
 ) -> Result<(i32, Vec<u8>), String> {
     let sample_bytes: usize = if half_float { 2 } else { 4 };
     let line_bytes: usize = width * 4 * sample_bytes;
@@ -1074,48 +1149,48 @@ fn encode_exr_zip_block(
             }
         }
     }
-    let half_len: usize = raw_len.div_ceil(2);
-    let mut pre: Vec<u8> = vec![0; raw_len];
-    let mut t1: usize = 0;
-    let mut t2: usize = half_len;
-    let mut src_idx: usize = 0;
-    while src_idx + 1 < raw_len {
-        pre[t1] = raw[src_idx];
-        pre[t2] = raw[src_idx + 1];
-        t1 += 1;
-        t2 += 1;
-        src_idx += 2;
-    }
-    if src_idx < raw_len {
-        pre[t1] = raw[src_idx];
-    }
-    for i in (1..raw_len).rev() {
-        pre[i] = pre[i].wrapping_sub(pre[i - 1]).wrapping_add(128);
-    }
-    let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder
-        .write_all(&pre)
-        .map_err(|_| FORMAT_ERROR_EXR.to_string())?;
-    let compressed: Vec<u8> = encoder.finish().map_err(|_| FORMAT_ERROR_EXR.to_string())?;
-    let payload: Vec<u8> = if compressed.len() < raw_len {
-        compressed
-    } else {
-        raw
+    let payload: Vec<u8> = match compression {
+        ExrCompression::None => raw,
+        ExrCompression::Rle => {
+            let pre: Vec<u8> = exr_predict_bytes(&raw);
+            let compressed: Vec<u8> = exr_rle_compress(&pre);
+            if compressed.len() < raw_len {
+                compressed
+            } else {
+                raw
+            }
+        }
+        ExrCompression::Zip => {
+            let pre: Vec<u8> = exr_predict_bytes(&raw);
+            let mut encoder: ZlibEncoder<Vec<u8>> =
+                ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder
+                .write_all(&pre)
+                .map_err(|_| FORMAT_ERROR_EXR.to_string())?;
+            let compressed: Vec<u8> = encoder.finish().map_err(|_| FORMAT_ERROR_EXR.to_string())?;
+            if compressed.len() < raw_len {
+                compressed
+            } else {
+                raw
+            }
+        }
     };
     Ok((y0 as i32, payload))
 }
 
-/// Encode a linear RGBA32F image as a Rayon-parallel ZIP16 OpenEXR 2.0 file (`Float16` or `Float32`).
+/// Encode a linear RGBA32F image as a Rayon-parallel OpenEXR 2.0 file (`Float16` or `Float32`).
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Validated linear RGBA32F image.
 /// - `bool` - True to write 16-bit half-float (`HALF`) channels, false for 32-bit `FLOAT`.
+/// - `ExrCompression` - Lossless OpenEXR scanline compression mode (`None`, `Rle`, or `Zip`).
 ///
 /// # Returns
 /// `Result<Vec<u8>, String>` - Complete OpenEXR 2.0 byte stream or an encoding error.
 pub(crate) fn encode_exr_parallel(
     image: &Rgba32FImage,
     half_float: bool,
+    compression: ExrCompression,
 ) -> Result<Vec<u8>, String> {
     validate_image(image)?;
     let width: usize = image.width() as usize;
@@ -1125,6 +1200,11 @@ pub(crate) fn encode_exr_parallel(
         EXR_PIXEL_HALF
     } else {
         EXR_PIXEL_FLOAT
+    };
+    let (comp_code, lines_per_chunk): (u8, usize) = match compression {
+        ExrCompression::None => (EXR_COMPRESSION_NONE, EXR_RLE_LINES),
+        ExrCompression::Rle => (EXR_COMPRESSION_RLE, EXR_RLE_LINES),
+        ExrCompression::Zip => (EXR_COMPRESSION_ZIP, EXR_ZIP_LINES),
     };
     let mut header: Vec<u8> = Vec::with_capacity(512);
     header.extend_from_slice(EXR_MAGIC);
@@ -1143,7 +1223,7 @@ pub(crate) fn encode_exr_parallel(
         &mut header,
         EXR_ATTR_COMPRESSION,
         EXR_TYPE_COMPRESSION,
-        &[EXR_COMPRESSION_ZIP],
+        &[comp_code],
     );
     let mut box2i: [u8; 16] = [0; 16];
     box2i[8..12].copy_from_slice(&((width - 1) as i32).to_le_bytes());
@@ -1170,13 +1250,13 @@ pub(crate) fn encode_exr_parallel(
         &1.0_f32.to_le_bytes(),
     );
     header.push(0);
-    let num_chunks: usize = height.div_ceil(EXR_ZIP_LINES);
+    let num_chunks: usize = height.div_ceil(lines_per_chunk);
     let chunks: Vec<(i32, Vec<u8>)> = (0..num_chunks)
         .into_par_iter()
         .map(|chunk_idx: usize| {
-            let y0: usize = chunk_idx * EXR_ZIP_LINES;
-            let y1: usize = (y0 + EXR_ZIP_LINES).min(height);
-            encode_exr_zip_block(pixels, width, y0, y1, half_float)
+            let y0: usize = chunk_idx * lines_per_chunk;
+            let y1: usize = (y0 + lines_per_chunk).min(height);
+            encode_exr_block(pixels, width, y0, y1, half_float, compression)
         })
         .collect::<Result<Vec<(i32, Vec<u8>)>, String>>()?;
     let table_bytes: usize = num_chunks * 8;

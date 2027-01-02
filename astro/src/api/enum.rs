@@ -148,3 +148,13 @@ pub enum NarrowbandPalette {
     /// Continuum-subtracted Ha emission injected into broadband RGB Red.
     HaRgbContinuum,
 }
+
+/// Background correction mode used by [`Astro::extract_background_dbe`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DbeMode {
+    /// Subtracts additive light-pollution sky gradients from the linear image.
+    #[default]
+    Subtraction,
+    /// Divides multiplicative optical vignetting illumination gradients out of the linear image.
+    Division,
+}

@@ -113,3 +113,69 @@ pub(crate) const PRO_EXTRA_COMBINERS: [(&str, Combine); 4] = [
     ("线性拟合", Combine::LinearFit),
     ("加权均值", Combine::WeightedMean),
 ];
+pub(crate) const PRO_GROUP_TITLE: (&str, &str) = (
+    "图层组与矢量/智能对象  /  PRO LAYERS",
+    "GROUPS, VECTOR & SMART",
+);
+pub(crate) const PRO_DEFAULT_GROUP: &str = "Group 1";
+pub(crate) const PRO_DEFAULT_SHAPE: &str = "Vector Shape";
+pub(crate) const PRO_DEFAULT_TEXT_LAYER: &str = "Text Layer";
+pub(crate) const PRO_DEFAULT_TEXT_COPY: &str = "DARKROOM";
+pub(crate) const PRO_STARLESS_NAME: &str = "Starless";
+pub(crate) const PRO_STARS_NAME: &str = "Stars";
+pub(crate) const PRO_RECOMPOSED_NAME: &str = "Recomposed";
+pub(crate) const PRO_AI_TOOLS_TITLE: (&str, &str) = (
+    "智能选区与变形  /  AI SELECT & WARP",
+    "AI SELECT & PUPPET WARP",
+);
+pub(crate) const PRO_WARP_SHIFT: (&str, &str) = ("变形位移 px", "Warp Shift px");
+pub(crate) const PRO_PRESENCE_TITLE: (&str, &str) = (
+    "质感、清晰度与去雾  /  PRESENCE",
+    "TEXTURE, CLARITY & DEHAZE",
+);
+pub(crate) const PRO_TEXTURE_LBL: (&str, &str) = ("质感 Texture", "Texture");
+pub(crate) const PRO_CLARITY_LBL: (&str, &str) = ("清晰度 Clarity", "Clarity");
+pub(crate) const PRO_DEHAZE_LBL: (&str, &str) = ("去雾 Dehaze", "Dehaze");
+pub(crate) const PRO_LOCAL_TITLE: (&str, &str) =
+    ("局部蒙版调整  /  LOCAL ADJUSTMENTS", "LOCAL ADJUSTMENTS");
+pub(crate) const PRO_LOCAL_MODES: [&str; 4] = ["径向", "线性", "亮度", "色域"];
+pub(crate) const PRO_LOCAL_EXP: (&str, &str) = ("局部曝光 EV", "Local Exposure");
+pub(crate) const PRO_LOCAL_SAT: (&str, &str) = ("局部饱和度", "Local Saturation");
+pub(crate) const PRO_LOCAL_FEATHER: (&str, &str) = ("蒙版羽化", "Mask Feather");
+pub(crate) const PRO_LOCAL_INVERT: (&str, &str) = ("反选蒙版", "Invert Mask");
+pub(crate) const PRO_CURVE_TITLE: (&str, &str) =
+    ("四段参数色调曲线  /  TONE CURVE", "PARAMETRIC TONE CURVE");
+pub(crate) const PRO_CURVE_HI: (&str, &str) = ("高光区", "Highlights");
+pub(crate) const PRO_CURVE_LT: (&str, &str) = ("亮调区", "Lights");
+pub(crate) const PRO_CURVE_DK: (&str, &str) = ("暗调区", "Darks");
+pub(crate) const PRO_CURVE_SH: (&str, &str) = ("阴影区", "Shadows");
+pub(crate) const PRO_CALIB_TITLE: (&str, &str) =
+    ("相机原色校准  /  CAMERA CALIBRATION", "CAMERA CALIBRATION");
+pub(crate) const PRO_CALIB_TINT: (&str, &str) = ("阴影色调", "Shadow Tint");
+pub(crate) const PRO_CALIB_RED: (&str, &str) = ("红原色相", "Red Primary Hue");
+pub(crate) const PRO_CALIB_GREEN: (&str, &str) = ("绿原色相", "Green Primary Hue");
+pub(crate) const PRO_CALIB_BLUE: (&str, &str) = ("蓝原色相", "Blue Primary Hue");
+pub(crate) const PRO_ASTRO_M4_TITLE: (&str, &str) = (
+    "星点剥离、拉伸与色校  /  ASTRO M4",
+    "STARLESS, STRETCH & PCC",
+);
+pub(crate) const PRO_SCNR_AMT: (&str, &str) = ("SCNR 强度", "SCNR Amount");
+pub(crate) const PRO_GHS_D: (&str, &str) = ("GHS 拉伸系数 D", "GHS Stretch D");
+pub(crate) const PRO_TILT_TITLE: (&str, &str) =
+    ("3×3 传感器倾角与像场弯曲", "3×3 SENSOR TILT & CURVATURE");
+pub(crate) const PRO_TILT_READY: (&str, &str) =
+    ("3×3 星场倾角分析完成", "3×3 star tilt report ready");
+pub(crate) const PRO_NO_GROUP_ERR: &str = "当前文档暂无图层组";
+pub(crate) const PRO_SMART_FILTER_HDR: (&str, &str) =
+    ("智能滤镜堆栈  /  SMART FILTERS", "SMART FILTERS");
+pub(crate) const PRO_SF_GAUSS: &str = "GaussianBlur";
+pub(crate) const PRO_SF_USM: &str = "UnsharpMask";
+pub(crate) const PRO_SF_HP: &str = "HighPass";
+pub(crate) const PRO_SF_MOTION: &str = "MotionBlur";
+pub(crate) const PRO_SF_RADIAL: &str = "RadialBlur";
+pub(crate) const PRO_SF_NOISE: &str = "AddNoise";
+pub(crate) const PRO_SF_MEDIAN: &str = "Median";
+pub(crate) const PRO_SF_EMBOSS: &str = "Emboss";
+pub(crate) const PRO_SF_DISPLACE: &str = "DisplacementMap";
+pub(crate) const PRO_TILT_CURV_LBL: &str = "Tilt / Curvature";
+pub(crate) const PRO_TILT_HFR_LBL: &str = "HFR ΔX / ΔY";

@@ -1,3 +1,31 @@
+use super::*;
+
+/// Configuration for multi-dab aligned or non-aligned Clone Stamp and Healing Brush strokes.
+#[derive(Clone, Copy, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct StampStrokeConfig {
+    /// Source sample anchor `(x, y)` in pixel coordinates.
+    #[get(type(copy))]
+    pub(crate) source: (f32, f32),
+    /// Outer brush radius in pixels (`(0, 512]`).
+    #[get(type(copy))]
+    pub(crate) radius: f32,
+    /// Brush edge hardness in `0..=1` (`0` soft, `1` hard).
+    #[get(type(copy))]
+    pub(crate) hardness: f32,
+    /// Stroke blend opacity in `(0, 1]`.
+    #[get(type(copy))]
+    pub(crate) opacity: f32,
+    /// Dab center spacing as a fraction of brush diameter (`0.05..=2.0`).
+    #[get(type(copy))]
+    pub(crate) spacing: f32,
+    /// Keeps one continuous offset across multiple strokes when `true`, or resets to `source` per stroke when `false`.
+    #[get(type(copy))]
+    pub(crate) aligned: bool,
+    /// Samples the full visible document composite when `true`, or only the active layer when `false`.
+    #[get(type(copy))]
+    pub(crate) sample_all: bool,
+}
+
 /// Working pyramid level grid for PatchMatch Content-Aware Fill synthesis.
 pub(crate) struct PatchGrid {
     /// Grid width in pixels.

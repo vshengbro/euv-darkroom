@@ -130,6 +130,35 @@ fn astro_core_release_perf_benchmark() {
     let scnr_out: Rgba32FImage =
         Astro::scnr(&sl, ScnrChannel::Green, ScnrMethod::AverageNeutral, 0.8).unwrap();
     let ms_scnr: f64 = t_scnr.elapsed().as_secs_f64() * 1000.0;
+    let psf: MoffatPsf = Astro::estimate_moffat_psf(&field_ref, 4.0).unwrap();
+    let mut rl_psf_opts: DeconvolveRegularizedOptions = DeconvolveRegularizedOptions::default();
+    rl_psf_opts
+        .set_psf(Some(psf))
+        .set_iterations(12)
+        .set_luma_only(true);
+    let _warm_rl_psf: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&field_ref, &rl_psf_opts).unwrap();
+    let t_rl_psf: Instant = Instant::now();
+    let rl_psf_out: Rgba32FImage =
+        Astro::deconvolve_rl_regularized(&field_ref, &rl_psf_opts).unwrap();
+    let ms_rl_psf: f64 = t_rl_psf.elapsed().as_secs_f64() * 1000.0;
+    let _warm_dbe: (Rgba32FImage, Rgba32FImage) =
+        Astro::extract_background_dbe(&field_ref, &DbeOptions::default()).unwrap();
+    let t_dbe: Instant = Instant::now();
+    let (dbe_out, _dbe_mod): (Rgba32FImage, Rgba32FImage) =
+        Astro::extract_background_dbe(&field_ref, &DbeOptions::default()).unwrap();
+    let ms_dbe: f64 = t_dbe.elapsed().as_secs_f64() * 1000.0;
+    let t_ms: Instant = Instant::now();
+    let star_rep: StarFieldReport = Astro::measure_stars(&field_ref, 4.0).unwrap();
+    let ms_stars: f64 = t_ms.elapsed().as_secs_f64() * 1000.0;
+    let t_red: Instant = Instant::now();
+    let red_out: Rgba32FImage =
+        Astro::reduce_stars_morph(&field_ref, &StarReduceOptions::default()).unwrap();
+    let ms_red: f64 = t_red.elapsed().as_secs_f64() * 1000.0;
+    let t_rep: Instant = Instant::now();
+    let rep_out: Rgba32FImage =
+        Astro::repair_star_cores(&field_ref, &StarRepairOptions::default()).unwrap();
+    let ms_rep: f64 = t_rep.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(st.dimensions(), (512, 512));
     assert_eq!(ghs_out.dimensions(), (512, 512));
     assert_eq!(pcc_out.dimensions(), (512, 512));
@@ -138,7 +167,12 @@ fn astro_core_release_perf_benchmark() {
     assert_eq!(arc_out.dimensions(), (512, 512));
     assert_eq!(stf_out.dimensions(), (512, 512));
     assert_eq!(scnr_out.dimensions(), (512, 512));
+    assert_eq!(rl_psf_out.dimensions(), (512, 512));
+    assert_eq!(dbe_out.dimensions(), (512, 512));
+    assert_eq!(red_out.dimensions(), (512, 512));
+    assert_eq!(rep_out.dimensions(), (512, 512));
+    assert!(star_rep.get_count() >= 50);
     println!(
-        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms star_reg_85={ms_reg:.2}ms starless={ms_sl:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms winsor7={ms_win:.2}ms kappasigma7={ms_ks:.2}ms arcsinh={ms_arc:.2}ms autostf={ms_stf:.2}ms scnr={ms_scnr:.2}ms"
+        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms rl_psf={ms_rl_psf:.2}ms star_reg_85={ms_reg:.2}ms starless={ms_sl:.2}ms dbe={ms_dbe:.2}ms measure_stars={ms_stars:.2}ms reduce_stars={ms_red:.2}ms repair_stars={ms_rep:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms winsor7={ms_win:.2}ms kappasigma7={ms_ks:.2}ms arcsinh={ms_arc:.2}ms autostf={ms_stf:.2}ms scnr={ms_scnr:.2}ms"
     );
 }

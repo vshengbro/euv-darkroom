@@ -57,3 +57,9 @@ pub(crate) const FCPXML_LIBRARY_OPEN: &str = "    <library>\n";
 pub(crate) const FCPXML_SPINE_OPEN: &str = "                    <spine>\n";
 /// Closing tags for `<spine>`, `<sequence>`, `<project>`, `<event>` and `<library>`.
 pub(crate) const FCPXML_BODY_CLOSE: &str = "                    </spine>\n                </sequence>\n            </project>\n        </event>\n    </library>\n";
+/// FFmpeg metadata file header for chapter export.
+pub(crate) const FFMETADATA_HEADER: &str = ";FFMETADATA1\n";
+/// FFmpeg metadata chapter section marker.
+pub(crate) const FFMETADATA_CHAPTER: &str = "[CHAPTER]\nTIMEBASE=1/1000\n";
+/// Maximum chapter timestamp in seconds (`99:59:59`) clamped before millisecond conversion.
+pub(crate) const MAX_CHAPTER_TIME_SEC: f64 = 359_999.0;

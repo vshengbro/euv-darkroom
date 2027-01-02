@@ -81,3 +81,17 @@ pub enum EncodePreset {
     /// Maximum archival compression efficiency.
     Veryslow,
 }
+
+/// One-click commercial broadcast, cinema and social media delivery presets.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DeliveryPreset {
+    /// 3840x2160 4K 60fps 10-bit H.265/HEVC delivery tuned for YouTube UHD.
+    YouTube4K,
+    /// 1080x1920 9:16 vertical 30fps H.264 delivery tuned for Reels, Shorts and TikTok.
+    VerticalReel9x16,
+    /// 1920x1080 24fps 10-bit Apple ProRes 422 HQ cinema mastering mezzanine.
+    CinemaProRes,
+    /// 1920x1080 30fps fast-encode H.264 delivery tuned for responsive web playback.
+    #[default]
+    WebFast1080p,
+}

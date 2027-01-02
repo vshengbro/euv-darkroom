@@ -34,11 +34,11 @@ pub use {
         GradientOverlayStyle, InnerGlowStyle, InnerShadowStyle, LayerAdjustment, LayerStyle,
         PatternOverlayStyle, SatinStyle, StrokePosition, StrokeStyle,
     },
-    lasso::GradientFillShape,
-    retouch::RetouchBrush,
+    lasso::{GradientFillOptions, GradientFillShape, GradientInterpolation, GradientType},
+    retouch::{RetouchBrush, StampStrokeConfig},
     smart::{SmartFilter, SmartFilterKind, SmartObject},
     text::{TextAlign, TextLayerData},
-    transform::{CanvasAnchor, LiquifyMode},
+    transform::{CanvasAnchor, LiquifyMode, LiquifyStroke},
     vector::{BezierNode, PathBoolOp, ShapeLayer, VectorMask, VectorPath},
 };
 

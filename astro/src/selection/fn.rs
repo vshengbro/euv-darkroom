@@ -36,33 +36,122 @@ pub(crate) fn star_mask(
         return Err(String::from(STAR_MASK_SIZE_ERROR));
     }
     let luma: Vec<f32> = luminance(image);
-    let threshold: f64 = f64::from(sigma) * noise_level(&luma, width);
+    star_mask_from_luma(&luma, width, height, sigma, radius, feather)
+}
+
+/// Measures compact point sources from a precomputed luminance plane (NaN for invalid pixels).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Dense row-major linear luminance plane using `f32::NAN` for missing pixels.
+/// - `u32` - Image width.
+/// - `u32` - Image height.
+/// - `f32` - Minimum local signal in units of sky noise.
+/// - `f32` - Fully selected radius in pixels.
+/// - `f32` - Additional feather width in pixels.
+///
+/// # Returns
+///
+/// - `Result<(Vec<f32>, usize), String>` - Selection and number of centers or an invalid parameter error.
+pub(crate) fn star_mask_from_luma(
+    luma: &[f32],
+    width: u32,
+    height: u32,
+    sigma: f32,
+    radius: f32,
+    feather: f32,
+) -> Result<(Vec<f32>, usize), String> {
+    let (weights, peaks): (Vec<f32>, Vec<(f32, f32)>) =
+        star_mask_and_peaks_from_luma(luma, width, height, sigma, radius, feather)?;
+    Ok((weights, peaks.len()))
+}
+
+/// Measures compact point sources from precomputed luminance and returns both the mask and peak centers.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Dense row-major linear luminance plane using `f32::NAN` for missing pixels.
+/// - `u32` - Image width.
+/// - `u32` - Image height.
+/// - `f32` - Minimum local signal in units of sky noise.
+/// - `f32` - Fully selected radius in pixels.
+/// - `f32` - Additional feather width in pixels.
+///
+/// # Returns
+///
+/// - `Result<StarMaskPeaks, String>` - Selection mask and detected `(x, y)` star centers.
+pub(crate) fn star_mask_and_peaks_from_luma(
+    luma: &[f32],
+    width: u32,
+    height: u32,
+    sigma: f32,
+    radius: f32,
+    feather: f32,
+) -> Result<StarMaskPeaks, String> {
+    if !sigma.is_finite() || !(2.0..=12.0).contains(&sigma) {
+        return Err(String::from(SIGMA_ERROR));
+    }
+    if !radius.is_finite() || !(1.0..=12.0).contains(&radius) {
+        return Err(String::from(RADIUS_ERROR));
+    }
+    if !feather.is_finite() || !(0.0..=12.0).contains(&feather) {
+        return Err(String::from(FEATHER_ERROR));
+    }
+    if width == 0 || height == 0 {
+        return Err(String::from(STAR_MASK_DIMENSION_ERROR));
+    }
+    let pixels: u64 = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS {
+        return Err(String::from(STAR_MASK_SIZE_ERROR));
+    }
+    let threshold: f64 = f64::from(sigma) * noise_level(luma, width);
     let mut weights: Vec<f32> = vec![0.0; pixels as usize];
     if width < 13 || height < 13 {
-        return Ok((weights, 0));
+        return Ok((weights, Vec::new()));
     }
-    let peaks: Vec<Peak> = (6..height - 6)
+    let w_usize: usize = width as usize;
+    let y_start: u32 = 6;
+    let y_end: u32 = height - 6;
+    let total_rows: u32 = y_end - y_start;
+    let strip: u32 = (total_rows / 16).clamp(8, 64);
+    let strip_count: u32 = total_rows.div_ceil(strip);
+    let peaks: Vec<Peak> = (0..strip_count)
         .into_par_iter()
-        .flat_map(|y: u32| {
-            let mut row_peaks: Vec<Peak> = Vec::new();
-            for x in 6..width - 6 {
-                let i: usize = (y * width + x) as usize;
-                let value: f32 = luma[i];
-                if !value.is_finite() || value <= luma[i - 1] || value < luma[i + 1] {
-                    continue;
-                }
-                if let Some(peak) = candidate(&luma, width, height, x, y, threshold) {
-                    row_peaks.push(peak);
+        .map(|si: u32| {
+            let mut local_peaks: Vec<Peak> = Vec::new();
+            let r0: u32 = y_start + si * strip;
+            let r1: u32 = (r0 + strip).min(y_end);
+            for y in r0..r1 {
+                let row: usize = y as usize * w_usize;
+                for x in 6..(width - 6) {
+                    let i: usize = row + x as usize;
+                    let value: f32 = luma[i];
+                    let horiz_fail: bool =
+                        !value.is_finite() || value <= luma[i - 1] || value < luma[i + 1];
+                    if horiz_fail {
+                        continue;
+                    }
+                    let vert_fail: bool = value <= luma[i - w_usize] || value < luma[i + w_usize];
+                    if vert_fail {
+                        continue;
+                    }
+                    if let Some(peak) = candidate(luma, width, height, x, y, threshold) {
+                        local_peaks.push(peak);
+                    }
                 }
             }
-            row_peaks
+            local_peaks
         })
-        .collect();
-    let count: usize = peaks.len();
+        .reduce(Vec::new, |mut acc: Vec<Peak>, mut part: Vec<Peak>| {
+            acc.append(&mut part);
+            acc
+        });
+    let mut centers: Vec<(f32, f32)> = Vec::with_capacity(peaks.len());
     for peak in peaks {
-        rasterize(&luma, width, height, &mut weights, peak, radius, feather);
+        centers.push((peak.x, peak.y));
+        rasterize(luma, width, height, &mut weights, peak, radius, feather);
     }
-    Ok((weights, count))
+    Ok((weights, centers))
 }
 
 /// Convert visible samples to linear luminance and mark invalid pixels.

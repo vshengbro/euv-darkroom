@@ -208,4 +208,14 @@ pub(crate) const ERROR_GRADIENT_BOUNDS: &str =
 pub(crate) const ERROR_GRADIENT_IDENTICAL: &str = "gradient selection endpoints must differ";
 pub(crate) const ERROR_GRADIENT_SELECTION_MISSING: &str =
     "gradient selection combination requires a selection";
+/// Error reported when a requested layer index exceeds the document layer stack.
+pub(crate) const ERROR_LAYER_INDEX: &str = "layer index out of bounds";
+/// Error reported when an image has zero width or height.
+pub(crate) const ERROR_IMAGE_ZERO_DIMS: &str = "image dimensions must be nonzero";
+/// Error reported when an image exceeds the maximum supported pixel count.
+pub(crate) const ERROR_IMAGE_LIMIT: &str = "image exceeds the pixel limit";
+/// Error reported when an image contains NaN or infinite channel values.
+pub(crate) const ERROR_IMAGE_NONFINITE: &str = "image contains non-finite samples";
+/// Error reported when an image contains alpha samples outside `0..=1`.
+pub(crate) const ERROR_IMAGE_ALPHA: &str = "image alpha must be in 0..=1";
 pub(crate) const ERROR_GRADIENT_EMPTY: &str = "gradient selection produced no covered pixels";

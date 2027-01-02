@@ -92,6 +92,18 @@ impl Desk {
                 timeline_zoom: Signal::new(1.0),
                 timeline_scroll: Signal::new(0.0),
                 video_shuttle: Signal::new(0.0),
+                tilt_report: Signal::new(None),
+                agent_search: Signal::new(String::new()),
+                agent_recipe: Signal::new(0),
+                agent_dry_run: Signal::new(true),
+                agent_checkpoint: Signal::new(None),
+                agent_qa_badge: Signal::new(None),
+                video_panel_tab: Signal::new(0),
+                video_export_open: Signal::new(false),
+                video_lufs: Signal::new(None),
+                sub_text: Signal::new(video_studio::VS_DEFAULT_TITLE.to_owned()),
+                sub_preview: Signal::new(String::new()),
+                sub_format: Signal::new(0),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]

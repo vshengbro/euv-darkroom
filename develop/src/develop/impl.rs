@@ -130,16 +130,16 @@ impl Develop {
         } else {
             let src_raw: &[f32] = image.as_raw();
             let mut dst_raw: Vec<f32> = vec![0.0; src_raw.len()];
-            dst_raw
-                .par_chunks_mut(4096 * 4)
-                .zip(src_raw.par_chunks(4096 * 4))
-                .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
-                    let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
-                    let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
-                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
-                        develop_global_pixel_into(src, dst, &params);
-                    }
-                });
+            if w as usize * h as usize >= 65_536 {
+                dst_raw
+                    .par_chunks_mut(16_384 * 4)
+                    .zip(src_raw.par_chunks(16_384 * 4))
+                    .for_each(|(dst_chunk, src_chunk): (&mut [f32], &[f32])| {
+                        develop_global_chunk_fast(dst_chunk, src_chunk, &params);
+                    });
+            } else {
+                develop_global_chunk_fast(&mut dst_raw, src_raw, &params);
+            }
             Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
         };
         if settings.get_texture() != 0.0 {

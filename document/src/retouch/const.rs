@@ -15,9 +15,9 @@ pub(crate) const MAX_FREQ_SEP_RADIUS: u32 = 64;
 /// Error reported when frequency separation radius is out of bounds.
 pub(crate) const ERROR_FREQ_SEP_RADIUS: &str = "frequency separation radius must be in 1..=64";
 /// Layer name assigned to the low-frequency color/tone layer.
-pub(crate) const LAYER_FREQ_LOW: &str = "Freq Low";
+pub(crate) const LAYER_FREQ_LOW: &str = "Low Frequency";
 /// Layer name assigned to the high-frequency texture layer.
-pub(crate) const LAYER_FREQ_HIGH: &str = "Freq High";
+pub(crate) const LAYER_FREQ_HIGH: &str = "High Frequency";
 /// Error reported when frequency separation would exceed the maximum layer limit.
 pub(crate) const ERROR_FREQ_LAYER_LIMIT: &str = "layer limit exceeded";
 /// Error reported when Content-Aware Fill is invoked without a valid partial selection.
@@ -29,5 +29,11 @@ pub(crate) const POISSON_MAX_ITERS: usize = 96;
 pub(crate) const POISSON_TOLERANCE: f32 = 1.0e-5;
 /// Threshold above which a selection weight is treated as part of the Content-Aware Fill hole.
 pub(crate) const CAF_HOLE_THRESHOLD: f32 = 0.05;
+/// Minimum dab center spacing fraction for Clone Stamp and Healing Brush strokes.
+pub(crate) const MIN_STAMP_SPACING: f32 = 0.05;
+/// Maximum dab center spacing fraction for Clone Stamp and Healing Brush strokes.
+pub(crate) const MAX_STAMP_SPACING: f32 = 2.0;
+/// Group name wrapping generated frequency-separation layers.
+pub(crate) const LAYER_FREQ_GROUP: &str = "Frequency Separation";
 /// Deterministic initial seed for PatchMatch randomized search.
 pub(crate) const PATCHMATCH_SEED: u64 = 0x517c_c1b7_2722_0a95;

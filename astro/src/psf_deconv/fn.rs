@@ -150,34 +150,52 @@ pub(crate) fn deconvolve_rl_regularized(
         return Err(String::from(DECONV_DERING_ERROR));
     }
     let (kernel, ksize): (Vec<f32>, usize) = resolve_kernel(image, options)?;
-    let mut kernel_t: Vec<f32> = vec![0.0; ksize * ksize];
-    for ky in 0..ksize {
-        for kx in 0..ksize {
-            kernel_t[(ksize - 1 - ky) * ksize + (ksize - 1 - kx)] = kernel[ky * ksize + kx];
+    let sep_psf: Option<SepPsf> = decompose_separable_psf(&kernel, ksize);
+    let mut kernel_t: Vec<f32> = if sep_psf.is_some() {
+        Vec::new()
+    } else {
+        vec![0.0; ksize * ksize]
+    };
+    if sep_psf.is_none() {
+        for ky in 0..ksize {
+            for kx in 0..ksize {
+                kernel_t[(ksize - 1 - ky) * ksize + (ksize - 1 - kx)] = kernel[ky * ksize + kx];
+            }
         }
     }
     let w: usize = width as usize;
     let h: usize = height as usize;
     let count: usize = w * h;
     let src_pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
-    let mut output: Rgba32FImage = image.clone();
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_pixels: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
     let strip: usize = (h / 16).clamp(8, 64);
     let chunk: usize = w * strip;
     if options.get_luma_only() {
-        let obs: Vec<f32> = src_pixels
-            .par_iter()
-            .map(|p: &[f32; 4]| {
-                if p[3] > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                    (p[0].max(0.0) * 0.2126 + p[1].max(0.0) * 0.7152 + p[2].max(0.0) * 0.0722)
-                        .max(0.0)
-                } else {
-                    0.0
+        let mut obs: Vec<f32> = vec![0.0; count];
+        obs.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(si, blk): (usize, &mut [f32])| {
+                let start: usize = si * chunk;
+                let s_blk: &[[f32; 4]] = &src_pixels[start..start + blk.len()];
+                for i in 0..blk.len() {
+                    let p: [f32; 4] = s_blk[i];
+                    let rgb_ok: bool = p[0].is_finite() && p[1].is_finite() && p[2].is_finite();
+                    if p[3] > 0.0 && p[3].is_finite() && rgb_ok {
+                        blk[i] = (p[0].max(0.0) * 0.2126
+                            + p[1].max(0.0) * 0.7152
+                            + p[2].max(0.0) * 0.0722)
+                            .max(0.0);
+                    }
                 }
-            })
-            .collect();
-        let est: Vec<f32> =
-            run_regularized_rl_plane(&obs, (w, h), (&kernel, &kernel_t, ksize), options);
+            });
+        let est: Vec<f32> = run_regularized_rl_plane(
+            &obs,
+            (w, h),
+            (&kernel, &kernel_t, ksize),
+            sep_psf.as_ref(),
+            options,
+        );
         dst_pixels.par_chunks_mut(chunk).enumerate().for_each(
             |(ci, dst_chunk): (usize, &mut [[f32; 4]])| {
                 let start: usize = ci * chunk;
@@ -197,21 +215,38 @@ pub(crate) fn deconvolve_rl_regularized(
                     }
                     let orig_y: f32 = obs_slice[i];
                     if src[3] <= 0.0 || orig_y <= FLOOR_EPSILON {
+                        dst_chunk[i] = src;
                         continue;
                     }
                     let new_y: f32 = est_slice[i].max(0.0);
-                    let src_rgb: [f32; 3] = [src[0].max(0.0), src[1].max(0.0), src[2].max(0.0)];
-                    let lab: [f32; 3] = ColorMath::linear_to_oklab(src_rgb);
-                    let ratio: f32 = (new_y / orig_y).clamp(0.0, 16.0).cbrt();
+                    let linear_ratio: f32 = (new_y / orig_y).clamp(0.0, 16.0);
+                    let r0: f32 = src[0].max(0.0);
+                    let g0: f32 = src[1].max(0.0);
+                    let b0: f32 = src[2].max(0.0);
+                    let max_c: f32 = r0.max(g0).max(b0);
+                    let min_c: f32 = r0.min(g0).min(b0);
+                    if (linear_ratio - 1.0).abs() <= 1.0e-5 {
+                        dst_chunk[i] = [r0, g0, b0, src[3]];
+                        continue;
+                    }
+                    if max_c - min_c <= max_c * 1.0e-5 {
+                        dst_chunk[i] = [
+                            r0 * linear_ratio,
+                            g0 * linear_ratio,
+                            b0 * linear_ratio,
+                            src[3],
+                        ];
+                        continue;
+                    }
+                    let lab: [f32; 3] = ColorMath::linear_to_oklab([r0, g0, b0]);
+                    let ratio: f32 = linear_ratio.cbrt();
                     let chroma_scale: f32 = ratio.min(1.0);
                     let rgb: [f32; 3] = ColorMath::oklab_to_linear([
                         (lab[0] * ratio).max(0.0),
                         lab[1] * chroma_scale,
                         lab[2] * chroma_scale,
                     ]);
-                    dst_chunk[i][0] = rgb[0].max(0.0);
-                    dst_chunk[i][1] = rgb[1].max(0.0);
-                    dst_chunk[i][2] = rgb[2].max(0.0);
+                    dst_chunk[i] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), src[3]];
                 }
             },
         );
@@ -229,7 +264,13 @@ pub(crate) fn deconvolve_rl_regularized(
                         }
                     })
                     .collect();
-                run_regularized_rl_plane(&obs, (w, h), (&kernel, &kernel_t, ksize), options)
+                run_regularized_rl_plane(
+                    &obs,
+                    (w, h),
+                    (&kernel, &kernel_t, ksize),
+                    sep_psf.as_ref(),
+                    options,
+                )
             })
             .collect();
         dst_pixels.par_chunks_mut(chunk).enumerate().for_each(
@@ -247,11 +288,16 @@ pub(crate) fn deconvolve_rl_regularized(
                     if !src[3].is_finite() {
                         dst_chunk[i] = [0.0; 4];
                     } else if src[3] > 0.0 {
-                        dst_chunk[i][0] = r_slice[i].max(0.0);
-                        dst_chunk[i][1] = g_slice[i].max(0.0);
-                        dst_chunk[i][2] = b_slice[i].max(0.0);
+                        dst_chunk[i] = [
+                            r_slice[i].max(0.0),
+                            g_slice[i].max(0.0),
+                            b_slice[i].max(0.0),
+                            src[3],
+                        ];
                     } else if rgb_bad {
                         dst_chunk[i] = [0.0, 0.0, 0.0, src[3]];
+                    } else {
+                        dst_chunk[i] = src;
                     }
                 }
             },
@@ -627,6 +673,7 @@ fn build_moffat_kernel(ksize: usize, alpha: f32, beta: f32, axis_ratio: f32, pa:
 /// - `&[f32]` - Observed non-negative scalar plane.
 /// - `(usize, usize)` - Plane `(width, height)`.
 /// - `(&[f32], &[f32], usize)` - Forward kernel, flipped adjoint kernel and odd kernel side length.
+/// - `Option<&SepPsf>` - Optional low-rank separable PSF decomposition for fast 1D ping-pong convolution.
 /// - `&DeconvolveRegularizedOptions` - Regularization and deringing settings.
 ///
 /// # Returns
@@ -636,18 +683,45 @@ fn run_regularized_rl_plane(
     obs: &[f32],
     dims: (usize, usize),
     psf: (&[f32], &[f32], usize),
+    sep_psf: Option<&SepPsf>,
     options: &DeconvolveRegularizedOptions,
 ) -> Vec<f32> {
     let (w, h): (usize, usize) = dims;
     let (kernel, kernel_t, ksize): (&[f32], &[f32], usize) = psf;
     let count: usize = w * h;
-    let mut est: Vec<f32> = obs.to_vec();
-    let mut blurred: Vec<f32> = vec![0.0; count];
-    let mut ratio: Vec<f32> = vec![0.0; count];
-    let mut corr: Vec<f32> = vec![0.0; count];
-    let (sky_bg, sky_noise): (f32, f32) = estimate_plane_sky(obs);
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
     let reg_weight: f32 = options.get_regularization_weight();
     let reg_mode: RlRegularization = options.get_regularization();
+    let use_tv: bool = reg_mode == RlRegularization::TotalVariation && reg_weight > 0.0;
+    let use_wav: bool = reg_mode == RlRegularization::Wavelet && reg_weight > 0.0;
+    let mut est: Vec<f32> = obs.to_vec();
+    let mut blurred: Vec<f32> = if sep_psf.is_none() || use_wav {
+        vec![0.0; count]
+    } else {
+        Vec::new()
+    };
+    let mut ratio: Vec<f32> = vec![0.0; count];
+    let mut corr: Vec<f32> = if sep_psf.is_none() {
+        vec![0.0; count]
+    } else {
+        Vec::new()
+    };
+    let rad_sep: usize = ksize / 2;
+    let sep_strip: usize = (h / 8).clamp(16, 64);
+    let sep_buf_rows: usize = sep_strip + 2 * rad_sep;
+    let sep_n_strips: usize = h.div_ceil(sep_strip);
+    let mut sep_pool: Vec<f32> = if sep_psf.is_some() {
+        vec![0.0; sep_n_strips * sep_buf_rows * w]
+    } else {
+        Vec::new()
+    };
+    let mut corr_row_pool: Vec<f32> = if sep_psf.is_some() {
+        vec![0.0; sep_n_strips * sep_strip * w]
+    } else {
+        Vec::new()
+    };
+    let (sky_bg, sky_noise): (f32, f32) = estimate_plane_sky(obs);
     let dering_dark: f32 = options.get_deringing_dark();
     let dering_bright: f32 = options.get_deringing_bright();
     let use_dering: bool = dering_dark > 0.0 || dering_bright > 0.0;
@@ -661,27 +735,23 @@ fn run_regularized_rl_plane(
     } else {
         Vec::new()
     };
-    let mut tv_div: Vec<f32> = if reg_mode == RlRegularization::TotalVariation && reg_weight > 0.0 {
+    let mut tv_div: Vec<f32> = if use_tv { vec![0.0; count] } else { Vec::new() };
+    let mut wav_res: Vec<f32> = if use_wav {
         vec![0.0; count]
     } else {
         Vec::new()
     };
-    let mut wav_res: Vec<f32> = if reg_mode == RlRegularization::Wavelet && reg_weight > 0.0 {
+    let mut wav_h: Vec<f32> = if use_wav {
         vec![0.0; count]
     } else {
         Vec::new()
     };
-    let mut wav_h: Vec<f32> = if !wav_res.is_empty() {
+    let mut wav_s1: Vec<f32> = if use_wav {
         vec![0.0; count]
     } else {
         Vec::new()
     };
-    let mut wav_s1: Vec<f32> = if !wav_res.is_empty() {
-        vec![0.0; count]
-    } else {
-        Vec::new()
-    };
-    let mut wav_s2: Vec<f32> = if !wav_res.is_empty() {
+    let mut wav_s2: Vec<f32> = if use_wav {
         vec![0.0; count]
     } else {
         Vec::new()
@@ -690,8 +760,49 @@ fn run_regularized_rl_plane(
     let tv_lambda: f32 = reg_weight * 0.45;
     let dark_sky_floor: f32 = (sky_bg - 0.5 * sky_noise).max(0.0);
     for _ in 0..options.get_iterations() {
+        if let Some(sep) = sep_psf {
+            if use_wav {
+                convolve_separable_pooled(
+                    &est,
+                    &mut blurred,
+                    &mut sep_pool,
+                    (w, h, sep_strip),
+                    &sep.fwd,
+                );
+                wavelet_regularized_ratio(
+                    obs,
+                    &blurred,
+                    &mut ratio,
+                    (&mut wav_res, &mut wav_h, &mut wav_s1, &mut wav_s2),
+                    (w, h),
+                    reg_weight,
+                );
+            } else {
+                convolve_separable_ratio(
+                    &est,
+                    obs,
+                    &mut ratio,
+                    &mut sep_pool,
+                    (w, h, sep_strip),
+                    &sep.fwd,
+                );
+            }
+            if use_tv {
+                compute_tv_divergence_fused(&est, &mut tv_div, w, h, tv_eps);
+            }
+            convolve_separable_update(
+                &ratio,
+                &mut est,
+                (&mut sep_pool, &mut corr_row_pool),
+                (w, h, sep_strip),
+                &sep.adj,
+                (&tv_div, &local_min, &local_max, &ring_mask),
+                (tv_lambda, dering_dark, dering_bright, dark_sky_floor),
+            );
+            continue;
+        }
         convolve_2d(&est, &mut blurred, (w, h), kernel, ksize);
-        if reg_mode == RlRegularization::Wavelet && reg_weight > 0.0 {
+        if use_wav {
             wavelet_regularized_ratio(
                 obs,
                 &blurred,
@@ -702,47 +813,507 @@ fn run_regularized_rl_plane(
             );
         } else {
             ratio
-                .par_iter_mut()
-                .zip(obs.par_iter())
-                .zip(blurred.par_iter())
-                .for_each(|((r, &o), &b): ((&mut f32, &f32), &f32)| {
-                    *r = if b > FLOOR_EPSILON {
-                        (o / b).clamp(0.0, 10.0)
-                    } else {
-                        1.0
-                    };
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(si, r_blk): (usize, &mut [f32])| {
+                    let start: usize = si * chunk;
+                    let len: usize = r_blk.len();
+                    let o_blk: &[f32] = &obs[start..start + len];
+                    let b_blk: &[f32] = &blurred[start..start + len];
+                    for i in 0..len {
+                        let b: f32 = b_blk[i];
+                        r_blk[i] = if b > FLOOR_EPSILON {
+                            (o_blk[i] / b).clamp(0.0, 10.0)
+                        } else {
+                            1.0
+                        };
+                    }
                 });
         }
         convolve_2d(&ratio, &mut corr, (w, h), kernel_t, ksize);
-        if reg_mode == RlRegularization::TotalVariation && reg_weight > 0.0 {
-            compute_tv_divergence(&est, &mut tv_div, w, h, tv_eps);
+        if use_tv {
+            compute_tv_divergence_fused(&est, &mut tv_div, w, h, tv_eps);
         }
-        est.par_iter_mut()
+        est.par_chunks_mut(chunk)
             .enumerate()
-            .for_each(|(i, slot): (usize, &mut f32)| {
-                let mut next: f32 = (*slot * corr[i]).max(0.0);
-                if !tv_div.is_empty() {
-                    let denom: f32 = (1.0 - tv_lambda * tv_div[i]).clamp(0.55, 2.0);
-                    next /= denom;
-                }
-                if use_dering {
-                    if dering_dark > 0.0 {
-                        let floor: f32 = local_min[i].max(ring_mask[i] * dark_sky_floor);
-                        if next < floor {
-                            next += dering_dark * (floor - next);
+            .for_each(|(si, est_blk): (usize, &mut [f32])| {
+                let start: usize = si * chunk;
+                let len: usize = est_blk.len();
+                let corr_blk: &[f32] = &corr[start..start + len];
+                for i in 0..len {
+                    let idx: usize = start + i;
+                    let mut next: f32 = (est_blk[i] * corr_blk[i]).max(0.0);
+                    if use_tv {
+                        let denom: f32 = (1.0 - tv_lambda * tv_div[idx]).clamp(0.55, 2.0);
+                        next /= denom;
+                    }
+                    if use_dering {
+                        if dering_dark > 0.0 {
+                            let floor: f32 = local_min[idx].max(ring_mask[idx] * dark_sky_floor);
+                            if next < floor {
+                                next += dering_dark * (floor - next);
+                            }
+                        }
+                        if dering_bright > 0.0 {
+                            let cap: f32 =
+                                local_max[idx] * (1.0 + 1.8 * (1.0 - dering_bright * 0.5));
+                            if next > cap {
+                                next = cap + (next - cap) * (1.0 - dering_bright);
+                            }
                         }
                     }
-                    if dering_bright > 0.0 {
-                        let cap: f32 = local_max[i] * (1.0 + 1.8 * (1.0 - dering_bright * 0.5));
-                        if next > cap {
-                            next = cap + (next - cap) * (1.0 - dering_bright);
-                        }
-                    }
+                    est_blk[i] = next.max(0.0);
                 }
-                *slot = next.max(0.0);
             });
     }
     est
+}
+
+/// Decomposes a 2D odd PSF kernel into up to 3 separable 1D outer-product pairs when accurate.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Normalized row-major 2D PSF kernel of length `ksize * ksize`.
+/// - `usize` - Odd kernel side length.
+///
+/// # Returns
+///
+/// - `Option<SepPsf>` - Low-rank separable forward and adjoint pairs when Frobenius error `<= 5e-4`.
+fn decompose_separable_psf(kernel: &[f32], ksize: usize) -> Option<SepPsf> {
+    if ksize < 5 {
+        return None;
+    }
+    let max_rank: usize = 3.min(ksize / 2);
+    let mut res: Vec<f64> = kernel.iter().map(|&v: &f32| f64::from(v)).collect();
+    let norm_sq: f64 = res.iter().map(|&v: &f64| v * v).sum();
+    if norm_sq <= 1.0e-24 {
+        return None;
+    }
+    let mut fwd_f64: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(max_rank);
+    let mut converged: bool = false;
+    for _ in 0..max_rank {
+        let mut best_y: usize = 0;
+        let mut best_x: usize = 0;
+        let mut best_abs: f64 = 0.0;
+        for ky in 0..ksize {
+            for kx in 0..ksize {
+                let a: f64 = res[ky * ksize + kx].abs();
+                if a > best_abs {
+                    best_abs = a;
+                    best_y = ky;
+                    best_x = kx;
+                }
+            }
+        }
+        if best_abs <= 1.0e-12 {
+            converged = true;
+            break;
+        }
+        let mut u: Vec<f64> = vec![0.0; ksize];
+        for ky in 0..ksize {
+            u[ky] = res[ky * ksize + best_x];
+        }
+        let mut v: Vec<f64> = vec![0.0; ksize];
+        for _ in 0..16 {
+            let u_norm: f64 = u.iter().map(|&val: &f64| val * val).sum::<f64>().sqrt();
+            if u_norm <= 1.0e-15 {
+                break;
+            }
+            let inv_u: f64 = 1.0 / u_norm;
+            for val in &mut u {
+                *val *= inv_u;
+            }
+            for kx in 0..ksize {
+                let mut acc: f64 = 0.0;
+                for ky in 0..ksize {
+                    acc += u[ky] * res[ky * ksize + kx];
+                }
+                v[kx] = acc;
+            }
+            let v_norm: f64 = v.iter().map(|&val: &f64| val * val).sum::<f64>().sqrt();
+            if v_norm <= 1.0e-15 {
+                break;
+            }
+            let inv_v: f64 = 1.0 / v_norm;
+            for ky in 0..ksize {
+                let mut acc: f64 = 0.0;
+                for kx in 0..ksize {
+                    acc += res[ky * ksize + kx] * v[kx] * inv_v;
+                }
+                u[ky] = acc;
+            }
+        }
+        let u_norm: f64 = u.iter().map(|&val: &f64| val * val).sum::<f64>().sqrt();
+        if u_norm <= 1.0e-15 {
+            break;
+        }
+        let inv_u: f64 = 1.0 / u_norm;
+        for val in &mut u {
+            *val *= inv_u;
+        }
+        for kx in 0..ksize {
+            let mut acc: f64 = 0.0;
+            for ky in 0..ksize {
+                acc += u[ky] * res[ky * ksize + kx];
+            }
+            v[kx] = acc;
+        }
+        let _seed_y: usize = best_y;
+        for ky in 0..ksize {
+            for kx in 0..ksize {
+                res[ky * ksize + kx] -= u[ky] * v[kx];
+            }
+        }
+        fwd_f64.push((u, v));
+        let rem_sq: f64 = res.iter().map(|&val: &f64| val * val).sum();
+        if (rem_sq / norm_sq).sqrt() <= 3.0e-3 {
+            converged = true;
+            break;
+        }
+    }
+    if !converged || fwd_f64.is_empty() {
+        return None;
+    }
+    let approx_sum: f64 = fwd_f64
+        .iter()
+        .map(|(u, v): &(Vec<f64>, Vec<f64>)| u.iter().sum::<f64>() * v.iter().sum::<f64>())
+        .sum();
+    if approx_sum <= 1.0e-6 {
+        return None;
+    }
+    let dc_scale: f64 = 1.0 / approx_sum;
+    let mut fwd: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(fwd_f64.len());
+    let mut adj: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(fwd_f64.len());
+    for (u, v) in fwd_f64 {
+        let uf: Vec<f32> = u.iter().map(|&val: &f64| val as f32).collect();
+        let vf: Vec<f32> = v.iter().map(|&val: &f64| (val * dc_scale) as f32).collect();
+        let ur: Vec<f32> = uf.iter().rev().copied().collect();
+        let vr: Vec<f32> = vf.iter().rev().copied().collect();
+        fwd.push((uf, vf));
+        adj.push((ur, vr));
+    }
+    Some(SepPsf { fwd, adj })
+}
+
+/// Convolves one strip with a low-rank separable PSF using a preallocated horizontal scratch slice.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Full source scalar plane.
+/// - `&mut [f32]` - Preallocated strip horizontal scratch buffer of length `(strip + 2*rad) * w`.
+/// - `&mut [f32]` - Destination strip block of length `rows_in_blk * w`.
+/// - `(usize, usize, usize)` - Tuple `(w, h, y_base)`.
+/// - `&[(Vec<f32>, Vec<f32>)]` - Separable `(vertical_u, horizontal_v)` 1D kernel pairs.
+/// - `&[(bool, bool)]` - Per-pair `(sym_u, sym_v)` symmetry flags.
+fn convolve_strip_low_rank(
+    src: &[f32],
+    strip_h: &mut [f32],
+    dst_blk: &mut [f32],
+    geom: (usize, usize, usize),
+    pairs: &[(Vec<f32>, Vec<f32>)],
+    sym_flags: &[(bool, bool)],
+) {
+    let (w, h, y_base): (usize, usize, usize) = geom;
+    let ksize: usize = pairs[0].0.len();
+    let rad: usize = ksize / 2;
+    let w_i32: i32 = w as i32;
+    let h_i32: i32 = h as i32;
+    let rad_i32: i32 = rad as i32;
+    let inner_start: usize = rad.min(w);
+    let inner_end: usize = w.saturating_sub(rad).max(inner_start);
+    let rows_in_blk: usize = dst_blk.len() / w;
+    let total_h_rows: usize = rows_in_blk + 2 * rad;
+    for (rank_idx, (ku, kv)) in pairs.iter().enumerate() {
+        let (sym_u, sym_v): (bool, bool) = sym_flags[rank_idx];
+        for hr in 0..total_h_rows {
+            let sy: usize = (y_base as i32 + hr as i32 - rad_i32).clamp(0, h_i32 - 1) as usize;
+            let s_row: &[f32] = &src[sy * w..(sy + 1) * w];
+            let out_row: &mut [f32] = &mut strip_h[hr * w..(hr + 1) * w];
+            for (x, slot) in out_row.iter_mut().enumerate().take(inner_start) {
+                let mut acc: f32 = 0.0;
+                for (kx, &kw) in kv.iter().enumerate() {
+                    let sx: usize = (x as i32 + kx as i32 - rad_i32).clamp(0, w_i32 - 1) as usize;
+                    acc += s_row[sx] * kw;
+                }
+                *slot = acc;
+            }
+            if inner_start < inner_end {
+                let dst_in: &mut [f32] = &mut out_row[inner_start..inner_end];
+                let len_in: usize = dst_in.len();
+                if sym_v {
+                    let kc: f32 = kv[rad];
+                    let sc: &[f32] = &s_row[inner_start..inner_end];
+                    for i in 0..len_in {
+                        dst_in[i] = sc[i] * kc;
+                    }
+                    for k in 1..=rad {
+                        let kw: f32 = kv[rad + k];
+                        if kw == 0.0 {
+                            continue;
+                        }
+                        let sl: &[f32] = &s_row[inner_start - k..inner_end - k];
+                        let sr: &[f32] = &s_row[inner_start + k..inner_end + k];
+                        for i in 0..len_in {
+                            dst_in[i] += (sl[i] + sr[i]) * kw;
+                        }
+                    }
+                } else {
+                    let k0: f32 = kv[0];
+                    let src0: &[f32] = &s_row[inner_start - rad..inner_end - rad];
+                    for i in 0..len_in {
+                        dst_in[i] = src0[i] * k0;
+                    }
+                    for (kx, &kw) in kv.iter().enumerate().skip(1) {
+                        let src_s: &[f32] = &s_row[inner_start + kx - rad..inner_end + kx - rad];
+                        for i in 0..len_in {
+                            dst_in[i] += src_s[i] * kw;
+                        }
+                    }
+                }
+            }
+            for (x, slot) in out_row.iter_mut().enumerate().skip(inner_end) {
+                let mut acc: f32 = 0.0;
+                for (kx, &kw) in kv.iter().enumerate() {
+                    let sx: usize = (x as i32 + kx as i32 - rad_i32).clamp(0, w_i32 - 1) as usize;
+                    acc += s_row[sx] * kw;
+                }
+                *slot = acc;
+            }
+        }
+        let accumulate: bool = rank_idx > 0;
+        for ry in 0..rows_in_blk {
+            let out_row: &mut [f32] = &mut dst_blk[ry * w..(ry + 1) * w];
+            if sym_u {
+                let kc: f32 = ku[rad];
+                let rc: &[f32] = &strip_h[(ry + rad) * w..(ry + rad + 1) * w];
+                if accumulate {
+                    for x in 0..w {
+                        out_row[x] += rc[x] * kc;
+                    }
+                } else {
+                    for x in 0..w {
+                        out_row[x] = rc[x] * kc;
+                    }
+                }
+                for k in 1..=rad {
+                    let kw: f32 = ku[rad + k];
+                    if kw == 0.0 {
+                        continue;
+                    }
+                    let rm: &[f32] = &strip_h[(ry + rad - k) * w..(ry + rad - k + 1) * w];
+                    let rp: &[f32] = &strip_h[(ry + rad + k) * w..(ry + rad + k + 1) * w];
+                    for x in 0..w {
+                        out_row[x] += (rm[x] + rp[x]) * kw;
+                    }
+                }
+            } else {
+                let r0: &[f32] = &strip_h[ry * w..(ry + 1) * w];
+                let ku0: f32 = ku[0];
+                if accumulate {
+                    for x in 0..w {
+                        out_row[x] += r0[x] * ku0;
+                    }
+                } else {
+                    for x in 0..w {
+                        out_row[x] = r0[x] * ku0;
+                    }
+                }
+                for (ky, &kw) in ku.iter().enumerate().skip(1) {
+                    let r_src: &[f32] = &strip_h[(ry + ky) * w..(ry + ky + 1) * w];
+                    for x in 0..w {
+                        out_row[x] += r_src[x] * kw;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Convolves a plane with a low-rank separable PSF using a zero-alloc preallocated strip pool.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `&mut [f32]` - Destination convolved plane.
+/// - `&mut [f32]` - Preallocated strip horizontal scratch pool.
+/// - `(usize, usize, usize)` - Tuple `(w, h, strip)`.
+/// - `&[(Vec<f32>, Vec<f32>)]` - Separable `(vertical_u, horizontal_v)` 1D kernel pairs.
+fn convolve_separable_pooled(
+    src: &[f32],
+    dst: &mut [f32],
+    pool: &mut [f32],
+    dims: (usize, usize, usize),
+    pairs: &[(Vec<f32>, Vec<f32>)],
+) {
+    let (w, h, strip): (usize, usize, usize) = dims;
+    let rad: usize = pairs[0].0.len() / 2;
+    let chunk: usize = w * strip;
+    let pool_stride: usize = (strip + 2 * rad) * w;
+    let sym_flags: Vec<(bool, bool)> = pairs
+        .iter()
+        .map(|(ku, kv): &(Vec<f32>, Vec<f32>)| (is_symmetric_1d(ku), is_symmetric_1d(kv)))
+        .collect();
+    dst.par_chunks_mut(chunk)
+        .zip(pool.par_chunks_mut(pool_stride))
+        .enumerate()
+        .for_each(
+            |(si, (dst_blk, strip_h)): (usize, (&mut [f32], &mut [f32]))| {
+                convolve_strip_low_rank(
+                    src,
+                    strip_h,
+                    dst_blk,
+                    (w, h, si * strip),
+                    pairs,
+                    &sym_flags,
+                );
+            },
+        );
+}
+
+/// Fuses forward low-rank separable PSF convolution with RL ratio computation inside each strip.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Current RL estimate plane.
+/// - `&[f32]` - Observed scalar plane.
+/// - `&mut [f32]` - Output RL ratio plane.
+/// - `&mut [f32]` - Preallocated strip horizontal scratch pool.
+/// - `(usize, usize, usize)` - Tuple `(w, h, strip)`.
+/// - `&[(Vec<f32>, Vec<f32>)]` - Forward separable PSF pairs.
+fn convolve_separable_ratio(
+    est: &[f32],
+    obs: &[f32],
+    ratio: &mut [f32],
+    pool: &mut [f32],
+    dims: (usize, usize, usize),
+    pairs: &[(Vec<f32>, Vec<f32>)],
+) {
+    let (w, h, strip): (usize, usize, usize) = dims;
+    let rad: usize = pairs[0].0.len() / 2;
+    let chunk: usize = w * strip;
+    let pool_stride: usize = (strip + 2 * rad) * w;
+    let sym_flags: Vec<(bool, bool)> = pairs
+        .iter()
+        .map(|(ku, kv): &(Vec<f32>, Vec<f32>)| (is_symmetric_1d(ku), is_symmetric_1d(kv)))
+        .collect();
+    ratio
+        .par_chunks_mut(chunk)
+        .zip(pool.par_chunks_mut(pool_stride))
+        .enumerate()
+        .for_each(
+            |(si, (r_blk, strip_h)): (usize, (&mut [f32], &mut [f32]))| {
+                let y_base: usize = si * strip;
+                convolve_strip_low_rank(est, strip_h, r_blk, (w, h, y_base), pairs, &sym_flags);
+                let start: usize = y_base * w;
+                let o_blk: &[f32] = &obs[start..start + r_blk.len()];
+                for i in 0..r_blk.len() {
+                    let b: f32 = r_blk[i];
+                    r_blk[i] = if b > FLOOR_EPSILON {
+                        (o_blk[i] / b).clamp(0.0, 10.0)
+                    } else {
+                        1.0
+                    };
+                }
+            },
+        );
+}
+
+/// Fuses adjoint low-rank separable PSF convolution with TV-regularized and deringed RL update.
+///
+/// # Arguments
+///
+/// - `&[f32]` - RL ratio plane.
+/// - `&mut [f32]` - RL estimate plane updated in place.
+/// - `(&mut [f32], &mut [f32])` - Preallocated horizontal scratch pool and per-strip correlation pool.
+/// - `(usize, usize, usize)` - Tuple `(w, h, strip)`.
+/// - `&[(Vec<f32>, Vec<f32>)]` - Adjoint separable PSF pairs.
+/// - `(&[f32], &[f32], &[f32], &[f32])` - Optional TV divergence, 3x3 local min, 3x3 local max and star ring mask.
+/// - `(f32, f32, f32, f32)` - Tuple `(tv_lambda, dering_dark, dering_bright, dark_sky_floor)`.
+fn convolve_separable_update(
+    ratio: &[f32],
+    est: &mut [f32],
+    pools: (&mut [f32], &mut [f32]),
+    dims: (usize, usize, usize),
+    pairs: &[(Vec<f32>, Vec<f32>)],
+    aux: (&[f32], &[f32], &[f32], &[f32]),
+    params: (f32, f32, f32, f32),
+) {
+    let (pool, corr_pool): (&mut [f32], &mut [f32]) = pools;
+    let (w, h, strip): (usize, usize, usize) = dims;
+    let (tv_div, local_min, local_max, ring_mask): (&[f32], &[f32], &[f32], &[f32]) = aux;
+    let (tv_lambda, dering_dark, dering_bright, dark_sky_floor): (f32, f32, f32, f32) = params;
+    let rad: usize = pairs[0].0.len() / 2;
+    let chunk: usize = w * strip;
+    let pool_stride: usize = (strip + 2 * rad) * w;
+    let use_tv: bool = !tv_div.is_empty();
+    let use_dering: bool = dering_dark > 0.0 || dering_bright > 0.0;
+    let sym_flags: Vec<(bool, bool)> = pairs
+        .iter()
+        .map(|(ku, kv): &(Vec<f32>, Vec<f32>)| (is_symmetric_1d(ku), is_symmetric_1d(kv)))
+        .collect();
+    est.par_chunks_mut(chunk)
+        .zip(pool.par_chunks_mut(pool_stride))
+        .zip(corr_pool.par_chunks_mut(chunk))
+        .enumerate()
+        .for_each(
+            |(si, ((est_blk, strip_h), corr_blk)): UpdateStripTuple<'_>| {
+                let y_base: usize = si * strip;
+                let len: usize = est_blk.len();
+                let corr_slice: &mut [f32] = &mut corr_blk[..len];
+                convolve_strip_low_rank(
+                    ratio,
+                    strip_h,
+                    corr_slice,
+                    (w, h, y_base),
+                    pairs,
+                    &sym_flags,
+                );
+                let start: usize = y_base * w;
+                for i in 0..len {
+                    let idx: usize = start + i;
+                    let mut next: f32 = (est_blk[i] * corr_slice[i]).max(0.0);
+                    if use_tv {
+                        let denom: f32 = (1.0 - tv_lambda * tv_div[idx]).clamp(0.55, 2.0);
+                        next /= denom;
+                    }
+                    if use_dering {
+                        if dering_dark > 0.0 {
+                            let floor: f32 = local_min[idx].max(ring_mask[idx] * dark_sky_floor);
+                            if next < floor {
+                                next += dering_dark * (floor - next);
+                            }
+                        }
+                        if dering_bright > 0.0 {
+                            let cap: f32 =
+                                local_max[idx] * (1.0 + 1.8 * (1.0 - dering_bright * 0.5));
+                            if next > cap {
+                                next = cap + (next - cap) * (1.0 - dering_bright);
+                            }
+                        }
+                    }
+                    est_blk[i] = next.max(0.0);
+                }
+            },
+        );
+}
+
+/// Checks whether a 1D odd kernel is symmetric around its center within floating-point tolerance.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Odd-length 1D kernel vector.
+///
+/// # Returns
+///
+/// - `bool` - True when `k[i]` equals `k[len - 1 - i]` within `1e-6`.
+fn is_symmetric_1d(k: &[f32]) -> bool {
+    let n: usize = k.len();
+    for i in 0..(n / 2) {
+        if (k[i] - k[n - 1 - i]).abs() > 1.0e-6 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Convolves a scalar plane with an arbitrary odd square 2D kernel in parallel strips.
@@ -821,7 +1392,7 @@ fn convolve_2d(src: &[f32], dst: &mut [f32], dims: (usize, usize), kernel: &[f32
     );
 }
 
-/// Computes normalized Total Variation divergence `div(grad u / |grad u|_eps)` in parallel.
+/// Computes normalized Total Variation divergence in one L1-fused strip pass without full gradient planes.
 ///
 /// # Arguments
 ///
@@ -830,52 +1401,64 @@ fn convolve_2d(src: &[f32], dst: &mut [f32], dims: (usize, usize), kernel: &[f32
 /// - `usize` - Plane width.
 /// - `usize` - Plane height.
 /// - `f32` - Smoothing epsilon preventing zero-gradient singularities.
-fn compute_tv_divergence(src: &[f32], div: &mut [f32], w: usize, h: usize, eps: f32) {
+fn compute_tv_divergence_fused(src: &[f32], div: &mut [f32], w: usize, h: usize, eps: f32) {
     let eps2: f32 = eps * eps;
     let last_x: usize = w - 1;
     let last_y: usize = h - 1;
-    let count: usize = w * h;
-    let mut px: Vec<f32> = vec![0.0; count];
-    let mut py: Vec<f32> = vec![0.0; count];
-    px.par_chunks_mut(w)
-        .zip(py.par_chunks_mut(w))
-        .enumerate()
-        .for_each(|(y, (rx, ry)): (usize, (&mut [f32], &mut [f32]))| {
-            let row: &[f32] = &src[y * w..(y + 1) * w];
-            let next_row: &[f32] = &src[(y + 1).min(last_y) * w..][..w];
-            for x in 0..w {
-                let c: f32 = row[x];
-                let dx: f32 = row[(x + 1).min(last_x)] - c;
-                let dy: f32 = next_row[x] - c;
-                let inv_norm: f32 = 1.0 / (dx * dx + dy * dy + eps2).sqrt();
-                rx[x] = dx * inv_norm;
-                ry[x] = dy * inv_norm;
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
+    div.par_chunks_mut(chunk).enumerate().for_each_init(
+        || vec![0.0_f32; w],
+        |prev_py: &mut Vec<f32>, (si, blk): (usize, &mut [f32])| {
+            let y_base: usize = si * strip;
+            let rows_in_blk: usize = blk.len() / w;
+            if y_base > 0 {
+                let y_prev: usize = y_base - 1;
+                let row: &[f32] = &src[y_prev * w..(y_prev + 1) * w];
+                let next_row: &[f32] = &src[y_base * w..(y_base + 1) * w];
+                for x in 0..w {
+                    let c: f32 = row[x];
+                    let dx: f32 = row[(x + 1).min(last_x)] - c;
+                    let dy: f32 = next_row[x] - c;
+                    prev_py[x] = dy / (dx * dx + dy * dy + eps2).sqrt();
+                }
+            } else {
+                prev_py.fill(0.0);
             }
-        });
-    div.par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, out_row): (usize, &mut [f32])| {
-            let px_row: &[f32] = &px[y * w..(y + 1) * w];
-            let py_row: &[f32] = &py[y * w..(y + 1) * w];
-            let py_prev: &[f32] = &py[y.saturating_sub(1) * w..][..w];
-            for x in 0..w {
-                let div_x: f32 = if x == 0 {
-                    px_row[0]
-                } else if x == last_x {
-                    -px_row[x - 1]
-                } else {
-                    px_row[x] - px_row[x - 1]
-                };
-                let div_y: f32 = if y == 0 {
-                    py_row[x]
-                } else if y == last_y {
-                    -py_prev[x]
-                } else {
-                    py_row[x] - py_prev[x]
-                };
-                out_row[x] = div_x + div_y;
+            for ry in 0..rows_in_blk {
+                let y: usize = y_base + ry;
+                let row: &[f32] = &src[y * w..(y + 1) * w];
+                let next_row: &[f32] = &src[(y + 1).min(last_y) * w..][..w];
+                let out_row: &mut [f32] = &mut blk[ry * w..(ry + 1) * w];
+                let mut prev_px: f32 = 0.0;
+                for x in 0..w {
+                    let c: f32 = row[x];
+                    let dx: f32 = row[(x + 1).min(last_x)] - c;
+                    let dy: f32 = next_row[x] - c;
+                    let inv_norm: f32 = 1.0 / (dx * dx + dy * dy + eps2).sqrt();
+                    let cur_px: f32 = dx * inv_norm;
+                    let cur_py: f32 = dy * inv_norm;
+                    let div_x: f32 = if x == 0 {
+                        cur_px
+                    } else if x == last_x {
+                        -prev_px
+                    } else {
+                        cur_px - prev_px
+                    };
+                    let div_y: f32 = if y == 0 {
+                        cur_py
+                    } else if y == last_y {
+                        -prev_py[x]
+                    } else {
+                        cur_py - prev_py[x]
+                    };
+                    out_row[x] = div_x + div_y;
+                    prev_px = cur_px;
+                    prev_py[x] = cur_py;
+                }
             }
-        });
+        },
+    );
 }
 
 /// Computes Starck-Murtagh two-scale B3 wavelet-thresholded RL ratio plane.
@@ -1095,42 +1678,53 @@ fn local_bounds_3x3(src: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
     let mut maxs: Vec<f32> = vec![0.0; w * h];
     let last_x: usize = w - 1;
     let last_y: usize = h - 1;
-    mins.par_chunks_mut(w)
-        .zip(maxs.par_chunks_mut(w))
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
+    mins.par_chunks_mut(chunk)
+        .zip(maxs.par_chunks_mut(chunk))
         .enumerate()
-        .for_each(|(y, (lo_row, hi_row)): (usize, (&mut [f32], &mut [f32]))| {
-            let r0: &[f32] = &src[y.saturating_sub(1) * w..][..w];
-            let r1: &[f32] = &src[y * w..][..w];
-            let r2: &[f32] = &src[(y + 1).min(last_y) * w..][..w];
-            for x in 0..w {
-                let xm: usize = x.saturating_sub(1);
-                let xp: usize = (x + 1).min(last_x);
-                let lo: f32 = r0[xm]
-                    .min(r0[x])
-                    .min(r0[xp])
-                    .min(r1[xm])
-                    .min(r1[x])
-                    .min(r1[xp])
-                    .min(r2[xm])
-                    .min(r2[x])
-                    .min(r2[xp]);
-                let hi: f32 = r0[xm]
-                    .max(r0[x])
-                    .max(r0[xp])
-                    .max(r1[xm])
-                    .max(r1[x])
-                    .max(r1[xp])
-                    .max(r2[xm])
-                    .max(r2[x])
-                    .max(r2[xp]);
-                lo_row[x] = lo;
-                hi_row[x] = hi;
-            }
-        });
+        .for_each(
+            |(si, (lo_blk, hi_blk)): (usize, (&mut [f32], &mut [f32]))| {
+                let y_base: usize = si * strip;
+                let rows_in_blk: usize = lo_blk.len() / w;
+                for ry in 0..rows_in_blk {
+                    let y: usize = y_base + ry;
+                    let r0: &[f32] = &src[y.saturating_sub(1) * w..][..w];
+                    let r1: &[f32] = &src[y * w..][..w];
+                    let r2: &[f32] = &src[(y + 1).min(last_y) * w..][..w];
+                    let lo_row: &mut [f32] = &mut lo_blk[ry * w..(ry + 1) * w];
+                    let hi_row: &mut [f32] = &mut hi_blk[ry * w..(ry + 1) * w];
+                    for x in 0..w {
+                        let xm: usize = x.saturating_sub(1);
+                        let xp: usize = (x + 1).min(last_x);
+                        let lo: f32 = r0[xm]
+                            .min(r0[x])
+                            .min(r0[xp])
+                            .min(r1[xm])
+                            .min(r1[x])
+                            .min(r1[xp])
+                            .min(r2[xm])
+                            .min(r2[x])
+                            .min(r2[xp]);
+                        let hi: f32 = r0[xm]
+                            .max(r0[x])
+                            .max(r0[xp])
+                            .max(r1[xm])
+                            .max(r1[x])
+                            .max(r1[xp])
+                            .max(r2[xm])
+                            .max(r2[x])
+                            .max(r2[xp]);
+                        lo_row[x] = lo;
+                        hi_row[x] = hi;
+                    }
+                }
+            },
+        );
     (mins, maxs)
 }
 
-/// Builds a dilated star-support halo mask around bright stellar sources.
+/// Builds a dilated star-support halo mask around bright stellar sources via O(1) sliding counts.
 ///
 /// # Arguments
 ///
@@ -1152,41 +1746,59 @@ fn build_star_ring_mask(
     let (sky_bg, sky_noise): (f32, f32) = sky;
     let count: usize = w * h;
     let core_thresh: f32 = sky_bg + (sky_noise * 8.0).max(0.05);
-    let mut seed: Vec<f32> = vec![0.0; count];
-    for i in 0..count {
-        if obs[i] > core_thresh {
-            seed[i] = 1.0;
-        }
-    }
     let rad: usize = radius.clamp(2, 10);
-    let mut horiz: Vec<f32> = vec![0.0; count];
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
+    let mut horiz: Vec<u8> = vec![0; count];
     horiz
-        .par_chunks_mut(w)
+        .par_chunks_mut(chunk)
         .enumerate()
-        .for_each(|(y, out_row): (usize, &mut [f32])| {
-            let row: &[f32] = &seed[y * w..(y + 1) * w];
-            for (x, slot) in out_row.iter_mut().enumerate() {
-                let x0: usize = x.saturating_sub(rad);
-                let x1: usize = (x + rad).min(w - 1);
-                let mut m: f32 = 0.0;
-                for &v in &row[x0..=x1] {
-                    m = m.max(v);
+        .for_each(|(si, blk): (usize, &mut [u8])| {
+            let y_base: usize = si * strip;
+            let rows_in_blk: usize = blk.len() / w;
+            for ry in 0..rows_in_blk {
+                let row: &[f32] = &obs[(y_base + ry) * w..(y_base + ry + 1) * w];
+                let out_row: &mut [u8] = &mut blk[ry * w..(ry + 1) * w];
+                let mut active_cnt: usize = 0;
+                let init_end: usize = rad.min(w - 1);
+                for &v in &row[..=init_end] {
+                    if v > core_thresh {
+                        active_cnt += 1;
+                    }
                 }
-                *slot = m;
+                for (x, slot) in out_row.iter_mut().enumerate() {
+                    if active_cnt > 0 {
+                        *slot = 1;
+                    }
+                    if x >= rad && row[x - rad] > core_thresh {
+                        active_cnt -= 1;
+                    }
+                    let next_r: usize = x + rad + 1;
+                    if next_r < w && row[next_r] > core_thresh {
+                        active_cnt += 1;
+                    }
+                }
             }
         });
     let mut mask: Vec<f32> = vec![0.0; count];
-    mask.par_chunks_mut(w)
+    mask.par_chunks_mut(chunk)
         .enumerate()
-        .for_each(|(y, out_row): (usize, &mut [f32])| {
-            let y0: usize = y.saturating_sub(rad);
-            let y1: usize = (y + rad).min(h - 1);
-            for (x, slot) in out_row.iter_mut().enumerate() {
-                let mut m: f32 = 0.0;
+        .for_each(|(si, blk): (usize, &mut [f32])| {
+            let y_base: usize = si * strip;
+            let rows_in_blk: usize = blk.len() / w;
+            for ry in 0..rows_in_blk {
+                let y: usize = y_base + ry;
+                let y0: usize = y.saturating_sub(rad);
+                let y1: usize = (y + rad).min(h - 1);
+                let out_row: &mut [f32] = &mut blk[ry * w..(ry + 1) * w];
                 for py in y0..=y1 {
-                    m = m.max(horiz[py * w + x]);
+                    let h_row: &[u8] = &horiz[py * w..(py + 1) * w];
+                    for x in 0..w {
+                        if h_row[x] != 0 {
+                            out_row[x] = 1.0;
+                        }
+                    }
                 }
-                *slot = m;
             }
         });
     mask

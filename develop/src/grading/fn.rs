@@ -179,7 +179,7 @@ pub(crate) fn apply_hsl_pixel(rgb: [f32; 3], hsl: &HslMixer) -> [f32; 3] {
     let nh: f32 = (h + dh.clamp(-60.0, 60.0)).rem_euclid(360.0);
     let ds_c: f32 = ds.clamp(-1.0, 1.0);
     let ns: f32 = if ds_c >= 0.0 {
-        s + (1.0 - s) * ds_c
+        s + s * (1.0 - s) * ds_c
     } else {
         s * (1.0 + ds_c)
     }

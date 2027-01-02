@@ -218,6 +218,22 @@ fn all_public_astro_apis_survive_tiny_nonsquare_zero_hdr_and_nonfinite_fuzz() {
                 assert_all_finite(&out, name, "blend_narrowband");
             }
         }
+        if let Ok((cor, model)) = Astro::extract_background_dbe(img, &DbeOptions::default()) {
+            assert_all_finite(&cor, name, "extract_background_dbe_cor");
+            assert_all_finite(&model, name, "extract_background_dbe_model");
+        }
+        let mut div_opts: DbeOptions = DbeOptions::default();
+        div_opts.set_mode(DbeMode::Division);
+        if let Ok((cor, model)) = Astro::extract_background_dbe(img, &div_opts) {
+            assert_all_finite(&cor, name, "extract_background_dbe_div_cor");
+            assert_all_finite(&model, name, "extract_background_dbe_div_model");
+        }
+        if let Ok(out) = Astro::reduce_stars_morph(img, &StarReduceOptions::default()) {
+            assert_all_finite(&out, name, "reduce_stars_morph");
+        }
+        if let Ok(out) = Astro::repair_star_cores(img, &StarRepairOptions::default()) {
+            assert_all_finite(&out, name, "repair_star_cores");
+        }
     }
 }
 
@@ -342,4 +358,24 @@ fn extreme_hdr_narrowband_ghs_arcsinh_and_scnr_saturate_finitely() {
         assert_all_finite(&out, "f32_max", "scnr_tiny_amount");
         assert!(out.get_pixel(8, 8).0[1] > 3.0e38);
     }
+    let (dbe_sub, dbe_sub_model): (Rgba32FImage, Rgba32FImage) =
+        Astro::extract_background_dbe(&hdr_1e38, &DbeOptions::default()).unwrap();
+    assert_all_finite(&dbe_sub, "hdr_1e38", "dbe_sub");
+    assert_all_finite(&dbe_sub_model, "hdr_1e38", "dbe_sub_model");
+    let mut dbe_div_opts: DbeOptions = DbeOptions::default();
+    dbe_div_opts.set_mode(DbeMode::Division);
+    let (dbe_div, dbe_div_model): (Rgba32FImage, Rgba32FImage) =
+        Astro::extract_background_dbe(&hdr_1e38, &dbe_div_opts).unwrap();
+    assert_all_finite(&dbe_div, "hdr_1e38", "dbe_div");
+    assert_all_finite(&dbe_div_model, "hdr_1e38", "dbe_div_model");
+    let mut reduce_all: StarReduceOptions = StarReduceOptions::default();
+    reduce_all.set_preserve_nebula(false);
+    let red_hdr: Rgba32FImage = Astro::reduce_stars_morph(&max_hdr, &reduce_all).unwrap();
+    assert_all_finite(&red_hdr, "f32_max", "reduce_stars_morph");
+    let rep_hdr: Rgba32FImage =
+        Astro::repair_star_cores(&max_hdr, &StarRepairOptions::default()).unwrap();
+    assert_all_finite(&rep_hdr, "f32_max", "repair_star_cores");
+    let wcs_def: WcsSolution = WcsSolution::default();
+    let (ra_ext, dec_ext): (f64, f64) = Astro::wcs_pixel_to_sky(&wcs_def, 1.0e12, -1.0e12).unwrap();
+    assert!(ra_ext.is_finite() && dec_ext.is_finite());
 }

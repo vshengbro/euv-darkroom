@@ -403,6 +403,24 @@ impl Formats {
         encode_document(layers, PSD_VERSION, bit_depth)
     }
 
+    /// Encode bottom-to-top layers as a PSD v1 RGB file with an embedded ICC color profile (`0x040F`).
+    ///
+    /// # Arguments
+    /// - `&[PsdLayer]` - Validated layers sharing one full-canvas size.
+    /// - `ExportBitDepth` - Channel sample bit depth (`Bits8`, `Bits16`, or `Float32`).
+    /// - `WorkingColorSpace` - Target ICC profile color space embedded in resource block `1039`.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - PSD bytes with embedded ICC profile or a descriptive error.
+    pub fn encode_psd_with_icc(
+        layers: &[PsdLayer],
+        bit_depth: ExportBitDepth,
+        color_space: WorkingColorSpace,
+    ) -> Result<Vec<u8>, String> {
+        let icc: Vec<u8> = build_icc_profile(color_space);
+        encode_document_with_icc(layers, PSD_VERSION, bit_depth, Some(&icc))
+    }
+
     /// Encode bottom-to-top layers as a PSB v2 RGB file with 32-bit float samples.
     /// Layer channels prefer ZIP prediction compression and fall back to RAW/RLE.
     ///

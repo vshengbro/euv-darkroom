@@ -130,6 +130,83 @@ impl VideoExportOptions {
         } = self;
         *video_bitrate_kbps
     }
+
+    /// Builds a [`VideoExportOptions`] configuration from a one-click commercial [`DeliveryPreset`].
+    ///
+    /// # Arguments
+    /// - `DeliveryPreset` - Broadcast, cinema or social delivery preset.
+    ///
+    /// # Returns
+    /// - `Self` - Pre-configured export options matching the delivery specification.
+    pub fn from_preset(preset: DeliveryPreset) -> Self {
+        preset.to_export_options()
+    }
+}
+
+/// Inherent implementation of [`DeliveryPreset`].
+impl DeliveryPreset {
+    /// Converts this delivery preset into a complete [`VideoExportOptions`] specification.
+    ///
+    /// # Returns
+    /// - `VideoExportOptions` - Configured codec, resolution, fps, bit depth, bitrate and preset.
+    pub fn to_export_options(self) -> VideoExportOptions {
+        let mut opts: VideoExportOptions = VideoExportOptions::default();
+        match self {
+            Self::YouTube4K => {
+                opts.set_codec(VideoCodec::H265)
+                    .set_width(3840)
+                    .set_height(2160)
+                    .set_fps(60.0)
+                    .set_crf(18)
+                    .set_bit_depth(ExportBitDepth::Bit10)
+                    .set_audio_bitrate_kbps(320)
+                    .set_video_bitrate_kbps(Some(45_000))
+                    .set_preset(EncodePreset::Medium)
+                    .set_hw_accel(HwAccel::Auto)
+                    .set_include_audio(true);
+            }
+            Self::VerticalReel9x16 => {
+                opts.set_codec(VideoCodec::H264)
+                    .set_width(1080)
+                    .set_height(1920)
+                    .set_fps(30.0)
+                    .set_crf(19)
+                    .set_bit_depth(ExportBitDepth::Bit8)
+                    .set_audio_bitrate_kbps(192)
+                    .set_video_bitrate_kbps(Some(12_000))
+                    .set_preset(EncodePreset::Fast)
+                    .set_hw_accel(HwAccel::Auto)
+                    .set_include_audio(true);
+            }
+            Self::CinemaProRes => {
+                opts.set_codec(VideoCodec::ProRes)
+                    .set_width(1920)
+                    .set_height(1080)
+                    .set_fps(24.0)
+                    .set_crf(0)
+                    .set_bit_depth(ExportBitDepth::Bit10)
+                    .set_audio_bitrate_kbps(384)
+                    .set_video_bitrate_kbps(None)
+                    .set_preset(EncodePreset::Default)
+                    .set_hw_accel(HwAccel::Software)
+                    .set_include_audio(true);
+            }
+            Self::WebFast1080p => {
+                opts.set_codec(VideoCodec::H264)
+                    .set_width(1920)
+                    .set_height(1080)
+                    .set_fps(30.0)
+                    .set_crf(21)
+                    .set_bit_depth(ExportBitDepth::Bit8)
+                    .set_audio_bitrate_kbps(192)
+                    .set_video_bitrate_kbps(Some(8_000))
+                    .set_preset(EncodePreset::Veryfast)
+                    .set_hw_accel(HwAccel::Auto)
+                    .set_include_audio(true);
+            }
+        }
+        opts
+    }
 }
 
 /// Inherent implementation of [`StreamingDecoder`].
@@ -557,5 +634,22 @@ impl VideoIo {
         max_width: u32,
     ) -> Result<MediaProbe, String> {
         generate_proxy_impl(input_path, output_path, max_width)
+    }
+
+    /// Transfers the perceptual OKLab color palette (mean and standard deviation) from `reference` onto `target` with adjustable `strength`.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Target clip frame to color-match.
+    /// - `&Rgba32FImage` - Reference shot frame supplying the target color palette.
+    /// - `f32` - Color match blend strength in `0.0..=1.0`.
+    ///
+    /// # Returns
+    /// - `Rgba32FImage` - Shot-matched linear RGBA32F frame preserving target alpha.
+    pub fn match_clip_color(
+        target: &Rgba32FImage,
+        reference: &Rgba32FImage,
+        strength: f32,
+    ) -> Rgba32FImage {
+        match_clip_color_impl(target, reference, strength)
     }
 }

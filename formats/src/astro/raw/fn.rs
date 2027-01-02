@@ -164,6 +164,184 @@ pub(crate) fn decode_raw(bytes: &[u8]) -> Result<Vec<Rgba32FImage>, String> {
     decode_raw_configured(bytes, &RawDevelopOptions::default())
 }
 
+/// Attempt single-pass L1/L2 strip-fused Bayer `u16` development matching rawler color calibration.
+///
+/// # Arguments
+/// - `&RawImage` - Decoded native RAW image.
+/// - `decoders::Orientation` - Target output orientation.
+/// - `&RawDevelopOptions` - RAW development options.
+/// - `bool` - True when half-size 2x2 superpixel preview is requested.
+///
+/// # Returns
+/// `Option<Result<Rgba32FImage, String>>` - `None` when the image requires rawler's general renderer.
+fn try_develop_fused_bayer(
+    raw: &RawImage,
+    orient: decoders::Orientation,
+    options: &RawDevelopOptions,
+    half_size: bool,
+) -> Option<Result<Rgba32FImage, String>> {
+    if raw.cpp != 1 {
+        return None;
+    }
+    let demosaic_alg: DemosaicAlgorithm = options.get_demosaic();
+    let eligible_alg: bool = half_size || demosaic_alg == DemosaicAlgorithm::Auto;
+    if !eligible_alg || options.get_highlight_mode() != RawHighlightMode::Clip {
+        return None;
+    }
+    if raw.linearization_table.is_some()
+        || raw.opcode_list(OpcodeStage::List1).is_some()
+        || raw.opcode_list(OpcodeStage::List2).is_some()
+        || raw.opcode_list(OpcodeStage::List3).is_some()
+    {
+        return None;
+    }
+    if !raw.blacklevel.delta_h.is_empty()
+        || !raw.blacklevel.delta_v.is_empty()
+        || raw.blacklevel.cpp != 1
+        || raw.blacklevel.width > 2
+        || raw.blacklevel.height > 2
+    {
+        return None;
+    }
+    if raw.camera.best_quality_scale_factors() != (1.0, 1.0) {
+        return None;
+    }
+    let samples: &[u16] = match &raw.data {
+        RawImageData::Integer(data) => data.as_slice(),
+        RawImageData::Float(_) => return None,
+    };
+    let cfa: &CFAConfig = match &raw.photometric {
+        RawPhotometricInterpretation::Cfa(cfg) => cfg,
+        _ => return None,
+    };
+    if cfa.layout != CFALayout::Rectangular
+        || cfa.cfa.width != 2
+        || cfa.cfa.height != 2
+        || !cfa.cfa.is_rgb()
+    {
+        return None;
+    }
+    let lookup: [usize; 256] = cfa.colors.plane_lookup_table();
+    let tile: [usize; 4] = [
+        lookup[cfa.cfa.color_at(0, 0)],
+        lookup[cfa.cfa.color_at(0, 1)],
+        lookup[cfa.cfa.color_at(1, 0)],
+        lookup[cfa.cfa.color_at(1, 1)],
+    ];
+    if tile.iter().any(|&c: &usize| c > 2) {
+        return None;
+    }
+    let full_rect: Rect = Rect::new(Point::zero(), Dim2::new(raw.width, raw.height));
+    let active: Rect = raw.active_area.unwrap_or(full_rect);
+    let crop: Rect = raw.crop_area.or(raw.active_area).unwrap_or(full_rect);
+    let crop_in_active: bool = crop.p.x >= active.p.x
+        && crop.p.y >= active.p.y
+        && crop.p.x + crop.d.w <= active.p.x + active.d.w
+        && crop.p.y + crop.d.h <= active.p.y + active.d.h;
+    let crop_invalid: bool = !crop_in_active || crop.d.w < 4;
+    if crop_invalid || crop.d.h < 4 {
+        return None;
+    }
+    if raw.whitelevel.0.is_empty() {
+        return None;
+    }
+    let max_black: f32 = raw.blacklevel.max_level(0, active);
+    let range: f32 = raw.whitelevel.0[0] as f32 - max_black;
+    if !range.is_finite() || range <= 0.0 {
+        return None;
+    }
+    let black_2x2: [[f32; 2]; 2] = [
+        [
+            raw.blacklevel.level(0, 0, 0, active),
+            raw.blacklevel.level(0, 1, 0, active),
+        ],
+        [
+            raw.blacklevel.level(1, 0, 0, active),
+            raw.blacklevel.level(1, 1, 0, active),
+        ],
+    ];
+    let raw_wb: Option<[f32; 3]> = if options.get_white_balance() == RawWhiteBalance::AsShot {
+        if raw.wb_coeffs[..3]
+            .iter()
+            .all(|c: &f32| c.is_finite() && *c > 0.0)
+        {
+            Some([raw.wb_coeffs[0], raw.wb_coeffs[1], raw.wb_coeffs[2]])
+        } else {
+            raw.best_calibration_slot()
+                .and_then(|slot: CalibrationSlot<'_>| d65_white_balance::<3>(&slot))
+        }
+    } else {
+        None
+    };
+    let (wb_norm, clip_limit): ([f32; 3], f32) = match raw_wb {
+        Some(coeffs) => {
+            let smallest: f32 = coeffs[0].min(coeffs[1]).min(coeffs[2]);
+            (
+                [
+                    coeffs[0] / smallest,
+                    coeffs[1] / smallest,
+                    coeffs[2] / smallest,
+                ],
+                1.0,
+            )
+        }
+        None => ([1.0, 1.0, 1.0], f32::INFINITY),
+    };
+    let scale_2x2: [[f32; 2]; 2] = [
+        [wb_norm[tile[0]] / range, wb_norm[tile[1]] / range],
+        [wb_norm[tile[2]] / range, wb_norm[tile[3]] / range],
+    ];
+    let slots: Vec<CalibrationSlot<'_>> = raw
+        .as_shot_camera_profile_index()
+        .map(|index: usize| raw.calibration_slots(index))
+        .unwrap_or_default();
+    let cam2rgb: [[f32; 3]; 3] = camera_to_output(
+        &slots,
+        raw.analog_balance.as_deref(),
+        &wb_norm,
+        OutputSpace::Srgb,
+    )
+    .0;
+    if !cam2rgb.iter().flatten().all(|v: &f32| v.is_finite()) {
+        return None;
+    }
+    let flips: (bool, bool, bool) = orient.to_flips();
+    let params: FusedBayerParams = FusedBayerParams {
+        full_w: raw.width,
+        full_h: raw.height,
+        active_x: active.p.x,
+        active_y: active.p.y,
+        active_w: active.d.w,
+        active_h: active.d.h,
+        crop_x: crop.p.x,
+        crop_y: crop.p.y,
+        crop_w: crop.d.w,
+        crop_h: crop.d.h,
+        tile,
+        black_2x2,
+        scale_2x2,
+        clip_limit,
+        cam2rgb,
+        flips,
+        hot_pixel: options.get_hot_pixel_suppression(),
+    };
+    if half_size && !params.hot_pixel {
+        let img: Rgba32FImage = match demosaic_bayer_half_size_fused_u16_to_rgba(samples, &params) {
+            Some(img) => img,
+            None => return Some(Err(RAW_ERROR_SIZE.to_string())),
+        };
+        return Some(Ok(img));
+    }
+    if half_size {
+        return None;
+    }
+    let img: Rgba32FImage = match demosaic_bayer_fused_u16_to_rgba(samples, &params) {
+        Some(img) => img,
+        None => return Some(Err(RAW_ERROR_SIZE.to_string())),
+    };
+    Some(Ok(img))
+}
+
 /// Decode and develop a native RAW image applying full rawler 0.9.0 demosaic, highlight, and half-size overrides.
 ///
 /// # Arguments
@@ -182,10 +360,11 @@ pub(crate) fn decode_raw_configured(
     let highlight_mode: RawHighlightMode = options.get_highlight_mode();
     let demosaic_alg: DemosaicAlgorithm = options.get_demosaic();
     let half_size: bool = options.get_half_size() || demosaic_alg == DemosaicAlgorithm::HalfSize;
+    let hot_pixel: bool = options.get_hot_pixel_suppression();
     let mut image: Rgba32FImage = raw_catch(
         || -> Result<Rgba32FImage, String> {
             let source: rawsource::RawSource = rawsource::RawSource::new_from_slice(bytes);
-            let raw: RawImage =
+            let mut raw: RawImage =
                 decode_raw_source(&source, &decoders::RawDecodeParams::default())
                     .map_err(|error: RawlerError| format!("{RAW_ERROR_DECODE}: {error}"))?;
             let width: u32 = u32::try_from(raw.width).map_err(|_| RAW_ERROR_SIZE.to_string())?;
@@ -208,6 +387,36 @@ pub(crate) fn decode_raw_configured(
             } else {
                 decoders::Orientation::Normal
             };
+            if let Some(fused_res) = try_develop_fused_bayer(&raw, orient, options, half_size) {
+                return fused_res;
+            }
+            if hot_pixel && raw.cpp == 1 {
+                let is_bayer: bool = matches!(
+                    &raw.photometric,
+                    RawPhotometricInterpretation::Cfa(cfg)
+                        if cfg.layout == CFALayout::Rectangular
+                            && cfg.cfa.width == 2
+                            && cfg.cfa.height == 2
+                );
+                if is_bayer {
+                    let full_rect: Rect =
+                        Rect::new(Point::zero(), Dim2::new(raw.width, raw.height));
+                    let active: Rect = raw.active_area.unwrap_or(full_rect);
+                    let max_b: f32 = raw.blacklevel.max_level(0, active);
+                    let white_v: f32 = raw.whitelevel.0.first().copied().unwrap_or(65_535) as f32;
+                    let range: f32 = (white_v - max_b).max(1.0);
+                    let rw: usize = raw.width;
+                    let rh: usize = raw.height;
+                    match &mut raw.data {
+                        RawImageData::Integer(buf) => {
+                            suppress_bayer_hot_pixels_u16_in_place(buf, rw, rh, range);
+                        }
+                        RawImageData::Float(buf) => {
+                            suppress_bayer_hot_pixels_in_place(buf, rw, rh);
+                        }
+                    }
+                }
+            }
             let mut steps: Vec<imgop::develop::ProcessingStep> = vec![
                 imgop::develop::ProcessingStep::Rescale,
                 imgop::develop::ProcessingStep::Demosaic,

@@ -26,6 +26,7 @@ mod render_region;
 mod smart_objects;
 mod text_layers;
 mod vector_shapes;
+mod wave4_pro_tools;
 
 use std::{
     f64::consts::PI,

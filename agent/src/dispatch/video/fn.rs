@@ -243,12 +243,7 @@ fn video_add_clip(
         .get(K_KIND)
         .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_KIND}"))?;
     let kind: ClipKind = validation::deserialize_at(raw_kind, K_KIND)?;
-    match &kind {
-        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
-            let _: PathBuf = engine.get_sandbox().validate_read_path(path)?;
-        }
-        _ => {}
-    }
+    sandbox::validate_clip_kind_paths(engine.get_sandbox(), &kind)?;
     let start_sec: f64 = req_f64(args, K_START_SEC)?;
     let duration_sec: f64 = req_f64(args, K_DURATION_SEC)?;
     let source_in_sec: f64 = opt_f64(args, K_SOURCE_IN_SEC, 0.0);

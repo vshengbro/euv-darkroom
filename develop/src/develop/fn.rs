@@ -357,6 +357,153 @@ pub(crate) fn develop_global_pixel_into(
     dst[2] = rgb[2];
 }
 
+/// Process a 4-pixel quad through the branch-free SIMD-vectorizable global development path (no contrast/stretch).
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Four destination RGBA pixels.
+/// - `&[[f32; 4]]` - Four finite, non-negative, visible source RGBA pixels within `[0, 1e15]`.
+/// - `&GlobalDevelopParams` - Precomputed per-image global development constants.
+fn develop_quad_fast_simple(dq: &mut [[f32; 4]], sq: &[[f32; 4]], params: &GlobalDevelopParams) {
+    let wb0: f32 = params.wb_gains[0];
+    let wb1: f32 = params.wb_gains[1];
+    let wb2: f32 = params.wb_gains[2];
+    let mut r: [f32; 4] = [
+        sq[0][0] * wb0,
+        sq[1][0] * wb0,
+        sq[2][0] * wb0,
+        sq[3][0] * wb0,
+    ];
+    let mut g: [f32; 4] = [
+        sq[0][1] * wb1,
+        sq[1][1] * wb1,
+        sq[2][1] * wb1,
+        sq[3][1] * wb1,
+    ];
+    let mut b: [f32; 4] = [
+        sq[0][2] * wb2,
+        sq[1][2] * wb2,
+        sq[2][2] * wb2,
+        sq[3][2] * wb2,
+    ];
+    if params.has_tonal || params.has_blacks {
+        let inv_sh: f32 = 1.0 / SHADOW_END;
+        let inv_hi: f32 = 1.0 / (HIGHLIGHT_END - HIGHLIGHT_START);
+        let inv_wh: f32 = 1.0 / (WHITE_END - WHITE_START);
+        let mut luma: [f32; 4] = [0.0; 4];
+        let mut sh_mask: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            let y: f32 = r[i] * REC709_RED + g[i] * REC709_GREEN + b[i] * REC709_BLUE;
+            luma[i] = y;
+            let t_s: f32 = (y * inv_sh).clamp(0.0, 1.0);
+            sh_mask[i] = 1.0 - t_s * t_s * (3.0 - 2.0 * t_s);
+        }
+        let mut gain: [f32; 4] = [1.0; 4];
+        if params.has_tonal {
+            for i in 0..4 {
+                let y: f32 = luma[i];
+                let t_h: f32 = ((y - HIGHLIGHT_START) * inv_hi).clamp(0.0, 1.0);
+                let hi_mask: f32 = t_h * t_h * (3.0 - 2.0 * t_h);
+                let t_w: f32 = ((y - WHITE_START) * inv_wh).clamp(0.0, 1.0);
+                let wh_mask: f32 = t_w * t_w * (3.0 - 2.0 * t_w);
+                let exp_v: f32 = (params.highlights * hi_mask
+                    + params.shadows * sh_mask[i]
+                    + params.whites * wh_mask)
+                    * TONAL_GAIN;
+                gain[i] = fast_exp2_clamped(exp_v);
+            }
+        }
+        if params.has_blacks {
+            for i in 0..4 {
+                let off: f32 = params.blacks_lift * sh_mask[i];
+                r[i] = (r[i] * gain[i] + off).max(0.0);
+                g[i] = (g[i] * gain[i] + off).max(0.0);
+                b[i] = (b[i] * gain[i] + off).max(0.0);
+            }
+        } else {
+            for i in 0..4 {
+                r[i] *= gain[i];
+                g[i] *= gain[i];
+                b[i] *= gain[i];
+            }
+        }
+    }
+    if params.has_color {
+        let sat_s: f32 = params.sat_scale;
+        let vib: f32 = params.vibrance;
+        for i in 0..4 {
+            let y: f32 = r[i] * REC709_RED + g[i] * REC709_GREEN + b[i] * REC709_BLUE;
+            let hi: f32 = r[i].max(g[i]).max(b[i]);
+            let lo: f32 = r[i].min(g[i]).min(b[i]);
+            let chroma: f32 = ((hi - lo) / (hi + EPSILON)).clamp(0.0, 1.0);
+            let cf: f32 = sat_s * (1.0 + vib * (1.0 - chroma));
+            r[i] = (y + (r[i] - y) * cf).max(0.0);
+            g[i] = (y + (g[i] - y) * cf).max(0.0);
+            b[i] = (y + (b[i] - y) * cf).max(0.0);
+        }
+    }
+    for i in 0..4 {
+        dq[i] = [r[i], g[i], b[i], sq[i][3]];
+    }
+}
+
+/// Apply hoisted SIMD-vectorizable global development across one contiguous RGBA chunk with exact HDR/non-finite fallback.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Destination RGBA32F chunk slice.
+/// - `&[f32]` - Source RGBA32F chunk slice of identical length.
+/// - `&GlobalDevelopParams` - Precomputed per-image global development constants.
+pub(crate) fn develop_global_chunk_fast(
+    dst_chunk: &mut [f32],
+    src_chunk: &[f32],
+    params: &GlobalDevelopParams,
+) {
+    let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+    let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
+    if params.has_contrast || params.has_stretch {
+        for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+            develop_global_pixel_into(src, dst, params);
+        }
+        return;
+    }
+    let quad_count: usize = dst_px.len() / 4;
+    let main_len: usize = quad_count * 4;
+    for q in 0..quad_count {
+        let base: usize = q * 4;
+        let sq: &[[f32; 4]] = &src_px[base..base + 4];
+        let dq: &mut [[f32; 4]] = &mut dst_px[base..base + 4];
+        let a_sum: f32 = sq[0][3] + sq[1][3] + sq[2][3] + sq[3][3];
+        let a_min: f32 = sq[0][3].min(sq[1][3]).min(sq[2][3]).min(sq[3][3]);
+        let rgb_sum: f32 = (sq[0][0] + sq[0][1] + sq[0][2])
+            + (sq[1][0] + sq[1][1] + sq[1][2])
+            + (sq[2][0] + sq[2][1] + sq[2][2])
+            + (sq[3][0] + sq[3][1] + sq[3][2]);
+        let rgb_min: f32 = sq[0][0]
+            .min(sq[0][1])
+            .min(sq[0][2])
+            .min(sq[1][0])
+            .min(sq[1][1])
+            .min(sq[1][2])
+            .min(sq[2][0])
+            .min(sq[2][1])
+            .min(sq[2][2])
+            .min(sq[3][0])
+            .min(sq[3][1])
+            .min(sq[3][2]);
+        if a_sum.is_finite() && a_min > 0.0 && (0.0..=1.0e15).contains(&rgb_sum) && rgb_min >= 0.0 {
+            develop_quad_fast_simple(dq, sq, params);
+        } else {
+            for i in 0..4 {
+                develop_global_pixel_into(&sq[i], &mut dq[i], params);
+            }
+        }
+    }
+    for (dst, src) in dst_px[main_len..].iter_mut().zip(src_px[main_len..].iter()) {
+        develop_global_pixel_into(src, dst, params);
+    }
+}
+
 /// Apply halo-free fine-scale edge-aware surface texture enhancement via guided-filter detail decomposition.
 ///
 /// # Arguments

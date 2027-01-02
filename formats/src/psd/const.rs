@@ -90,3 +90,4 @@ pub(crate) const PSD_INFO_BACKGROUND: &[u8; 4] = b"vbck";
 pub(crate) const PSD_INFO_REFERENCE: &[u8; 4] = b"orbk";
 pub(crate) const PSD_INFO_LR16: &[u8; 4] = b"Lr16";
 pub(crate) const PSD_INFO_LR32: &[u8; 4] = b"Lr32";
+pub(crate) const PSD_ICC_RES_ID: u16 = 0x040F;

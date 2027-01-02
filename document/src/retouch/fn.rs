@@ -908,7 +908,33 @@ pub(crate) fn apply_clone_stamp_composite(
     Ok(())
 }
 
-/// Applies separable box blur to RGB channels while preserving exact alpha.
+/// Runs two O(1) separable sliding-window box blur passes on one scalar plane with only two transposes.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input row-major scalar plane.
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Half-window blur radius.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Double-pass low-frequency scalar plane.
+fn blur_scalar_plane_two_pass_o1(plane: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let n: usize = w * h;
+    let mut h1: Vec<f32> = vec![0.0; n];
+    let mut h2: Vec<f32> = vec![0.0; n];
+    box_blur_rows_o1(plane, &mut h1, w, h, radius);
+    box_blur_rows_o1(&h1, &mut h2, w, h, radius);
+    let trans_in: Vec<f32> = transpose_plane(&h2, w, h);
+    let mut v1: Vec<f32> = vec![0.0; n];
+    let mut v2: Vec<f32> = vec![0.0; n];
+    box_blur_rows_o1(&trans_in, &mut v1, h, w, radius);
+    box_blur_rows_o1(&v1, &mut v2, h, w, radius);
+    transpose_plane(&v2, h, w)
+}
+
+/// Applies two O(1)-per-pixel separable box blur passes to RGB channels while preserving exact alpha.
 ///
 /// # Arguments
 ///
@@ -917,84 +943,43 @@ pub(crate) fn apply_clone_stamp_composite(
 ///
 /// # Returns
 ///
-/// - `Rgba32FImage` - Low-pass filtered image.
-fn separable_box_blur_rgb(src: &Rgba32FImage, radius: usize) -> Rgba32FImage {
+/// - `Rgba32FImage` - Smooth low-frequency filtered image.
+fn separable_two_pass_blur_rgb(src: &Rgba32FImage, radius: usize) -> Rgba32FImage {
     let (w_u32, h_u32): (u32, u32) = src.dimensions();
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
-    let win: f64 = (radius * 2 + 1) as f64;
-    let r: isize = radius as isize;
+    let n: usize = w * h;
     let src_px: &[[f32; 4]] = src.as_raw().as_chunks::<4>().0;
-    let mut horiz: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
-    horiz
-        .as_mut()
-        .as_chunks_mut::<4>()
-        .0
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
-            let srow: &[[f32; 4]] = &src_px[y * w..(y + 1) * w];
-            let mut acc: [f64; 3] = [0.0; 3];
-            for dx in -r..=r {
-                let sx: usize = dx.clamp(0, w as isize - 1) as usize;
-                for c in 0..3 {
-                    acc[c] += f64::from(srow[sx][c]);
-                }
-            }
-            for (x, slot) in row.iter_mut().enumerate() {
-                for c in 0..3 {
-                    slot[c] = (acc[c] / win) as f32;
-                }
-                slot[3] = srow[x][3];
-                let leave: usize = (x as isize - r).clamp(0, w as isize - 1) as usize;
-                let enter: usize = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
-                for c in 0..3 {
-                    acc[c] += f64::from(srow[enter][c]) - f64::from(srow[leave][c]);
-                }
-            }
-        });
-    let h_px: &[[f32; 4]] = horiz.as_raw().as_chunks::<4>().0;
+    let mut pr: Vec<f32> = vec![0.0; n];
+    let mut pg: Vec<f32> = vec![0.0; n];
+    let mut pb: Vec<f32> = vec![0.0; n];
+    for i in 0..n {
+        let p: [f32; 4] = src_px[i];
+        pr[i] = if p[0].is_finite() { p[0] } else { 0.0 };
+        pg[i] = if p[1].is_finite() { p[1] } else { 0.0 };
+        pb[i] = if p[2].is_finite() { p[2] } else { 0.0 };
+    }
+    let br: Vec<f32> = blur_scalar_plane_two_pass_o1(&pr, w, h, radius);
+    let bg: Vec<f32> = blur_scalar_plane_two_pass_o1(&pg, w, h, radius);
+    let bb: Vec<f32> = blur_scalar_plane_two_pass_o1(&pb, w, h, radius);
     let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
     out.as_mut()
         .as_chunks_mut::<4>()
         .0
-        .par_chunks_mut(w)
+        .par_iter_mut()
         .enumerate()
-        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
-            let y0: usize = y.saturating_sub(radius);
-            let y1: usize = (y + radius).min(h - 1);
-            let pad_top: usize = radius.saturating_sub(y);
-            let pad_bot: usize = (y + radius).saturating_sub(h - 1);
-            for (x, slot) in row.iter_mut().enumerate() {
-                let mut acc: [f64; 3] = [0.0; 3];
-                if pad_top > 0 {
-                    let top_px: [f32; 4] = h_px[x];
-                    for c in 0..3 {
-                        acc[c] += f64::from(top_px[c]) * pad_top as f64;
-                    }
-                }
-                for sy in y0..=y1 {
-                    let p: [f32; 4] = h_px[sy * w + x];
-                    for c in 0..3 {
-                        acc[c] += f64::from(p[c]);
-                    }
-                }
-                if pad_bot > 0 {
-                    let bot_px: [f32; 4] = h_px[(h - 1) * w + x];
-                    for c in 0..3 {
-                        acc[c] += f64::from(bot_px[c]) * pad_bot as f64;
-                    }
-                }
-                for c in 0..3 {
-                    slot[c] = (acc[c] / win) as f32;
-                }
-                slot[3] = h_px[y * w + x][3];
-            }
+        .for_each(|(i, slot): (usize, &mut [f32; 4])| {
+            let a: f32 = if src_px[i][3].is_finite() {
+                src_px[i][3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *slot = [br[i], bg[i], bb[i], a];
         });
     out
 }
 
-/// Splits the active layer into lossless Low-Frequency (color/tone) and High-Frequency (`LinearLight`) layers.
+/// Splits the active layer into grouped lossless `"Low Frequency"` (color/tone) and `"High Frequency"` (`LinearLight`) layers.
 ///
 /// # Arguments
 ///
@@ -1012,13 +997,39 @@ pub(crate) fn apply_frequency_separation(state: &mut State, radius: u32) -> Resu
         return Err(ERROR_FREQ_LAYER_LIMIT.to_owned());
     }
     let active: usize = state.get_active();
-    let orig: Rgba32FImage = state.get_layers()[active].baked_image();
+    let src_layer: &Layer = &state.get_layers()[active];
+    let orig: Rgba32FImage = src_layer.baked_image();
+    let orig_visible: bool = src_layer.get_visible();
+    let orig_opacity: f32 = src_layer.get_opacity();
+    let orig_blend: Blend = src_layer.get_blend();
+    let orig_clipped: bool = src_layer.get_clipped();
+    let parent_group: Option<u32> = src_layer.group_id;
     let r: usize = radius as usize;
-    let low_pass1: Rgba32FImage = separable_box_blur_rgb(&orig, r);
-    let low_img: Rgba32FImage = separable_box_blur_rgb(&low_pass1, r);
+    let mut low_img: Rgba32FImage = separable_two_pass_blur_rgb(&orig, r);
     let (w, h): (u32, u32) = orig.dimensions();
-    let mut high_img: Rgba32FImage = Rgba32FImage::new(w, h);
     let orig_px: &[[f32; 4]] = orig.as_raw().as_chunks::<4>().0;
+    let has_alpha_variation: bool = orig_px
+        .iter()
+        .any(|p: &[f32; 4]| !p[3].is_finite() || (p[3] - 1.0).abs() > 1.0e-6);
+    let group_mask: Option<Arc<[f32]>> = if has_alpha_variation {
+        let mask_plane: Vec<f32> = orig_px
+            .iter()
+            .map(|p: &[f32; 4]| {
+                if p[3].is_finite() {
+                    p[3].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        for p in low_img.as_mut().as_chunks_mut::<4>().0.iter_mut() {
+            p[3] = 1.0;
+        }
+        Some(Arc::from(mask_plane))
+    } else {
+        None
+    };
+    let mut high_img: Rgba32FImage = Rgba32FImage::new(w, h);
     let low_px: &[[f32; 4]] = low_img.as_raw().as_chunks::<4>().0;
     high_img
         .as_mut()
@@ -1029,24 +1040,66 @@ pub(crate) fn apply_frequency_separation(state: &mut State, radius: u32) -> Resu
         .for_each(|(i, dst): (usize, &mut [f32; 4])| {
             let o: [f32; 4] = orig_px[i];
             let l: [f32; 4] = low_px[i];
-            dst[0] = (o[0] - l[0]) * 0.5 + 0.5;
-            dst[1] = (o[1] - l[1]) * 0.5 + 0.5;
-            dst[2] = (o[2] - l[2]) * 0.5 + 0.5;
-            dst[3] = o[3];
+            let or: f64 = if o[0].is_finite() {
+                f64::from(o[0])
+            } else {
+                0.0
+            };
+            let og: f64 = if o[1].is_finite() {
+                f64::from(o[1])
+            } else {
+                0.0
+            };
+            let ob: f64 = if o[2].is_finite() {
+                f64::from(o[2])
+            } else {
+                0.0
+            };
+            dst[0] = saturate_f64_to_f32((or - f64::from(l[0])) * 0.5 + 0.5);
+            dst[1] = saturate_f64_to_f32((og - f64::from(l[1])) * 0.5 + 0.5);
+            dst[2] = saturate_f64_to_f32((ob - f64::from(l[2])) * 0.5 + 0.5);
+            dst[3] = 1.0;
         });
-    let low_layer: Layer =
+    let gid: u32 = state
+        .get_groups()
+        .iter()
+        .map(LayerGroup::get_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let group_blend: Blend = if orig_blend == Blend::PassThrough {
+        Blend::Normal
+    } else {
+        orig_blend
+    };
+    let group: LayerGroup = LayerGroup {
+        id: gid,
+        name: LAYER_FREQ_GROUP.to_owned(),
+        parent_group_id: parent_group,
+        visible: orig_visible,
+        expanded: true,
+        opacity: orig_opacity,
+        blend: group_blend,
+        clipped: orig_clipped,
+        mask: group_mask,
+        mask_enabled: true,
+    };
+    let mut low_layer: Layer =
         Layer::new(LAYER_FREQ_LOW.to_owned(), true, 1.0, Blend::Normal, low_img)?;
-    let high_layer: Layer = Layer::new(
+    low_layer.set_group_id(Some(gid));
+    let mut high_layer: Layer = Layer::new(
         LAYER_FREQ_HIGH.to_owned(),
         true,
         1.0,
         Blend::LinearLight,
         high_img,
     )?;
+    high_layer.set_group_id(Some(gid));
     state.get_mut_layers()[active].set_visible(false);
     let insert_at: usize = active + 1;
     state.get_mut_layers().insert(insert_at, low_layer);
     state.get_mut_layers().insert(insert_at + 1, high_layer);
+    state.get_mut_groups().push(group);
     state.set_active(insert_at + 1);
     Ok(())
 }
@@ -1688,6 +1741,747 @@ pub(crate) fn apply_content_aware_fill(state: &mut State) -> Result<(), String> 
             }
             if !lock_alpha && dst[3] < 1.0 {
                 dst[3] = (dst[3] + (1.0 - dst[3]) * sel).clamp(0.0, 1.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sanitizes one straight-alpha RGBA pixel into finite `f64` channels with clamped alpha.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Source pixel.
+///
+/// # Returns
+///
+/// - `[f64; 4]` - Finite pixel in `f64` with alpha in `0..=1`.
+fn sanitize_retouch_px(p: [f32; 4]) -> [f64; 4] {
+    [
+        if p[0].is_finite() {
+            f64::from(p[0])
+        } else {
+            0.0
+        },
+        if p[1].is_finite() {
+            f64::from(p[1])
+        } else {
+            0.0
+        },
+        if p[2].is_finite() {
+            f64::from(p[2])
+        } else {
+            0.0
+        },
+        if p[3].is_finite() {
+            f64::from(p[3]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    ]
+}
+
+/// Bilinearly samples a straight-alpha RGBA image in `f64`, returning `None` outside `[0, w) x [0, h)`.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source image.
+/// - `f32` - Continuous X sample coordinate.
+/// - `f32` - Continuous Y sample coordinate.
+///
+/// # Returns
+///
+/// - `Option<[f64; 4]>` - Finite straight-alpha RGBA sample or `None` when out of bounds.
+fn sample_retouch_bilinear_f64(img: &Rgba32FImage, x: f32, y: f32) -> Option<[f64; 4]> {
+    let (w_u32, h_u32): (u32, u32) = img.dimensions();
+    if w_u32 == 0 || h_u32 == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    if x < -0.5 || y < -0.5 || x > (w as f32 - 0.5) || y > (h as f32 - 0.5) {
+        return None;
+    }
+    let cx: f64 = f64::from(x).clamp(0.0, (w - 1) as f64);
+    let cy: f64 = f64::from(y).clamp(0.0, (h - 1) as f64);
+    let x0: usize = (cx.floor() as usize).min(w - 1);
+    let y0: usize = (cy.floor() as usize).min(h - 1);
+    let x1: usize = (x0 + 1).min(w - 1);
+    let y1: usize = (y0 + 1).min(h - 1);
+    let tx: f64 = cx - x0 as f64;
+    let ty: f64 = cy - y0 as f64;
+    let w00: f64 = (1.0 - tx) * (1.0 - ty);
+    let w10: f64 = tx * (1.0 - ty);
+    let w01: f64 = (1.0 - tx) * ty;
+    let w11: f64 = tx * ty;
+    let raw: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
+    let p00: [f64; 4] = sanitize_retouch_px(raw[y0 * w + x0]);
+    let p10: [f64; 4] = sanitize_retouch_px(raw[y0 * w + x1]);
+    let p01: [f64; 4] = sanitize_retouch_px(raw[y1 * w + x0]);
+    let p11: [f64; 4] = sanitize_retouch_px(raw[y1 * w + x1]);
+    let a00: f64 = p00[3] * w00;
+    let a10: f64 = p10[3] * w10;
+    let a01: f64 = p01[3] * w01;
+    let a11: f64 = p11[3] * w11;
+    let a: f64 = (a00 + a10 + a01 + a11).clamp(0.0, 1.0);
+    if a <= 1.0e-6 {
+        return Some([0.0; 4]);
+    }
+    let inv_a: f64 = 1.0 / a;
+    Some([
+        (p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a,
+        (p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_a,
+        (p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a,
+        a,
+    ])
+}
+
+/// Generates bounded arc-length spaced brush dab centers along a polyline, clipping off-canvas segments safely.
+///
+/// # Arguments
+///
+/// - `&[(f32, f32)]` - Non-empty polyline vertices.
+/// - `f32` - Center-to-center dab spacing in pixels (`>= 1.0`).
+/// - `(u32, u32)` - Document `(width, height)`.
+/// - `f32` - Brush radius used to pad the visible clip rectangle.
+///
+/// # Returns
+///
+/// - `Vec<(f32, f32)>` - Bounded dab centers affecting the canvas.
+fn sample_spaced_dabs(
+    points: &[(f32, f32)],
+    step_px: f32,
+    dims: (u32, u32),
+    radius: f32,
+) -> Vec<(f32, f32)> {
+    let mut dabs: Vec<(f32, f32)> = Vec::new();
+    if points.is_empty() {
+        return dabs;
+    }
+    let min_x: f64 = -f64::from(radius);
+    let min_y: f64 = -f64::from(radius);
+    let max_x: f64 = f64::from(dims.0) + f64::from(radius);
+    let max_y: f64 = f64::from(dims.1) + f64::from(radius);
+    let p0: (f32, f32) = points[0];
+    if (min_x..=max_x).contains(&f64::from(p0.0)) && (min_y..=max_y).contains(&f64::from(p0.1)) {
+        dabs.push(p0);
+    }
+    let step: f64 = f64::from(step_px.max(1.0));
+    let mut carry: f64 = 0.0;
+    let mut prev: (f32, f32) = p0;
+    for &next in &points[1..] {
+        let dx: f64 = f64::from(next.0) - f64::from(prev.0);
+        let dy: f64 = f64::from(next.1) - f64::from(prev.1);
+        let seg_len: f64 = (dx * dx + dy * dy).sqrt();
+        if !seg_len.is_finite() || seg_len <= 1.0e-5 {
+            prev = next;
+            continue;
+        }
+        let inv_len: f64 = 1.0 / seg_len;
+        let ux: f64 = dx * inv_len;
+        let uy: f64 = dy * inv_len;
+        let mut t_lo: f64 = 0.0;
+        let mut t_hi: f64 = seg_len;
+        let clip_axis: [(f64, f64, f64, f64); 2] = [
+            (f64::from(prev.0), ux, min_x, max_x),
+            (f64::from(prev.1), uy, min_y, max_y),
+        ];
+        let mut visible: bool = true;
+        for (orig, dir, lo_b, hi_b) in clip_axis {
+            if dir.abs() <= 1.0e-12 {
+                if orig < lo_b || orig > hi_b {
+                    visible = false;
+                    break;
+                }
+            } else {
+                let mut a: f64 = (lo_b - orig) / dir;
+                let mut b: f64 = (hi_b - orig) / dir;
+                if a > b {
+                    swap(&mut a, &mut b);
+                }
+                t_lo = t_lo.max(a);
+                t_hi = t_hi.min(b);
+                if t_lo > t_hi {
+                    visible = false;
+                    break;
+                }
+            }
+        }
+        if visible {
+            let first_offset: f64 = step - carry;
+            let start_k: f64 = if t_lo <= first_offset {
+                0.0
+            } else {
+                ((t_lo - first_offset) / step).ceil()
+            };
+            let mut dist: f64 = first_offset + start_k * step;
+            while dist <= t_hi && dabs.len() < 8192 {
+                dabs.push((
+                    (f64::from(prev.0) + ux * dist) as f32,
+                    (f64::from(prev.1) + uy * dist) as f32,
+                ));
+                dist += step;
+            }
+        }
+        let total_dabs: f64 = ((seg_len + carry) / step).floor();
+        carry = (seg_len + carry) - total_dabs * step;
+        prev = next;
+    }
+    dabs
+}
+
+/// Solves the discrete 2D Laplace equation `Delta u = 0` in `f64` for overflow-proof extreme-HDR Poisson blending.
+///
+/// # Arguments
+///
+/// - `&[bool]` - Row-major interior domain flags.
+/// - `&[[f64; 3]]` - Row-major Dirichlet boundary offsets `f* - g`.
+/// - `usize` - Grid width.
+/// - `usize` - Grid height.
+///
+/// # Returns
+///
+/// - `Vec<[f64; 3]>` - Solved harmonic offset field in `f64`.
+fn solve_harmonic_poisson_f64(
+    interior: &[bool],
+    boundary: &[[f64; 3]],
+    w: usize,
+    h: usize,
+) -> Vec<[f64; 3]> {
+    let n: usize = w * h;
+    if n == 0 || !interior.iter().any(|&v: &bool| v) {
+        return boundary.to_vec();
+    }
+    if interior.iter().all(|&v: &bool| v) {
+        return vec![[0.0; 3]; n];
+    }
+    let mut u: Vec<[f64; 3]> = boundary.to_vec();
+    if w.max(h) > 24 && w >= 4 && h >= 4 {
+        let cw: usize = w.div_ceil(2);
+        let ch: usize = h.div_ceil(2);
+        let mut c_int: Vec<bool> = vec![true; cw * ch];
+        let mut c_bnd: Vec<[f64; 3]> = vec![[0.0; 3]; cw * ch];
+        for cy in 0..ch {
+            let fy0: usize = cy * 2;
+            let fy1: usize = (fy0 + 1).min(h - 1);
+            for cx in 0..cw {
+                let fx0: usize = cx * 2;
+                let fx1: usize = (fx0 + 1).min(w - 1);
+                let mut all_in: bool = true;
+                let mut bsum: [f64; 3] = [0.0; 3];
+                let mut bcnt: f64 = 0.0;
+                for fy in [fy0, fy1] {
+                    for fx in [fx0, fx1] {
+                        let idx: usize = fy * w + fx;
+                        if !interior[idx] {
+                            all_in = false;
+                            for c in 0..3 {
+                                bsum[c] += boundary[idx][c];
+                            }
+                            bcnt += 1.0;
+                        }
+                    }
+                }
+                let cidx: usize = cy * cw + cx;
+                c_int[cidx] = all_in;
+                if bcnt > 0.0 {
+                    c_bnd[cidx] = [bsum[0] / bcnt, bsum[1] / bcnt, bsum[2] / bcnt];
+                }
+            }
+        }
+        let coarse_u: Vec<[f64; 3]> = solve_harmonic_poisson_f64(&c_int, &c_bnd, cw, ch);
+        for y in 0..h {
+            let fy: f64 = (y as f64 * 0.5).min((ch - 1) as f64);
+            let cy0: usize = (fy.floor() as usize).min(ch - 1);
+            let cy1: usize = (cy0 + 1).min(ch - 1);
+            let ty: f64 = fy - cy0 as f64;
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                if !interior[idx] {
+                    continue;
+                }
+                let fx: f64 = (x as f64 * 0.5).min((cw - 1) as f64);
+                let cx0: usize = (fx.floor() as usize).min(cw - 1);
+                let cx1: usize = (cx0 + 1).min(cw - 1);
+                let tx: f64 = fx - cx0 as f64;
+                let p00: [f64; 3] = coarse_u[cy0 * cw + cx0];
+                let p10: [f64; 3] = coarse_u[cy0 * cw + cx1];
+                let p01: [f64; 3] = coarse_u[cy1 * cw + cx0];
+                let p11: [f64; 3] = coarse_u[cy1 * cw + cx1];
+                let w00: f64 = (1.0 - tx) * (1.0 - ty);
+                let w10: f64 = tx * (1.0 - ty);
+                let w01: f64 = (1.0 - tx) * ty;
+                let w11: f64 = tx * ty;
+                for c in 0..3 {
+                    u[idx][c] = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                }
+            }
+        }
+    } else {
+        let mut sum: [f64; 3] = [0.0; 3];
+        let mut cnt: f64 = 0.0;
+        for y in 0..h {
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                if interior[idx] {
+                    continue;
+                }
+                let touches: bool = (x > 0 && interior[idx - 1])
+                    || (x + 1 < w && interior[idx + 1])
+                    || (y > 0 && interior[idx - w])
+                    || (y + 1 < h && interior[idx + w]);
+                if touches {
+                    for c in 0..3 {
+                        sum[c] += boundary[idx][c];
+                    }
+                    cnt += 1.0;
+                }
+            }
+        }
+        let mean: [f64; 3] = if cnt > 0.0 {
+            [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt]
+        } else {
+            [0.0; 3]
+        };
+        for i in 0..n {
+            if interior[i] {
+                u[i] = mean;
+            }
+        }
+    }
+    let dim: f64 = w.max(h).max(2) as f64;
+    let omega: f64 = (2.0 / (1.0 + (f64::from(PI) / dim).sin())).clamp(1.45, 1.90);
+    let mut interior_coords: Vec<(usize, usize)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            if interior[y * w + x] {
+                interior_coords.push((x, y));
+            }
+        }
+    }
+    for _ in 0..POISSON_MAX_ITERS {
+        let mut max_diff: f64 = 0.0;
+        for parity in 0..2 {
+            for &(x, y) in &interior_coords {
+                if (x + y) % 2 != parity {
+                    continue;
+                }
+                let idx: usize = y * w + x;
+                let mut acc: [f64; 3] = [0.0; 3];
+                let mut deg: f64 = 0.0;
+                if x > 0 {
+                    let nb: [f64; 3] = u[idx - 1];
+                    for c in 0..3 {
+                        acc[c] += nb[c];
+                    }
+                    deg += 1.0;
+                }
+                if x + 1 < w {
+                    let nb: [f64; 3] = u[idx + 1];
+                    for c in 0..3 {
+                        acc[c] += nb[c];
+                    }
+                    deg += 1.0;
+                }
+                if y > 0 {
+                    let nb: [f64; 3] = u[idx - w];
+                    for c in 0..3 {
+                        acc[c] += nb[c];
+                    }
+                    deg += 1.0;
+                }
+                if y + 1 < h {
+                    let nb: [f64; 3] = u[idx + w];
+                    for c in 0..3 {
+                        acc[c] += nb[c];
+                    }
+                    deg += 1.0;
+                }
+                if deg <= 0.0 {
+                    continue;
+                }
+                let inv_deg: f64 = 1.0 / deg;
+                let cur: [f64; 3] = u[idx];
+                let mut next: [f64; 3] = cur;
+                for c in 0..3 {
+                    let target: f64 = acc[c] * inv_deg;
+                    let delta: f64 = (target - cur[c]) * omega;
+                    next[c] = cur[c] + delta;
+                    let ad: f64 = delta.abs();
+                    if ad > max_diff {
+                        max_diff = ad;
+                    }
+                }
+                u[idx] = next;
+            }
+        }
+        if max_diff < f64::from(POISSON_TOLERANCE) {
+            break;
+        }
+    }
+    u
+}
+
+/// Validates multi-stroke Clone Stamp / Healing Brush polylines.
+///
+/// # Arguments
+///
+/// - `&[Vec<(f32, f32)>]` - Ordered stroke polylines.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - `Ok(())` when non-empty and all vertices are finite within limits.
+fn validate_stamp_strokes(strokes: &[Vec<(f32, f32)>]) -> Result<(), String> {
+    if strokes.is_empty() {
+        return Err(ERROR_RETOUCH_PATH.to_owned());
+    }
+    let mut total_pts: usize = 0;
+    for stroke in strokes {
+        if stroke.is_empty() {
+            return Err(ERROR_RETOUCH_PATH.to_owned());
+        }
+        total_pts = total_pts.saturating_add(stroke.len());
+        if total_pts > MAX_STROKE_POINTS {
+            return Err(ERROR_RETOUCH_PATH.to_owned());
+        }
+        if stroke
+            .iter()
+            .any(|p: &(f32, f32)| !p.0.is_finite() || !p.1.is_finite())
+        {
+            return Err(ERROR_RETOUCH_PATH.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Applies multi-dab aligned or non-aligned Clone Stamp strokes onto the active layer.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&[Vec<(f32, f32)>]` - Ordered stroke polylines.
+/// - `&StampStrokeConfig` - Brush geometry, spacing, alignment, and source sampling options.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_clone_stamp_stroke(
+    state: &mut State,
+    strokes: &[Vec<(f32, f32)>],
+    cfg: &StampStrokeConfig,
+) -> Result<(), String> {
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let dims: (u32, u32) = state.dimensions();
+    cfg.validate(dims)?;
+    validate_stamp_strokes(strokes)?;
+    let (w, h): (u32, u32) = dims;
+    let w_usize: usize = w as usize;
+    let sample_img: Rgba32FImage = if cfg.get_sample_all() {
+        state.render_all()
+    } else {
+        state.get_layers()[active].source_image().clone()
+    };
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let radius: f32 = cfg.get_radius();
+    let hardness: f32 = cfg.get_hardness();
+    let opacity: f32 = cfg.get_opacity();
+    let step_px: f32 = (radius * 2.0 * cfg.get_spacing()).max(1.0);
+    let src_anchor: (f32, f32) = cfg.get_source();
+    let aligned: bool = cfg.get_aligned();
+    let global_anchor: (f32, f32) = strokes[0][0];
+    let target_img: &mut Rgba32FImage =
+        Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    for stroke in strokes {
+        let anchor: (f32, f32) = if aligned { global_anchor } else { stroke[0] };
+        let dx_off: f32 = src_anchor.0 - anchor.0;
+        let dy_off: f32 = src_anchor.1 - anchor.1;
+        let dabs: Vec<(f32, f32)> = sample_spaced_dabs(stroke, step_px, dims, radius);
+        let mut min_x: i32 = w as i32;
+        let mut max_x: i32 = 0;
+        let mut min_y: i32 = h as i32;
+        let mut max_y: i32 = 0;
+        let pad: i32 = radius.ceil() as i32 + 1;
+        for &(cx, cy) in &dabs {
+            min_x = min_x.min((cx.floor() as i32 - pad).max(0));
+            max_x = max_x.max((cx.ceil() as i32 + pad + 1).min(w as i32));
+            min_y = min_y.min((cy.floor() as i32 - pad).max(0));
+            max_y = max_y.max((cy.ceil() as i32 + pad + 1).min(h as i32));
+        }
+        if min_x >= max_x || min_y >= max_y {
+            continue;
+        }
+        let bw: usize = (max_x - min_x) as usize;
+        let bh: usize = (max_y - min_y) as usize;
+        let mut cov: Vec<f32> = vec![0.0; bw * bh];
+        for &(cx, cy) in &dabs {
+            let lx0: usize = ((cx - radius).floor() as i32 - min_x).clamp(0, bw as i32) as usize;
+            let lx1: usize = ((cx + radius).ceil() as i32 + 1 - min_x).clamp(0, bw as i32) as usize;
+            let ly0: usize = ((cy - radius).floor() as i32 - min_y).clamp(0, bh as i32) as usize;
+            let ly1: usize = ((cy + radius).ceil() as i32 + 1 - min_y).clamp(0, bh as i32) as usize;
+            for ly in ly0..ly1 {
+                let py: f32 = (min_y + ly as i32) as f32;
+                let dy: f32 = py - cy;
+                let dy2: f32 = dy * dy;
+                let row: usize = ly * bw;
+                for lx in lx0..lx1 {
+                    let px: f32 = (min_x + lx as i32) as f32;
+                    let dx: f32 = px - cx;
+                    let d: f32 = (dx * dx + dy2).sqrt();
+                    let w_dab: f32 = brush_falloff(d / radius, hardness);
+                    if w_dab > cov[row + lx] {
+                        cov[row + lx] = w_dab;
+                    }
+                }
+            }
+        }
+        for ly in 0..bh {
+            let y: u32 = (min_y + ly as i32) as u32;
+            let row: usize = ly * bw;
+            for lx in 0..bw {
+                let c_w: f32 = cov[row + lx];
+                if c_w <= 0.0 {
+                    continue;
+                }
+                let x: u32 = (min_x + lx as i32) as u32;
+                let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| {
+                    s[y as usize * w_usize + x as usize].clamp(0.0, 1.0)
+                });
+                let eff: f64 = f64::from(c_w * opacity * sel);
+                if eff <= 0.0 {
+                    continue;
+                }
+                let Some(s_px) =
+                    sample_retouch_bilinear_f64(&sample_img, x as f32 + dx_off, y as f32 + dy_off)
+                else {
+                    continue;
+                };
+                if s_px[3] <= 0.0 {
+                    continue;
+                }
+                let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(x, y).0;
+                blend_retouch_straight_over(
+                    dst,
+                    [s_px[0], s_px[1], s_px[2]],
+                    s_px[3],
+                    eff,
+                    lock_alpha,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composites straight-alpha retouch RGB onto a destination pixel using Porter-Duff source-over.
+///
+/// # Arguments
+///
+/// - `&mut [f32; 4]` - Destination pixel modified in place.
+/// - `[f64; 3]` - Source straight RGB values in `f64`.
+/// - `f64` - Source pixel alpha in `0..=1`.
+/// - `f64` - Effective brush coverage in `0..=1`.
+/// - `bool` - Whether destination alpha is locked against modification.
+fn blend_retouch_straight_over(
+    dst: &mut [f32; 4],
+    src_rgb: [f64; 3],
+    src_alpha: f64,
+    eff: f64,
+    lock_alpha: bool,
+) {
+    let sa: f64 = (eff * src_alpha).clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let cur: [f64; 4] = sanitize_retouch_px(*dst);
+    if lock_alpha {
+        if cur[3] <= 1.0e-6 {
+            return;
+        }
+        let inv_sa: f64 = 1.0 - sa;
+        for c in 0..3 {
+            dst[c] = saturate_f64_to_f32(cur[c] * inv_sa + src_rgb[c] * sa);
+        }
+        return;
+    }
+    let da_inv: f64 = cur[3] * (1.0 - sa);
+    let out_a: f64 = (sa + da_inv).clamp(0.0, 1.0);
+    if out_a <= 1.0e-6 {
+        return;
+    }
+    let inv_out: f64 = 1.0 / out_a;
+    for c in 0..3 {
+        dst[c] = saturate_f64_to_f32((src_rgb[c] * sa + cur[c] * da_inv) * inv_out);
+    }
+    dst[3] = out_a as f32;
+}
+
+/// Applies multi-dab aligned or non-aligned Poisson seamless Healing Brush strokes onto the active layer.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&[Vec<(f32, f32)>]` - Ordered stroke polylines.
+/// - `&StampStrokeConfig` - Brush geometry, spacing, alignment, and source sampling options.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_healing_brush_stroke(
+    state: &mut State,
+    strokes: &[Vec<(f32, f32)>],
+    cfg: &StampStrokeConfig,
+) -> Result<(), String> {
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let dims: (u32, u32) = state.dimensions();
+    cfg.validate(dims)?;
+    validate_stamp_strokes(strokes)?;
+    let (w, h): (u32, u32) = dims;
+    let w_usize: usize = w as usize;
+    let sample_img: Rgba32FImage = if cfg.get_sample_all() {
+        state.render_all()
+    } else {
+        state.get_layers()[active].source_image().clone()
+    };
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let radius: f32 = cfg.get_radius();
+    let hardness: f32 = cfg.get_hardness();
+    let opacity: f32 = cfg.get_opacity();
+    let step_px: f32 = (radius * 2.0 * cfg.get_spacing()).max(1.0);
+    let src_anchor: (f32, f32) = cfg.get_source();
+    let aligned: bool = cfg.get_aligned();
+    let global_anchor: (f32, f32) = strokes[0][0];
+    let target_img: &mut Rgba32FImage =
+        Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    for stroke in strokes {
+        let anchor: (f32, f32) = if aligned { global_anchor } else { stroke[0] };
+        let dx_off: f32 = src_anchor.0 - anchor.0;
+        let dy_off: f32 = src_anchor.1 - anchor.1;
+        let dabs: Vec<(f32, f32)> = sample_spaced_dabs(stroke, step_px, dims, radius);
+        let mut min_x: i32 = w as i32;
+        let mut max_x: i32 = 0;
+        let mut min_y: i32 = h as i32;
+        let mut max_y: i32 = 0;
+        let pad: i32 = radius.ceil() as i32 + 2;
+        for &(cx, cy) in &dabs {
+            min_x = min_x.min((cx.floor() as i32 - pad).max(0));
+            max_x = max_x.max((cx.ceil() as i32 + pad + 1).min(w as i32));
+            min_y = min_y.min((cy.floor() as i32 - pad).max(0));
+            max_y = max_y.max((cy.ceil() as i32 + pad + 1).min(h as i32));
+        }
+        if min_x >= max_x || min_y >= max_y {
+            continue;
+        }
+        let bw: usize = (max_x - min_x) as usize;
+        let bh: usize = (max_y - min_y) as usize;
+        let mut weight_map: Vec<f32> = vec![0.0; bw * bh];
+        for &(cx, cy) in &dabs {
+            let lx0: usize = ((cx - radius).floor() as i32 - min_x).clamp(0, bw as i32) as usize;
+            let lx1: usize = ((cx + radius).ceil() as i32 + 1 - min_x).clamp(0, bw as i32) as usize;
+            let ly0: usize = ((cy - radius).floor() as i32 - min_y).clamp(0, bh as i32) as usize;
+            let ly1: usize = ((cy + radius).ceil() as i32 + 1 - min_y).clamp(0, bh as i32) as usize;
+            for ly in ly0..ly1 {
+                let py: f32 = (min_y + ly as i32) as f32;
+                let dy: f32 = py - cy;
+                let dy2: f32 = dy * dy;
+                let row: usize = ly * bw;
+                for lx in lx0..lx1 {
+                    let px: f32 = (min_x + lx as i32) as f32;
+                    let dx: f32 = px - cx;
+                    let d: f32 = (dx * dx + dy2).sqrt();
+                    let w_dab: f32 = brush_falloff(d / radius, hardness);
+                    if w_dab > weight_map[row + lx] {
+                        weight_map[row + lx] = w_dab;
+                    }
+                }
+            }
+        }
+        let mut interior: Vec<bool> = vec![false; bw * bh];
+        let mut boundary: Vec<[f64; 3]> = vec![[0.0; 3]; bw * bh];
+        let mut sampled_src: Vec<Option<[f64; 4]>> = vec![None; bw * bh];
+        for by in 0..bh {
+            let y: i32 = min_y + by as i32;
+            let row: usize = by * bw;
+            for bx in 0..bw {
+                let x: i32 = min_x + bx as i32;
+                let idx: usize = row + bx;
+                let sx: f32 = x as f32 + dx_off;
+                let sy: f32 = y as f32 + dy_off;
+                let s_opt: Option<[f64; 4]> = sample_retouch_bilinear_f64(&sample_img, sx, sy);
+                sampled_src[idx] = s_opt;
+                let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| {
+                    s[y as usize * w_usize + x as usize].clamp(0.0, 1.0)
+                });
+                let d_px: [f64; 4] =
+                    sanitize_retouch_px(target_img.get_pixel(x as u32, y as u32).0);
+                let ref_px: [f64; 4] = if d_px[3] > 0.0 {
+                    d_px
+                } else if cfg.get_sample_all() {
+                    sanitize_retouch_px(sample_img.get_pixel(x as u32, y as u32).0)
+                } else {
+                    d_px
+                };
+                if let Some(s_px) = s_opt {
+                    if weight_map[idx] > 0.0 && sel > 0.0 && s_px[3] > 0.0 {
+                        interior[idx] = true;
+                    } else if s_px[3] > 0.0 && ref_px[3] > 0.0 {
+                        boundary[idx] = [
+                            ref_px[0] - s_px[0],
+                            ref_px[1] - s_px[1],
+                            ref_px[2] - s_px[2],
+                        ];
+                    }
+                } else {
+                    let clamped_sx: f32 = sx.clamp(0.0, (w - 1) as f32);
+                    let clamped_sy: f32 = sy.clamp(0.0, (h - 1) as f32);
+                    if let Some(cs_px) =
+                        sample_retouch_bilinear_f64(&sample_img, clamped_sx, clamped_sy)
+                        && cs_px[3] > 0.0
+                        && ref_px[3] > 0.0
+                    {
+                        boundary[idx] = [
+                            ref_px[0] - cs_px[0],
+                            ref_px[1] - cs_px[1],
+                            ref_px[2] - cs_px[2],
+                        ];
+                    }
+                }
+            }
+        }
+        let offset_field: Vec<[f64; 3]> = solve_harmonic_poisson_f64(&interior, &boundary, bw, bh);
+        for by in 0..bh {
+            let y: u32 = (min_y + by as i32) as u32;
+            let row: usize = by * bw;
+            for bx in 0..bw {
+                let idx: usize = row + bx;
+                if !interior[idx] {
+                    continue;
+                }
+                let Some(s_px) = sampled_src[idx] else {
+                    continue;
+                };
+                if s_px[3] <= 0.0 {
+                    continue;
+                }
+                let x: u32 = (min_x + bx as i32) as u32;
+                let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| {
+                    s[y as usize * w_usize + x as usize].clamp(0.0, 1.0)
+                });
+                let eff: f64 = f64::from(weight_map[idx] * opacity * sel);
+                if eff <= 0.0 {
+                    continue;
+                }
+                let u: [f64; 3] = offset_field[idx];
+                let healed: [f64; 3] = [s_px[0] + u[0], s_px[1] + u[1], s_px[2] + u[2]];
+                let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(x, y).0;
+                blend_retouch_straight_over(dst, healed, s_px[3], eff, lock_alpha);
             }
         }
     }

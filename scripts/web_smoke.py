@@ -2,16 +2,24 @@
 import argparse
 import csv
 import io
+import json
 import math
+import re
 import struct
 import subprocess
+import sys
 import threading
 import zlib
 from tempfile import TemporaryDirectory
 from functools import partial
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
-from playwright.sync_api import TimeoutError, sync_playwright
+
+try:
+    from playwright.sync_api import TimeoutError, sync_playwright
+except ImportError:
+    TimeoutError = Exception
+    sync_playwright = None
 
 
 def solid_png(width, height, rgb):
@@ -1644,12 +1652,41 @@ def verify_auto_count_display(page, binary):
     print('Chromium: automatic 0.1/99.9% count-range FITS display, clipped toggle and lossless high-count project OK')
 
 
+def verify_static_web_shell(repo_root):
+    web_root = repo_root / 'web'
+    index_path = web_root / 'index.html'
+    manifest_path = web_root / 'manifest.json'
+    assert index_path.is_file(), f'missing {index_path}'
+    assert manifest_path.is_file(), f'missing {manifest_path}'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    assert manifest.get('display') == 'standalone', manifest
+    assert manifest.get('name') and manifest.get('short_name'), manifest
+    html = index_path.read_text(encoding='utf-8')
+    for marker in ('manifest.json', 'contextmenu', 'pointer_ex', 'key_event', 'paste_text', 'open_dropped_file', 'darkroomDownload'):
+        assert marker in html, f'missing required Web shell hook: {marker}'
+    scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, flags=re.S)
+    assert scripts, 'no inline script found in web/index.html'
+    with TemporaryDirectory(prefix='darkroom-web-check-') as tmp:
+        for idx, code in enumerate(scripts):
+            js_file = Path(tmp) / f'inline_{idx}.mjs'
+            js_file.write_text(code, encoding='utf-8')
+            subprocess.run(['node', '--check', str(js_file)], check=True, timeout=15)
+    print('Static Web/PWA smoke check OK: manifest.json, inline JS syntax, pointer/key/paste/drop/download hooks verified')
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--binary', type=Path, help='Also reopen the Web project and compare both exports using the native CLI')
 root = Path(__file__).resolve().parent.parent
 parser.add_argument('--web-dir', type=Path, default=root / 'dist/web',
                     help='Serve this unpacked Web bundle instead of dist/web')
+parser.add_argument('--check-static', action='store_true',
+                    help='Validate web/index.html, web/manifest.json, PWA hooks, and JS syntax headlessly')
 args = parser.parse_args()
+if args.check_static:
+    verify_static_web_shell(root)
+    sys.exit(0)
+if sync_playwright is None:
+    parser.error('playwright is required for full browser smoke runs (use --check-static for headless shell check)')
 web_dir = args.web_dir.resolve()
 for entry in ('index.html', 'euv_darkroom.js', 'euv_darkroom_bg.wasm', 'gif-worker.js'):
     if not (web_dir / entry).is_file():

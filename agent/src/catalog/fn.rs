@@ -49,7 +49,13 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_LAYER_LIST
             | TOOL_ASTRO_ANALYZE
             | TOOL_ASTRO_MEASURE_STARS
+            | TOOL_ASTRO_LUCKY_TELEMETRY
+            | TOOL_ASTRO_STAR_TILT_DIAGNOSTICS
+            | TOOL_FORMATS_INSPECT_ICC
+            | TOOL_FORMATS_INSPECT_XMP
             | TOOL_VIDEO_PROBE
+            | TOOL_VIDEO_MEASURE_LOUDNESS_LUFS
+            | TOOL_VIDEO_AUDIO_WAVEFORM
             | TOOL_INSPECT_SUMMARY
             | TOOL_INSPECT_SCOPES
             | TOOL_INSPECT_PROBE_COLOR
@@ -75,12 +81,22 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_LAYER_REMOVE
                 | TOOL_LAYER_MERGE_DOWN
                 | TOOL_LAYER_FLATTEN
+                | TOOL_LAYER_UNGROUP
+                | TOOL_TEXT_RASTERIZE_LAYER
+                | TOOL_SMART_REMOVE_FILTER
+                | TOOL_SMART_RASTERIZE_LAYER
+                | TOOL_RETOUCH_CONTENT_AWARE_FILL
                 | TOOL_TRANSFORM_CROP
                 | TOOL_TRANSFORM_RESIZE
                 | TOOL_TRANSFORM_CANVAS_SIZE
+                | TOOL_FORMATS_EXPORT_PDF
+                | TOOL_FORMATS_EXPORT_SVG
+                | TOOL_FORMATS_EXPORT_ANIMATION
+                | TOOL_FORMATS_ENCODE_EXR
                 | TOOL_VIDEO_SAVE_PROJECT
                 | TOOL_VIDEO_REMOVE_CLIP
                 | TOOL_VIDEO_EXPORT
+                | TOOL_VIDEO_EXPORT_SUBTITLES
                 | TOOL_PIPELINE_RUN
                 | TOOL_MACRO_PLAY
         );
@@ -92,11 +108,23 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_MACRO_IMPORT_JSON
                 | TOOL_LAYER_SELECT
                 | TOOL_LAYER_SET_PROPS
+                | TOOL_LAYER_SET_GROUP_PROPS
+                | TOOL_LAYER_SET_BLEND_IF
                 | TOOL_LAYER_SET_STYLE
+                | TOOL_MASK_SET_PROPERTIES
+                | TOOL_VECTOR_SET_MASK
+                | TOOL_TEXT_UPDATE_LAYER
+                | TOOL_SMART_UPDATE_FILTER
+                | TOOL_LAYOUT_SET_GUIDES
                 | TOOL_VIDEO_SET_AUDIO_TRACK
                 | TOOL_VIDEO_SET_CLIP_PROPS
                 | TOOL_VIDEO_SET_CLIP_GRADE
                 | TOOL_VIDEO_TRIM_CLIP
+                | TOOL_VIDEO_SET_KEYFRAME
+                | TOOL_VIDEO_SET_SPEED_RAMP
+                | TOOL_VIDEO_AUDIO_DSP
+                | TOOL_VIDEO_SET_TRANSITION
+                | TOOL_VIDEO_SET_PROXY
                 | TOOL_UI_SET_VIEW
                 | TOOL_UI_FOCUS_PANEL
                 | TOOL_UI_SELECT_TOOL
@@ -111,7 +139,15 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_SESSION_SAVE_PROJECT
             | TOOL_SESSION_EXPORT_IMAGE
             | TOOL_DEVELOP_APPLY_LUT
+            | TOOL_DEVELOP_APPLY_LUT_FILE
             | TOOL_DEVELOP_RAW_OPEN
+            | TOOL_FORMATS_RAW_PREVIEW
+            | TOOL_FORMATS_INSPECT_ICC
+            | TOOL_FORMATS_INSPECT_XMP
+            | TOOL_FORMATS_EXPORT_PDF
+            | TOOL_FORMATS_EXPORT_SVG
+            | TOOL_FORMATS_EXPORT_ANIMATION
+            | TOOL_FORMATS_ENCODE_EXR
             | TOOL_LAYER_ADD
             | TOOL_VIDEO_OPEN_PROJECT
             | TOOL_VIDEO_SAVE_PROJECT
@@ -119,6 +155,13 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_VIDEO_ADD_CLIP
             | TOOL_VIDEO_ADD_AUDIO_CLIP
             | TOOL_VIDEO_EXPORT
+            | TOOL_VIDEO_MEASURE_LOUDNESS_LUFS
+            | TOOL_VIDEO_AUDIO_WAVEFORM
+            | TOOL_VIDEO_IMPORT_SUBTITLES
+            | TOOL_VIDEO_EXPORT_SUBTITLES
+            | TOOL_VIDEO_SET_PROXY
+            | TOOL_VIDEO_MULTICAM_SWITCH
+            | TOOL_VIDEO_RIPPLE_INSERT
             | TOOL_INSPECT_METADATA
     );
     ToolAnnotations {

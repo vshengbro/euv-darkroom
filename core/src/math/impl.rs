@@ -574,4 +574,218 @@ impl ImageMath {
     pub fn quantile_plane_fast(plane: &[f32], quantiles: &[f32]) -> Vec<f32> {
         quantile_plane_fast_inner(plane, quantiles)
     }
+
+    /// Build a multi-scale Gaussian image pyramid using fused L2-strip 5-tap Burt-Adelson decimation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    /// - `usize` - Maximum number of pyramid levels to build (`0` returns empty).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<(Vec<f32>, usize, usize)>, String>` - Pyramid levels `(plane, w, h)` ordered fine-to-coarse or error.
+    pub fn build_gaussian_pyramid(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+        levels: usize,
+    ) -> Result<Vec<(Vec<f32>, usize, usize)>, String> {
+        build_gaussian_pyramid_inner(plane, width, height, levels)
+    }
+
+    /// Build an exact-reconstruction multi-scale Laplacian image pyramid (`L_k = G_k - up(G_{k+1})`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major input scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    /// - `usize` - Maximum number of pyramid levels to build (`0` returns empty).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<(Vec<f32>, usize, usize)>, String>` - Laplacian band planes `(plane, w, h)` ordered fine-to-coarse or error.
+    pub fn build_laplacian_pyramid(
+        plane: &[f32],
+        width: usize,
+        height: usize,
+        levels: usize,
+    ) -> Result<Vec<(Vec<f32>, usize, usize)>, String> {
+        build_laplacian_pyramid_inner(plane, width, height, levels)
+    }
+
+    /// Reconstruct a fine scalar plane from a Laplacian pyramid bottom-up (`max_err < 1e-5`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(Vec<f32>, usize, usize)]` - Laplacian pyramid levels ordered fine-to-coarse.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Vec<f32>, usize, usize), String>` - Reconstructed `(plane, width, height)` or validation error.
+    pub fn reconstruct_laplacian_pyramid(
+        pyramid: &[(Vec<f32>, usize, usize)],
+    ) -> Result<(Vec<f32>, usize, usize), String> {
+        reconstruct_laplacian_pyramid_inner(pyramid)
+    }
+
+    /// Seamlessly blend two matching RGBA32F images across `levels` Laplacian pyramid bands with HDR overshoot clamping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Base image selected where `mask == 0.0`.
+    /// - `&Rgba32FImage` - Blend image selected where `mask == 1.0`.
+    /// - `&[f32]` - Row-major blend weight mask in `[0, 1]` (`0.0` selects `img_a`, `1.0` selects `img_b`).
+    /// - `usize` - Number of pyramid bands (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Seamlessly blended RGBA32F image or dimension error.
+    pub fn multiband_blend_rgba(
+        img_a: &Rgba32FImage,
+        img_b: &Rgba32FImage,
+        mask: &[f32],
+        levels: usize,
+    ) -> Result<Rgba32FImage, String> {
+        multiband_blend_rgba_inner(img_a, img_b, mask, levels)
+    }
+
+    /// Estimate dense coarse-to-fine pyramidal Lucas-Kanade optical flow from `reference` to `target`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Row-major reference scalar plane (`len == width * height`).
+    /// - `&[f32]` - Row-major target scalar plane (`len == width * height`).
+    /// - `usize` - Plane width in pixels.
+    /// - `usize` - Plane height in pixels.
+    /// - `usize` - Number of Gaussian pyramid levels (`>= 1`).
+    /// - `usize` - Local structure-tensor window half-width (`1..=32`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<FlowField, String>` - Dense flow field `(dx, dy)` satisfying `target(x + dx, y + dy) ~= reference(x, y)`.
+    pub fn optical_flow_pyramidal(
+        reference: &[f32],
+        target: &[f32],
+        width: usize,
+        height: usize,
+        levels: usize,
+        window_radius: usize,
+    ) -> Result<FlowField, String> {
+        optical_flow_pyramidal_inner(reference, target, width, height, levels, window_radius)
+    }
+
+    /// Backward-warp an RGBA32F image by a dense [`FlowField`] using premultiplied Catmull-Rom bicubic sampling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Source image to sample at `(x + dx, y + dy)`.
+    /// - `&FlowField` - Matching dense optical flow field.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Warped RGBA32F image or dimension error.
+    pub fn warp_rgba_by_flow(
+        image: &Rgba32FImage,
+        flow: &FlowField,
+    ) -> Result<Rgba32FImage, String> {
+        warp_rgba_by_flow_inner(image, flow)
+    }
+
+    /// Compute fast O(N) sliding 9x9 luminance SSIM between two matching RGBA32F images (`1.0` when identical).
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - First linear RGBA32F image.
+    /// - `&Rgba32FImage` - Second linear RGBA32F image of identical dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<f32, String>` - Mean SSIM score in `[-1, 1]` or dimension error.
+    pub fn ssim_rgba(img_a: &Rgba32FImage, img_b: &Rgba32FImage) -> Result<f32, String> {
+        ssim_rgba_inner(img_a, img_b)
+    }
+
+    /// Compute single-pass parallel RGB PSNR in dB (`999.0` dB for identical images) with NaN/Inf sanitization.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - First linear RGBA32F image.
+    /// - `&Rgba32FImage` - Second linear RGBA32F image of identical dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<f32, String>` - Finite PSNR in dB or dimension error.
+    pub fn psnr_rgba(img_a: &Rgba32FImage, img_b: &Rgba32FImage) -> Result<f32, String> {
+        psnr_rgba_inner(img_a, img_b)
+    }
+
+    /// Compute fast parallel `(mean, p95, max)` CIEDE2000 perceptual color difference statistics between two RGBA32F images.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - First linear RGBA32F image.
+    /// - `&Rgba32FImage` - Second linear RGBA32F image of identical dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(f32, f32, f32), String>` - Tuple `(mean_de, p95_de, max_de)` or dimension error.
+    pub fn delta_e_2000_stats(
+        img_a: &Rgba32FImage,
+        img_b: &Rgba32FImage,
+    ) -> Result<(f32, f32, f32), String> {
+        delta_e_2000_stats_inner(img_a, img_b)
+    }
+
+    /// De-interleave RGBA pixels into planar R, G, B slices in parallel using 4-wide unrolled quads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 4]]` - Source interleaved RGBA pixel slice.
+    /// - `&mut [f32]` - Output planar red slice.
+    /// - `&mut [f32]` - Output planar green slice.
+    /// - `&mut [f32]` - Output planar blue slice.
+    pub fn rgba_to_planar_rgb(rgba: &[[f32; 4]], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+        rgba_to_planar_rgb_inner(rgba, r, g, b);
+    }
+
+    /// Interleave planar R, G, B (and optional alpha) slices into RGBA pixels in parallel using 4-wide unrolled quads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[f32]` - Input planar red slice.
+    /// - `&[f32]` - Input planar green slice.
+    /// - `&[f32]` - Input planar blue slice.
+    /// - `Option<&[f32]>` - Optional planar alpha slice (`1.0` when `None`).
+    /// - `&mut [[f32; 4]]` - Output interleaved RGBA pixel slice.
+    pub fn planar_rgb_to_rgba(
+        r: &[f32],
+        g: &[f32],
+        b: &[f32],
+        alpha: Option<&[f32]>,
+        out: &mut [[f32; 4]],
+    ) {
+        planar_rgb_to_rgba_inner(r, g, b, alpha, out);
+    }
+
+    /// Premultiply RGBA pixels in place in parallel with branchless NaN/Inf/alpha-range clamping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable straight-alpha RGBA pixel slice converted to premultiplied alpha.
+    pub fn premultiply_rgba_in_place(pixels: &mut [[f32; 4]]) {
+        premultiply_rgba_in_place_inner(pixels);
+    }
+
+    /// Unpremultiply RGBA pixels in place in parallel with branchless zero-alpha and HDR saturation safety.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable premultiplied RGBA pixel slice converted back to straight alpha.
+    pub fn unpremultiply_rgba_in_place(pixels: &mut [[f32; 4]]) {
+        unpremultiply_rgba_in_place_inner(pixels);
+    }
 }

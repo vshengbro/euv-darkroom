@@ -262,7 +262,7 @@ pub(crate) fn fused_hsl_pixel(
     let dl: f32 = (plan.hsl_lums[i0] * w0 + plan.hsl_lums[i1] * t).clamp(-1.0, 1.0);
     let nh: f32 = (h + dh.clamp(-60.0, 60.0)).rem_euclid(360.0);
     let ns: f32 = if ds >= 0.0 {
-        s + (1.0 - s) * ds
+        s + s * (1.0 - s) * ds
     } else {
         s * (1.0 + ds)
     }
@@ -559,113 +559,6 @@ pub(crate) fn bake_fused_lut_33(
     table
 }
 
-/// Evaluate branchless linear-to-sRGB interpolation from the L1-resident 4097-entry LUT on a finite `[0, 1]` scalar.
-///
-/// # Arguments
-///
-/// - `f32` - Finite linear channel value in `[0, 1]`.
-/// - `&[f32]` - Pre-fetched 4097-entry linear-to-sRGB LUT slice.
-/// - `f32` - Maximum LUT index as float (`4096.0`).
-/// - `usize` - Second-to-last LUT index (`4095`).
-///
-/// # Returns
-///
-/// - `f32` - Display sRGB value in `[0, 1]`.
-fn branchless_lin_to_srgb_unit(v: f32, l2s: &[f32], max_f: f32, last_idx: usize) -> f32 {
-    let p: f32 = v * max_f;
-    let i: usize = (p as usize).min(last_idx);
-    let lo: f32 = l2s[i];
-    lo + (l2s[i + 1] - lo) * (p - i as f32)
-}
-
-/// Sample the compile-time-sized 16-byte-aligned 33^3 baked pipeline LUT using tetrahedral interpolation.
-///
-/// # Arguments
-///
-/// - `&[[f32; 4]]` - Baked 33^3 linear-output LUT slice.
-/// - `[f32; 3]` - Normalized sRGB coordinates in `[0, 1]`.
-///
-/// # Returns
-///
-/// - `[f32; 3]` - Tetrahedrally interpolated linear RGB output.
-fn sample_tet_baked_33(table: &[[f32; 4]], norm: [f32; 3]) -> [f32; 3] {
-    let rx: f32 = norm[0] * BAKED_LUT_LAST_F;
-    let gx: f32 = norm[1] * BAKED_LUT_LAST_F;
-    let bx: f32 = norm[2] * BAKED_LUT_LAST_F;
-    let r0: usize = (rx as usize).min(BAKED_LUT_LAST);
-    let g0: usize = (gx as usize).min(BAKED_LUT_LAST);
-    let b0: usize = (bx as usize).min(BAKED_LUT_LAST);
-    let r1: usize = (r0 + 1).min(BAKED_LUT_LAST);
-    let g1: usize = (g0 + 1).min(BAKED_LUT_LAST);
-    let b1: usize = (b0 + 1).min(BAKED_LUT_LAST);
-    let fr: f32 = rx - r0 as f32;
-    let fg: f32 = gx - g0 as f32;
-    let fb: f32 = bx - b0 as f32;
-    let b0_off: usize = b0 * BAKED_LUT_N2;
-    let b1_off: usize = b1 * BAKED_LUT_N2;
-    let g0_off: usize = g0 * BAKED_LUT_N;
-    let g1_off: usize = g1 * BAKED_LUT_N;
-    let c000: [f32; 4] = table[b0_off + g0_off + r0];
-    let c111: [f32; 4] = table[b1_off + g1_off + r1];
-    let (v1, v2, w1, w2, w3): ([f32; 4], [f32; 4], f32, f32, f32) = if fr >= fg {
-        if fg >= fb {
-            (
-                table[b0_off + g0_off + r1],
-                table[b0_off + g1_off + r1],
-                fr - fg,
-                fg - fb,
-                fb,
-            )
-        } else if fr >= fb {
-            (
-                table[b0_off + g0_off + r1],
-                table[b1_off + g0_off + r1],
-                fr - fb,
-                fb - fg,
-                fg,
-            )
-        } else {
-            (
-                table[b1_off + g0_off + r0],
-                table[b1_off + g0_off + r1],
-                fb - fr,
-                fr - fg,
-                fg,
-            )
-        }
-    } else if fb > fg {
-        (
-            table[b1_off + g0_off + r0],
-            table[b1_off + g1_off + r0],
-            fb - fg,
-            fg - fr,
-            fr,
-        )
-    } else if fb > fr {
-        (
-            table[b0_off + g1_off + r0],
-            table[b1_off + g1_off + r0],
-            fg - fb,
-            fb - fr,
-            fr,
-        )
-    } else {
-        (
-            table[b0_off + g1_off + r0],
-            table[b0_off + g1_off + r1],
-            fg - fr,
-            fr - fb,
-            fb,
-        )
-    };
-    let w0: f32 = 1.0 - (w1 + w2 + w3);
-    [
-        c000[0] * w0 + v1[0] * w1 + v2[0] * w2 + c111[0] * w3,
-        c000[1] * w0 + v1[1] * w1 + v2[1] * w2 + c111[1] * w3,
-        c000[2] * w0 + v1[2] * w1 + v2[2] * w2 + c111[2] * w3,
-    ]
-}
-
 /// Process one contiguous RGBA chunk through the baked 33^3 3D shaper LUT with exact HDR/transparent fallback.
 ///
 /// # Arguments
@@ -686,10 +579,48 @@ pub(crate) fn run_fused_baked_chunk(
     l2s: &[f32],
     s2l: &[f32],
 ) {
-    let l2s_max_f: f32 = (l2s.len().saturating_sub(1)) as f32;
-    let l2s_last: usize = l2s.len().saturating_sub(2);
+    let l2s_32: &[f32; SRGB_LUT_SEGMENTS + 1] = lin_to_srgb_32_arr();
+    let table_arr: Option<&[[f32; 4]; FAST_LUT_N33_LEN]> = table.try_into().ok();
     let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
     let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
+    if let Some(arr) = table_arr {
+        for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+            let r: f32 = src[0];
+            let g: f32 = src[1];
+            let b: f32 = src[2];
+            let a: f32 = src[3];
+            if a > 0.0
+                && a.is_finite()
+                && (0.0..=1.0).contains(&r)
+                && (0.0..=1.0).contains(&g)
+                && (0.0..=1.0).contains(&b)
+            {
+                let coord: [f32; 3] = [
+                    branchless_lut_4k_arr(r, l2s_32),
+                    branchless_lut_4k_arr(g, l2s_32),
+                    branchless_lut_4k_arr(b, l2s_32),
+                ];
+                let mapped: [f32; 3] = sample_tet_aligned_33_arr(arr, coord);
+                dst[0] = mapped[0];
+                dst[1] = mapped[1];
+                dst[2] = mapped[2];
+                dst[3] = a;
+            } else {
+                let clean_a: f32 = sanitize_finite(a);
+                let clean_rgb: [f32; 3] =
+                    [sanitize_finite(r), sanitize_finite(g), sanitize_finite(b)];
+                let mapped: [f32; 3] =
+                    eval_fused_pixel_exact(clean_rgb, clean_a, plan, lut_ctx, l2s, s2l);
+                dst[0] = sanitize_finite(mapped[0]);
+                dst[1] = sanitize_finite(mapped[1]);
+                dst[2] = sanitize_finite(mapped[2]);
+                dst[3] = clean_a;
+            }
+        }
+        return;
+    }
+    let l2s_max_f: f32 = (l2s.len().saturating_sub(1)) as f32;
+    let l2s_last: usize = l2s.len().saturating_sub(2);
     for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
         let r: f32 = src[0];
         let g: f32 = src[1];
@@ -706,7 +637,7 @@ pub(crate) fn run_fused_baked_chunk(
                 branchless_lin_to_srgb_unit(g, l2s, l2s_max_f, l2s_last),
                 branchless_lin_to_srgb_unit(b, l2s, l2s_max_f, l2s_last),
             ];
-            let mapped: [f32; 3] = sample_tet_baked_33(table, norm);
+            let mapped: [f32; 3] = sample_tet_aligned_33(table, norm);
             dst[0] = mapped[0];
             dst[1] = mapped[1];
             dst[2] = mapped[2];

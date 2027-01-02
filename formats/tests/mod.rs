@@ -9,12 +9,13 @@ mod ser;
 mod wave1;
 mod wave2;
 mod wave3;
+mod wave4;
 
 use darkroom_formats::{
     AnimationFrame, BigTiffIfdInfo, BigTiffInfo, DemosaicAlgorithm, DngEncodeOptions,
-    ExportBitDepth, ExportOptions, Formats, IccProfileInfo, IsobmffInfo, MediaMetadata, PngSpeed,
-    PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
-    SerWindow, TiffCompression, WorkingColorSpace, XmpSidecar,
+    ExportBitDepth, ExportOptions, ExrCompression, Formats, IccProfileInfo, IsobmffInfo,
+    MediaMetadata, PngSpeed, PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions,
+    RawHighlightMode, RawWhiteBalance, SerWindow, TiffCompression, WorkingColorSpace, XmpSidecar,
 };
 use flate2::read::ZlibDecoder;
 use image::{

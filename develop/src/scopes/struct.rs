@@ -40,14 +40,10 @@ pub struct ImageScopes {
     pub(crate) dominant_hue_deg: f32,
 }
 
-/// Thread-local parallel accumulator merged across horizontal row stripes inside `Develop::compute_scopes`.
+/// Thread-local parallel accumulator merged across disjoint column bands inside `Develop::compute_scopes`.
 pub(crate) struct ScopeAccum {
     /// 256-bin R/G/B/Luma display histograms.
     pub(crate) histograms: [[u32; 256]; 4],
-    /// Column-major raw waveform density grid (`sw * sh_pad`).
-    pub(crate) wave_raw: Vec<u32>,
-    /// Column-major raw RGB parade density grids (`sw * sh_pad` each).
-    pub(crate) parade_raw: [Vec<u32>; 3],
     /// Raw vectorscope density grid (`vec_pad`).
     pub(crate) vec_raw: Vec<u32>,
     /// Strided positive linear luminance samples for dynamic range EV.
@@ -60,6 +56,28 @@ pub(crate) struct ScopeAccum {
     pub(crate) hue_cos_i: i64,
     /// Cumulative integer hue Y projection (`G - B`) weighted by chroma.
     pub(crate) hue_sin_i: i64,
+    /// Below-zero linear channel excursion counts.
+    pub(crate) below: [u64; 3],
+    /// Above-one linear channel excursion counts.
+    pub(crate) above: [u64; 3],
+    /// Distinct pixels with any channel below zero.
+    pub(crate) shadows: u64,
+    /// Distinct pixels with any channel above one.
+    pub(crate) highlights: u64,
+}
+
+/// Compact thread-local horizontal-stripe accumulator for standard `sh_pad == 128`, `vs == 128` broadcast scopes.
+pub(crate) struct Fast128Accum {
+    /// 256-bin R/G/B/Luma display histograms.
+    pub(crate) histograms: [[u32; 256]; 4],
+    /// Interleaved `[sx][plane][wy]` 16-bit density bins (`sw` columns of 4 planes × 128 `u16`s).
+    pub(crate) grid: Vec<[[u16; 128]; 4]>,
+    /// Raw 128x128 vectorscope density grid (`16,384` `u32` bins).
+    pub(crate) vec_raw: Vec<u32>,
+    /// Strided positive linear luminance samples for dynamic range EV.
+    pub(crate) luma_samples: Vec<f32>,
+    /// Visible pixel count.
+    pub(crate) visible_count: u64,
     /// Below-zero linear channel excursion counts.
     pub(crate) below: [u64; 3],
     /// Above-one linear channel excursion counts.

@@ -39,10 +39,7 @@ pub use browser::WebStudio;
 pub use shell::{Darkroom, Studio};
 
 #[cfg(not(target_arch = "wasm32"))]
-use {
-    serde_json::{Value, from_str, to_string_pretty},
-    source::*,
-};
+use source::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
@@ -51,28 +48,37 @@ use {
     board::*,
     canvas::*,
     controls::*,
-    darkroom_agent::{AgentEngine, McpServer, SessionEntry, ToolCatalog},
+    darkroom_agent::{AgentEngine, McpServer, SessionEntry, ToolCatalog, ToolDefinition},
     darkroom_astro::{
-        Astro, Combine, CometOptions, DeconvolveOptions, DrizzleOptions, FrameDecision, MasterKind,
-        Offset, Registration, SkyNormalization, StackOptions, StackResult, StarFieldReport,
+        Astro, AutoStfOptions, Combine, CometOptions, DeconvolveOptions,
+        DeconvolveRegularizedOptions, DrizzleOptions, FrameDecision, GhsOptions, MasterKind,
+        Offset, PccOptions, Registration, RlRegularization, ScnrChannel, ScnrMethod,
+        SkyNormalization, StackOptions, StackResult, StarFieldReport, StarRecomposeMode,
+        StarTiltReport, StarlessOptions, TiltZoneMetric,
     },
     darkroom_core::{BlendMode, ColorSample, ResampleFilter},
     darkroom_develop::{
-        Adjustments, ColorGrade, ColorWheel, ColorWheels, DenoiseMethod, DenoiseProfile, Develop,
-        FilmGrain, ImageScopes, LensCorrection, LinearRange, RangeSide, ToneMapOperator,
-        UnsharpMask,
+        Adjustments, CameraCalibration, ColorGrade, ColorWheel, ColorWheels, DenoiseMethod,
+        DenoiseProfile, Develop, FilmGrain, ImageScopes, LensCorrection, LinearRange,
+        LocalAdjustment, LocalMask, ParametricCurve, RangeSide, ToneMapOperator, UnsharpMask,
     },
     darkroom_document::{
-        Blend, CanvasAnchor, ColorScope, CoverageChannel, CoverageStats, Document, Edit,
-        GradientFillShape, GradientShape, Layer, LayerAdjustment, LayerStyle, LightMeter,
-        LightStats, LiquifyMode, PaintTool, RetouchBrush, SelectionOp, SelectionSource,
+        BevelEmbossStyle, Blend, BlendIfChannel, BlendIfConfig, CanvasAnchor, ColorOverlayStyle,
+        ColorScope, CoverageChannel, CoverageStats, Document, DropShadowStyle, Edit, GlowStyle,
+        GradientFillShape, GradientShape, Layer, LayerAdjustment, LayerGroup, LayerStyle,
+        LightMeter, LightStats, LiquifyMode, PaintTool, PathBoolOp, RetouchBrush, SelectionOp,
+        SelectionSource, ShapeLayer, SmartFilter, SmartFilterKind, StrokePosition, StrokeStyle,
+        TextLayerData, VectorPath,
     },
     darkroom_formats::{Formats, PsdBlend, PsdLayer, SerWindow},
     darkroom_video::{
-        AspectPreset, AudioTrack, ClipKind, ClipTransform, ClipTransition, MaskKeyframe, MaskShape,
-        TimelineProject, TrackPatch, TrackPoint, TransitionKind, VideoClip, VideoCodec,
-        VideoExportOptions, VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack,
-        VideoTracker,
+        AnimParam, AspectPreset, AudioEffects, AudioIo, AudioTrack, ClipKind, ClipTransform,
+        ClipTransition, CompressorSettings, EncodePreset, EqBand, ExportBitDepth, HwAccel,
+        KeyframeInterp, KeyframeTrack, LimiterSettings, LoudnessReport, MaskKeyframe, MaskShape,
+        NoiseGateSettings, ScalarKeyframe, SidechainDucking, SubtitleCue, SubtitleFormat,
+        SubtitleTrack, TimelineMarker, TimelineProject, TrackPatch, TrackPoint, TransitionKind,
+        VideoClip, VideoCodec, VideoEffect, VideoExportOptions, VideoIo, VideoMask, VideoPsGrade,
+        VideoSession, VideoTrack, VideoTracker,
     },
     euv::*,
     euv_ui::*,
@@ -88,6 +94,7 @@ use {
         ParallelIterator, ParallelSliceMut,
     },
     scopes_ui::ScopeTextures,
+    serde_json::{Map, Value, from_str},
     shell::*,
     std::{
         array::from_fn,
@@ -138,6 +145,7 @@ type WebEvent = web_sys::Event;
 #[cfg(not(target_arch = "wasm32"))]
 use {
     rayon::current_num_threads,
+    serde_json::to_string_pretty,
     std::{
         cell::RefCell,
         fs::{self, File},

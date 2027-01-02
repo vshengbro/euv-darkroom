@@ -2253,3 +2253,165 @@ pub(crate) fn apply_tone_lut_1d_rgba_chunk(
     apply_tone_lut_1d_channel(pixels, 1, lut_g, d_min, d_max);
     apply_tone_lut_1d_channel(pixels, 2, lut_b, d_min, d_max);
 }
+
+/// Sanitize a linear RGB channel for Lab/CIEDE2000 QA metrics (`NaN`/`±Inf` -> `0.0`, clamped to `[0, 1e15]`).
+///
+/// # Arguments
+///
+/// - `f32` - Raw linear channel sample.
+///
+/// # Returns
+///
+/// - `f32` - Finite non-negative bounded linear sample.
+fn sanitize_qa_rgb(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0e15)
+    } else {
+        0.0
+    }
+}
+
+/// Convert 4 linear RGB pixels to CIE Lab `[L*, a*, b*]` in parallel using 4-wide `fast_cbrt_quad`.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Sanitized red channel quad.
+/// - `[f32; 4]` - Sanitized green channel quad.
+/// - `[f32; 4]` - Sanitized blue channel quad.
+///
+/// # Returns
+///
+/// - `[[f32; 3]; 4]` - Four CIE Lab triplets under D65.
+fn linear_rgb_quad_to_lab(r: [f32; 4], g: [f32; 4], b: [f32; 4]) -> [[f32; 3]; 4] {
+    let inv_xn: f32 = 1.0 / D65_X;
+    let inv_yn: f32 = 1.0 / D65_Y;
+    let inv_zn: f32 = 1.0 / D65_Z;
+    let mut xn: [f32; 4] = [0.0; 4];
+    let mut yn: [f32; 4] = [0.0; 4];
+    let mut zn: [f32; 4] = [0.0; 4];
+    for i in 0..4 {
+        xn[i] = (SRGB_TO_XYZ[0][0] * r[i] + SRGB_TO_XYZ[0][1] * g[i] + SRGB_TO_XYZ[0][2] * b[i])
+            * inv_xn;
+        yn[i] = (SRGB_TO_XYZ[1][0] * r[i] + SRGB_TO_XYZ[1][1] * g[i] + SRGB_TO_XYZ[1][2] * b[i])
+            * inv_yn;
+        zn[i] = (SRGB_TO_XYZ[2][0] * r[i] + SRGB_TO_XYZ[2][1] * g[i] + SRGB_TO_XYZ[2][2] * b[i])
+            * inv_zn;
+    }
+    let cx: [f32; 4] = fast_cbrt_quad(xn);
+    let cy: [f32; 4] = fast_cbrt_quad(yn);
+    let cz: [f32; 4] = fast_cbrt_quad(zn);
+    let eps: f32 = 216.0 / 24_389.0;
+    let slope: f32 = 24_389.0 / (27.0 * 116.0);
+    let offset: f32 = 16.0 / 116.0;
+    let mut out: [[f32; 3]; 4] = [[0.0; 3]; 4];
+    for i in 0..4 {
+        let fx: f32 = if xn[i] > eps {
+            cx[i]
+        } else {
+            slope * xn[i] + offset
+        };
+        let fy: f32 = if yn[i] > eps {
+            cy[i]
+        } else {
+            slope * yn[i] + offset
+        };
+        let fz: f32 = if zn[i] > eps {
+            cz[i]
+        } else {
+            slope * zn[i] + offset
+        };
+        out[i] = [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)];
+    }
+    out
+}
+
+/// Evaluate per-pixel CIEDE2000 from two linear RGBA slices into `out` and return `(sum_de, max_de)`.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - First linear RGBA slice chunk.
+/// - `&[[f32; 4]]` - Second linear RGBA slice chunk.
+/// - `&mut [f32]` - Output per-pixel CIEDE2000 distance chunk.
+///
+/// # Returns
+///
+/// - `(f64, f32)` - Tuple `(sum_de, max_de)` accumulated over the chunk.
+pub(crate) fn linear_rgba_delta_e_2000_chunk(
+    px_a: &[[f32; 4]],
+    px_b: &[[f32; 4]],
+    out: &mut [f32],
+) -> (f64, f32) {
+    let hue_lut: &'static [(f32, f32); CIEDE2000_HUE_LEN] = ciede2000_hue_lut();
+    let mut sum: f64 = 0.0;
+    let mut max_de: f32 = 0.0;
+    let (qa, ra): (&[[[f32; 4]; 4]], &[[f32; 4]]) = px_a.as_chunks::<4>();
+    let (qb, rb): (&[[[f32; 4]; 4]], &[[f32; 4]]) = px_b.as_chunks::<4>();
+    let (qo, ro): (&mut [[f32; 4]], &mut [f32]) = out.as_chunks_mut::<4>();
+    for ((a4, b4), o4) in qa.iter().zip(qb.iter()).zip(qo.iter_mut()) {
+        let mut ar: [f32; 4] = [0.0; 4];
+        let mut ag: [f32; 4] = [0.0; 4];
+        let mut ab: [f32; 4] = [0.0; 4];
+        let mut br: [f32; 4] = [0.0; 4];
+        let mut bg: [f32; 4] = [0.0; 4];
+        let mut bb: [f32; 4] = [0.0; 4];
+        let mut all_same: bool = true;
+        for i in 0..4 {
+            ar[i] = sanitize_qa_rgb(a4[i][0]);
+            ag[i] = sanitize_qa_rgb(a4[i][1]);
+            ab[i] = sanitize_qa_rgb(a4[i][2]);
+            br[i] = sanitize_qa_rgb(b4[i][0]);
+            bg[i] = sanitize_qa_rgb(b4[i][1]);
+            bb[i] = sanitize_qa_rgb(b4[i][2]);
+            let same_px: bool = (ar[i] - br[i]).abs() <= 1.0e-7
+                && (ag[i] - bg[i]).abs() <= 1.0e-7
+                && (ab[i] - bb[i]).abs() <= 1.0e-7;
+            all_same &= same_px;
+        }
+        if all_same {
+            *o4 = [0.0; 4];
+            continue;
+        }
+        let lab_a: [[f32; 3]; 4] = linear_rgb_quad_to_lab(ar, ag, ab);
+        let lab_b: [[f32; 3]; 4] = linear_rgb_quad_to_lab(br, bg, bb);
+        for i in 0..4 {
+            let d: f32 = ciede2000_fast_pair(lab_a[i], lab_b[i], hue_lut);
+            let safe_d: f32 = if d.is_finite() { d.max(0.0) } else { 0.0 };
+            o4[i] = safe_d;
+            sum += f64::from(safe_d);
+            if safe_d > max_de {
+                max_de = safe_d;
+            }
+        }
+    }
+    for ((pa, pb), dst) in ra.iter().zip(rb.iter()).zip(ro.iter_mut()) {
+        let sa: [f32; 3] = [
+            sanitize_qa_rgb(pa[0]),
+            sanitize_qa_rgb(pa[1]),
+            sanitize_qa_rgb(pa[2]),
+        ];
+        let sb: [f32; 3] = [
+            sanitize_qa_rgb(pb[0]),
+            sanitize_qa_rgb(pb[1]),
+            sanitize_qa_rgb(pb[2]),
+        ];
+        let same_px: bool = (sa[0] - sb[0]).abs() <= 1.0e-7
+            && (sa[1] - sb[1]).abs() <= 1.0e-7
+            && (sa[2] - sb[2]).abs() <= 1.0e-7;
+        let safe_d: f32 = if same_px {
+            0.0
+        } else {
+            let d: f32 = ciede2000_fast_pair(
+                ColorMath::linear_to_lab(sa),
+                ColorMath::linear_to_lab(sb),
+                hue_lut,
+            );
+            if d.is_finite() { d.max(0.0) } else { 0.0 }
+        };
+        *dst = safe_d;
+        sum += f64::from(safe_d);
+        if safe_d > max_de {
+            max_de = safe_d;
+        }
+    }
+    (sum, max_de)
+}

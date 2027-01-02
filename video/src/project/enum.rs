@@ -186,3 +186,15 @@ pub enum SplitLayout {
     /// Primary full-frame clip with a secondary Picture-in-Picture inset in the bottom-right corner.
     PipBottomRight,
 }
+
+/// Animated commercial motion-graphics title presets with built-in keyframe choreography.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum TitlePreset {
+    /// Bottom-left editorial lower-third pill sliding in horizontally with smooth opacity fade.
+    #[default]
+    LowerThird,
+    /// Full-frame centered hero title card with smooth scale-in and opacity fade.
+    CenteredCard,
+    /// Bottom-to-top linearly scrolling end credits crawl.
+    EndCrawl,
+}

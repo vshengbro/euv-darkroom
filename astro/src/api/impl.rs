@@ -773,6 +773,91 @@ impl Astro {
     ) -> Result<Rgba32FImage, String> {
         narrowband::blend_narrowband(ha, oiii, sii, rgb, options)
     }
+
+    /// Fits a smooth 2D sky background model and removes light pollution or vignetting via DBE.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input image.
+    /// - `&DbeOptions` - Correction mode, sample grid, tolerance, smoothing and optional user samples.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Rgba32FImage, Rgba32FImage), String>` - `(corrected_image, sky_model_image)` pair or validation error.
+    pub fn extract_background_dbe(
+        image: &Rgba32FImage,
+        options: &DbeOptions,
+    ) -> Result<(Rgba32FImage, Rgba32FImage), String> {
+        dbe::extract_background_dbe(image, options)
+    }
+
+    /// Reduces star sizes morphologically while preserving underlying nebula emission.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input image.
+    /// - `&StarReduceOptions` - Reduction amount, morphological radius, star threshold and nebula protection.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Star-reduced image or validation error.
+    pub fn reduce_stars_morph(
+        image: &Rgba32FImage,
+        options: &StarReduceOptions,
+    ) -> Result<Rgba32FImage, String> {
+        star_ops::reduce_stars_morph(image, options)
+    }
+
+    /// Restores chromatic halo color inside saturated star cores and circularizes elongated stars.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input image.
+    /// - `&StarRepairOptions` - Clip threshold, chromatic strength, roundness strength and eccentricity floor.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Core-repaired linear image or validation error.
+    pub fn repair_star_cores(
+        image: &Rgba32FImage,
+        options: &StarRepairOptions,
+    ) -> Result<Rgba32FImage, String> {
+        star_ops::repair_star_cores(image, options)
+    }
+
+    /// Projects a pixel coordinate `(x, y)` to celestial `(ra_deg, dec_deg)` via FITS WCS TAN+SIP.
+    ///
+    /// # Arguments
+    ///
+    /// - `&WcsSolution` - Validated FITS WCS TAN+SIP plate solution.
+    /// - `f64` - Horizontal pixel coordinate.
+    /// - `f64` - Vertical pixel coordinate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(f64, f64), String>` - Celestial `(ra_deg, dec_deg)` with RA in `[0, 360)` and Dec in `[-90, 90]`.
+    pub fn wcs_pixel_to_sky(wcs: &WcsSolution, x: f64, y: f64) -> Result<(f64, f64), String> {
+        wcs::wcs_pixel_to_sky(wcs, x, y)
+    }
+
+    /// Projects celestial `(ra_deg, dec_deg)` to pixel `(x, y)` via FITS WCS TAN+SIP.
+    ///
+    /// # Arguments
+    ///
+    /// - `&WcsSolution` - Validated FITS WCS TAN+SIP plate solution.
+    /// - `f64` - Right Ascension in degrees.
+    /// - `f64` - Declination in degrees, in `-90.0..=90.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(f64, f64), String>` - Pixel `(x, y)` coordinate or projection error.
+    pub fn wcs_sky_to_pixel(
+        wcs: &WcsSolution,
+        ra_deg: f64,
+        dec_deg: f64,
+    ) -> Result<(f64, f64), String> {
+        wcs::wcs_sky_to_pixel(wcs, ra_deg, dec_deg)
+    }
 }
 
 /// Inherent implementation of [`StackResult`].
@@ -1160,6 +1245,107 @@ impl Default for NarrowbandOptions {
             continuum_scale: 1.0,
             scnr_amount: 0.0,
             preserve_star_color: false,
+        }
+    }
+}
+
+/// Default construction for [`DbeSamplePoint`].
+impl Default for DbeSamplePoint {
+    /// Creates a unit-weight sample point at the image origin.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default DBE sample point.
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            weight: 1.0,
+        }
+    }
+}
+
+/// Default construction for [`DbeOptions`].
+impl Default for DbeOptions {
+    /// Creates automatic 8x8 normalized subtraction DBE defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default Dynamic Background Extraction configuration.
+    fn default() -> Self {
+        Self {
+            mode: DbeMode::Subtraction,
+            grid_cols: DEFAULT_DBE_GRID_COLS,
+            grid_rows: DEFAULT_DBE_GRID_ROWS,
+            sample_radius: DEFAULT_DBE_SAMPLE_RADIUS,
+            tolerance: DEFAULT_DBE_TOLERANCE,
+            smoothing: DEFAULT_DBE_SMOOTHING,
+            normalize: true,
+            samples: Vec::new(),
+        }
+    }
+}
+
+/// Default construction for [`StarReduceOptions`].
+impl Default for StarReduceOptions {
+    /// Creates nebula-preserving morphological star reduction defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default morphological star reduction configuration.
+    fn default() -> Self {
+        Self {
+            amount: DEFAULT_STAR_REDUCE_AMOUNT,
+            radius: DEFAULT_STAR_REDUCE_RADIUS,
+            sigma: DEFAULT_STAR_REDUCE_SIGMA,
+            preserve_nebula: true,
+        }
+    }
+}
+
+/// Default construction for [`StarRepairOptions`].
+impl Default for StarRepairOptions {
+    /// Creates balanced chromatic core restoration and elongation repair defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default star core repair configuration.
+    fn default() -> Self {
+        Self {
+            clip_threshold: DEFAULT_STAR_REPAIR_CLIP,
+            chroma_strength: DEFAULT_STAR_REPAIR_CHROMA,
+            roundness_strength: DEFAULT_STAR_REPAIR_ROUNDNESS,
+            max_eccentricity: DEFAULT_STAR_REPAIR_MAX_ECC,
+            sigma: DEFAULT_STAR_REDUCE_SIGMA,
+        }
+    }
+}
+
+/// Default construction for [`WcsSolution`].
+impl Default for WcsSolution {
+    /// Creates a 1 arcsec/pixel North-up East-left TAN plate solution at `(0, 0)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default linear TAN plate solution without SIP distortion.
+    fn default() -> Self {
+        Self {
+            crval1: 0.0,
+            crval2: 0.0,
+            crpix1: 0.0,
+            crpix2: 0.0,
+            cd1_1: -DEFAULT_WCS_ARCSEC_SCALE_DEG,
+            cd1_2: 0.0,
+            cd2_1: 0.0,
+            cd2_2: DEFAULT_WCS_ARCSEC_SCALE_DEG,
+            a_order: 0,
+            b_order: 0,
+            a_coeffs: Vec::new(),
+            b_coeffs: Vec::new(),
+            ap_order: 0,
+            bp_order: 0,
+            ap_coeffs: Vec::new(),
+            bp_coeffs: Vec::new(),
         }
     }
 }

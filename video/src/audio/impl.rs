@@ -360,4 +360,157 @@ impl AudioIo {
             min_duration_sec,
         )
     }
+
+    /// Computes exact `-3 dB` constant-power stereo pan gains `(left_gain, right_gain)` satisfying `left^2 + right^2 == 1.0`.
+    ///
+    /// # Arguments
+    /// - `f32` - Stereo pan position in `-1.0..=1.0` (`-1.0` = hard left, `0.0` = center `-3.01 dB`, `+1.0` = hard right).
+    ///
+    /// # Returns
+    /// - `(f32, f32)` - Left and right linear channel multipliers.
+    pub fn constant_power_pan_gains(pan: f32) -> (f32, f32) {
+        constant_power_pan_gains_impl(pan)
+    }
+
+    /// Normalizes interleaved PCM audio to `target_lufs` (EBU R128 / ITU-R BS.1770-4) while enforcing a lookahead True-Peak brickwall `ceiling_dbtp`.
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Interleaved linear PCM samples.
+    /// - `usize` - Channel count (`>= 1`).
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    /// - `f64` - Target integrated loudness in LUFS (e.g. `-14.0` web or `-23.0` broadcast).
+    /// - `f64` - Maximum allowed 4x oversampled True-Peak ceiling in dBTP (e.g. `-1.0`).
+    ///
+    /// # Returns
+    /// - `Result<Vec<f32>, String>` - Loudness-normalized and peak-limited finite PCM buffer.
+    pub fn normalize_loudness(
+        samples: &[f32],
+        channels: usize,
+        sample_rate: u32,
+        target_lufs: f64,
+        ceiling_dbtp: f64,
+    ) -> Result<Vec<f32>, String> {
+        normalize_loudness_impl(samples, channels, sample_rate, target_lufs, ceiling_dbtp)
+    }
+
+    /// Mixes multiple `(samples, gain, pan)` stems into interleaved stereo PCM using the `-3 dB` constant-power pan law and an optional master [`AudioLimiter`].
+    ///
+    /// # Arguments
+    /// - `&[(&[f32], f32, f32)]` - Ordered `(interleaved_pcm, linear_gain, pan)` track stems.
+    /// - `usize` - Channel count of each input stem (`1` = mono, `>= 2` = stereo/multi-channel).
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    /// - `Option<AudioLimiter>` - Optional broadcast master True-Peak brickwall limiter.
+    ///
+    /// # Returns
+    /// - `Result<Vec<f32>, String>` - Mixed stereo interleaved linear PCM samples.
+    pub fn mixdown_audio(
+        tracks: &[(&[f32], f32, f32)],
+        channels: usize,
+        sample_rate: u32,
+        master_limiter: Option<AudioLimiter>,
+    ) -> Result<Vec<f32>, String> {
+        mixdown_audio_impl(tracks, channels, sample_rate, master_limiter)
+    }
+
+    /// Detects musical beat onset timestamps in seconds for beat-synchronized editing (`split_at_timestamps`).
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Interleaved linear PCM audio samples.
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    /// - `u16` - Channel count (`>= 1`).
+    /// - `f32` - Minimum allowed tempo in BPM (e.g. `60.0`).
+    /// - `f32` - Maximum allowed tempo in BPM (e.g. `180.0`).
+    ///
+    /// # Returns
+    /// - `Vec<f64>` - Chronologically sorted beat onset timestamps in seconds.
+    pub fn detect_beats(
+        samples: &[f32],
+        sample_rate: u32,
+        channels: u16,
+        min_bpm: f32,
+        max_bpm: f32,
+    ) -> Vec<f64> {
+        detect_beats_impl(samples, sample_rate, channels, min_bpm, max_bpm)
+    }
+}
+
+/// Inherent implementation of [`AudioFilter`].
+impl AudioFilter {
+    /// Applies this mastering DSP filter in place onto interleaved linear PCM audio.
+    ///
+    /// # Arguments
+    /// - `&mut [f32]` - Interleaved PCM sample buffer modified in place.
+    /// - `usize` - Channel count (`>= 1`).
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    pub fn process_interleaved(&self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        apply_audio_filter_impl(samples, channels, sample_rate, *self);
+    }
+}
+
+/// Default broadcast True-Peak limiter (`-1.0 dBTP`, 5 ms lookahead, 60 ms release).
+impl Default for AudioLimiter {
+    /// Creates a broadcast-standard EBU R128 / ITU-R BS.1770 master limiter.
+    ///
+    /// # Returns
+    /// - `Self` - Limiter configured for `-1.0 dBTP` brickwall protection.
+    fn default() -> Self {
+        Self::broadcast_default()
+    }
+}
+
+/// Inherent implementation of [`AudioLimiter`].
+impl AudioLimiter {
+    /// Creates a broadcast-standard True-Peak limiter targeting `-1.0 dBTP`, `5.0 ms` lookahead and `60.0 ms` release.
+    ///
+    /// # Returns
+    /// - `Self` - Broadcast default brickwall limiter.
+    pub fn broadcast_default() -> Self {
+        Self {
+            ceiling_dbtp: DEFAULT_LIMITER_CEILING_DBTP,
+            lookahead_ms: DEFAULT_LIMITER_LOOKAHEAD_MS,
+            release_ms: DEFAULT_LIMITER_RELEASE_MS,
+        }
+    }
+
+    /// Creates a True-Peak lookahead limiter with sanitized ceiling, lookahead and release parameters.
+    ///
+    /// # Arguments
+    /// - `f32` - Maximum True-Peak ceiling in dBTP (`-24.0..=0.0`).
+    /// - `f32` - Lookahead window in milliseconds (`0.5..=50.0`).
+    /// - `f32` - Exponential release time in milliseconds (`5.0..=2000.0`).
+    ///
+    /// # Returns
+    /// - `Self` - Sanitized brickwall limiter instance.
+    pub fn new(ceiling_dbtp: f32, lookahead_ms: f32, release_ms: f32) -> Self {
+        let ceil: f32 = if ceiling_dbtp.is_finite() {
+            ceiling_dbtp.clamp(-24.0, 0.0)
+        } else {
+            DEFAULT_LIMITER_CEILING_DBTP
+        };
+        let la: f32 = if lookahead_ms.is_finite() {
+            lookahead_ms.clamp(0.5, 50.0)
+        } else {
+            DEFAULT_LIMITER_LOOKAHEAD_MS
+        };
+        let rel: f32 = if release_ms.is_finite() {
+            release_ms.clamp(5.0, 2000.0)
+        } else {
+            DEFAULT_LIMITER_RELEASE_MS
+        };
+        Self {
+            ceiling_dbtp: ceil,
+            lookahead_ms: la,
+            release_ms: rel,
+        }
+    }
+
+    /// Applies linked multi-channel lookahead 4x True-Peak brickwall limiting in place onto interleaved PCM.
+    ///
+    /// # Arguments
+    /// - `&mut [f32]` - Interleaved linear PCM samples modified in place.
+    /// - `usize` - Channel count (`>= 1`).
+    /// - `u32` - Sample rate in Hertz (`>= 1`).
+    pub fn process_interleaved(&self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        apply_audio_limiter_impl(samples, channels, sample_rate, *self);
+    }
 }
