@@ -283,3 +283,205 @@ fn wave6_exhaustive_fuzz_tracker_chroma_beauty_and_health_never_panic() {
             VideoTracker::estimate_stabilization(&[img.clone(), img.clone()], 0, 8);
     }
 }
+
+#[test]
+fn insert_freeze_frame_on_unsorted_track_ripples_by_timeline_time_only() {
+    let mut session: VideoSession = VideoSession::new(TimelineProject::new(
+        "UnsortedFreeze".to_string(),
+        32,
+        32,
+        30.0,
+    ));
+    let vt: u64 = session.get_project().get_video_tracks()[0].get_id();
+    let a_id: u64 = session
+        .add_video_clip(
+            vt,
+            VideoClip::with_kind(
+                0,
+                "A".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [1.0, 0.0, 0.0, 1.0],
+                },
+                0.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .unwrap();
+    let b_id: u64 = session
+        .add_video_clip(
+            vt,
+            VideoClip::with_kind(
+                0,
+                "B".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.0, 1.0, 0.0, 1.0],
+                },
+                1.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .unwrap();
+    let c_id: u64 = session
+        .add_video_clip(
+            vt,
+            VideoClip::with_kind(
+                0,
+                "C".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.0, 0.0, 1.0, 1.0],
+                },
+                2.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .unwrap();
+    session
+        .mutate_clip(a_id, |c: &mut VideoClip| {
+            c.set_timeline_start_sec(5.0);
+        })
+        .unwrap();
+    session
+        .mutate_clip(c_id, |c: &mut VideoClip| {
+            c.set_timeline_start_sec(7.0);
+        })
+        .unwrap();
+    let freeze_id: u64 = session.insert_freeze_frame(a_id, 5.5, 0.5).unwrap();
+    assert!((session.find_clip(b_id).unwrap().get_timeline_start_sec() - 1.0).abs() < 1.0e-5);
+    assert!((session.find_clip(a_id).unwrap().get_timeline_start_sec() - 5.0).abs() < 1.0e-5);
+    assert!(
+        (session
+            .find_clip(freeze_id)
+            .unwrap()
+            .get_timeline_start_sec()
+            - 5.5)
+            .abs()
+            < 1.0e-5
+    );
+    assert!((session.find_clip(c_id).unwrap().get_timeline_start_sec() - 7.5).abs() < 1.0e-5);
+    let clips: &[VideoClip] = session.get_project().get_video_tracks()[0].get_clips();
+    for pair in clips.windows(2) {
+        assert!(pair[0].get_timeline_start_sec() <= pair[1].get_timeline_start_sec() + 1.0e-6);
+    }
+    let mut sess2: VideoSession = VideoSession::new(TimelineProject::new(
+        "UnsortedLaterFirst".to_string(),
+        32,
+        32,
+        30.0,
+    ));
+    let vt2: u64 = sess2.get_project().get_video_tracks()[0].get_id();
+    let later_id: u64 = sess2
+        .add_video_clip(
+            vt2,
+            VideoClip::with_kind(
+                0,
+                "Later".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.0, 0.0, 1.0, 1.0],
+                },
+                0.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .unwrap();
+    let target_id: u64 = sess2
+        .add_video_clip(
+            vt2,
+            VideoClip::with_kind(
+                0,
+                "Target".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [1.0, 0.0, 0.0, 1.0],
+                },
+                5.0,
+                0.0,
+                1.0,
+            ),
+        )
+        .unwrap();
+    sess2
+        .mutate_clip(later_id, |c: &mut VideoClip| {
+            c.set_timeline_start_sec(6.0);
+        })
+        .unwrap();
+    let _f2: u64 = sess2.insert_freeze_frame(target_id, 5.5, 0.5).unwrap();
+    assert!((sess2.find_clip(later_id).unwrap().get_timeline_start_sec() - 6.5).abs() < 1.0e-5);
+}
+
+#[test]
+fn audit_health_checks_nested_audio_and_proxies_and_all_overlapping_spans() {
+    let mut inner: TimelineProject = TimelineProject::new("Inner".to_string(), 1920, 1080, 30.0);
+    let inner_vid: u64 = inner.allocate_id();
+    let mut inner_vclip: VideoClip = VideoClip::with_kind(
+        inner_vid,
+        "InnerSolid".to_string(),
+        ClipKind::SolidColor {
+            rgba: [0.2, 0.4, 0.6, 1.0],
+        },
+        0.0,
+        0.0,
+        2.0,
+    );
+    inner_vclip.set_proxy_path(Some(
+        "/nonexistent/darkroom_wave6_nested_missing_proxy.mp4".to_string(),
+    ));
+    inner.get_mut_video_tracks()[0]
+        .get_mut_clips()
+        .push(inner_vclip);
+    let inner_aid: u64 = inner.allocate_id();
+    inner.get_mut_audio_tracks()[0]
+        .get_mut_clips()
+        .push(AudioClip::from_file(
+            inner_aid,
+            "NestedAudio".to_string(),
+            "/nonexistent/darkroom_wave6_nested_missing_audio.wav".to_string(),
+            0.0,
+            0.0,
+            2.0,
+        ));
+    let mut outer: TimelineProject = TimelineProject::new("Outer".to_string(), 1920, 1080, 30.0);
+    let nid: u64 = outer.allocate_id();
+    outer.get_mut_video_tracks()[0]
+        .get_mut_clips()
+        .push(VideoClip::with_kind(
+            nid,
+            "Compound".to_string(),
+            ClipKind::NestedTimeline {
+                project: Box::new(inner),
+            },
+            0.0,
+            0.0,
+            2.0,
+        ));
+    let nested_rep: ProjectHealthReport = outer.audit_health();
+    assert!(!nested_rep.is_ready_for_export());
+    assert!(nested_rep.has_issue(HealthIssueKind::MissingMediaFile));
+    assert!(nested_rep.has_issue(HealthIssueKind::MissingProxyFile));
+    let mut overlap_proj: TimelineProject =
+        TimelineProject::new("MultiOverlap".to_string(), 1920, 1080, 30.0);
+    for (name, start, out) in [("A", 0.0, 10.0), ("B", 1.0, 1.0), ("C", 3.0, 1.0)] {
+        let id: u64 = overlap_proj.allocate_id();
+        overlap_proj.get_mut_video_tracks()[0]
+            .get_mut_clips()
+            .push(VideoClip::with_kind(
+                id,
+                name.to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.5, 0.5, 0.5, 1.0],
+                },
+                start,
+                0.0,
+                out,
+            ));
+    }
+    let ov_rep: ProjectHealthReport = overlap_proj.audit_health();
+    let ov_count: usize = ov_rep
+        .get_issues()
+        .iter()
+        .filter(|i: &&HealthIssue| i.get_kind() == HealthIssueKind::OverlappingClips)
+        .count();
+    assert_eq!(ov_count, 2, "expected 2 overlap warnings, got {ov_count}");
+}

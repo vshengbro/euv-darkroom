@@ -3187,22 +3187,34 @@ impl VideoSession {
             freeze_clip.set_timeline_start_sec(start);
             let clips: &mut Vec<VideoClip> =
                 self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
-            for existing in clips.iter_mut().skip(ci) {
-                let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
-                existing.set_timeline_start_sec(shifted);
-                Self::shift_clip_keyframes(existing, hold_sec);
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx == ci || existing.get_timeline_start_sec() >= start - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
             }
-            clips.insert(ci, freeze_clip);
+            clips.push(freeze_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
         } else if time_sec >= end - 1.0e-4 {
             freeze_clip.set_timeline_start_sec(end);
             let clips: &mut Vec<VideoClip> =
                 self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
-            for existing in clips.iter_mut().skip(ci + 1) {
-                let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
-                existing.set_timeline_start_sec(shifted);
-                Self::shift_clip_keyframes(existing, hold_sec);
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx != ci && existing.get_timeline_start_sec() >= end - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
             }
-            clips.insert(ci + 1, freeze_clip);
+            clips.push(freeze_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
         } else {
             let right_id: u64 = self.get_mut_project().allocate_id();
             let local_split: f64 = time_sec - start;
@@ -3250,14 +3262,20 @@ impl VideoSession {
             freeze_clip.set_timeline_start_sec(time_sec);
             let clips: &mut Vec<VideoClip> =
                 self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
-            for existing in clips.iter_mut().skip(ci + 1) {
-                let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
-                existing.set_timeline_start_sec(shifted);
-                Self::shift_clip_keyframes(existing, hold_sec);
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx != ci && existing.get_timeline_start_sec() >= time_sec - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
             }
             clips[ci] = left_clip;
-            clips.insert(ci + 1, freeze_clip);
-            clips.insert(ci + 2, right_clip);
+            clips.push(freeze_clip);
+            clips.push(right_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
         }
         Ok(freeze_id)
     }

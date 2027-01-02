@@ -1311,12 +1311,32 @@ fn audit_clip_kind_media(kind: &ClipKind, clip_id: u64, depth: u8, issues: &mut 
         ClipKind::NestedTimeline { project } => {
             for track in project.get_video_tracks() {
                 for nested_clip in track.get_clips() {
-                    audit_clip_kind_media(
-                        nested_clip.get_kind(),
-                        nested_clip.get_id(),
-                        depth + 1,
-                        issues,
-                    );
+                    let ncid: u64 = nested_clip.get_id();
+                    audit_clip_kind_media(nested_clip.get_kind(), ncid, depth + 1, issues);
+                    if let Some(proxy) = nested_clip.proxy_path()
+                        && !media_path_exists(proxy)
+                    {
+                        push_health_issue(
+                            issues,
+                            HealthIssueKind::MissingProxyFile,
+                            HealthSeverity::Warning,
+                            Some(ncid),
+                            HEALTH_MSG_MISSING_PROXY,
+                        );
+                    }
+                }
+            }
+            for track in project.get_audio_tracks() {
+                for nested_aclip in track.get_clips() {
+                    if !media_path_exists(nested_aclip.get_source_path()) {
+                        push_health_issue(
+                            issues,
+                            HealthIssueKind::MissingMediaFile,
+                            HealthSeverity::Error,
+                            Some(nested_aclip.get_id()),
+                            HEALTH_MSG_MISSING_MEDIA,
+                        );
+                    }
                 }
             }
         }
@@ -1441,22 +1461,22 @@ pub(crate) fn audit_project_health(project: &TimelineProject) -> ProjectHealthRe
                 a.0.total_cmp(&b.0)
             },
         );
-        for pair in intervals.windows(2) {
-            let prev: &(f64, f64, u64, ClipTransition, ClipTransition) = &pair[0];
-            let next: &(f64, f64, u64, ClipTransition, ClipTransition) = &pair[1];
-            if prev.1 > next.0 + 1.0e-4 {
-                let overlap: f64 = prev.1 - next.0;
-                let out_d: f64 = if prev.4.get_kind() != TransitionKind::None
-                    && prev.4.get_duration_sec().is_finite()
+        let mut max_end: f64 = f64::NEG_INFINITY;
+        let mut max_end_trans_out: ClipTransition = ClipTransition::default();
+        for &(start, end, cid, trans_in, trans_out) in &intervals {
+            if max_end > start + 1.0e-4 {
+                let overlap: f64 = max_end - start;
+                let out_d: f64 = if max_end_trans_out.get_kind() != TransitionKind::None
+                    && max_end_trans_out.get_duration_sec().is_finite()
                 {
-                    prev.4.get_duration_sec().max(0.0)
+                    max_end_trans_out.get_duration_sec().max(0.0)
                 } else {
                     0.0
                 };
-                let in_d: f64 = if next.3.get_kind() != TransitionKind::None
-                    && next.3.get_duration_sec().is_finite()
+                let in_d: f64 = if trans_in.get_kind() != TransitionKind::None
+                    && trans_in.get_duration_sec().is_finite()
                 {
-                    next.3.get_duration_sec().max(0.0)
+                    trans_in.get_duration_sec().max(0.0)
                 } else {
                     0.0
                 };
@@ -1466,10 +1486,14 @@ pub(crate) fn audit_project_health(project: &TimelineProject) -> ProjectHealthRe
                         &mut issues,
                         HealthIssueKind::OverlappingClips,
                         HealthSeverity::Warning,
-                        Some(next.2),
+                        Some(cid),
                         HEALTH_MSG_OVERLAP,
                     );
                 }
+            }
+            if end > max_end {
+                max_end = end;
+                max_end_trans_out = trans_out;
             }
         }
     }
@@ -1519,15 +1543,19 @@ pub(crate) fn audit_project_health(project: &TimelineProject) -> ProjectHealthRe
             }
         }
         intervals.sort_by(|a: &(f64, f64, u64), b: &(f64, f64, u64)| a.0.total_cmp(&b.0));
-        for pair in intervals.windows(2) {
-            if pair[0].1 > pair[1].0 + 1.0e-4 {
+        let mut max_end: f64 = f64::NEG_INFINITY;
+        for &(start, end, cid) in &intervals {
+            if max_end > start + 1.0e-4 {
                 push_health_issue(
                     &mut issues,
                     HealthIssueKind::OverlappingClips,
                     HealthSeverity::Warning,
-                    Some(pair[1].2),
+                    Some(cid),
                     HEALTH_MSG_OVERLAP,
                 );
+            }
+            if end > max_end {
+                max_end = end;
             }
         }
     }
