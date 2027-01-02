@@ -24,30 +24,61 @@ pub(crate) fn neutralize_background(
     let count: usize = width as usize * height as usize;
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
     let step: usize = (count / SAMPLE_CAP).max(1);
-    let mut bg_samples: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut idx: usize = 0;
-    while idx < count {
-        let p: [f32; 4] = src_px[idx];
-        if p[3] > 0.0
-            && p[0].is_finite()
-            && p[1].is_finite()
-            && p[2].is_finite()
-            && p[0] <= upper_limit
-            && p[1] <= upper_limit
-            && p[2] <= upper_limit
-        {
-            bg_samples[0].push(f64::from(p[0]));
-            bg_samples[1].push(f64::from(p[1]));
-            bg_samples[2].push(f64::from(p[2]));
-        }
-        idx += step;
-    }
-    if bg_samples[0].is_empty() {
+    let n_chunks: usize = if count >= 65_536 { 16 } else { 1 };
+    let chunk_len: usize = count.div_ceil(n_chunks);
+    let parts: Vec<[Vec<f32>; 3]> = (0..n_chunks)
+        .into_par_iter()
+        .map(|ci: usize| {
+            let start: usize = ci * chunk_len;
+            let end: usize = (start + chunk_len).min(count);
+            let est: usize = (end.saturating_sub(start)) / step + 1;
+            let mut local: [Vec<f32>; 3] = [
+                Vec::with_capacity(est),
+                Vec::with_capacity(est),
+                Vec::with_capacity(est),
+            ];
+            let rem: usize = start % step;
+            let mut idx: usize = if rem == 0 {
+                start
+            } else {
+                start + (step - rem)
+            };
+            while idx < end {
+                let p: [f32; 4] = src_px[idx];
+                if p[3] > 0.0
+                    && p[0].is_finite()
+                    && p[1].is_finite()
+                    && p[2].is_finite()
+                    && p[0] <= upper_limit
+                    && p[1] <= upper_limit
+                    && p[2] <= upper_limit
+                {
+                    local[0].push(p[0]);
+                    local[1].push(p[1]);
+                    local[2].push(p[2]);
+                }
+                idx += step;
+            }
+            local
+        })
+        .collect();
+    let total_bg: usize = parts.iter().map(|p: &[Vec<f32>; 3]| p[0].len()).sum();
+    if total_bg == 0 {
         return Err(String::from(NO_BG_PIXELS_ERROR));
+    }
+    let mut bg_samples: [Vec<f32>; 3] = [
+        Vec::with_capacity(total_bg),
+        Vec::with_capacity(total_bg),
+        Vec::with_capacity(total_bg),
+    ];
+    for part in parts {
+        bg_samples[0].extend_from_slice(&part[0]);
+        bg_samples[1].extend_from_slice(&part[1]);
+        bg_samples[2].extend_from_slice(&part[2]);
     }
     let mut medians: [f64; 3] = [0.0; 3];
     for ch in 0..3 {
-        medians[ch] = sigma_clipped_median(&mut bg_samples[ch], 2.5);
+        medians[ch] = sigma_clipped_median_fast(&mut bg_samples[ch], 2.5);
     }
     let target: f64 = (medians[0] + medians[1] + medians[2]) / 3.0;
     let delta: [f32; 3] = [
@@ -55,24 +86,34 @@ pub(crate) fn neutralize_background(
         (target - medians[1]) as f32,
         (target - medians[2]) as f32,
     ];
-    let mut output: Rgba32FImage = image.clone();
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
-    dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
-        |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            let finite_all: bool = src[0].is_finite()
-                && src[1].is_finite()
-                && src[2].is_finite()
-                && src[3].is_finite();
-            if !finite_all {
-                *dst = [0.0; 4];
-                return;
+    let par_chunk: usize = (count / 32).clamp(2048, 32_768);
+    dst_px.par_chunks_mut(par_chunk).enumerate().for_each(
+        |(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+            let start: usize = ci * par_chunk;
+            let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
+            for i in 0..dst_blk.len() {
+                let src: [f32; 4] = src_blk[i];
+                let finite_all: bool = src[0].is_finite()
+                    && src[1].is_finite()
+                    && src[2].is_finite()
+                    && src[3].is_finite();
+                if !finite_all {
+                    dst_blk[i] = [0.0; 4];
+                    continue;
+                }
+                if src[3] <= 0.0 {
+                    dst_blk[i] = src;
+                    continue;
+                }
+                dst_blk[i] = [
+                    (src[0] + delta[0]).max(0.0),
+                    (src[1] + delta[1]).max(0.0),
+                    (src[2] + delta[2]).max(0.0),
+                    src[3],
+                ];
             }
-            if src[3] <= 0.0 {
-                return;
-            }
-            dst[0] = (src[0] + delta[0]).max(0.0);
-            dst[1] = (src[1] + delta[1]).max(0.0);
-            dst[2] = (src[2] + delta[2]).max(0.0);
         },
     );
     Ok(output)
@@ -177,35 +218,44 @@ pub(crate) fn photometric_color_calibrate(
     Ok(output)
 }
 
-/// Computes an iterative sigma-clipped median over finite samples.
+/// Computes an iterative sigma-clipped median via `ImageMath::quantile_plane_fast`.
 ///
 /// # Arguments
 ///
-/// - `&mut Vec<f64>` - Sample buffer modified in place.
+/// - `&mut Vec<f32>` - Sample buffer filtered in place.
 /// - `f64` - Rejection multiplier in MAD sigmas.
 ///
 /// # Returns
 ///
 /// - `f64` - Robust clipped median.
-fn sigma_clipped_median(values: &mut Vec<f64>, sigma: f64) -> f64 {
+fn sigma_clipped_median_fast(values: &mut Vec<f32>, sigma: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    let mut med: f64 = combine::median(values);
+    let max_f32: f64 = f64::from(f32::MAX);
+    let mut med: f64 = f64::from(ImageMath::quantile_plane_fast(values, &[0.5])[0]);
+    let mut devs: Vec<f32> = Vec::with_capacity(values.len());
     for _ in 0..2 {
-        let mut devs: Vec<f64> = values.iter().map(|v: &f64| (*v - med).abs()).collect();
-        let mad_sigma: f64 = combine::median(&mut devs) * MAD_TO_SIGMA;
+        devs.clear();
+        for &v in values.iter() {
+            devs.push((f64::from(v) - med).abs().min(max_f32) as f32);
+        }
+        let mad_sigma: f64 =
+            f64::from(ImageMath::quantile_plane_fast(&devs, &[0.5])[0]) * MAD_TO_SIGMA;
         if mad_sigma <= EPSILON {
             break;
         }
         let lo: f64 = med - sigma * mad_sigma;
         let hi: f64 = med + sigma * mad_sigma;
         let prev_len: usize = values.len();
-        values.retain(|v: &f64| *v >= lo && *v <= hi);
+        values.retain(|v: &f32| {
+            let vf: f64 = f64::from(*v);
+            vf >= lo && vf <= hi
+        });
         if values.is_empty() || values.len() == prev_len {
             break;
         }
-        med = combine::median(values);
+        med = f64::from(ImageMath::quantile_plane_fast(values, &[0.5])[0]);
     }
     med
 }
@@ -222,35 +272,36 @@ fn sigma_clipped_median(values: &mut Vec<f64>, sigma: f64) -> f64 {
 fn estimate_sky_stats(src_px: &[[f32; 4]]) -> ([f64; 3], f64) {
     let count: usize = src_px.len();
     let step: usize = (count / SAMPLE_CAP).max(1);
-    let mut ch_vals: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut luma_vals: Vec<f64> = Vec::new();
+    let mut ch_vals: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut luma_vals: Vec<f32> = Vec::new();
     let mut idx: usize = 0;
+    let max_f32: f64 = f64::from(f32::MAX);
     while idx < count {
         let p: [f32; 4] = src_px[idx];
         if p[3] > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
             let r: f64 = f64::from(p[0]);
             let g: f64 = f64::from(p[1]);
             let b: f64 = f64::from(p[2]);
-            ch_vals[0].push(r);
-            ch_vals[1].push(g);
-            ch_vals[2].push(b);
-            luma_vals.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+            ch_vals[0].push(p[0]);
+            ch_vals[1].push(p[1]);
+            ch_vals[2].push(p[2]);
+            luma_vals.push((0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(-max_f32, max_f32) as f32);
         }
         idx += step;
     }
     let sky_rgb: [f64; 3] = [
-        sigma_clipped_median(&mut ch_vals[0], 2.5),
-        sigma_clipped_median(&mut ch_vals[1], 2.5),
-        sigma_clipped_median(&mut ch_vals[2], 2.5),
+        sigma_clipped_median_fast(&mut ch_vals[0], 2.5),
+        sigma_clipped_median_fast(&mut ch_vals[1], 2.5),
+        sigma_clipped_median_fast(&mut ch_vals[2], 2.5),
     ];
     let sky_noise: f64 = if luma_vals.is_empty() {
         0.0
     } else {
-        let med: f64 = combine::median(&mut luma_vals);
+        let med: f64 = f64::from(ImageMath::quantile_plane_fast(&luma_vals, &[0.5])[0]);
         for v in &mut luma_vals {
-            *v = (*v - med).abs();
+            *v = (f64::from(*v) - med).abs().min(max_f32) as f32;
         }
-        combine::median(&mut luma_vals) * MAD_TO_SIGMA
+        f64::from(ImageMath::quantile_plane_fast(&luma_vals, &[0.5])[0]) * MAD_TO_SIGMA
     };
     (sky_rgb, sky_noise)
 }

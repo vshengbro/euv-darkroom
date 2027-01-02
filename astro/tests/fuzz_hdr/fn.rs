@@ -234,6 +234,32 @@ fn all_public_astro_apis_survive_tiny_nonsquare_zero_hdr_and_nonfinite_fuzz() {
         if let Ok(out) = Astro::repair_star_cores(img, &StarRepairOptions::default()) {
             assert_all_finite(&out, name, "repair_star_cores");
         }
+        if let Ok(out) = Astro::deconvolve_wiener_psf(img, &WienerDeconvolveOptions::default()) {
+            assert_all_finite(&out, name, "deconvolve_wiener_psf");
+        }
+        if let Ok((aligned, dx, dy, peak)) =
+            Astro::align_surface_fft(img, img, ResampleFilter::Bilinear)
+        {
+            assert_all_finite(&aligned, name, "align_surface_fft");
+            assert!(dx.is_finite() && dy.is_finite() && peak.is_finite());
+        }
+        if let Ok(out) = Astro::hdr_multiscale_transform(img, &HdrMtOptions::default()) {
+            assert_all_finite(&out, name, "hdr_multiscale_transform");
+        }
+        let wcs_def: WcsSolution = WcsSolution::default();
+        if let Ok((mosaic, _wcs)) =
+            Astro::reproject_wcs_mosaic(&[(img, &wcs_def)], &WcsMosaicOptions::default())
+        {
+            assert_all_finite(&mosaic, name, "reproject_wcs_mosaic");
+        }
+        let cat_entry: SkyCatalogEntry = SkyCatalogEntry::default();
+        if let Ok(objs) =
+            Astro::project_catalog_objects(&wcs_def, img.width(), img.height(), &[cat_entry])
+        {
+            for obj in &objs {
+                assert!(obj.get_x().is_finite() && obj.get_y().is_finite());
+            }
+        }
     }
 }
 
@@ -378,4 +404,25 @@ fn extreme_hdr_narrowband_ghs_arcsinh_and_scnr_saturate_finitely() {
     let wcs_def: WcsSolution = WcsSolution::default();
     let (ra_ext, dec_ext): (f64, f64) = Astro::wcs_pixel_to_sky(&wcs_def, 1.0e12, -1.0e12).unwrap();
     assert!(ra_ext.is_finite() && dec_ext.is_finite());
+    let wiener_hdr: Rgba32FImage =
+        Astro::deconvolve_wiener_psf(&hdr_1e38, &WienerDeconvolveOptions::default()).unwrap();
+    assert_all_finite(&wiener_hdr, "hdr_1e38", "deconvolve_wiener_psf");
+    let mut wiener_rgb_opts: WienerDeconvolveOptions = WienerDeconvolveOptions::default();
+    wiener_rgb_opts.set_luma_only(false);
+    let wiener_rgb_hdr: Rgba32FImage =
+        Astro::deconvolve_wiener_psf(&hdr_1e38, &wiener_rgb_opts).unwrap();
+    assert_all_finite(&wiener_rgb_hdr, "hdr_1e38", "deconvolve_wiener_psf_rgb");
+    let (aligned_hdr, dx_h, dy_h, pk_h): (Rgba32FImage, f32, f32, f32) =
+        Astro::align_surface_fft(&hdr_1e38, &hdr_1e38, ResampleFilter::Bicubic).unwrap();
+    assert_all_finite(&aligned_hdr, "hdr_1e38", "align_surface_fft");
+    assert!(dx_h.is_finite() && dy_h.is_finite() && pk_h.is_finite());
+    let hdrmt_hdr: Rgba32FImage =
+        Astro::hdr_multiscale_transform(&max_hdr, &HdrMtOptions::default()).unwrap();
+    assert_all_finite(&hdrmt_hdr, "f32_max", "hdr_multiscale_transform");
+    let (wcs_mos_hdr, _out_w): (Rgba32FImage, WcsSolution) =
+        Astro::reproject_wcs_mosaic(&[(&hdr_1e38, &wcs_def)], &WcsMosaicOptions::default())
+            .unwrap();
+    assert_all_finite(&wcs_mos_hdr, "hdr_1e38", "reproject_wcs_mosaic");
+    let stf_hdr: Rgba32FImage = Astro::auto_stf(&max_hdr, &AutoStfOptions::default()).unwrap();
+    assert_all_finite(&stf_hdr, "f32_max", "auto_stf");
 }

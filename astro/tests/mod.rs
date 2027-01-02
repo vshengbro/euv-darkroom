@@ -8,6 +8,7 @@ mod dbe;
 mod dispersion;
 mod ephemeris_oblate;
 mod fuzz_hdr;
+mod hdrmt;
 mod local_norm;
 mod lucky;
 mod luma_wavelets;
@@ -24,6 +25,8 @@ mod stretch;
 mod tilt;
 mod wavelets;
 mod wcs;
+mod wcs_mosaic;
+mod wiener_fft;
 
 use darkroom_astro::*;
 use image::{Rgba, Rgba32FImage, metadata::Cicp};

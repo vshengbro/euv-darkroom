@@ -1,0 +1,12 @@
+pub(crate) const HDRMT_EMPTY_ERROR: &str = "image must be non-empty";
+pub(crate) const HDRMT_LAYERS_ERROR: &str = "layers must be in 2..=8";
+pub(crate) const HDRMT_ITERS_ERROR: &str = "iterations must be in 1..=5";
+pub(crate) const HDRMT_AMOUNT_ERROR: &str = "amount must be finite and in 0.0..=1.0";
+pub(crate) const HDRMT_GAMMA_ERROR: &str = "gamma must be finite and in 0.2..=4.0";
+pub(crate) const B3_K0: f32 = 0.0625;
+pub(crate) const B3_K1: f32 = 0.25;
+pub(crate) const B3_K2: f32 = 0.375;
+pub(crate) const HDRMT_COMPRESS_K: f32 = 1.6;
+pub(crate) const HDRMT_DETAIL_BOOST: f32 = 1.25;
+pub(crate) const HDRMT_MASK_CEIL: f32 = 0.30;
+pub(crate) const HDRMT_LUMA_EPS: f64 = 1.0e-12;

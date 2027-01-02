@@ -4,11 +4,16 @@ pub(crate) const PSF_SMALL_ERROR: &str =
 pub(crate) const PSF_SIGMA_ERROR: &str = "sigma must be finite and in 2.0..=12.0";
 pub(crate) const PSF_NO_STARS_ERROR: &str = "no isolated stars detected for Moffat PSF estimation";
 pub(crate) const DECONV_SIGMA_ERROR: &str = "psf_sigma must be finite and in 0.4..=6.0";
+pub(crate) const WIENER_SIGMA_ERROR: &str = "psf_sigma must be finite and in 0.4..=12.0";
+pub(crate) const WIENER_NSR_ERROR: &str = "noise_to_signal must be finite and in 0.0..=10.0";
 pub(crate) const DECONV_ITERS_ERROR: &str = "iterations must be in 1..=50";
 pub(crate) const DECONV_REG_ERROR: &str = "regularization_weight must be finite and in 0.0..=1.0";
 pub(crate) const DECONV_DERING_ERROR: &str = "deringing parameters must be finite and in 0.0..=1.0";
 pub(crate) const DECONV_KERNEL_ERROR: &str =
     "custom MoffatPsf kernel must be odd square, finite, non-negative and positive sum";
+pub(crate) const FFT_RL_MIN_KSIZE: usize = 9;
+pub(crate) const FFT_RL_MIN_PIXELS: usize = 256;
+pub(crate) const FFT_HDR_SCALE_THRESHOLD: f64 = 1.0e12;
 pub(crate) const STAMP_RAD: i32 = 7;
 pub(crate) const STAMP_SIZE: usize = 15;
 pub(crate) const STAMP_LEN: usize = 225;

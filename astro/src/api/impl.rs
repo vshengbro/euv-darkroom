@@ -858,6 +858,97 @@ impl Astro {
     ) -> Result<(f64, f64), String> {
         wcs::wcs_sky_to_pixel(wcs, ra_deg, dec_deg)
     }
+
+    /// Deconvolves optical blur in O(N log N) time using frequency-domain FFT Wiener filtering.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input image.
+    /// - `&WienerDeconvolveOptions` - PSF kernel, noise-to-signal regularization and chroma settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Wiener-deconvolved image or validation error.
+    pub fn deconvolve_wiener_psf(
+        image: &Rgba32FImage,
+        options: &WienerDeconvolveOptions,
+    ) -> Result<Rgba32FImage, String> {
+        psf_deconv::deconvolve_wiener_psf(image, options)
+    }
+
+    /// Registers and resamples a starless planetary, lunar, solar or nebula frame via FFT phase correlation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Reference linear straight-alpha frame.
+    /// - `&Rgba32FImage` - Target frame to measure and align onto `reference`.
+    /// - `ResampleFilter` - Subpixel resampling kernel applied when shifting `target`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Rgba32FImage, f32, f32, f32), String>` - `(aligned_target, dx, dy, peak_response)` or error.
+    pub fn align_surface_fft(
+        reference: &Rgba32FImage,
+        target: &Rgba32FImage,
+        filter: ResampleFilter,
+    ) -> Result<(Rgba32FImage, f32, f32, f32), String> {
+        surface_align::align_surface_fft(reference, target, filter)
+    }
+
+    /// Compresses high-dynamic-range galaxy and nebula cores via à-trous B3 wavelet HDR Multiscale Transform.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear or stretched straight-alpha input image.
+    /// - `&HdrMtOptions` - Wavelet layers, iterations, blend amount, gamma, hue and lightness-mask settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Core-compressed HDRMT image or validation error.
+    pub fn hdr_multiscale_transform(
+        image: &Rgba32FImage,
+        options: &HdrMtOptions,
+    ) -> Result<Rgba32FImage, String> {
+        hdrmt::hdr_multiscale_transform(image, options)
+    }
+
+    /// Reprojects overlapping WCS-solved FITS panels onto a shared tangent plane with feathered seam blending.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(&Rgba32FImage, &WcsSolution)]` - Non-empty slice of `(panel_image, panel_wcs)` pairs.
+    /// - `&WcsMosaicOptions` - Optional target WCS, canvas dimensions, feathering, background matching and filter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Rgba32FImage, WcsSolution), String>` - `(mosaic_image, output_wcs)` pair or validation error.
+    pub fn reproject_wcs_mosaic(
+        panels: &[(&Rgba32FImage, &WcsSolution)],
+        options: &WcsMosaicOptions,
+    ) -> Result<(Rgba32FImage, WcsSolution), String> {
+        wcs_mosaic::reproject_wcs_mosaic(panels, options)
+    }
+
+    /// Projects celestial catalog objects onto pixel coordinates with in-bounds visibility and local angular scale.
+    ///
+    /// # Arguments
+    ///
+    /// - `&WcsSolution` - Validated FITS WCS TAN+SIP plate solution.
+    /// - `u32` - Image width in pixels (`> 0`).
+    /// - `u32` - Image height in pixels (`> 0`).
+    /// - `&[SkyCatalogEntry]` - Celestial catalog objects to project.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<AnnotatedObject>, String>` - Projected same-hemisphere annotations or validation error.
+    pub fn project_catalog_objects(
+        wcs: &WcsSolution,
+        width: u32,
+        height: u32,
+        entries: &[SkyCatalogEntry],
+    ) -> Result<Vec<AnnotatedObject>, String> {
+        wcs_mosaic::project_catalog_objects(wcs, width, height, entries)
+    }
 }
 
 /// Inherent implementation of [`StackResult`].
@@ -1346,6 +1437,123 @@ impl Default for WcsSolution {
             bp_order: 0,
             ap_coeffs: Vec::new(),
             bp_coeffs: Vec::new(),
+        }
+    }
+}
+
+/// Default construction for [`MoffatPsf`].
+impl Default for MoffatPsf {
+    /// Creates a unit-energy 3x3 delta PSF placeholder ready for custom kernel assignment.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default Moffat PSF descriptor.
+    fn default() -> Self {
+        Self {
+            alpha: 1.5,
+            beta: 2.5,
+            fwhm: 2.0,
+            axis_ratio: 1.0,
+            position_angle: 0.0,
+            stars_used: 0,
+            kernel_size: 3,
+            kernel: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Default construction for [`WienerDeconvolveOptions`].
+impl Default for WienerDeconvolveOptions {
+    /// Creates luminance-only regularized FFT Wiener deconvolution defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default Wiener deconvolution configuration.
+    fn default() -> Self {
+        Self {
+            psf: None,
+            psf_sigma: DEFAULT_PSF_SIGMA,
+            noise_to_signal: DEFAULT_WIENER_NSR,
+            luma_only: true,
+            clamp_non_negative: true,
+        }
+    }
+}
+
+/// Default construction for [`HdrMtOptions`].
+impl Default for HdrMtOptions {
+    /// Creates six-layer hue-preserving lightness-masked HDR Multiscale Transform defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default HDRMT configuration.
+    fn default() -> Self {
+        Self {
+            layers: DEFAULT_HDRMT_LAYERS,
+            iterations: DEFAULT_HDRMT_ITERS,
+            amount: 1.0,
+            gamma: DEFAULT_HDRMT_GAMMA,
+            preserve_hue: true,
+            lightness_mask: true,
+        }
+    }
+}
+
+/// Default construction for [`WcsMosaicOptions`].
+impl Default for WcsMosaicOptions {
+    /// Creates auto-centered 48-pixel feathered bicubic WCS mosaic defaults with background matching.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default WCS mosaic configuration.
+    fn default() -> Self {
+        Self {
+            output_wcs: None,
+            output_width: 0,
+            output_height: 0,
+            feather_px: DEFAULT_WCS_MOSAIC_FEATHER,
+            match_background: true,
+            resample: ResampleFilter::Bicubic,
+        }
+    }
+}
+
+/// Default construction for [`SkyCatalogEntry`].
+impl Default for SkyCatalogEntry {
+    /// Creates an empty origin catalog entry.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default celestial catalog entry.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            radius_arcmin: 0.0,
+            magnitude: 0.0,
+        }
+    }
+}
+
+/// Default construction for [`AnnotatedObject`].
+impl Default for AnnotatedObject {
+    /// Creates an empty out-of-bounds projected object annotation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default projected catalog annotation.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            x: 0.0,
+            y: 0.0,
+            radius_px: 0.0,
+            arcsec_per_px: 0.0,
+            in_bounds: false,
+            magnitude: 0.0,
         }
     }
 }

@@ -303,23 +303,24 @@ fn channel_medians(image: &Rgba32FImage) -> [f64; 3] {
 fn estimate_sky_stats(luma: &[f64]) -> (f64, f64) {
     let total: usize = luma.len();
     let step: usize = (total / SAMPLE_CAP).max(1);
-    let mut samples: Vec<f64> = Vec::with_capacity(SAMPLE_CAP);
+    let mut samples: Vec<f32> = Vec::with_capacity(SAMPLE_CAP);
     let mut i: usize = 0;
+    let max_f32: f64 = f64::from(f32::MAX);
     while i < total {
         let v: f64 = luma[i];
         if v.is_finite() {
-            samples.push(v);
+            samples.push(v.clamp(-max_f32, max_f32) as f32);
         }
         i += step;
     }
     if samples.is_empty() {
         return (0.0, 0.0);
     }
-    let bg: f64 = combine::median(&mut samples);
+    let bg: f64 = f64::from(ImageMath::quantile_plane_fast(&samples, &[0.5])[0]);
     for v in &mut samples {
-        *v = (*v - bg).abs();
+        *v = (f64::from(*v) - bg).abs().min(max_f32) as f32;
     }
-    let noise: f64 = combine::median(&mut samples) * MAD_TO_SIGMA;
+    let noise: f64 = f64::from(ImageMath::quantile_plane_fast(&samples, &[0.5])[0]) * MAD_TO_SIGMA;
     (bg, noise)
 }
 
