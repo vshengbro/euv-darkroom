@@ -762,3 +762,470 @@ fn w5_bounce_302_zh_closed_tab_label_and_parallel_ai_cancel() -> Result<(), Stri
     }
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w6_cow_fork_independence_render_cache_eviction_and_exact_ram_telemetry() -> Result<(), String> {
+    Document::clear_render_cache();
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(320, 240))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    let ram_one: u64 = studio.workspace_ram_bytes();
+    assert!(
+        ram_one > 0,
+        "initial photo tab RAM telemetry must be non-zero"
+    );
+    let c1_init: [f64; 3] = probe_rgb(&mut studio, "proj-1", 160, 120)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "EN")?;
+        click_w5(&mut ui, "Fork")?;
+        assert!(
+            ui.exists(&UiSelector::ByText("Fork 2".into())),
+            "Fork button must create Fork 2 tab"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("2 Projects ·".into())),
+            "RAM pill must report 2 Projects after CoW Fork"
+        );
+    }
+    let ram_two: u64 = studio.workspace_ram_bytes();
+    assert!(
+        ram_two > ram_one,
+        "workspace RAM telemetry must increase after opening forked tab ({ram_one} -> {ram_two})"
+    );
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "develop.adjust",
+            "session_id": "proj-2",
+            "args": {"adjustments": {"exposure": 1.2}}
+        }),
+    )?;
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "layer.add",
+            "session_id": "proj-2",
+            "args": {"name": "ForkOverlay"}
+        }),
+    )?;
+    let c1_after: [f64; 3] = probe_rgb(&mut studio, "proj-1", 160, 120)?;
+    let c2_after: [f64; 3] = probe_rgb(&mut studio, "proj-2", 160, 120)?;
+    assert!(
+        (c1_after[0] - c1_init[0]).abs() < 1.0e-4,
+        "CoW fork edit corrupted original proj-1 ({c1_init:?} vs {c1_after:?})"
+    );
+    assert!(
+        c2_after[0] > c1_init[0] + 0.08,
+        "CoW fork proj-2 did not brighten independently ({c1_init:?} -> {c2_after:?})"
+    );
+    assert_eq!(layer_count(&mut studio, "proj-1")?, 1);
+    assert_eq!(layer_count(&mut studio, "proj-2")?, 2);
+    let mem_two: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "workspace.memory_stats", "args": {}}),
+    )?;
+    let hub_bytes_two: u64 = mem_two["result"]["total_bytes"].as_u64().unwrap_or(0);
+    assert!(hub_bytes_two > 0);
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(4).map_err(map_w5_err)?;
+        let close_btns: Vec<AiLayoutNode> = ui
+            .query_all(&UiSelector::ByText("×".into()))
+            .into_iter()
+            .filter(|n: &AiLayoutNode| n.get_screen_bounds().get_y() < 100.0)
+            .collect();
+        assert_eq!(
+            close_btns.len(),
+            2,
+            "expected 2 close buttons for 2 open tabs"
+        );
+        let second_close: &AiLayoutNode = close_btns
+            .last()
+            .ok_or_else(|| "missing second close button".to_owned())?;
+        ui.click(&UiSelector::ByNodeIndex(second_close.get_node_index()))
+            .map_err(map_w5_err)?;
+        ui.step_frames(4).map_err(map_w5_err)?;
+        if ui.exists(&UiSelector::ByText("放弃并关闭".into())) {
+            click_w5(&mut ui, "放弃并关闭")?;
+        }
+        wait_w5_idle(&mut ui)?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("1 Project ·".into())),
+            "closing Fork 2 must decrement RAM pill back to 1 Project"
+        );
+    }
+    let ram_after_close: u64 = studio.workspace_ram_bytes();
+    assert!(
+        ram_after_close < ram_two,
+        "closing Fork 2 must drop workspace RAM telemetry ({ram_two} -> {ram_after_close})"
+    );
+    let projects_after: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "workspace.list_projects", "args": {}}),
+    )?;
+    let sids_after: Vec<&str> = projects_after["result"]["projects"]
+        .as_array()
+        .map(|arr: &Vec<Value>| {
+            arr.iter()
+                .filter_map(|v: &Value| v["session_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !sids_after.contains(&"proj-2"),
+        "closed Fork 2 session proj-2 must be removed from hub: {sids_after:?}"
+    );
+    assert!(sids_after.contains(&"proj-1"));
+    let c1_final: [f64; 3] = probe_rgb(&mut studio, "proj-1", 160, 120)?;
+    assert!((c1_final[0] - c1_init[0]).abs() < 1.0e-4);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w6_shared_video_workspace_cache_pool_and_raii_eviction_on_close() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(192, 128))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    let s0: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert_eq!(s0.get_used_bytes(), 0);
+    assert_eq!(s0.get_entry_count(), 0);
+    assert_eq!(s0.get_max_bytes(), 256 * 1024 * 1024);
+    assert_eq!(s0.get_max_project_bytes(), 128 * 1024 * 1024);
+    let base_ram: u64 = studio.workspace_ram_bytes();
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "EN")?;
+        click_w5(&mut ui, "+Video")?;
+    }
+    let s1: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert!(
+        s1.get_entry_count() >= 1 && s1.get_used_bytes() > 0,
+        "opening first Video tab must populate shared VideoWorkspaceCache: {s1:?}"
+    );
+    let ram_v1: u64 = studio.workspace_ram_bytes();
+    assert!(
+        ram_v1 >= base_ram + s1.get_used_bytes() as u64,
+        "workspace RAM must include shared VideoWorkspaceCache resident bytes ({base_ram} + {} <= {ram_v1})",
+        s1.get_used_bytes()
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w5(&mut ui, "+Video")?;
+    }
+    let s2: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert!(
+        s2.get_entry_count() > s1.get_entry_count() && s2.get_used_bytes() > s1.get_used_bytes(),
+        "second Video tab must share VideoWorkspaceCache without evicting first tab ({s1:?} -> {s2:?})"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w5(&mut ui, "Fork")?;
+    }
+    let s3: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert!(
+        s3.get_entry_count() > s2.get_entry_count() && s3.get_used_bytes() > s2.get_used_bytes(),
+        "forked Video tab must occupy its own project_id in shared VideoWorkspaceCache ({s2:?} -> {s3:?})"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w5(&mut ui, "[V] Video 2")?;
+        click_w5(&mut ui, "Video")?;
+        click_w5(&mut ui, "[V] Video 3")?;
+        click_w5(&mut ui, "Video")?;
+    }
+    for _ in 0..80 {
+        if studio.workspace_video_cache_stats().get_hits() > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(12));
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step().map_err(map_w5_err)?;
+    }
+    let s_hits: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert!(
+        s_hits.get_hits() > 0,
+        "switching between cached Video tabs must record O(1) hits in shared VideoWorkspaceCache: {s_hits:?}"
+    );
+    let mut prev_bytes: usize = s_hits.get_used_bytes();
+    for _ in 0..3 {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(4).map_err(map_w5_err)?;
+        let close_btns: Vec<AiLayoutNode> = ui
+            .query_all(&UiSelector::ByText("×".into()))
+            .into_iter()
+            .filter(|n: &AiLayoutNode| n.get_screen_bounds().get_y() < 100.0)
+            .collect();
+        let last_close: &AiLayoutNode = close_btns
+            .last()
+            .ok_or_else(|| "missing video tab close button".to_owned())?;
+        ui.click(&UiSelector::ByNodeIndex(last_close.get_node_index()))
+            .map_err(map_w5_err)?;
+        ui.step_frames(4).map_err(map_w5_err)?;
+        wait_w5_idle(&mut ui)?;
+        let cur: usize = studio.workspace_video_cache_stats().get_used_bytes();
+        assert!(
+            cur < prev_bytes,
+            "closing a Video tab must immediately evict its cached frames ({prev_bytes} -> {cur})"
+        );
+        prev_bytes = cur;
+    }
+    let s_end: WorkspaceCacheStats = studio.workspace_video_cache_stats();
+    assert_eq!(
+        s_end.get_used_bytes(),
+        0,
+        "closing all Video tabs must evict VideoWorkspaceCache back to 0 bytes: {s_end:?}"
+    );
+    assert_eq!(s_end.get_entry_count(), 0);
+    assert_eq!(studio.workspace_ram_bytes(), base_ram);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w6_concurrent_agent_hub_parallel_jobs_workspace_tools_and_shared_mcp_batch() -> Result<(), String>
+{
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(192, 128))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "EN")?;
+        click_w5(&mut ui, "+Photo")?;
+        click_w5(&mut ui, "+Video")?;
+        click_w5(&mut ui, "Canvas 1")?;
+    }
+    let projects: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "workspace.list_projects", "args": {}}),
+    )?;
+    assert!(projects["result"]["photo_count"].as_u64().unwrap_or(0) >= 2);
+    assert!(projects["result"]["video_count"].as_u64().unwrap_or(0) >= 1);
+    let mem_stats: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "workspace.memory_stats", "args": {}}),
+    )?;
+    assert!(mem_stats["result"]["total_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(mem_stats["result"]["session_count"].as_u64().unwrap_or(0) >= 5);
+    let p1_init: [f64; 3] = probe_rgb(&mut studio, "proj-1", 64, 48)?;
+    let p2_init: [f64; 3] = probe_rgb(&mut studio, "proj-2", 64, 48)?;
+    let par_exec: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "parallel.execute",
+            "args": {
+                "concurrency": 4,
+                "tasks": [
+                    {
+                        "id": "brighten_p1",
+                        "tool": "develop.adjust",
+                        "session_id": "proj-1",
+                        "args": {"adjustments": {"exposure": 1.0}}
+                    },
+                    {
+                        "id": "darken_p2",
+                        "tool": "develop.adjust",
+                        "session_id": "proj-2",
+                        "args": {"adjustments": {"exposure": -1.0}}
+                    }
+                ]
+            }
+        }),
+    )?;
+    assert_eq!(par_exec["result"]["succeeded"].as_u64(), Some(2));
+    assert!(par_exec["result"]["wall_ms"].as_f64().is_some());
+    let p1_par: [f64; 3] = probe_rgb(&mut studio, "proj-1", 64, 48)?;
+    let p2_par: [f64; 3] = probe_rgb(&mut studio, "proj-2", 64, 48)?;
+    let lp_par: [f64; 3] = probe_rgb(&mut studio, "live-photo", 64, 48)?;
+    assert!(
+        p1_par[0] > p1_init[0] + 0.08,
+        "parallel.execute did not brighten proj-1 ({p1_init:?} -> {p1_par:?})"
+    );
+    assert!(
+        p2_par[0] < p2_init[0] - 0.02,
+        "parallel.execute did not darken proj-2 ({p2_init:?} -> {p2_par:?})"
+    );
+    assert!(
+        (lp_par[0] - p1_par[0]).abs() < 1.0e-3,
+        "live-photo desynced from active proj-1 after parallel.execute"
+    );
+    let map_res: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "parallel.map_sessions",
+            "args": {
+                "session_ids": ["proj-1", "proj-2"],
+                "tool": "develop.adjust",
+                "args": {"adjustments": {"contrast": 0.25}}
+            }
+        }),
+    )?;
+    assert_eq!(map_res["result"]["succeeded"].as_u64(), Some(2));
+    let p2_layers_before: usize = layer_count(&mut studio, "proj-2")?;
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "workspace.transfer_layer",
+            "args": {
+                "source_session_id": "proj-1",
+                "target_session_id": "proj-2",
+                "name": "HubTransfer"
+            }
+        }),
+    )?;
+    assert_eq!(layer_count(&mut studio, "proj-2")?, p2_layers_before + 1);
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "workspace.transfer_grade",
+            "args": {
+                "source_session_id": "proj-1",
+                "target_session_id": "proj-2",
+                "strength": 0.8
+            }
+        }),
+    )?;
+    let p2_before_job: [f64; 3] = probe_rgb(&mut studio, "proj-2", 64, 48)?;
+    let submitted: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({
+            "tool": "jobs.submit",
+            "args": {
+                "tool": "develop.adjust",
+                "session_id": "proj-2",
+                "args": {"adjustments": {"exposure": 0.9}},
+                "label": "async_brighten_p2"
+            }
+        }),
+    )?;
+    let job_id: String = submitted["result"]["job_id"]
+        .as_str()
+        .ok_or_else(|| format!("missing job_id in {submitted}"))?
+        .to_owned();
+    let _: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "jobs.status", "args": {"job_id": job_id}}),
+    )?;
+    let awaited: Value = dispatch_w5_ok(
+        &mut studio,
+        json!({"tool": "jobs.await", "args": {"job_id": job_id, "timeout_ms": 10000}}),
+    )?;
+    assert_eq!(awaited["result"]["status"].as_str(), Some("completed"));
+    assert_eq!(awaited["result"]["ok"].as_bool(), Some(true));
+    let p2_after_job: [f64; 3] = probe_rgb(&mut studio, "proj-2", 64, 48)?;
+    assert!(
+        p2_after_job[0] > p2_before_job[0] + 0.05,
+        "completed jobs.submit/await did not sync back into live Tab 2 ({p2_before_job:?} -> {p2_after_job:?})"
+    );
+    let batch_req: String = json!([
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {"name": "workspace.memory_stats", "arguments": {}}
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {"name": "inspect.probe_color", "arguments": {"session_id": "proj-1", "x": 64, "y": 48}}
+        }
+    ])
+    .to_string();
+    let batch_raw: String = studio
+        .dispatch_mcp_line(&batch_req)
+        .ok_or_else(|| "missing MCP batch reply".to_owned())?;
+    let batch_val: Value = from_str::<Value>(&batch_raw).map_err(|e| e.to_string())?;
+    let batch_arr: &Vec<Value> = batch_val
+        .as_array()
+        .ok_or_else(|| format!("expected JSON-RPC batch array, got {batch_raw}"))?;
+    assert_eq!(batch_arr.len(), 2);
+    assert_eq!(batch_arr[0]["id"].as_i64(), Some(101));
+    assert_eq!(batch_arr[1]["id"].as_i64(), Some(102));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w6_live_288_tools_30_recipes_and_light_dark_zero_anomaly_qa() -> Result<(), String> {
+    let live_tools: usize = ToolCatalog::all().len();
+    assert_eq!(live_tools, 288, "expected 288 registered agent tools");
+    let doc: Document = Document::new(synthetic_w5_warm_gradient(256, 192))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w5_err)?;
+        click_w5(&mut ui, "EN")?;
+        click_w5(&mut ui, "+Photo")?;
+        click_w5(&mut ui, "Canvas 1")?;
+        click_w5(&mut ui, "Dual Project")?;
+        assert_zero_w5_anomalies(&mut ui, "w6_dual_dark_en");
+        click_w5(&mut ui, "Agent")?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("288 Tools · 30 Recipes".into())),
+            "Agent Console must display live 288 Tools and 30 Recipes"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByText("30 PRO AI RECIPES".into())),
+            "Agent Console must display dynamic 30 PRO AI RECIPES header"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("1/30 ·".into())),
+            "Recipe pager must show 1/30"
+        );
+        click_w5(&mut ui, "◀")?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("30/30 ·".into())),
+            "Stepping left from 1/30 must wrap to 30/30"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByText("cinema_lut_authoring".into())),
+            "30th recipe must expose cinema_lut_authoring"
+        );
+        click_w5(&mut ui, "Inspect Tool Schema")?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("288 tools · 30 recipes".into())),
+            "Inspect Tool Schema must report live 288 tools and 30 recipes"
+        );
+        assert_zero_w5_anomalies(&mut ui, "w6_agent_288_30_dark_en");
+        if let Some(shot_dir) = var_os("DARKROOM_W6_SCREENSHOT_DIR") {
+            save_w5_png(
+                &ui,
+                Path::new(&shot_dir),
+                "w6_agent_288_30_dark_en_1440x900.png",
+            )?;
+        }
+        click_w5(&mut ui, "Light")?;
+        assert_zero_w5_anomalies(&mut ui, "w6_agent_288_30_light_en");
+        if let Some(shot_dir) = var_os("DARKROOM_W6_SCREENSHOT_DIR") {
+            save_w5_png(
+                &ui,
+                Path::new(&shot_dir),
+                "w6_agent_288_30_light_en_1440x900.png",
+            )?;
+        }
+    }
+    let en_leaks: Vec<String> = collect_w5_en_cjk_leaks(&studio);
+    assert!(
+        en_leaks.is_empty(),
+        "W6 Agent Console EN mode leaked CJK: {en_leaks:?}"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w5(&mut ui, "中")?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("288 工具 · 30 方案".into())),
+            "ZH Agent Console must show live 288 工具 · 30 方案"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("30 套商业级 AI 方案".into())),
+            "ZH Agent Console must show live 30 套商业级 AI 方案"
+        );
+        assert_zero_w5_anomalies(&mut ui, "w6_agent_288_30_light_zh");
+        click_w5(&mut ui, "返回照片")?;
+        assert_zero_w5_anomalies(&mut ui, "w6_dual_light_zh");
+    }
+    Ok(())
+}

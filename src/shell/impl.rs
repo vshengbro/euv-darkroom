@@ -96,6 +96,7 @@ impl Darkroom {
                 let studio: Studio =
                     Self::session_with_document(width, height, headless, placeholder)?;
                 let d: Desk = studio.get_desk();
+                d.attach_shared_video_pools(&mut vs);
                 let _: bool = d.extras.video_clip.set(first_clip);
                 let _: bool = d.extras.video.set(vs);
                 let _: bool = d.extras.workspace.set(WorkspaceMode::VideoStudio);
@@ -169,12 +170,32 @@ impl Darkroom {
 
 /// Protect windowed applications and browser sessions from accidental dismissal.
 impl Studio {
-    /// Returns the complete self-describing 92-tool JSON Schema catalog for AI Agents.
+    /// Returns the complete self-describing JSON Schema catalog for AI Agents.
     ///
     /// # Returns
     /// - `String` - JSON array of tool schemas.
     pub fn agent_schema() -> String {
         ToolCatalog::schema_json()
+    }
+
+    /// Returns the live single-process workspace RAM footprint in bytes across all open projects and shared video frame caches.
+    ///
+    /// # Returns
+    /// - `u64` - Total workspace memory footprint in bytes.
+    pub fn workspace_ram_bytes(&self) -> u64 {
+        self.get_desk().total_workspace_ram_bytes()
+    }
+
+    /// Returns a live atomic telemetry snapshot of Studio's shared multi-project [`VideoWorkspaceCache`].
+    ///
+    /// # Returns
+    /// - `WorkspaceCacheStats` - Resident bytes, entry count, hits, misses, evictions, and budgets.
+    pub fn workspace_video_cache_stats(&self) -> WorkspaceCacheStats {
+        self.get_desk()
+            .get_extras()
+            .get_video_cache()
+            .get_untracked()
+            .stats()
     }
 
     /// Executes an `AgentRequest` JSON payload live against this mounted GUI Studio session.
@@ -227,6 +248,7 @@ impl Studio {
                 .next()
                 .map_or(0, |c: &VideoClip| c.get_id());
             let mut vs: VideoSession = VideoSession::new(proj);
+            d.attach_shared_video_pools(&mut vs);
             vs.mark_saved();
             let _: bool = d.extras.video_clip.set(first_clip);
             let _: bool = d.extras.video.set(vs);

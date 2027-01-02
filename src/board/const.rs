@@ -39,3 +39,6 @@ pub(crate) const RGB_UNCHANGED: &str = "对齐未改变像素 · 未写入历史
 pub(crate) const RGB_TRIAL: &str = "对齐预览 · 尚未写入";
 pub(crate) const RGB_UNCERTAIN: &str = "无法可靠测量 · 请手动调整红蓝偏移";
 pub(crate) const WAVE_TAB: usize = 4;
+pub(crate) const WORKSPACE_VIDEO_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const WORKSPACE_VIDEO_CACHE_PROJ_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const WORKSPACE_STREAM_DECODER_POOL_MAX: usize = 8;

@@ -49,8 +49,9 @@ use {
     canvas::*,
     controls::*,
     darkroom_agent::{
-        AgentEngine, AgentUiBridge, InMemoryUiBridge, McpServer, SessionEntry, SessionPayload,
-        ToolCatalog, ToolDefinition, UiBridgeEvent, UiViewState,
+        AgentEngine, AgentRequest, AgentResponse, AgentUiBridge, ConcurrentAgentHub,
+        InMemoryUiBridge, SessionEntry, SessionPayload, SharedMcpServer, ToolCatalog,
+        ToolDefinition, UiBridgeEvent, UiViewState,
     },
     darkroom_astro::{
         Astro, AutoStfOptions, Combine, CometOptions, DbeOptions, DeconvolveOptions,
@@ -79,10 +80,11 @@ use {
         AnimParam, AspectPreset, AudioEffects, AudioIo, AudioTrack, ClipKind, ClipTransform,
         ClipTransition, CompressorSettings, EncodePreset, EqBand, ExportBitDepth, HwAccel,
         KeyframeInterp, KeyframeTrack, LimiterSettings, LoudnessReport, MaskKeyframe, MaskShape,
-        NoiseGateSettings, ScalarKeyframe, SidechainDucking, SubtitleCue, SubtitleFormat,
-        SubtitleTrack, TimelineMarker, TimelineProject, TitlePreset, TrackPatch, TrackPoint,
-        TransitionKind, VideoClip, VideoCodec, VideoEffect, VideoExportOptions, VideoIo, VideoMask,
-        VideoPsGrade, VideoSession, VideoTrack, VideoTracker,
+        NoiseGateSettings, ScalarKeyframe, SidechainDucking, StreamingDecoderPool, SubtitleCue,
+        SubtitleFormat, SubtitleTrack, TimelineMarker, TimelineProject, TitlePreset, TrackPatch,
+        TrackPoint, TransitionKind, VideoClip, VideoCodec, VideoEffect, VideoExportOptions,
+        VideoIo, VideoMask, VideoPsGrade, VideoSession, VideoTrack, VideoTracker,
+        VideoWorkspaceCache, WorkspaceCacheStats,
     },
     euv::*,
     euv_ui::*,
@@ -149,7 +151,7 @@ type WebDocument = web_sys::Document;
 type WebEvent = web_sys::Event;
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    rayon::{current_num_threads, prelude::IntoParallelIterator},
+    rayon::current_num_threads,
     serde_json::to_string_pretty,
     std::{
         cell::RefCell,

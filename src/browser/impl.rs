@@ -62,7 +62,7 @@ impl WebStudio {
         drop(encoder);
         Ok(bytes)
     }
-    /// Returns the full self-describing 204+ tool JSON Schema catalog for Web AI Agents.
+    /// Returns the full self-describing JSON Schema catalog for Web AI Agents.
     ///
     /// # Returns
     ///
@@ -353,6 +353,7 @@ impl WebStudio {
                 .next()
                 .map_or(0, |c: &VideoClip| c.get_id());
             let mut vs: VideoSession = VideoSession::new(proj);
+            desk.attach_shared_video_pools(&mut vs);
             vs.mark_saved();
             let _: bool = desk.extras.video_clip.set(first_clip);
             let _: bool = desk.extras.video.set(vs);

@@ -1236,10 +1236,11 @@ fn draw_dual_project(d: Desk, bounds: Rect, list: &mut DisplayList) -> bool {
                 .unwrap_or_else(|| tab_b.snapshot.buffer.clone()),
         ),
         ProjectKind::Video => tab_b.video_frame.clone().or_else(|| {
-            tab_b.video.clone().and_then(|mut vs: VideoSession| {
+            tab_b.video.as_ref().and_then(|vs: &Arc<VideoSession>| {
                 let t: f64 = vs.get_project().get_playhead_sec();
-                vs.render_frame_at(t)
+                vs.render_frames_parallel(&[t])
                     .ok()
+                    .and_then(|mut frames: Vec<Rgba32FImage>| frames.pop())
                     .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f))
             })
         }),

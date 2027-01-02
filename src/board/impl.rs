@@ -10,8 +10,17 @@ impl Desk {
     pub(crate) fn create(initial: Arc<Snapshot>) -> Self {
         let (w, h): (u32, u32) = initial.doc.active_image().dimensions();
         let before_img: ImageBuffer = initial.mapped.as_ref().unwrap_or(&initial.buffer).clone();
-        let (ui_bridge, agent_engine): (Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>) =
-            agent_ui::create_live_engine_pair();
+        let (ui_bridge, agent_hub): (Arc<Mutex<InMemoryUiBridge>>, Arc<ConcurrentAgentHub>) =
+            agent_ui::create_live_hub_pair();
+        let video_cache: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(
+            WORKSPACE_VIDEO_CACHE_MAX_BYTES,
+            WORKSPACE_VIDEO_CACHE_PROJ_BYTES,
+        ));
+        let video_pool: Arc<StreamingDecoderPool> =
+            Arc::new(StreamingDecoderPool::new(WORKSPACE_STREAM_DECODER_POOL_MAX));
+        let mut initial_video: VideoSession = video_studio::initial_session();
+        initial_video.attach_shared_cache(Arc::clone(&video_cache));
+        initial_video.attach_stream_pool(Arc::clone(&video_pool));
         let initial_ram: u64 = estimate_tab_ram_bytes(ProjectKind::Photo, &initial, None, None);
         let initial_tab: DocumentTab = DocumentTab {
             id: 1,
@@ -38,7 +47,9 @@ impl Desk {
                 light_theme: Signal::new(false),
                 studio_theme: Signal::new(StudioTheme::Dark),
                 locale: Signal::new(StudioLocale::Zh),
-                video: Signal::new(video_studio::initial_session()),
+                video_cache: Signal::new(video_cache),
+                video_pool: Signal::new(video_pool),
+                video: Signal::new(initial_video),
                 video_frame: Signal::new(None),
                 video_playing: Signal::new(false),
                 video_clip: Signal::new(0),
@@ -117,7 +128,8 @@ impl Desk {
                 sub_preview: Signal::new(String::new()),
                 sub_format: Signal::new(0),
                 ui_bridge: Signal::new(ui_bridge),
-                agent_engine: Signal::new(agent_engine),
+                agent_hub: Signal::new(agent_hub),
+                hub_synced_revs: Signal::new(BTreeMap::new()),
                 ui_bridge_badge: Signal::new(None),
                 macro_recording: Signal::new(false),
                 macro_name: Signal::new(agent_ui::AGENT_MACRO_DEFAULT_NAME.to_owned()),
@@ -332,17 +344,33 @@ impl Desk {
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(active).map_or(1, |t: &DocumentTab| t.id))
     }
-    /// Return the total estimated single-process RAM usage across all open project tabs.
+    /// Attach Studio's shared [`VideoWorkspaceCache`] and [`StreamingDecoderPool`] to a [`VideoSession`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut VideoSession` - Target video session receiving shared pool handles.
+    pub(crate) fn attach_shared_video_pools(self, vs: &mut VideoSession) {
+        vs.attach_shared_cache(self.get_extras().get_video_cache().get_untracked());
+        vs.attach_stream_pool(self.get_extras().get_video_pool().get_untracked());
+    }
+    /// Return the total live single-process RAM usage across all open project tabs and shared video frame caches.
     ///
     /// # Returns
     ///
-    /// - `u64`: Summed RAM estimate in bytes.
+    /// - `u64`: Summed live memory footprint in bytes.
     pub(crate) fn total_workspace_ram_bytes(self) -> u64 {
-        self.get_extras()
+        let tabs_bytes: u64 = self
+            .get_extras()
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| {
                 tabs.iter().map(|t: &DocumentTab| t.ram_bytes).sum()
-            })
+            });
+        let video_cache_bytes: u64 = self
+            .get_extras()
+            .get_video_cache()
+            .get_untracked()
+            .used_bytes() as u64;
+        tabs_bytes.saturating_add(video_cache_bytes)
     }
     /// Resolve the secondary tab index displayed in Pane B when Dual-Project Split View is active.
     ///
@@ -421,11 +449,17 @@ impl Desk {
                         ProjectKind::Video => {
                             let next_dirty: bool = v_session.is_dirty();
                             let vid_diff: bool =
-                                tab.video.as_ref().is_none_or(|prev: &VideoSession| {
+                                tab.video.as_deref().is_none_or(|prev: &VideoSession| {
                                     prev.get_revision() != v_session.get_revision()
                                         || prev.get_cache_epoch() != v_session.get_cache_epoch()
                                         || prev.get_project() != v_session.get_project()
                                 });
+                            if vid_diff {
+                                let mut synced_vs: VideoSession = v_session;
+                                self.attach_shared_video_pools(&mut synced_vs);
+                                tab.video = Some(Arc::new(synced_vs));
+                                changed = true;
+                            }
                             if vid_diff
                                 || tab.dirty != next_dirty
                                 || (tab.zoom - v_zoom).abs() > 1.0e-5
@@ -434,7 +468,6 @@ impl Desk {
                                 || tab.video_frame.is_some() != v_frame.is_some()
                             {
                                 tab.dirty = next_dirty;
-                                tab.video = Some(v_session);
                                 tab.video_frame = v_frame;
                                 tab.zoom = v_zoom;
                                 tab.pan = v_pan;
@@ -445,7 +478,7 @@ impl Desk {
                     let next_ram: u64 = estimate_tab_ram_bytes(
                         tab.kind,
                         &tab.snapshot,
-                        tab.video.as_ref(),
+                        tab.video.as_deref(),
                         tab.video_frame.as_ref(),
                     );
                     if tab.ram_bytes != next_ram {
@@ -534,11 +567,12 @@ impl Desk {
         let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
         let title: String = format!("{} {next_id}", i18n::L_VIDEO_TAB_PREFIX.0);
         let mut vs: VideoSession = video_studio::initial_session();
+        self.attach_shared_video_pools(&mut vs);
         let t: f64 = vs.get_project().get_playhead_sec();
         let vframe: Option<ImageBuffer> = vs
-            .render_frame_at(t)
+            .render_frame_cached_at(t)
             .ok()
-            .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+            .map(|f: Arc<Rgba32FImage>| video_studio::rgba32f_to_buffer(&f));
         let Some(fallback_snap) = self.get_shot().try_get_untracked() else {
             return;
         };
@@ -551,12 +585,14 @@ impl Desk {
             Some(&vs),
             vframe.as_ref(),
         );
+        let vs_arc: Arc<VideoSession> = Arc::new(vs);
+        let mirror_vs: VideoSession = (*vs_arc).clone();
         let tab: DocumentTab = DocumentTab {
             id: next_id,
             kind: ProjectKind::Video,
             title,
             snapshot: fallback_snap,
-            video: Some(vs.clone()),
+            video: Some(vs_arc),
             video_frame: vframe.clone(),
             before: before_img,
             stretch: None,
@@ -580,7 +616,7 @@ impl Desk {
                 true
             });
         let _: bool = self.get_extras().get_active_tab().set(next_idx);
-        let _: bool = self.get_extras().get_video().set(vs);
+        let _: bool = self.get_extras().get_video().set(mirror_vs);
         let _: bool = self.get_extras().get_video_frame().set(vframe);
         let _: bool = self.get_extras().get_video_zoom().set_if_changed(1.0);
         let _: bool = self.get_extras().get_video_pan().set_if_changed((0.0, 0.0));
@@ -616,6 +652,46 @@ impl Desk {
         let _: bool = self.get_extras().get_next_tab_id().set(next_id + 1);
         cloned.id = next_id;
         cloned.title = format!("{} {next_id}", i18n::L_FORK_PREFIX.0);
+        match cloned.kind {
+            ProjectKind::Photo => {
+                let forked_doc: Document = cloned.snapshot.doc.fork_cow();
+                let forked_snap: Arc<Snapshot> = Arc::new(Snapshot {
+                    doc: forked_doc,
+                    buffer: cloned.snapshot.buffer.clone(),
+                    mapped: cloned.snapshot.mapped.clone(),
+                    hist: cloned.snapshot.hist,
+                    hist_texture: cloned.snapshot.hist_texture.clone(),
+                    ants_texture: cloned.snapshot.ants_texture.clone(),
+                    rubylith_texture: cloned.snapshot.rubylith_texture.clone(),
+                    render_ms: 0.0,
+                    range: cloned.snapshot.range,
+                    description: cloned.snapshot.description.clone(),
+                    stack: cloned.snapshot.stack.clone(),
+                });
+                cloned.ram_bytes =
+                    estimate_tab_ram_bytes(ProjectKind::Photo, &forked_snap, None, None);
+                cloned.snapshot = forked_snap;
+            }
+            ProjectKind::Video => {
+                if let Some(src_vs) = cloned.video.as_ref() {
+                    let mut forked_vs: VideoSession = (**src_vs).clone();
+                    self.attach_shared_video_pools(&mut forked_vs);
+                    let t: f64 = forked_vs.get_project().get_playhead_sec();
+                    let vframe: Option<ImageBuffer> = forked_vs
+                        .render_frame_cached_at(t)
+                        .ok()
+                        .map(|f: Arc<Rgba32FImage>| video_studio::rgba32f_to_buffer(&f));
+                    cloned.video_frame = vframe.or(cloned.video_frame);
+                    cloned.ram_bytes = estimate_tab_ram_bytes(
+                        ProjectKind::Video,
+                        &cloned.snapshot,
+                        Some(&forked_vs),
+                        cloned.video_frame.as_ref(),
+                    );
+                    cloned.video = Some(Arc::new(forked_vs));
+                }
+            }
+        }
         let mut next_idx: usize = 0;
         let _: bool = self
             .get_extras()
@@ -722,9 +798,11 @@ impl Desk {
         };
         let ref_img: Option<Rgba32FImage> = match tab_a.kind {
             ProjectKind::Photo => Some(tab_a.snapshot.doc.render()),
-            ProjectKind::Video => tab_a.video.clone().and_then(|mut vs: VideoSession| {
+            ProjectKind::Video => tab_a.video.as_ref().and_then(|vs: &Arc<VideoSession>| {
                 let t: f64 = vs.get_project().get_playhead_sec();
-                vs.render_frame_at(t).ok()
+                vs.render_frames_parallel(&[t])
+                    .ok()
+                    .and_then(|mut frames: Vec<Rgba32FImage>| frames.pop())
             }),
         };
         let Some(reference) = ref_img else {
@@ -748,9 +826,11 @@ impl Desk {
                 }
             }
             ProjectKind::Video => {
-                if let Some(mut vs_b) = tab_b.video.clone() {
+                if let Some(src_vs_b) = tab_b.video.as_ref() {
+                    let mut vs_b: VideoSession = (**src_vs_b).clone();
+                    self.attach_shared_video_pools(&mut vs_b);
                     let t: f64 = vs_b.get_project().get_playhead_sec();
-                    if let Ok(target) = vs_b.render_frame_at(t) {
+                    if let Ok(target) = vs_b.render_frame_cached_at(t) {
                         let matched: Rgba32FImage =
                             VideoIo::match_clip_color(&target, &reference, 0.75);
                         let buf: ImageBuffer = video_studio::rgba32f_to_buffer(&matched);
@@ -775,6 +855,7 @@ impl Desk {
                             );
                             let _: Result<u64, String> = vs_b.add_video_clip(tr_id, clip);
                         }
+                        let _: Result<Arc<Rgba32FImage>, String> = vs_b.render_frame_cached_at(t);
                         tab_b.video_frame = Some(buf);
                         tab_b.dirty = true;
                         tab_b.ram_bytes = estimate_tab_ram_bytes(
@@ -783,7 +864,7 @@ impl Desk {
                             Some(&vs_b),
                             tab_b.video_frame.as_ref(),
                         );
-                        tab_b.video = Some(vs_b);
+                        tab_b.video = Some(Arc::new(vs_b));
                     }
                 }
             }
@@ -821,9 +902,11 @@ impl Desk {
         };
         let src_img: Option<Rgba32FImage> = match tab_a.kind {
             ProjectKind::Photo => Some(tab_a.snapshot.doc.active_image().clone()),
-            ProjectKind::Video => tab_a.video.clone().and_then(|mut vs: VideoSession| {
+            ProjectKind::Video => tab_a.video.as_ref().and_then(|vs: &Arc<VideoSession>| {
                 let t: f64 = vs.get_project().get_playhead_sec();
-                vs.render_frame_at(t).ok()
+                vs.render_frames_parallel(&[t])
+                    .ok()
+                    .and_then(|mut frames: Vec<Rgba32FImage>| frames.pop())
             }),
         };
         let Some(layer_pixels) = src_img else {
@@ -848,7 +931,9 @@ impl Desk {
                 }
             }
             ProjectKind::Video => {
-                if let Some(mut vs_b) = tab_b.video.clone() {
+                if let Some(src_vs_b) = tab_b.video.as_ref() {
+                    let mut vs_b: VideoSession = (**src_vs_b).clone();
+                    self.attach_shared_video_pools(&mut vs_b);
                     let src_id: String = format!("layer-from-tab-{}", tab_a.id);
                     let t: f64 = vs_b.get_project().get_playhead_sec();
                     vs_b.register_memory_source(src_id.clone(), vec![layer_pixels]);
@@ -872,9 +957,9 @@ impl Desk {
                         let _: Result<u64, String> = vs_b.add_video_clip(tr_id, clip);
                     }
                     let vframe: Option<ImageBuffer> = vs_b
-                        .render_frame_at(t)
+                        .render_frame_cached_at(t)
                         .ok()
-                        .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                        .map(|f: Arc<Rgba32FImage>| video_studio::rgba32f_to_buffer(&f));
                     tab_b.video_frame = vframe;
                     tab_b.dirty = true;
                     tab_b.ram_bytes = estimate_tab_ram_bytes(
@@ -883,7 +968,7 @@ impl Desk {
                         Some(&vs_b),
                         tab_b.video_frame.as_ref(),
                     );
-                    tab_b.video = Some(vs_b);
+                    tab_b.video = Some(Arc::new(vs_b));
                 }
             }
         }
@@ -940,9 +1025,10 @@ impl Desk {
     pub(crate) fn apply_tab_video(
         self,
         tab_id: u64,
-        vs: VideoSession,
+        mut vs: VideoSession,
         frame_buf: Option<ImageBuffer>,
     ) {
+        self.attach_shared_video_pools(&mut vs);
         if self.active_tab_id() == tab_id {
             if let Some(buf) = frame_buf.clone() {
                 let _: bool = self.get_extras().get_video_frame().set(Some(buf));
@@ -964,7 +1050,7 @@ impl Desk {
                         Some(&vs),
                         tab.video_frame.as_ref(),
                     );
-                    tab.video = Some(vs);
+                    tab.video = Some(Arc::new(vs));
                     return true;
                 }
                 false
@@ -1010,12 +1096,13 @@ impl Desk {
         }
         let mut next_active: usize = self.get_extras().get_active_tab().get_untracked();
         let mut remaining: usize = 0;
+        let mut removed_tab: Option<DocumentTab> = None;
         let _: bool = self
             .get_extras()
             .get_tabs()
             .update(|tabs: &mut Vec<DocumentTab>| {
                 if index < tabs.len() && tabs.len() > 1 {
-                    let _: DocumentTab = tabs.remove(index);
+                    removed_tab = Some(tabs.remove(index));
                     remaining = tabs.len();
                     if next_active > index {
                         next_active = next_active.saturating_sub(1);
@@ -1026,6 +1113,20 @@ impl Desk {
                 }
                 false
             });
+        let closed_was_video: bool = if let Some(removed) = removed_tab {
+            match removed.kind {
+                ProjectKind::Photo => {
+                    removed.snapshot.doc.evict_render_cache();
+                    false
+                }
+                ProjectKind::Video => {
+                    drop(removed);
+                    true
+                }
+            }
+        } else {
+            false
+        };
         if remaining < 2 {
             let _: bool = self.get_extras().get_dual_project().set_if_changed(false);
             let _: bool = self
@@ -1052,7 +1153,15 @@ impl Desk {
             .get_tabs()
             .with_ref(|tabs: &Vec<DocumentTab>| tabs.get(next_active).cloned());
         if let Some(tab) = restored {
+            let next_is_video: bool = tab.kind == ProjectKind::Video;
             self.activate_tab_record(tab);
+            if closed_was_video && !next_is_video {
+                let mut idle_vs: VideoSession = video_studio::initial_session();
+                self.attach_shared_video_pools(&mut idle_vs);
+                let _: bool = self.get_extras().get_video().set(idle_vs);
+                let _: bool = self.get_extras().get_video_frame().set(None);
+                agent_ui::reset_live_video_session(self);
+            }
         }
     }
     /// Activate a stored [`DocumentTab`] record onto live Studio signals in O(1) time.
@@ -1094,7 +1203,7 @@ impl Desk {
                         .set(WorkspaceMode::VideoStudio);
                 }
                 if let Some(vs) = tab.video {
-                    let _: bool = self.get_extras().get_video().set(vs);
+                    let _: bool = self.get_extras().get_video().set((*vs).clone());
                 }
                 let _: bool = self.get_extras().get_video_frame().set(tab.video_frame);
                 let _: bool = self.get_extras().get_video_zoom().set_if_changed(tab.zoom);

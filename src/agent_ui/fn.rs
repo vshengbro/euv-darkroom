@@ -18,32 +18,357 @@ pub(crate) fn lock_bridge(
     }
 }
 
-/// Locks Studio's persistent [`AgentEngine`] without panicking on lock poisoning.
+/// Creates a paired persistent [`InMemoryUiBridge`] and [`ConcurrentAgentHub`] connected via [`StudioUiBridge`].
+///
+/// # Returns
+///
+/// - `(Arc<Mutex<InMemoryUiBridge>>, Arc<ConcurrentAgentHub>)`: Connected bridge and persistent concurrent hub.
+pub(crate) fn create_live_hub_pair() -> (Arc<Mutex<InMemoryUiBridge>>, Arc<ConcurrentAgentHub>) {
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = Arc::new(Mutex::new(InMemoryUiBridge::new()));
+    let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+    hub.set_ui_bridge(Box::new(StudioUiBridge::new(bridge.clone())));
+    (bridge, Arc::new(hub))
+}
+
+/// Queries the authoritative list of AI Pro Recipe goals live from `ToolCatalog::find("agent.plan_recipe")`.
+///
+/// # Returns
+///
+/// - `Vec<String>`: Ordered live recipe goal identifiers registered in `darkroom-agent`.
+pub(crate) fn live_recipe_goals() -> Vec<String> {
+    let from_catalog: Vec<String> = ToolCatalog::find(AGENT_TOOL_PLAN)
+        .and_then(|def: ToolDefinition| {
+            def.get_input_schema()
+                .get(AGENT_KEY_PROPERTIES)?
+                .get(AGENT_KEY_GOAL)?
+                .get(AGENT_KEY_ENUM)?
+                .as_array()
+                .map(|arr: &Vec<Value>| {
+                    arr.iter()
+                        .filter_map(|v: &Value| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    if !from_catalog.is_empty() {
+        return from_catalog;
+    }
+    AGENT_RECIPE_LABELS
+        .iter()
+        .map(|(goal, _, _): &(&str, &str, &str)| (*goal).to_owned())
+        .collect()
+}
+
+/// Resolves a localized display caption for a live AI Pro Recipe goal identifier.
 ///
 /// # Arguments
 ///
-/// - `&Arc<Mutex<AgentEngine>>` - Shared engine mutex handle.
+/// - `&str` - Recipe goal identifier from `live_recipe_goals`.
+/// - `StudioLocale` - Active interface locale.
 ///
 /// # Returns
 ///
-/// - `MutexGuard<'_, AgentEngine>`: Guard granting exclusive access to the engine.
-fn lock_engine(engine: &Arc<Mutex<AgentEngine>>) -> MutexGuard<'_, AgentEngine> {
-    match engine.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+/// - `String`: Localized bilingual label or formatted goal name fallback.
+fn recipe_caption(goal: &str, loc: StudioLocale) -> String {
+    if let Some((_, zh, en)) = AGENT_RECIPE_LABELS
+        .iter()
+        .find(|(g, _, _): &&(&str, &str, &str)| *g == goal)
+    {
+        return match loc {
+            StudioLocale::Zh => (*zh).to_owned(),
+            StudioLocale::En => (*en).to_owned(),
+        };
     }
+    goal.to_owned()
 }
 
-/// Creates a paired persistent [`InMemoryUiBridge`] and [`AgentEngine`] connected via [`StudioUiBridge`].
+/// Computes an O(1) structural identity fingerprint for a photo [`Document`] without copying pixels.
+///
+/// # Arguments
+///
+/// - `&Document` - Photo document reference.
 ///
 /// # Returns
 ///
-/// - `(Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>)`: Connected bridge and persistent engine.
-pub(crate) fn create_live_engine_pair() -> (Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>) {
-    let bridge: Arc<Mutex<InMemoryUiBridge>> = Arc::new(Mutex::new(InMemoryUiBridge::new()));
-    let mut engine: AgentEngine = AgentEngine::new();
-    engine.set_ui_bridge(Box::new(StudioUiBridge::new(bridge.clone())));
-    (bridge, Arc::new(Mutex::new(engine)))
+/// - `PhotoFingerprint`: Structural identity tuple for mutation detection.
+fn photo_doc_fingerprint(doc: &Document) -> PhotoFingerprint {
+    (
+        doc.doc_id(),
+        doc.layers().as_ptr() as usize,
+        doc.layers().len(),
+        doc.active(),
+        doc.history_position(),
+        doc.selection().map(|s: &[f32]| s.as_ptr() as usize),
+        doc.active_image().as_raw().as_ptr() as usize,
+        doc.layer_comps().len(),
+        doc.groups().len(),
+    )
+}
+
+/// Computes a structural identity fingerprint for a [`VideoSession`] without rendering frames.
+///
+/// # Arguments
+///
+/// - `&VideoSession` - Video timeline session reference.
+///
+/// # Returns
+///
+/// - `VideoFingerprint`: Revision, cache epoch, and project metadata snapshot.
+fn video_session_fingerprint(vs: &VideoSession) -> VideoFingerprint {
+    (
+        vs.get_revision(),
+        vs.get_cache_epoch(),
+        vs.get_project().clone(),
+    )
+}
+
+/// Checks whether a macro recording is currently active on [`ConcurrentAgentHub`] without recording a step.
+///
+/// # Arguments
+///
+/// - `&ConcurrentAgentHub` - Active concurrent hub.
+///
+/// # Returns
+///
+/// - `bool`: `true` when `macro.record_start` is active.
+fn hub_is_recording(hub: &ConcurrentAgentHub) -> bool {
+    let resp: AgentResponse = hub.call(AgentRequest::new(
+        AGENT_TOOL_MACRO_LIST.to_owned(),
+        None,
+        Value::Object(Map::new()),
+    ));
+    resp.get_ok()
+        && !resp
+            .get_result()
+            .get(AGENT_KEY_RECORDING)
+            .is_none_or(Value::is_null)
+}
+
+/// Reads exact session revisions from [`ConcurrentAgentHub`] via `session.list` (call only when not recording macros).
+///
+/// # Arguments
+///
+/// - `&ConcurrentAgentHub` - Active concurrent hub.
+///
+/// # Returns
+///
+/// - `BTreeMap<String, u64>`: Session revision counter per open session ID.
+fn read_hub_revisions(hub: &ConcurrentAgentHub) -> BTreeMap<String, u64> {
+    let mut revs: BTreeMap<String, u64> = BTreeMap::new();
+    let resp: AgentResponse = hub.call(AgentRequest::new(
+        AGENT_TOOL_SESSION_LIST.to_owned(),
+        None,
+        Value::Object(Map::new()),
+    ));
+    if let Some(arr) = resp
+        .get_result()
+        .get(AGENT_KEY_SESSIONS)
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(sid) = item.get(AGENT_KEY_SID).and_then(Value::as_str) {
+                let rev: u64 = item
+                    .get(AGENT_KEY_REVISION)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let _: Option<u64> = revs.insert(sid.to_owned(), rev);
+            }
+        }
+    }
+    revs
+}
+
+/// Lists saved `(name, description)` checkpoint metadata for one session on [`ConcurrentAgentHub`].
+///
+/// # Arguments
+///
+/// - `&ConcurrentAgentHub` - Active concurrent hub.
+/// - `&str` - Session identifier.
+///
+/// # Returns
+///
+/// - `Vec<(String, String)>`: Saved checkpoint names and descriptions.
+fn hub_checkpoint_meta(hub: &ConcurrentAgentHub, sid: &str) -> Vec<(String, String)> {
+    let resp: AgentResponse = hub.call(AgentRequest::new(
+        AGENT_TOOL_CHECKPOINT_LIST.to_owned(),
+        Some(sid.to_owned()),
+        Value::Object(Map::new()),
+    ));
+    resp.get_result()
+        .get(AGENT_KEY_CHECKPOINTS)
+        .and_then(Value::as_array)
+        .map(|arr: &Vec<Value>| {
+            arr.iter()
+                .filter_map(|v: &Value| {
+                    let name: String = v.get(AGENT_KEY_NAME)?.as_str()?.to_owned();
+                    let desc: String = v
+                        .get(AGENT_KEY_DESCRIPTION)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    Some((name, desc))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Extracts all saved checkpoints and current payload for one session from [`ConcurrentAgentHub`].
+///
+/// # Arguments
+///
+/// - `&ConcurrentAgentHub` - Active concurrent hub.
+/// - `&str` - Session identifier.
+///
+/// # Returns
+///
+/// - `Option<(SessionPayload, Vec<SavedCheckpointTuple>)>`: Current payload and every named checkpoint.
+fn extract_hub_session_and_checkpoints(
+    hub: &ConcurrentAgentHub,
+    sid: &str,
+) -> Option<(SessionPayload, Vec<SavedCheckpointTuple>)> {
+    let orig_payload: SessionPayload = hub
+        .with_photo_document(sid, |doc: &Document| SessionPayload::Photo(doc.clone()))
+        .or_else(|| {
+            hub.with_video_session(sid, |vs: &VideoSession| {
+                SessionPayload::Video(Box::new(vs.clone()))
+            })
+        })?;
+    let cp_meta: Vec<(String, String)> = hub_checkpoint_meta(hub, sid);
+    let mut saved: Vec<SavedCheckpointTuple> = Vec::with_capacity(cp_meta.len());
+    for (cp_name, cp_desc) in cp_meta {
+        let mut r_args: Map<String, Value> = Map::new();
+        let _: Option<Value> =
+            r_args.insert(AGENT_KEY_NAME.to_owned(), Value::String(cp_name.clone()));
+        let restored: AgentResponse = hub.call(AgentRequest::new(
+            AGENT_TOOL_CHECKPOINT_RESTORE.to_owned(),
+            Some(sid.to_owned()),
+            Value::Object(r_args),
+        ));
+        if restored.get_ok() {
+            let cp_payload: Option<SessionPayload> = hub
+                .with_photo_document(sid, |doc: &Document| SessionPayload::Photo(doc.clone()))
+                .or_else(|| {
+                    hub.with_video_session(sid, |vs: &VideoSession| {
+                        SessionPayload::Video(Box::new(vs.clone()))
+                    })
+                });
+            if let Some(p) = cp_payload {
+                saved.push((cp_name, cp_desc, p));
+            }
+        }
+    }
+    Some((orig_payload, saved))
+}
+
+/// Replaces one GUI-edited session payload on [`ConcurrentAgentHub`] while preserving all saved checkpoints, sessions, and macros.
+///
+/// # Arguments
+///
+/// - `&ConcurrentAgentHub` - Existing concurrent hub with zero active background jobs.
+/// - `&Arc<Mutex<InMemoryUiBridge>>` - Shared Studio UI bridge handle.
+/// - `&str` - Session identifier receiving the GUI edit.
+/// - `SessionPayload` - New photo or video payload from Studio GUI.
+///
+/// # Returns
+///
+/// - `Arc<ConcurrentAgentHub>`: Rebuilt concurrent hub with checkpoints preserved and stale caches evicted.
+fn rebuild_hub_preserving_checkpoints(
+    hub: &ConcurrentAgentHub,
+    bridge: &Arc<Mutex<InMemoryUiBridge>>,
+    target_sid: &str,
+    replacement: SessionPayload,
+) -> Arc<ConcurrentAgentHub> {
+    let mut eng: AgentEngine = AgentEngine::with_sandbox(hub.sandbox_config());
+    eng.set_mcp_log_level(hub.mcp_log_level());
+    let prev_active: Option<String> = hub.active_session();
+    let macro_list_resp: AgentResponse = hub.call(AgentRequest::new(
+        AGENT_TOOL_MACRO_LIST.to_owned(),
+        None,
+        Value::Object(Map::new()),
+    ));
+    if let Some(macros) = macro_list_resp
+        .get_result()
+        .get(AGENT_KEY_MACROS)
+        .and_then(Value::as_array)
+    {
+        for m in macros {
+            if let Some(mname) = m.get(AGENT_KEY_NAME).and_then(Value::as_str) {
+                let mut ex_args: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    ex_args.insert(AGENT_KEY_NAME.to_owned(), Value::String(mname.to_owned()));
+                let ex_resp: AgentResponse = hub.call(AgentRequest::new(
+                    AGENT_TOOL_MACRO_EXPORT.to_owned(),
+                    None,
+                    Value::Object(ex_args),
+                ));
+                if let Some(json_str) = ex_resp
+                    .get_result()
+                    .get(AGENT_KEY_JSON)
+                    .and_then(Value::as_str)
+                {
+                    let mut im_args: Map<String, Value> = Map::new();
+                    let _: Option<Value> = im_args.insert(
+                        AGENT_KEY_JSON.to_owned(),
+                        Value::String(json_str.to_owned()),
+                    );
+                    let _: Option<Value> =
+                        im_args.insert(AGENT_KEY_OVERWRITE.to_owned(), Value::Bool(true));
+                    let _: AgentResponse = eng.call(AgentRequest::new(
+                        AGENT_TOOL_MACRO_IMPORT.to_owned(),
+                        None,
+                        Value::Object(im_args),
+                    ));
+                }
+            }
+        }
+    }
+    let mut repl_opt: Option<SessionPayload> = Some(replacement);
+    for sid in hub.session_ids() {
+        let Some((orig_payload, saved_cps)) = extract_hub_session_and_checkpoints(hub, &sid) else {
+            continue;
+        };
+        let final_payload: SessionPayload = if sid == target_sid {
+            repl_opt.take().unwrap_or(orig_payload)
+        } else {
+            orig_payload
+        };
+        match final_payload {
+            SessionPayload::Photo(doc) => eng.attach_photo(sid.clone(), doc),
+            SessionPayload::Video(vs) => eng.attach_video(sid.clone(), *vs),
+        }
+        if !saved_cps.is_empty() {
+            let final_copy: Option<SessionPayload> = eng
+                .get_sessions()
+                .get(&sid)
+                .map(|e: &SessionEntry| e.get_payload().clone());
+            for (cp_name, cp_desc, cp_payload) in saved_cps {
+                if let Some(entry) = eng.get_mut_sessions().get_mut(&sid) {
+                    *entry.get_mut_payload() = cp_payload;
+                }
+                let mut cp_args: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    cp_args.insert(AGENT_KEY_NAME.to_owned(), Value::String(cp_name));
+                let _: Option<Value> =
+                    cp_args.insert(AGENT_KEY_DESCRIPTION.to_owned(), Value::String(cp_desc));
+                let _: Option<Value> =
+                    cp_args.insert(AGENT_KEY_OVERWRITE.to_owned(), Value::Bool(true));
+                let _: AgentResponse = eng.call(AgentRequest::new(
+                    AGENT_TOOL_CHECKPOINT_SAVE.to_owned(),
+                    Some(sid.clone()),
+                    Value::Object(cp_args),
+                ));
+            }
+            if let (Some(entry), Some(fp)) = (eng.get_mut_sessions().get_mut(&sid), final_copy) {
+                *entry.get_mut_payload() = fp;
+                let _: u64 = entry.bump_revision();
+            }
+        }
+    }
+    eng.set_active_session(prev_active);
+    let next_hub: ConcurrentAgentHub = ConcurrentAgentHub::from_engine(eng);
+    next_hub.set_ui_bridge(Box::new(StudioUiBridge::new(bridge.clone())));
+    Arc::new(next_hub)
 }
 
 /// Maps Studio's active tool index onto the canonical `AgentUiBridge` tool identifier.
@@ -335,15 +660,19 @@ fn apply_ui_state_to_desk(d: Desk, state: &UiViewState, mask: [bool; 4]) {
 ///
 /// # Arguments
 ///
-/// - `&AgentEngine` - Engine holding the UI bridge event queue.
+/// - `&Arc<Mutex<InMemoryUiBridge>>` - Shared UI bridge holding the event queue.
 /// - `u64` - Highest event sequence observed before tool execution.
 ///
 /// # Returns
 ///
 /// - `Option<UiBridgeDelta>`: Target view state and `[view, panel, tool, comparison]` mask when any UI event occurred.
-fn collect_ui_bridge_delta(engine: &AgentEngine, prev_seq: u64) -> Option<UiBridgeDelta> {
+fn collect_ui_bridge_delta(
+    bridge: &Arc<Mutex<InMemoryUiBridge>>,
+    prev_seq: u64,
+) -> Option<UiBridgeDelta> {
+    let guard: MutexGuard<'_, InMemoryUiBridge> = lock_bridge(bridge);
     let mut mask: [bool; 4] = [false; 4];
-    for ev in engine.peek_ui_events() {
+    for ev in guard.peek_events() {
         if ev.get_seq() <= prev_seq {
             continue;
         }
@@ -356,38 +685,75 @@ fn collect_ui_bridge_delta(engine: &AgentEngine, prev_seq: u64) -> Option<UiBrid
         }
     }
     if mask.iter().any(|changed: &bool| *changed) {
-        Some((engine.ui_bridge_state(), mask))
+        Some((guard.get_state().clone(), mask))
     } else {
         None
     }
 }
 
-/// Remove a closed tab's `proj-{tab_id}` session from Studio's persistent [`AgentEngine`].
+/// Closes a closed tab's `proj-{tab_id}` session on Studio's persistent [`ConcurrentAgentHub`].
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active Studio signals.
 /// - `u64` - Closed `DocumentTab::id`.
 pub(crate) fn remove_tab_session(d: Desk, tab_id: u64) {
-    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
-    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
+    let hub: Arc<ConcurrentAgentHub> = d.extras.agent_hub.get_untracked();
     let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
-    let _: Option<SessionEntry> = engine.get_mut_sessions().remove(&sid);
+    if !hub_is_recording(&hub) && hub.session_ids().iter().any(|s: &String| s == &sid) {
+        let _: AgentResponse = hub.call(AgentRequest::new(
+            AGENT_TOOL_SESSION_CLOSE.to_owned(),
+            Some(sid.clone()),
+            Value::Object(Map::new()),
+        ));
+    }
+    let _: bool = d
+        .extras
+        .hub_synced_revs
+        .update(|revs: &mut BTreeMap<String, u64>| revs.remove(&sid).is_some());
 }
 
-/// Hydrates Studio's persistent [`AgentEngine`] in-place across all open project tabs (`proj-{id}` + live aliases).
+/// Replaces `live-video` on [`ConcurrentAgentHub`] with the active idle video session when closing a Video tab.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active Studio signals.
-/// - `&mut AgentEngine` - Persistent engine guard.
+pub(crate) fn reset_live_video_session(d: Desk) {
+    let hub: Arc<ConcurrentAgentHub> = d.extras.agent_hub.get_untracked();
+    if hub
+        .session_ids()
+        .iter()
+        .any(|s: &String| s == LIVE_VIDEO_SID)
+    {
+        hub.attach_video(LIVE_VIDEO_SID.to_owned(), d.extras.video.get_untracked());
+        let _: bool = d
+            .extras
+            .hub_synced_revs
+            .update(|revs: &mut BTreeMap<String, u64>| {
+                let _: Option<u64> = revs.insert(LIVE_VIDEO_SID.to_owned(), 0);
+                true
+            });
+    }
+}
+
+/// Hydrates Studio's persistent [`ConcurrentAgentHub`] across all open project tabs (`proj-{id}` + live aliases).
+///
+/// # Arguments
+///
+/// - `Desk` - Active Studio signals.
 ///
 /// # Returns
 ///
-/// - `HydrateSnapshot`: Live revisions, UI event sequence, and per-tab revisions before dispatch.
-fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapshot {
+/// - `(Arc<ConcurrentAgentHub>, HydrateSnapshot)`: Active hub handle and pre-dispatch state snapshot.
+fn hydrate_hub_from_desk(d: Desk) -> (Arc<ConcurrentAgentHub>, HydrateSnapshot) {
     d.sync_active_tab();
-    let prev_active: Option<String> = engine.active_session().map(str::to_owned);
+    let mut hub: Arc<ConcurrentAgentHub> = d.extras.agent_hub.get_untracked();
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = d.extras.ui_bridge.get_untracked();
+    let recording: bool = hub_is_recording(&hub);
+    let prev_active: Option<String> = hub.active_session();
+    let existing_ids: Vec<String> = hub.session_ids();
+    let mut synced_revs: BTreeMap<String, u64> = d.extras.hub_synced_revs.get_untracked();
+    let mut revs_dirty: bool = false;
     if let Some(snap) = d.shot.try_get_untracked() {
         let same_snap: bool = d
             .extras
@@ -395,22 +761,32 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
             .get_untracked()
             .and_then(|w: Weak<Snapshot>| w.upgrade())
             .is_some_and(|prev: Arc<Snapshot>| Arc::ptr_eq(&prev, &snap));
-        let updated_in_place: bool = if let Some(entry) =
-            engine.get_mut_sessions().get_mut(LIVE_PHOTO_SID)
-            && let SessionPayload::Photo(slot) = entry.get_mut_payload()
-        {
-            if !same_snap {
-                *slot = snap.doc.clone();
-                let _: u64 = entry.bump_revision();
+        let exists: bool = existing_ids.iter().any(|s: &String| s == LIVE_PHOTO_SID);
+        if !exists {
+            hub.attach_photo(LIVE_PHOTO_SID.to_owned(), snap.doc.clone());
+            let _: Option<u64> = synced_revs.insert(LIVE_PHOTO_SID.to_owned(), 0);
+            revs_dirty = true;
+        } else if !same_snap {
+            if !recording
+                && hub.active_job_count() == 0
+                && !hub_checkpoint_meta(&hub, LIVE_PHOTO_SID).is_empty()
+            {
+                hub = rebuild_hub_preserving_checkpoints(
+                    &hub,
+                    &bridge,
+                    LIVE_PHOTO_SID,
+                    SessionPayload::Photo(snap.doc.clone()),
+                );
+                let _: bool = d.extras.agent_hub.set(Arc::clone(&hub));
+                synced_revs = read_hub_revisions(&hub);
+                revs_dirty = true;
+            } else {
+                hub.attach_photo(LIVE_PHOTO_SID.to_owned(), snap.doc.clone());
+                let _: Option<u64> = synced_revs.insert(LIVE_PHOTO_SID.to_owned(), 0);
+                revs_dirty = true;
             }
-            true
-        } else {
-            false
-        };
-        if !updated_in_place {
-            engine.attach_photo(LIVE_PHOTO_SID.to_owned(), snap.doc.clone());
         }
-        if !same_snap || !updated_in_place {
+        if !same_snap || !exists {
             let _: bool = d
                 .extras
                 .hydrated_photo_snap
@@ -418,125 +794,170 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
         }
     }
     let vs: VideoSession = d.extras.video.get_untracked();
-    let video_in_place: bool = if let Some(entry) =
-        engine.get_mut_sessions().get_mut(LIVE_VIDEO_SID)
-        && let SessionPayload::Video(slot) = entry.get_mut_payload()
-    {
-        let video_changed: bool = slot.get_revision() != vs.get_revision()
-            || slot.get_cache_epoch() != vs.get_cache_epoch()
-            || slot.get_project() != vs.get_project();
-        if video_changed {
-            **slot = vs.clone();
-            let _: u64 = entry.bump_revision();
+    let vid_exists: bool = hub
+        .session_ids()
+        .iter()
+        .any(|s: &String| s == LIVE_VIDEO_SID);
+    let vid_changed: bool = hub
+        .with_video_session(LIVE_VIDEO_SID, |slot: &VideoSession| {
+            slot.get_revision() != vs.get_revision()
+                || slot.get_cache_epoch() != vs.get_cache_epoch()
+                || slot.get_project() != vs.get_project()
+        })
+        .unwrap_or(true);
+    if !vid_exists {
+        hub.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
+        let _: Option<u64> = synced_revs.insert(LIVE_VIDEO_SID.to_owned(), 0);
+        revs_dirty = true;
+    } else if vid_changed {
+        if !recording
+            && hub.active_job_count() == 0
+            && !hub_checkpoint_meta(&hub, LIVE_VIDEO_SID).is_empty()
+        {
+            hub = rebuild_hub_preserving_checkpoints(
+                &hub,
+                &bridge,
+                LIVE_VIDEO_SID,
+                SessionPayload::Video(Box::new(vs)),
+            );
+            let _: bool = d.extras.agent_hub.set(Arc::clone(&hub));
+            synced_revs = read_hub_revisions(&hub);
+            revs_dirty = true;
+        } else {
+            hub.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
+            let _: Option<u64> = synced_revs.insert(LIVE_VIDEO_SID.to_owned(), 0);
+            revs_dirty = true;
         }
-        true
-    } else {
-        false
-    };
-    if !video_in_place {
-        engine.attach_video(LIVE_VIDEO_SID.to_owned(), vs);
     }
     let open_tabs: Vec<DocumentTab> = d
         .extras
         .tabs
         .with_ref(|tabs: &Vec<DocumentTab>| tabs.clone());
-    let mut tab_revs: BTreeMap<u64, (ProjectKind, u64)> = BTreeMap::new();
     let mut tab_snaps: BTreeMap<u64, Weak<Snapshot>> = d.extras.hydrated_tab_snaps.get_untracked();
     let mut tab_snaps_dirty: bool = false;
-    for tab in open_tabs {
+    let cur_ids: Vec<String> = hub.session_ids();
+    for tab in &open_tabs {
         let sid: String = format!("{PROJ_SID_PREFIX}{}", tab.id);
+        let tab_exists: bool = cur_ids.iter().any(|s: &String| s == &sid);
         match tab.kind {
             ProjectKind::Photo => {
                 let same_tab: bool = tab_snaps
                     .get(&tab.id)
                     .and_then(Weak::upgrade)
                     .is_some_and(|prev: Arc<Snapshot>| Arc::ptr_eq(&prev, &tab.snapshot));
-                let in_place: bool = if let Some(entry) = engine.get_mut_sessions().get_mut(&sid)
-                    && let SessionPayload::Photo(slot) = entry.get_mut_payload()
-                {
-                    if !same_tab {
-                        *slot = tab.snapshot.doc.clone();
-                        let _: u64 = entry.bump_revision();
+                if !tab_exists {
+                    hub.attach_photo(sid.clone(), tab.snapshot.doc.clone());
+                    let _: Option<u64> = synced_revs.insert(sid, 0);
+                    revs_dirty = true;
+                } else if !same_tab {
+                    if !recording
+                        && hub.active_job_count() == 0
+                        && !hub_checkpoint_meta(&hub, &sid).is_empty()
+                    {
+                        hub = rebuild_hub_preserving_checkpoints(
+                            &hub,
+                            &bridge,
+                            &sid,
+                            SessionPayload::Photo(tab.snapshot.doc.clone()),
+                        );
+                        let _: bool = d.extras.agent_hub.set(Arc::clone(&hub));
+                        synced_revs = read_hub_revisions(&hub);
+                        revs_dirty = true;
+                    } else {
+                        hub.attach_photo(sid.clone(), tab.snapshot.doc.clone());
+                        let _: Option<u64> = synced_revs.insert(sid, 0);
+                        revs_dirty = true;
                     }
-                    true
-                } else {
-                    false
-                };
-                if !in_place {
-                    engine.attach_photo(sid.clone(), tab.snapshot.doc.clone());
                 }
-                if !same_tab || !in_place {
+                if !same_tab || !tab_exists {
                     let _: Option<Weak<Snapshot>> =
                         tab_snaps.insert(tab.id, Arc::downgrade(&tab.snapshot));
                     tab_snaps_dirty = true;
                 }
             }
             ProjectKind::Video => {
-                if let Some(tvs) = tab.video {
-                    let in_place: bool = if let Some(entry) =
-                        engine.get_mut_sessions().get_mut(&sid)
-                        && let SessionPayload::Video(slot) = entry.get_mut_payload()
-                    {
-                        let changed: bool = slot.get_revision() != tvs.get_revision()
-                            || slot.get_cache_epoch() != tvs.get_cache_epoch()
-                            || slot.get_project() != tvs.get_project();
-                        if changed {
-                            **slot = tvs.clone();
-                            let _: u64 = entry.bump_revision();
-                        }
-                        true
-                    } else {
-                        false
-                    };
-                    if !in_place {
-                        engine.attach_video(sid.clone(), tvs);
+                if let Some(tvs) = tab.video.as_ref() {
+                    let changed: bool = hub
+                        .with_video_session(&sid, |slot: &VideoSession| {
+                            slot.get_revision() != tvs.get_revision()
+                                || slot.get_cache_epoch() != tvs.get_cache_epoch()
+                                || slot.get_project() != tvs.get_project()
+                        })
+                        .unwrap_or(true);
+                    if !tab_exists || changed {
+                        hub.attach_video(sid.clone(), (**tvs).clone());
+                        let _: Option<u64> = synced_revs.insert(sid, 0);
+                        revs_dirty = true;
                     }
                 }
             }
         }
-        let rev: u64 = engine
-            .get_sessions()
-            .get(&sid)
-            .map_or(0, |e: &SessionEntry| e.get_revision());
-        let _: Option<(ProjectKind, u64)> = tab_revs.insert(tab.id, (tab.kind, rev));
     }
     if tab_snaps_dirty {
         let _: bool = d.extras.hydrated_tab_snaps.set(tab_snaps);
     }
+    let final_ids: Vec<String> = hub.session_ids();
     let keep_custom: bool = prev_active.as_deref().is_some_and(|sid: &str| {
         sid != LIVE_PHOTO_SID
             && sid != LIVE_VIDEO_SID
             && !sid.starts_with(PROJ_SID_PREFIX)
-            && engine.get_sessions().contains_key(sid)
+            && final_ids.iter().any(|s: &String| s == sid)
     });
     if keep_custom {
-        engine.set_active_session(prev_active);
+        hub.set_active_session(prev_active);
     } else {
         let preferred: &str = if d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio {
             LIVE_VIDEO_SID
         } else {
             LIVE_PHOTO_SID
         };
-        engine.set_active_session(Some(preferred.to_owned()));
+        hub.set_active_session(Some(preferred.to_owned()));
     }
-    let cur_ui: UiViewState = engine.ui_bridge_state();
+    let cur_ui: UiViewState = hub.ui_bridge_state();
     let gui_ui: UiViewState = desk_to_ui_view_state(d, &cur_ui);
     if ui_state_differs(&gui_ui, &cur_ui) {
-        engine.sync_external_ui_state(gui_ui);
+        lock_bridge(&bridge).sync_external_state(gui_ui);
     }
-    let photo_rev: u64 = engine
-        .get_sessions()
-        .get(LIVE_PHOTO_SID)
-        .map_or(0, |e: &SessionEntry| e.get_revision());
-    let video_rev: u64 = engine
-        .get_sessions()
-        .get(LIVE_VIDEO_SID)
-        .map_or(0, |e: &SessionEntry| e.get_revision());
-    let last_event_seq: u64 = engine
-        .peek_ui_events()
+    let mut tab_entries: BTreeMap<u64, TabHydrateEntry> = BTreeMap::new();
+    for tab in &open_tabs {
+        let sid: String = format!("{PROJ_SID_PREFIX}{}", tab.id);
+        let rev: u64 = synced_revs.get(&sid).copied().unwrap_or(0);
+        let p_fp: Option<PhotoFingerprint> = if tab.kind == ProjectKind::Photo {
+            hub.with_photo_document(&sid, photo_doc_fingerprint)
+        } else {
+            None
+        };
+        let v_fp: Option<VideoFingerprint> = if tab.kind == ProjectKind::Video {
+            hub.with_video_session(&sid, video_session_fingerprint)
+        } else {
+            None
+        };
+        let _: Option<TabHydrateEntry> = tab_entries.insert(tab.id, (tab.kind, rev, p_fp, v_fp));
+    }
+    if revs_dirty {
+        let _: bool = d.extras.hub_synced_revs.set(synced_revs.clone());
+    }
+    let photo_rev: u64 = synced_revs.get(LIVE_PHOTO_SID).copied().unwrap_or(0);
+    let video_rev: u64 = synced_revs.get(LIVE_VIDEO_SID).copied().unwrap_or(0);
+    let photo_fp: Option<PhotoFingerprint> =
+        hub.with_photo_document(LIVE_PHOTO_SID, photo_doc_fingerprint);
+    let video_fp: Option<VideoFingerprint> =
+        hub.with_video_session(LIVE_VIDEO_SID, video_session_fingerprint);
+    let last_event_seq: u64 = lock_bridge(&bridge)
+        .peek_events()
         .last()
         .map_or(0, |ev: &UiBridgeEvent| ev.get_seq());
-    (photo_rev, video_rev, last_event_seq, tab_revs)
+    (
+        hub,
+        (
+            photo_rev,
+            video_rev,
+            last_event_seq,
+            photo_fp,
+            video_fp,
+            tab_entries,
+        ),
+    )
 }
 
 /// Apply collected per-tab session mutations back into `Desk` with optional ABA-safe anchor refresh.
@@ -545,7 +966,7 @@ fn hydrate_engine_from_desk(d: Desk, engine: &mut AgentEngine) -> HydrateSnapsho
 ///
 /// - `Desk` - Mounted GUI editor signals.
 /// - `Vec<TabMutation>` - Mutated project tab payloads to install.
-/// - `bool` - `true` when mutations originated from Studio's persistent `AgentEngine`, `false` for detached worker runs.
+/// - `bool` - `true` when mutations originated from Studio's persistent [`ConcurrentAgentHub`].
 fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool) {
     if mutations.is_empty() {
         return;
@@ -580,17 +1001,42 @@ fn apply_tab_mutations(d: Desk, mutations: Vec<TabMutation>, mark_hydrated: bool
     }
 }
 
+/// Merges newly synced session revisions into `d.extras.hub_synced_revs`.
+///
+/// # Arguments
+///
+/// - `Desk` - Mounted GUI editor signals.
+/// - `BTreeMap<String, u64>` - Session revisions synced back from [`ConcurrentAgentHub`].
+fn merge_synced_revs(d: Desk, updates: BTreeMap<String, u64>) {
+    if updates.is_empty() {
+        return;
+    }
+    let _: bool = d
+        .extras
+        .hub_synced_revs
+        .update(|revs: &mut BTreeMap<String, u64>| {
+            for (sid, rev) in updates {
+                let _: Option<u64> = revs.insert(sid, rev);
+            }
+            true
+        });
+}
+
 /// Commits any document, video, per-tab, selective UI bridge, and macro mutations back into the live GUI `Desk`.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Mounted GUI editor signals.
-/// - `&mut AgentEngine` - Engine after tool execution.
-/// - `HydrateSnapshot` - Revisions and UI event sequence recorded before execution.
-fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnapshot) {
+/// - `&ConcurrentAgentHub` - Hub after tool execution.
+/// - `HydrateSnapshot` - Revisions, fingerprints, and UI event sequence recorded before execution.
+fn sync_back_from_hub(d: Desk, hub: &ConcurrentAgentHub, before: HydrateSnapshot) {
     let mode: ScreenMapping = d.screen_mapping();
-    let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
-        extract_engine_updates(engine, mode, before);
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = d.extras.ui_bridge.get_untracked();
+    let v_cache: Arc<VideoWorkspaceCache> = d.extras.video_cache.get_untracked();
+    let v_pool: Arc<StreamingDecoderPool> = d.extras.video_pool.get_untracked();
+    let (next_snap, next_video, next_ui, recording, tab_muts, rev_updates): AgentHubUpdates =
+        extract_hub_updates(hub, &bridge, &v_cache, &v_pool, mode, before);
+    merge_synced_revs(d, rev_updates);
     if let Some(next) = next_snap {
         let active_id: u64 = d.active_tab_id();
         let next_weak: Weak<Snapshot> = Arc::downgrade(&next);
@@ -601,7 +1047,8 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnaps
             .hydrated_tab_snaps
             .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
-    if let Some((vs, buf)) = next_video {
+    if let Some((mut vs, buf)) = next_video {
+        d.attach_shared_video_pools(&mut vs);
         if let Some(frame_buf) = buf {
             d.extras.video_frame.set(Some(frame_buf));
         }
@@ -615,7 +1062,7 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnaps
     let _: bool = d.extras.macro_recording.set_if_changed(recording);
 }
 
-/// Executes an `AgentRequest` JSON payload live against the mounted GUI `Desk`.
+/// Executes an `AgentRequest` JSON payload live against Studio's [`ConcurrentAgentHub`] and syncs GUI signals.
 ///
 /// # Arguments
 ///
@@ -626,15 +1073,13 @@ fn sync_back_from_engine(d: Desk, engine: &mut AgentEngine, before: HydrateSnaps
 ///
 /// - `String`: Serialized `AgentResponse` JSON.
 pub(crate) fn dispatch_live_json(d: Desk, request_json: &str) -> String {
-    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
-    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-    let before: HydrateSnapshot = hydrate_engine_from_desk(d, &mut engine);
-    let reply: String = engine.dispatch_json(request_json);
-    sync_back_from_engine(d, &mut engine, before);
+    let (hub, before): (Arc<ConcurrentAgentHub>, HydrateSnapshot) = hydrate_hub_from_desk(d);
+    let reply: String = hub.dispatch_json(request_json);
+    sync_back_from_hub(d, &hub, before);
     reply
 }
 
-/// Executes an MCP JSON-RPC 2.0 line live against the mounted GUI `Desk`.
+/// Executes an MCP JSON-RPC 2.0 line (single request or parallel batch) live via [`SharedMcpServer`].
 ///
 /// # Arguments
 ///
@@ -645,94 +1090,138 @@ pub(crate) fn dispatch_live_json(d: Desk, request_json: &str) -> String {
 ///
 /// - `Option<String>`: JSON-RPC response line or `None` for notifications.
 pub(crate) fn dispatch_live_mcp(d: Desk, line: &str) -> Option<String> {
-    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
-    let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-    let before: HydrateSnapshot = hydrate_engine_from_desk(d, &mut engine);
-    let reply: Option<String> = McpServer::handle_line(&mut engine, line);
-    sync_back_from_engine(d, &mut engine, before);
+    let (hub, before): (Arc<ConcurrentAgentHub>, HydrateSnapshot) = hydrate_hub_from_desk(d);
+    let reply: Option<String> = SharedMcpServer::handle_line(&hub, line);
+    sync_back_from_hub(d, &hub, before);
     reply
 }
 
-/// Collect photo, video, selective UI bridge, and macro mutations from an executed [`AgentEngine`] without removing sessions.
+/// Collect photo, video, selective UI bridge, and macro mutations from an executed [`ConcurrentAgentHub`].
 ///
 /// # Arguments
 ///
-/// - `&mut AgentEngine` - Engine after execution.
+/// - `&ConcurrentAgentHub` - Hub after execution.
+/// - `&Arc<Mutex<InMemoryUiBridge>>` - Shared UI bridge handle.
+/// - `&Arc<VideoWorkspaceCache>` - Shared multi-project video frame cache.
+/// - `&Arc<StreamingDecoderPool>` - Shared streaming decoder pool.
 /// - `ScreenMapping` - Active photo screen mapping mode.
-/// - `HydrateSnapshot` - Revisions and UI event sequence captured before execution.
+/// - `HydrateSnapshot` - Revisions, fingerprints, and UI event sequence captured before execution.
 ///
 /// # Returns
 ///
-/// - `AgentEngineUpdates`: Updated photo, video, UI bridge, and recording states.
-fn extract_engine_updates(
-    engine: &mut AgentEngine,
+/// - `AgentHubUpdates`: Updated photo, video, UI bridge, recording, per-tab, and revision states.
+fn extract_hub_updates(
+    hub: &ConcurrentAgentHub,
+    bridge: &Arc<Mutex<InMemoryUiBridge>>,
+    video_cache: &Arc<VideoWorkspaceCache>,
+    video_pool: &Arc<StreamingDecoderPool>,
     mode: ScreenMapping,
     before: HydrateSnapshot,
-) -> AgentEngineUpdates {
-    let (prev_photo_rev, prev_video_rev, prev_event_seq, tab_revs): HydrateSnapshot = before;
-    let photo_changed: bool = engine
-        .get_sessions()
-        .get(LIVE_PHOTO_SID)
-        .is_some_and(|e: &SessionEntry| e.get_revision() != prev_photo_rev);
+) -> AgentHubUpdates {
+    let (prev_photo_rev, prev_video_rev, prev_event_seq, prev_photo_fp, prev_video_fp, tab_entries):
+        HydrateSnapshot = before;
+    let recording: bool = hub_is_recording(hub);
+    let after_revs: Option<BTreeMap<String, u64>> = (!recording).then(|| read_hub_revisions(hub));
+    let mut rev_updates: BTreeMap<String, u64> = BTreeMap::new();
+    let photo_changed: bool = match &after_revs {
+        Some(revs) => revs
+            .get(LIVE_PHOTO_SID)
+            .is_some_and(|&r: &u64| r != prev_photo_rev),
+        None => hub
+            .with_photo_document(LIVE_PHOTO_SID, photo_doc_fingerprint)
+            .is_some_and(|fp: PhotoFingerprint| Some(fp) != prev_photo_fp),
+    };
     let next_snap: Option<Arc<Snapshot>> = if photo_changed {
-        engine
-            .photo_document(LIVE_PHOTO_SID)
-            .cloned()
+        if let Some(revs) = &after_revs
+            && let Some(&r) = revs.get(LIVE_PHOTO_SID)
+        {
+            let _: Option<u64> = rev_updates.insert(LIVE_PHOTO_SID.to_owned(), r);
+        }
+        hub.with_photo_document(LIVE_PHOTO_SID, Clone::clone)
             .map(|doc: Document| compose_result(doc, mode, None))
     } else {
         None
     };
-    let video_changed: bool = engine
-        .get_sessions()
-        .get(LIVE_VIDEO_SID)
-        .is_some_and(|e: &SessionEntry| e.get_revision() != prev_video_rev);
+    let video_changed: bool = match &after_revs {
+        Some(revs) => revs
+            .get(LIVE_VIDEO_SID)
+            .is_some_and(|&r: &u64| r != prev_video_rev),
+        None => hub
+            .with_video_session(LIVE_VIDEO_SID, video_session_fingerprint)
+            .is_some_and(|fp: VideoFingerprint| Some(fp) != prev_video_fp),
+    };
     let next_video: Option<AgentVideoUpdate> = if video_changed {
-        engine
-            .video_session(LIVE_VIDEO_SID)
-            .cloned()
+        if let Some(revs) = &after_revs
+            && let Some(&r) = revs.get(LIVE_VIDEO_SID)
+        {
+            let _: Option<u64> = rev_updates.insert(LIVE_VIDEO_SID.to_owned(), r);
+        }
+        hub.with_video_session(LIVE_VIDEO_SID, Clone::clone)
             .map(|mut vs: VideoSession| {
+                vs.attach_shared_cache(Arc::clone(video_cache));
+                vs.attach_stream_pool(Arc::clone(video_pool));
                 let t: f64 = vs.get_project().get_playhead_sec();
                 let buf: Option<ImageBuffer> = vs
-                    .render_frame_at(t)
+                    .render_frame_cached_at(t)
                     .ok()
-                    .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                    .map(|f: Arc<Rgba32FImage>| video_studio::rgba32f_to_buffer(&f));
                 (vs, buf)
             })
     } else {
         None
     };
     let mut tab_muts: Vec<TabMutation> = Vec::new();
-    for (tid, (kind, prev_rev)) in tab_revs {
+    for (tid, (kind, prev_rev, prev_p_fp, prev_v_fp)) in tab_entries {
         let sid: String = format!("{PROJ_SID_PREFIX}{tid}");
-        let changed: bool = engine
-            .get_sessions()
-            .get(&sid)
-            .is_some_and(|e: &SessionEntry| e.get_revision() != prev_rev);
+        let changed: bool = match &after_revs {
+            Some(revs) => revs.get(&sid).is_some_and(|&r: &u64| r != prev_rev),
+            None => match kind {
+                ProjectKind::Photo => hub
+                    .with_photo_document(&sid, photo_doc_fingerprint)
+                    .is_some_and(|fp: PhotoFingerprint| Some(fp) != prev_p_fp),
+                ProjectKind::Video => hub
+                    .with_video_session(&sid, video_session_fingerprint)
+                    .is_some_and(|fp: VideoFingerprint| Some(fp) != prev_v_fp),
+            },
+        };
         if !changed {
             continue;
         }
+        if let Some(revs) = &after_revs
+            && let Some(&r) = revs.get(&sid)
+        {
+            let _: Option<u64> = rev_updates.insert(sid.clone(), r);
+        }
         match kind {
             ProjectKind::Photo => {
-                if let Some(doc) = engine.photo_document(&sid).cloned() {
+                if let Some(doc) = hub.with_photo_document(&sid, Clone::clone) {
                     let snap: Arc<Snapshot> = compose_result(doc, mode, None);
                     tab_muts.push((tid, kind, Some(snap), None));
                 }
             }
             ProjectKind::Video => {
-                if let Some(mut vs) = engine.video_session(&sid).cloned() {
+                if let Some(mut vs) = hub.with_video_session(&sid, Clone::clone) {
+                    vs.attach_shared_cache(Arc::clone(video_cache));
+                    vs.attach_stream_pool(Arc::clone(video_pool));
                     let t: f64 = vs.get_project().get_playhead_sec();
                     let buf: Option<ImageBuffer> = vs
-                        .render_frame_at(t)
+                        .render_frame_cached_at(t)
                         .ok()
-                        .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
+                        .map(|f: Arc<Rgba32FImage>| video_studio::rgba32f_to_buffer(&f));
                     tab_muts.push((tid, kind, None, Some((vs, buf))));
                 }
             }
         }
     }
-    let ui_update: Option<UiBridgeDelta> = collect_ui_bridge_delta(engine, prev_event_seq);
-    let recording: bool = engine.active_recording().is_some();
-    (next_snap, next_video, ui_update, recording, tab_muts)
+    let ui_update: Option<UiBridgeDelta> = collect_ui_bridge_delta(bridge, prev_event_seq);
+    (
+        next_snap,
+        next_video,
+        ui_update,
+        recording,
+        tab_muts,
+        rev_updates,
+    )
 }
 
 /// Applies the completed background agent outcome back onto Studio's live GUI signals.
@@ -743,7 +1232,9 @@ fn extract_engine_updates(
 /// - `AgentRunOutcome` - Worker output tuple.
 /// - `(&'static str, &'static str)` - Bilingual completion status message.
 fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'static str)) {
-    let (reply, next_snap, next_video, next_ui, recording, tab_muts): AgentRunOutcome = outcome;
+    let (reply, next_snap, next_video, next_ui, recording, tab_muts, rev_updates): AgentRunOutcome =
+        outcome;
+    merge_synced_revs(d, rev_updates);
     if let Some(snap) = next_snap {
         let active_id: u64 = d.active_tab_id();
         let snap_weak: Weak<Snapshot> = Arc::downgrade(&snap);
@@ -754,7 +1245,8 @@ fn apply_agent_outcome(d: Desk, outcome: AgentRunOutcome, msg: (&'static str, &'
             .hydrated_tab_snaps
             .update(|snaps: &mut BTreeMap<u64, Weak<Snapshot>>| snaps.remove(&active_id).is_some());
     }
-    if let Some((vs, buf)) = next_video {
+    if let Some((mut vs, buf)) = next_video {
+        d.attach_shared_video_pools(&mut vs);
         if let Some(frame_buf) = buf {
             d.extras.video_frame.set(Some(frame_buf));
         }
@@ -802,7 +1294,7 @@ fn apply_macro_reply(d: Desk, reply: String, ok_msg: (&'static str, &'static str
     }
 }
 
-/// Executes a JSON payload from the interactive Agent Console off the UI thread with cancel support.
+/// Executes a JSON payload from the interactive Agent Console off the UI thread on [`ConcurrentAgentHub`].
 ///
 /// # Arguments
 ///
@@ -810,21 +1302,27 @@ fn apply_macro_reply(d: Desk, reply: String, ok_msg: (&'static str, &'static str
 /// - `String` - JSON request string.
 fn run_console_request(d: Desk, payload: String) {
     d.extras.agent_input.set(payload.clone());
-    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
-    let before: HydrateSnapshot = {
-        let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-        hydrate_engine_from_desk(d, &mut engine)
-    };
+    let (hub, before): (Arc<ConcurrentAgentHub>, HydrateSnapshot) = hydrate_hub_from_desk(d);
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = d.extras.ui_bridge.get_untracked();
+    let v_cache: Arc<VideoWorkspaceCache> = d.extras.video_cache.get_untracked();
+    let v_pool: Arc<StreamingDecoderPool> = d.extras.video_pool.get_untracked();
     let mode: ScreenMapping = d.screen_mapping();
     run_cancellable_job(
         d,
         i18n::t_untracked(d, AGENT_RUN),
         move |_cancel: Arc<AtomicBool>| {
-            let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-            let reply: String = engine.dispatch_json(&payload);
-            let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
-                extract_engine_updates(&mut engine, mode, before);
-            Ok((reply, next_snap, next_video, next_ui, recording, tab_muts))
+            let reply: String = hub.dispatch_json(&payload);
+            let (next_snap, next_video, next_ui, recording, tab_muts, rev_updates): AgentHubUpdates =
+                extract_hub_updates(&hub, &bridge, &v_cache, &v_pool, mode, before);
+            Ok((
+                reply,
+                next_snap,
+                next_video,
+                next_ui,
+                recording,
+                tab_muts,
+                rev_updates,
+            ))
         },
         move |outcome: AgentRunOutcome| {
             apply_agent_outcome(d, outcome, AGENT_EXECUTED);
@@ -853,19 +1351,18 @@ fn encode_agent_request(tool: &str, sid: Option<&str>, args: Map<String, Value>)
     Value::Object(root).to_string()
 }
 
-/// Plan and optionally execute one of the 19 commercial AI Pro Recipes off the UI thread.
+/// Plan and optionally execute one of the live commercial AI Pro Recipes off the UI thread on [`ConcurrentAgentHub`].
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active GUI editor signals.
-/// - `&'static str` - Recipe goal identifier.
+/// - `String` - Recipe goal identifier.
 /// - `bool` - When `true`, returns the validated plan without mutating the live canvas.
-fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
-    let shared: Arc<Mutex<AgentEngine>> = d.extras.agent_engine.get_untracked();
-    let before: HydrateSnapshot = {
-        let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-        hydrate_engine_from_desk(d, &mut engine)
-    };
+fn run_pro_recipe(d: Desk, goal: String, dry_run: bool) {
+    let (hub, before): (Arc<ConcurrentAgentHub>, HydrateSnapshot) = hydrate_hub_from_desk(d);
+    let bridge: Arc<Mutex<InMemoryUiBridge>> = d.extras.ui_bridge.get_untracked();
+    let v_cache: Arc<VideoWorkspaceCache> = d.extras.video_cache.get_untracked();
+    let v_pool: Arc<StreamingDecoderPool> = d.extras.video_pool.get_untracked();
     let mode: ScreenMapping = d.screen_mapping();
     let sid: &str = if goal.starts_with(AGENT_VIDEO_PREFIX) {
         LIVE_VIDEO_SID
@@ -873,20 +1370,27 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
         LIVE_PHOTO_SID
     };
     let mut plan_args: Map<String, Value> = Map::new();
-    let _: Option<Value> =
-        plan_args.insert(AGENT_KEY_GOAL.to_owned(), Value::String(goal.to_owned()));
+    let _: Option<Value> = plan_args.insert(AGENT_KEY_GOAL.to_owned(), Value::String(goal));
     let _: Option<Value> = plan_args.insert(AGENT_KEY_VALIDATE.to_owned(), Value::Bool(true));
     let plan_req: String = encode_agent_request(AGENT_TOOL_PLAN, Some(sid), plan_args);
+    let sid_owned: String = sid.to_owned();
     d.extras.agent_input.set(plan_req.clone());
     run_cancellable_job(
         d,
         i18n::t_untracked(d, i18n::L_AGENT_RUN_RECIPE),
         move |_cancel: Arc<AtomicBool>| {
-            let mut engine: MutexGuard<'_, AgentEngine> = lock_engine(&shared);
-            let plan_reply: String = engine.dispatch_json(&plan_req);
+            let plan_reply: String = hub.dispatch_json(&plan_req);
             if dry_run {
-                let rec: bool = engine.active_recording().is_some();
-                return Ok((plan_reply, None, None, None, rec, Vec::new()));
+                let rec: bool = hub_is_recording(&hub);
+                return Ok((
+                    plan_reply,
+                    None,
+                    None,
+                    None,
+                    rec,
+                    Vec::new(),
+                    BTreeMap::new(),
+                ));
             }
             let parsed: Value = from_str::<Value>(&plan_reply)
                 .ok()
@@ -898,12 +1402,19 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
                 .unwrap_or(Value::Array(Vec::new()));
             let mut pipe_args: Map<String, Value> = Map::new();
             let _: Option<Value> = pipe_args.insert(AGENT_KEY_STEPS.to_owned(), steps);
-            let pipe_req: String = encode_agent_request(AGENT_TOOL_PIPE, Some(sid), pipe_args);
-            let exec_reply: String = engine.dispatch_json(&pipe_req);
-            let (next_snap, next_video, next_ui, recording, tab_muts): AgentEngineUpdates =
-                extract_engine_updates(&mut engine, mode, before);
+            let pipe_req: String =
+                encode_agent_request(AGENT_TOOL_PIPE, Some(&sid_owned), pipe_args);
+            let exec_reply: String = hub.dispatch_json(&pipe_req);
+            let (next_snap, next_video, next_ui, recording, tab_muts, rev_updates): AgentHubUpdates =
+                extract_hub_updates(&hub, &bridge, &v_cache, &v_pool, mode, before);
             Ok((
-                exec_reply, next_snap, next_video, next_ui, recording, tab_muts,
+                exec_reply,
+                next_snap,
+                next_video,
+                next_ui,
+                recording,
+                tab_muts,
+                rev_updates,
             ))
         },
         move |outcome: AgentRunOutcome| {
@@ -917,48 +1428,25 @@ fn run_pro_recipe(d: Desk, goal: &'static str, dry_run: bool) {
     );
 }
 
-/// Execute one detached project tab's AI operation on its own isolated [`AgentEngine`] instance.
+/// Builds one `parallel.execute` task JSON entry and metadata tuple for an open project tab.
 ///
 /// # Arguments
 ///
-/// - `ParallelTabWorkItem` - Detached tab payload `(tab_id, title, kind, photo_doc, video_session)`.
-/// - `&'static str` - Selected multi-tab preset token (`"auto_tone"`, `"cinema_look"`, `"qa_audit"`).
-/// - `ScreenMapping` - Active display mapping mode for recomposing photo snapshots.
-/// - `&AtomicBool` - Cooperative cancellation flag checked before dispatch and snapshot compose.
+/// - `&DocumentTab` - Open Photo or Video tab snapshot.
+/// - `&'static str` - Multi-tab preset key (`"auto_tone"`, `"cinema_look"`, `"qa_audit"`).
 ///
 /// # Returns
 ///
-/// - `ParallelTabWorkOut`: Completion telemetry entry plus optional mutated tab payload.
-fn execute_parallel_tab_ai_item(
-    item: ParallelTabWorkItem,
+/// - `(Value, ParallelTabMeta)`: Serialized task entry for `parallel.execute` and tab metadata.
+fn build_parallel_tab_task(
+    tab: &DocumentTab,
     preset_key: &'static str,
-    mode: ScreenMapping,
-    cancel: &AtomicBool,
-) -> ParallelTabWorkOut {
-    #[cfg(not(target_arch = "wasm32"))]
-    let started: Instant = Instant::now();
-    let (tab_id, title_text, kind, doc, video_opt): ParallelTabWorkItem = item;
-    if cancel.load(Ordering::Relaxed) {
-        let entry: ParallelTabEntry = ParallelTabEntry {
-            tab_id,
-            title: title_text,
-            kind,
-            ok: false,
-            elapsed_ms: 0.0,
-            summary: AGENT_SUMMARY_CANCELED.to_owned(),
-        };
-        return (entry, (tab_id, kind, None, None));
-    }
-    let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
-    let mut engine: AgentEngine = AgentEngine::new();
-    let (req, mutates): (String, bool) = match kind {
+) -> (Value, ParallelTabMeta) {
+    let sid: String = format!("{PROJ_SID_PREFIX}{}", tab.id);
+    let (tool, args, mutates): (&str, Map<String, Value>, bool) = match tab.kind {
         ProjectKind::Photo => {
-            engine.attach_photo(sid.clone(), doc);
             if preset_key == AGENT_MULTI_PRESET_AUDIT {
-                (
-                    encode_agent_request(AGENT_TOOL_SCOPES, Some(&sid), Map::new()),
-                    false,
-                )
+                (AGENT_TOOL_SCOPES, Map::new(), false)
             } else {
                 let mut adj: Map<String, Value> = Map::new();
                 if preset_key == AGENT_MULTI_PRESET_CINEMA {
@@ -978,32 +1466,24 @@ fn execute_parallel_tab_ai_item(
                     let _: Option<Value> =
                         adj.insert(AGENT_KEY_VIBRANCE.to_owned(), Value::from(0.15));
                 }
-                let mut args: Map<String, Value> = Map::new();
+                let mut t_args: Map<String, Value> = Map::new();
                 let _: Option<Value> =
-                    args.insert(AGENT_KEY_ADJUSTMENTS.to_owned(), Value::Object(adj));
-                (
-                    encode_agent_request(AGENT_TOOL_DEVELOP_ADJ, Some(&sid), args),
-                    true,
-                )
+                    t_args.insert(AGENT_KEY_ADJUSTMENTS.to_owned(), Value::Object(adj));
+                (AGENT_TOOL_DEVELOP_ADJ, t_args, true)
             }
         }
         ProjectKind::Video => {
-            let first_clip_id: Option<u64> = video_opt.as_ref().and_then(|vs: &VideoSession| {
-                vs.get_project()
-                    .get_video_tracks()
-                    .iter()
-                    .flat_map(|tr: &VideoTrack| tr.get_clips().iter())
-                    .next()
-                    .map(|c: &VideoClip| c.get_id())
-            });
-            if let Some(vs) = video_opt {
-                engine.attach_video(sid.clone(), vs);
-            }
+            let first_clip_id: Option<u64> =
+                tab.video.as_ref().and_then(|vs: &Arc<VideoSession>| {
+                    vs.get_project()
+                        .get_video_tracks()
+                        .iter()
+                        .flat_map(|tr: &VideoTrack| tr.get_clips().iter())
+                        .next()
+                        .map(|c: &VideoClip| c.get_id())
+                });
             if preset_key == AGENT_MULTI_PRESET_AUDIT || first_clip_id.is_none() {
-                (
-                    encode_agent_request(AGENT_TOOL_SCOPES, Some(&sid), Map::new()),
-                    false,
-                )
+                (AGENT_TOOL_SCOPES, Map::new(), false)
             } else {
                 let cid: u64 = first_clip_id.unwrap_or(1);
                 let mut adj: Map<String, Value> = Map::new();
@@ -1019,82 +1499,35 @@ fn execute_parallel_tab_ai_item(
                 let mut grade_obj: Map<String, Value> = Map::new();
                 let _: Option<Value> =
                     grade_obj.insert(AGENT_KEY_ADJUSTMENTS.to_owned(), Value::Object(adj));
-                let mut args: Map<String, Value> = Map::new();
-                let _: Option<Value> = args.insert(AGENT_KEY_CLIP_ID.to_owned(), Value::from(cid));
+                let mut t_args: Map<String, Value> = Map::new();
                 let _: Option<Value> =
-                    args.insert(AGENT_KEY_GRADE.to_owned(), Value::Object(grade_obj));
-                (
-                    encode_agent_request(AGENT_TOOL_VIDEO_GRADE, Some(&sid), args),
-                    true,
-                )
+                    t_args.insert(AGENT_KEY_CLIP_ID.to_owned(), Value::from(cid));
+                let _: Option<Value> =
+                    t_args.insert(AGENT_KEY_GRADE.to_owned(), Value::Object(grade_obj));
+                (AGENT_TOOL_VIDEO_GRADE, t_args, true)
             }
         }
     };
-    let reply: String = engine.dispatch_json(&req);
-    let ok: bool = from_str::<Value>(&reply)
-        .ok()
-        .and_then(|v: Value| v.get(AGENT_KEY_OK).and_then(Value::as_bool))
-        .unwrap_or(false);
-    let mutation: TabMutation = if ok && mutates && !cancel.load(Ordering::Relaxed) {
-        match kind {
-            ProjectKind::Photo => {
-                let snap: Option<Arc<Snapshot>> = engine
-                    .photo_document(&sid)
-                    .cloned()
-                    .map(|updated: Document| compose_result(updated, mode, None));
-                (tab_id, kind, snap, None)
-            }
-            ProjectKind::Video => {
-                let v_upd: Option<AgentVideoUpdate> =
-                    engine
-                        .video_session(&sid)
-                        .cloned()
-                        .map(|mut vs: VideoSession| {
-                            let t: f64 = vs.get_project().get_playhead_sec();
-                            let buf: Option<ImageBuffer> = vs
-                                .render_frame_at(t)
-                                .ok()
-                                .map(|f: Rgba32FImage| video_studio::rgba32f_to_buffer(&f));
-                            (vs, buf)
-                        });
-                (tab_id, kind, None, v_upd)
-            }
-        }
-    } else {
-        (tab_id, kind, None, None)
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let elapsed_ms: f64 = started.elapsed().as_secs_f64() * 1000.0;
-    #[cfg(target_arch = "wasm32")]
-    let elapsed_ms: f64 = 1.0;
-    let summary: String = if ok {
-        if mutates {
-            preset_key.to_owned()
-        } else {
-            AGENT_SUMMARY_AUDITED.to_owned()
-        }
-    } else {
-        AGENT_SUMMARY_ERR.to_owned()
-    };
-    let entry: ParallelTabEntry = ParallelTabEntry {
-        tab_id,
-        title: title_text,
-        kind,
-        ok,
-        elapsed_ms,
-        summary,
-    };
-    (entry, mutation)
+    let mut task_obj: Map<String, Value> = Map::new();
+    let _: Option<Value> = task_obj.insert(AGENT_KEY_ID.to_owned(), Value::String(sid.clone()));
+    let _: Option<Value> =
+        task_obj.insert(AGENT_KEY_TOOL.to_owned(), Value::String(tool.to_owned()));
+    let _: Option<Value> = task_obj.insert(AGENT_KEY_SID.to_owned(), Value::String(sid));
+    let _: Option<Value> = task_obj.insert(AGENT_KEY_ARGS.to_owned(), Value::Object(args));
+    (
+        Value::Object(task_obj),
+        (tab.id, tab.title.clone(), tab.kind, mutates),
+    )
 }
 
-/// Execute the chosen AI preset across all open project tabs in parallel off the UI thread.
+/// Executes the chosen AI preset across all open project tabs via [`ConcurrentAgentHub`] `jobs.submit` + `parallel.execute`.
 ///
 /// # Arguments
 ///
 /// - `Desk` - Active GUI editor signals.
 /// - `usize` - Preset index into `AGENT_MULTI_PRESETS`.
 fn run_parallel_all_tabs_ai(d: Desk, preset_idx: usize) {
-    d.sync_active_tab();
+    let (hub, _before): (Arc<ConcurrentAgentHub>, HydrateSnapshot) = hydrate_hub_from_desk(d);
     let idx: usize = preset_idx.min(AGENT_MULTI_PRESETS.len() - 1);
     let (preset_key, zh_lbl, en_lbl): (&'static str, &'static str, &'static str) =
         AGENT_MULTI_PRESETS[idx];
@@ -1102,69 +1535,195 @@ fn run_parallel_all_tabs_ai(d: Desk, preset_idx: usize) {
         StudioLocale::Zh => zh_lbl.to_owned(),
         StudioLocale::En => en_lbl.to_owned(),
     };
-    let items: Vec<ParallelTabWorkItem> = d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+    let built: Vec<(Value, ParallelTabMeta)> = d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
         tabs.iter()
-            .map(|t: &DocumentTab| {
-                (
-                    t.id,
-                    t.title.clone(),
-                    t.kind,
-                    t.snapshot.doc.clone(),
-                    t.video.clone(),
-                )
-            })
+            .map(|t: &DocumentTab| build_parallel_tab_task(t, preset_key))
             .collect()
     });
-    if items.is_empty() {
+    if built.is_empty() {
         return;
     }
+    let mut task_vals: Vec<Value> = Vec::with_capacity(built.len());
+    let mut metas: Vec<ParallelTabMeta> = Vec::with_capacity(built.len());
+    for (tv, meta) in built {
+        task_vals.push(tv);
+        metas.push(meta);
+    }
     let mode: ScreenMapping = d.screen_mapping();
+    let v_cache: Arc<VideoWorkspaceCache> = d.extras.video_cache.get_untracked();
+    let v_pool: Arc<StreamingDecoderPool> = d.extras.video_pool.get_untracked();
     let active_id: u64 = d.active_tab_id();
     let _: bool = run_tab_job(
         d,
         active_id,
         i18n::t_untracked(d, AGENT_MULTI_AI_RUN),
         move |cancel: Arc<AtomicBool>| {
-            #[cfg(not(target_arch = "wasm32"))]
-            let wall_start: Instant = Instant::now();
-            #[cfg(not(target_arch = "wasm32"))]
-            let results: Vec<ParallelTabWorkOut> = items
-                .into_par_iter()
-                .map(|item: ParallelTabWorkItem| {
-                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
-                })
-                .collect();
-            #[cfg(target_arch = "wasm32")]
-            let results: Vec<ParallelTabWorkOut> = items
-                .into_iter()
-                .map(|item: ParallelTabWorkItem| {
-                    execute_parallel_tab_ai_item(item, preset_key, mode, &cancel)
-                })
-                .collect();
             if cancel.load(Ordering::Relaxed) {
                 return Err(ABORT.into());
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let wall_ms: f64 = wall_start.elapsed().as_secs_f64() * 1000.0;
-            #[cfg(target_arch = "wasm32")]
-            let wall_ms: f64 = 1.0;
-            let mut entries: Vec<ParallelTabEntry> = Vec::with_capacity(results.len());
-            let mut mutations: Vec<TabMutation> = Vec::with_capacity(results.len());
-            let mut sum_task_ms: f64 = 0.0;
+            let mut par_args: Map<String, Value> = Map::new();
+            let _: Option<Value> =
+                par_args.insert(AGENT_KEY_TASKS.to_owned(), Value::Array(task_vals));
+            let _: Option<Value> =
+                par_args.insert(AGENT_KEY_CONCURRENCY.to_owned(), Value::from(8));
+            let _: Option<Value> =
+                par_args.insert(AGENT_KEY_ATOMIC_SESSION.to_owned(), Value::Bool(true));
+            let mut submit_args: Map<String, Value> = Map::new();
+            let _: Option<Value> = submit_args.insert(
+                AGENT_KEY_TOOL.to_owned(),
+                Value::String(AGENT_TOOL_PARALLEL_EXEC.to_owned()),
+            );
+            let _: Option<Value> =
+                submit_args.insert(AGENT_KEY_ARGS.to_owned(), Value::Object(par_args));
+            let _: Option<Value> = submit_args.insert(
+                AGENT_KEY_LABEL.to_owned(),
+                Value::String(preset_key.to_owned()),
+            );
+            let submit_resp: AgentResponse = hub.call(AgentRequest::new(
+                AGENT_TOOL_JOBS_SUBMIT.to_owned(),
+                None,
+                Value::Object(submit_args),
+            ));
+            if !submit_resp.get_ok() {
+                return Err(submit_resp.error().unwrap_or(AGENT_ERR_PARSE).to_owned());
+            }
+            let job_id: String = submit_resp
+                .get_result()
+                .get(AGENT_KEY_JOB_ID)
+                .and_then(Value::as_str)
+                .ok_or_else(|| AGENT_ERR_PARSE.to_owned())?
+                .to_owned();
+            let final_job_val: Value = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let mut c_args: Map<String, Value> = Map::new();
+                    let _: Option<Value> =
+                        c_args.insert(AGENT_KEY_JOB_ID.to_owned(), Value::String(job_id.clone()));
+                    let _: AgentResponse = hub.call(AgentRequest::new(
+                        AGENT_TOOL_JOBS_CANCEL.to_owned(),
+                        None,
+                        Value::Object(c_args),
+                    ));
+                    return Err(ABORT.into());
+                }
+                let mut a_args: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    a_args.insert(AGENT_KEY_JOB_ID.to_owned(), Value::String(job_id.clone()));
+                let _: Option<Value> =
+                    a_args.insert(AGENT_KEY_TIMEOUT_MS.to_owned(), Value::from(40u64));
+                let await_resp: AgentResponse = hub.call(AgentRequest::new(
+                    AGENT_TOOL_JOBS_AWAIT.to_owned(),
+                    None,
+                    Value::Object(a_args),
+                ));
+                if !await_resp.get_ok() {
+                    return Err(await_resp.error().unwrap_or(AGENT_ERR_PARSE).to_owned());
+                }
+                let done: bool = await_resp
+                    .get_result()
+                    .get(AGENT_KEY_COMPLETED)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if done {
+                    break await_resp.get_result().clone();
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
+            let par_res: &Value = final_job_val
+                .get(AGENT_KEY_RESULT)
+                .ok_or_else(|| AGENT_ERR_PARSE.to_owned())?;
+            let wall_ms: f64 = par_res
+                .get(AGENT_KEY_WALL_MS)
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let sum_task_ms: f64 = par_res
+                .get(AGENT_KEY_SUM_TASK_MS)
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let speedup: f64 = par_res
+                .get(AGENT_KEY_SPEEDUP)
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0)
+                .max(1.0);
+            let rows: Vec<Value> = par_res
+                .get(AGENT_KEY_RESULTS)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut entries: Vec<ParallelTabEntry> = Vec::with_capacity(metas.len());
+            let mut mutations: Vec<TabMutation> = Vec::with_capacity(metas.len());
             let mut completed: usize = 0;
-            for (entry, mutation) in results {
-                if entry.ok {
+            for (pos, (tab_id, title_text, kind, mutates)) in metas.into_iter().enumerate() {
+                let row_opt: Option<&Value> = rows.get(pos);
+                let ok: bool = row_opt
+                    .and_then(|v: &Value| v.get(AGENT_KEY_OK))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let elapsed_ms: f64 = row_opt
+                    .and_then(|v: &Value| v.get(AGENT_KEY_ELAPSED_MS))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if ok {
                     completed += 1;
                 }
-                sum_task_ms += entry.elapsed_ms;
-                entries.push(entry);
+                let sid: String = format!("{PROJ_SID_PREFIX}{tab_id}");
+                let mutation: TabMutation = if ok && mutates && !cancel.load(Ordering::Relaxed) {
+                    match kind {
+                        ProjectKind::Photo => {
+                            let snap: Option<Arc<Snapshot>> = hub
+                                .with_photo_document(&sid, Clone::clone)
+                                .map(|updated: Document| compose_result(updated, mode, None));
+                            (tab_id, kind, snap, None)
+                        }
+                        ProjectKind::Video => {
+                            let v_upd: Option<AgentVideoUpdate> = hub
+                                .with_video_session(&sid, Clone::clone)
+                                .map(|mut vs: VideoSession| {
+                                    vs.attach_shared_cache(Arc::clone(&v_cache));
+                                    vs.attach_stream_pool(Arc::clone(&v_pool));
+                                    let t: f64 = vs.get_project().get_playhead_sec();
+                                    let buf: Option<ImageBuffer> = vs
+                                        .render_frame_cached_at(t)
+                                        .ok()
+                                        .map(|f: Arc<Rgba32FImage>| {
+                                            video_studio::rgba32f_to_buffer(&f)
+                                        });
+                                    (vs, buf)
+                                });
+                            (tab_id, kind, None, v_upd)
+                        }
+                    }
+                } else {
+                    (tab_id, kind, None, None)
+                };
+                let summary: String = if ok {
+                    if mutates {
+                        preset_key.to_owned()
+                    } else {
+                        AGENT_SUMMARY_AUDITED.to_owned()
+                    }
+                } else {
+                    AGENT_SUMMARY_ERR.to_owned()
+                };
+                entries.push(ParallelTabEntry {
+                    tab_id,
+                    title: title_text,
+                    kind,
+                    ok,
+                    elapsed_ms,
+                    summary,
+                });
                 mutations.push(mutation);
             }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ABORT.into());
+            }
             let total: usize = entries.len();
-            let speedup: f64 = if wall_ms > 0.01 {
-                (sum_task_ms / wall_ms).max(1.0)
+            let rev_updates: BTreeMap<String, u64> = if hub_is_recording(&hub) {
+                BTreeMap::new()
             } else {
-                1.0
+                read_hub_revisions(&hub)
             };
             let report: ParallelRunReport = ParallelRunReport {
                 preset_label,
@@ -1175,10 +1734,11 @@ fn run_parallel_all_tabs_ai(d: Desk, preset_idx: usize) {
                 speedup,
                 entries,
             };
-            Ok((report, mutations))
+            Ok((report, mutations, rev_updates))
         },
-        move |_tid: u64, (report, mutations): ParallelBatchOutcome| {
-            apply_tab_mutations(d, mutations, false);
+        move |_tid: u64, (report, mutations, rev_updates): ParallelBatchOutcome| {
+            merge_synced_revs(d, rev_updates);
+            apply_tab_mutations(d, mutations, true);
             let summary: String = format!(
                 "Parallel AI ({}) {}/{} · wall {:.1}ms · sum {:.1}ms · {:.2}x",
                 report.preset_label,
@@ -1216,9 +1776,9 @@ fn run_agent_qa_compare(d: Desk) {
         d,
         i18n::t_untracked(d, i18n::L_AGENT_RUN_QA),
         move |_cancel: Arc<AtomicBool>| {
-            let mut engine: AgentEngine = AgentEngine::new();
-            engine.attach_photo(CP_REF_SID.to_owned(), ref_doc);
-            engine.attach_photo(LIVE_PHOTO_SID.to_owned(), live_doc);
+            let hub: ConcurrentAgentHub = ConcurrentAgentHub::new();
+            hub.attach_photo(CP_REF_SID.to_owned(), ref_doc);
+            hub.attach_photo(LIVE_PHOTO_SID.to_owned(), live_doc);
             let mut cmp_args: Map<String, Value> = Map::new();
             let _: Option<Value> = cmp_args.insert(
                 AGENT_KEY_SRC_SID.to_owned(),
@@ -1230,7 +1790,7 @@ fn run_agent_qa_compare(d: Desk) {
             );
             let req: String =
                 encode_agent_request(AGENT_TOOL_COMPARE, Some(LIVE_PHOTO_SID), cmp_args);
-            let reply: String = engine.dispatch_json(&req);
+            let reply: String = hub.dispatch_json(&req);
             let parsed: Value = from_str::<Value>(&reply)
                 .ok()
                 .ok_or_else(|| AGENT_ERR_PARSE.to_owned())?;
@@ -1269,7 +1829,7 @@ fn run_agent_qa_compare(d: Desk) {
     );
 }
 
-/// Renders the upgraded interactive AI Agent Console panel inside the Studio inspector.
+/// Renders the interactive AI Agent Console panel inside the Studio inspector backed by [`ConcurrentAgentHub`].
 ///
 /// # Arguments
 ///
@@ -1277,13 +1837,23 @@ fn run_agent_qa_compare(d: Desk) {
 ///
 /// # Returns
 ///
-/// - `Vec<NodeId>`: Live UI bridge card, Action Macros toolbar, searchable 204+ tool catalog, 19 Pro Recipes, checkpoint QA, and JSON executor.
+/// - `Vec<NodeId>`: Live UI bridge card, parallel multi-tab hub runner, Action Macros toolbar, searchable tool catalog, live Pro Recipes, checkpoint QA, and JSON executor.
 pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
     let loc: StudioLocale = d.extras.locale.get();
     let total_tools: usize = ToolCatalog::all().len();
+    let live_recipes: Arc<Vec<String>> = Arc::new(live_recipe_goals());
+    let total_recipes: usize = live_recipes.len().max(1);
     let subtitle: String = match loc {
-        StudioLocale::Zh => format!("{total_tools} 工具 · MCP 2025-03-26 · 宏与双向 UI 桥接"),
-        StudioLocale::En => format!("{total_tools} Tools · MCP 2025-03-26 · Macros & UI Bridge"),
+        StudioLocale::Zh => {
+            format!("{total_tools} 工具 · {total_recipes} 方案 · MCP 2025-03-26 · 并发 Hub")
+        }
+        StudioLocale::En => {
+            format!("{total_tools} Tools · {total_recipes} Recipes · MCP 2025 · Live Hub")
+        }
+    };
+    let recipes_hdr: String = match loc {
+        StudioLocale::Zh => format!("{total_recipes} 套商业级 AI 方案  /  PRO RECIPES"),
+        StudioLocale::En => format!("{total_recipes} PRO AI RECIPES"),
     };
     let bridge_card: NodeId = dynamic(move || {
         let cur_loc: StudioLocale = d.extras.locale.get();
@@ -1398,33 +1968,32 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         }
         nodes
     });
+    let recipes_arc: Arc<Vec<String>> = Arc::clone(&live_recipes);
     let recipe_card: NodeId = dynamic(move || {
         let cur_loc: StudioLocale = d.extras.locale.get();
-        let idx: usize = d.extras.agent_recipe.get().min(AGENT_RECIPES.len() - 1);
+        let count: usize = recipes_arc.len().max(1);
+        let idx: usize = d.extras.agent_recipe.get().min(count - 1);
         let dry: bool = d.extras.agent_dry_run.get();
-        let (goal, zh, en): (&str, &str, &str) = AGENT_RECIPES[idx];
-        let caption: &str = match cur_loc {
-            StudioLocale::Zh => zh,
-            StudioLocale::En => en,
-        };
+        let goal: String = recipes_arc
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| AGENT_RECIPE_LABELS[0].0.to_owned());
+        let caption: String = recipe_caption(&goal, cur_loc);
+        let run_goal: String = goal.clone();
         vec![
             row(vec![
                 button("◀", false, move || {
-                    let prev: usize = if idx == 0 {
-                        AGENT_RECIPES.len() - 1
-                    } else {
-                        idx - 1
-                    };
+                    let prev: usize = if idx == 0 { count - 1 } else { idx - 1 };
                     let _: bool = d.extras.agent_recipe.set(prev);
                 }),
-                title(&format!("{}/19 · {caption}", idx + 1)),
+                title(&format!("{}/{count} · {caption}", idx + 1)),
                 spacer(),
                 button("▶", false, move || {
-                    let next: usize = (idx + 1) % AGENT_RECIPES.len();
+                    let next: usize = (idx + 1) % count;
                     let _: bool = d.extras.agent_recipe.set(next);
                 }),
             ]),
-            label(goal),
+            label(&goal),
             equal_row(vec![
                 button(i18n::tr(cur_loc, i18n::L_AGENT_DRY_RUN), dry, move || {
                     let next: bool = !d.extras.agent_dry_run.get_untracked();
@@ -1434,7 +2003,7 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
                     i18n::tr(cur_loc, i18n::L_AGENT_RUN_RECIPE),
                     true,
                     move || {
-                        run_pro_recipe(d, goal, d.extras.agent_dry_run.get_untracked());
+                        run_pro_recipe(d, run_goal.clone(), d.extras.agent_dry_run.get_untracked());
                     },
                 ),
             ]),
@@ -1531,7 +2100,9 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
             }),
             button(i18n::tr(loc, AGENT_SHOW_SCHEMA), false, move || {
                 let count: usize = ToolCatalog::all().len();
-                let summary: String = format!("Catalog ready: {count} tools (MCP 2025-03-26)");
+                let summary: String = format!(
+                    "Catalog ready: {count} tools · {total_recipes} recipes (MCP 2025-03-26)"
+                );
                 d.extras.agent_output.set(summary);
             }),
         ]),
@@ -1541,7 +2112,7 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         multi_ai_card,
         title(i18n::tr(loc, AGENT_MACROS_HDR)),
         macro_card,
-        title(i18n::tr(loc, AGENT_RECIPES_HDR)),
+        title(&recipes_hdr),
         recipe_card,
         title(i18n::tr(loc, AGENT_QA_HDR)),
         qa_card,

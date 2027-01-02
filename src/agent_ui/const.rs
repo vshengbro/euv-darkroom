@@ -21,6 +21,18 @@ pub(crate) const AGENT_MULTI_PRESETS: [(&str, &str, &str); 3] = [
 pub(crate) const AGENT_TOOL_DEVELOP_ADJ: &str = "develop.adjust";
 pub(crate) const AGENT_TOOL_VIDEO_GRADE: &str = "video.set_clip_grade";
 pub(crate) const AGENT_TOOL_SCOPES: &str = "inspect.scopes";
+pub(crate) const AGENT_TOOL_SESSION_LIST: &str = "session.list";
+pub(crate) const AGENT_TOOL_SESSION_CLOSE: &str = "session.close";
+pub(crate) const AGENT_TOOL_CHECKPOINT_SAVE: &str = "checkpoint.save";
+pub(crate) const AGENT_TOOL_CHECKPOINT_LIST: &str = "checkpoint.list";
+pub(crate) const AGENT_TOOL_CHECKPOINT_RESTORE: &str = "checkpoint.restore";
+pub(crate) const AGENT_TOOL_MACRO_LIST: &str = "macro.list";
+pub(crate) const AGENT_TOOL_MACRO_EXPORT: &str = "macro.export_json";
+pub(crate) const AGENT_TOOL_MACRO_IMPORT: &str = "macro.import_json";
+pub(crate) const AGENT_TOOL_PARALLEL_EXEC: &str = "parallel.execute";
+pub(crate) const AGENT_TOOL_JOBS_SUBMIT: &str = "jobs.submit";
+pub(crate) const AGENT_TOOL_JOBS_AWAIT: &str = "jobs.await";
+pub(crate) const AGENT_TOOL_JOBS_CANCEL: &str = "jobs.cancel";
 pub(crate) const AGENT_KEY_ADJUSTMENTS: &str = "adjustments";
 pub(crate) const AGENT_KEY_EXPOSURE: &str = "exposure";
 pub(crate) const AGENT_KEY_CONTRAST: &str = "contrast";
@@ -29,8 +41,29 @@ pub(crate) const AGENT_KEY_SATURATION: &str = "saturation";
 pub(crate) const AGENT_KEY_VIBRANCE: &str = "vibrance";
 pub(crate) const AGENT_KEY_CLIP_ID: &str = "clip_id";
 pub(crate) const AGENT_KEY_GRADE: &str = "grade";
+pub(crate) const AGENT_KEY_PROPERTIES: &str = "properties";
+pub(crate) const AGENT_KEY_ENUM: &str = "enum";
+pub(crate) const AGENT_KEY_SESSIONS: &str = "sessions";
+pub(crate) const AGENT_KEY_REVISION: &str = "revision";
+pub(crate) const AGENT_KEY_CHECKPOINTS: &str = "checkpoints";
+pub(crate) const AGENT_KEY_DESCRIPTION: &str = "description";
+pub(crate) const AGENT_KEY_RECORDING: &str = "recording";
+pub(crate) const AGENT_KEY_MACROS: &str = "macros";
+pub(crate) const AGENT_KEY_JSON: &str = "json";
+pub(crate) const AGENT_KEY_TASKS: &str = "tasks";
+pub(crate) const AGENT_KEY_ID: &str = "id";
+pub(crate) const AGENT_KEY_CONCURRENCY: &str = "concurrency";
+pub(crate) const AGENT_KEY_ATOMIC_SESSION: &str = "atomic_per_session";
+pub(crate) const AGENT_KEY_LABEL: &str = "label";
+pub(crate) const AGENT_KEY_JOB_ID: &str = "job_id";
+pub(crate) const AGENT_KEY_TIMEOUT_MS: &str = "timeout_ms";
+pub(crate) const AGENT_KEY_COMPLETED: &str = "completed";
+pub(crate) const AGENT_KEY_WALL_MS: &str = "wall_ms";
+pub(crate) const AGENT_KEY_SUM_TASK_MS: &str = "sum_task_ms";
+pub(crate) const AGENT_KEY_SPEEDUP: &str = "parallel_speedup";
+pub(crate) const AGENT_KEY_RESULTS: &str = "results";
+pub(crate) const AGENT_KEY_ELAPSED_MS: &str = "elapsed_ms";
 pub(crate) const AGENT_SUMMARY_AUDITED: &str = "audited";
-pub(crate) const AGENT_SUMMARY_CANCELED: &str = "canceled";
 pub(crate) const AGENT_SUMMARY_ERR: &str = "error";
 pub(crate) const AGENT_KIND_PHOTO: &str = "Photo";
 pub(crate) const AGENT_KIND_VIDEO: &str = "Video";
@@ -47,8 +80,6 @@ pub(crate) const AGENT_SEARCH_HINT: (&str, &str) = (
     "搜索工具 (denoise / astro / video / ui)…",
     "Search tools (denoise / astro / video / ui)…",
 );
-pub(crate) const AGENT_RECIPES_HDR: (&str, &str) =
-    ("19 套商业级 AI 方案  /  PRO RECIPES", "19 PRO AI RECIPES");
 pub(crate) const AGENT_QA_HDR: (&str, &str) = (
     "检查点与视觉质检  /  CHECKPOINT & QA",
     "CHECKPOINT & VISUAL QA",
@@ -172,7 +203,7 @@ pub(crate) const UI_CMP_SIDE: &str = "side_by_side";
 pub(crate) const UI_CMP_BEFORE: &str = "toggle_before";
 pub(crate) const UI_THEME_DARK: &str = "dark";
 pub(crate) const UI_THEME_LIGHT: &str = "light";
-pub(crate) const AGENT_RECIPES: [(&str, &str, &str); 19] = [
+pub(crate) const AGENT_RECIPE_LABELS: [(&str, &str, &str); 30] = [
     ("portrait_retouch", "人像精修", "Portrait Retouch"),
     ("portrait_studio", "影棚高低频人像", "Studio Portrait"),
     ("landscape_enhance", "风光质感增强", "Landscape Enhance"),
@@ -196,4 +227,55 @@ pub(crate) const AGENT_RECIPES: [(&str, &str, &str); 19] = [
     ("print_soft_proof", "印刷软打样", "Print Soft Proof"),
     ("focus_macro_stack", "微距景深堆栈", "Focus Macro Stack"),
     ("social_thumbnails", "封面缩略图增强", "Social Thumbnails"),
+    (
+        "film_portra_portrait",
+        "Portra 胶片人像",
+        "Film Portra Portrait",
+    ),
+    (
+        "astro_sho_narrowband",
+        "哈勃 SHO 窄带星云",
+        "Astro SHO Narrowband",
+    ),
+    (
+        "video_auto_jumpcut",
+        "视频智能静音跳剪",
+        "Video Auto Jump-Cut",
+    ),
+    ("video_grid_2x2", "四宫格 2x2 分屏", "Video 2x2 Grid"),
+    (
+        "raw_to_dng_archive",
+        "RAW 转无损 DNG 归档",
+        "RAW to DNG Archive",
+    ),
+    (
+        "portrait_pro_retouch",
+        "商业级人像精修",
+        "Portrait Pro Retouch",
+    ),
+    (
+        "astro_deep_sky_master",
+        "深空星云大师流水线",
+        "Astro Deep-Sky Master",
+    ),
+    (
+        "video_chroma_master",
+        "影视级绿幕抠像合成",
+        "Video Chroma Master",
+    ),
+    (
+        "video_beat_sync_reel",
+        "音乐节拍卡点混剪",
+        "Video Beat-Sync Reel",
+    ),
+    (
+        "print_cmyk_package",
+        "CMYK 印刷交付包",
+        "Print CMYK Package",
+    ),
+    (
+        "cinema_lut_authoring",
+        "电影 3D LUT 制作",
+        "Cinema LUT Authoring",
+    ),
 ];

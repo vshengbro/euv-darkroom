@@ -53,9 +53,32 @@ pub(crate) fn rgba32f_to_buffer(frame: &Rgba32FImage) -> ImageBuffer {
 ///
 /// - `Desk` - Active editor signals.
 pub(crate) fn refresh_video_frame_sync(d: Desk) {
+    d.sync_active_tab();
+    let active: usize = d.extras.active_tab.get_untracked();
+    let tab_vs_opt: Option<Arc<VideoSession>> =
+        d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+            tabs.get(active)
+                .filter(|t: &&DocumentTab| t.kind == ProjectKind::Video)
+                .and_then(|t: &DocumentTab| t.video.clone())
+        });
+    if let Some(tab_vs) = tab_vs_opt {
+        let t: f64 = tab_vs.get_project().get_playhead_sec();
+        match tab_vs.render_frames_parallel(&[t]) {
+            Ok(mut frames) => {
+                if let Some(frame) = frames.pop() {
+                    let buf: ImageBuffer = rgba32f_to_buffer(&frame);
+                    d.extras.video_frame.set(Some(buf));
+                    d.sync_active_tab();
+                }
+            }
+            Err(err) => d.message(&err),
+        }
+        return;
+    }
     let mut vs: VideoSession = d.extras.video.get_untracked();
+    d.attach_shared_video_pools(&mut vs);
     let t: f64 = vs.get_project().get_playhead_sec();
-    match vs.render_frame_at(t) {
+    match vs.render_frame_cached_at(t) {
         Ok(frame) => {
             let buf: ImageBuffer = rgba32f_to_buffer(&frame);
             d.extras.video.set(vs);
@@ -71,12 +94,44 @@ pub(crate) fn refresh_video_frame_sync(d: Desk) {
 ///
 /// - `Desk` - Active editor signals.
 pub(crate) fn refresh_video_frame(d: Desk) {
+    d.sync_active_tab();
+    let active: usize = d.extras.active_tab.get_untracked();
+    let tab_vs_opt: Option<Arc<VideoSession>> =
+        d.extras.tabs.with_ref(|tabs: &Vec<DocumentTab>| {
+            tabs.get(active)
+                .filter(|t: &&DocumentTab| t.kind == ProjectKind::Video)
+                .and_then(|t: &DocumentTab| t.video.clone())
+        });
+    if let Some(tab_vs) = tab_vs_opt {
+        let t: f64 = tab_vs.get_project().get_playhead_sec();
+        run_background_task(
+            d.extras.video_frame_epoch,
+            move || {
+                let mut frames: Vec<Rgba32FImage> = tab_vs.render_frames_parallel(&[t])?;
+                let frame: Rgba32FImage = frames.pop().ok_or_else(|| ABORT.to_owned())?;
+                Ok(rgba32f_to_buffer(&frame))
+            },
+            move |buf: ImageBuffer| {
+                d.extras.video_frame.set(Some(buf));
+                d.sync_active_tab();
+                if d.extras.auto_scopes.get_untracked()
+                    && (d.extras.scopes_dock.get_untracked()
+                        || d.extras.workspace.get_untracked() == WorkspaceMode::Scopes)
+                {
+                    scopes_ui::refresh_video_scopes(d);
+                }
+            },
+            move |err: String| d.message(&err),
+        );
+        return;
+    }
     let mut vs: VideoSession = d.extras.video.get_untracked();
+    d.attach_shared_video_pools(&mut vs);
     let t: f64 = vs.get_project().get_playhead_sec();
     run_background_task(
         d.extras.video_frame_epoch,
         move || {
-            let frame: Rgba32FImage = vs.render_frame_at(t)?;
+            let frame: Arc<Rgba32FImage> = vs.render_frame_cached_at(t)?;
             let buf: ImageBuffer = rgba32f_to_buffer(&frame);
             Ok(buf)
         },
@@ -1360,6 +1415,7 @@ fn import_video_file(d: Desk) {
                     let proj: TimelineProject =
                         TimelineProject::new(clip_name.clone(), max_w, max_h, fps);
                     vs = VideoSession::new(proj);
+                    d.attach_shared_video_pools(&mut vs);
                 }
                 let tid: u64 = vs
                     .get_project()
@@ -1480,6 +1536,7 @@ fn open_dvid_project(d: Desk) {
                     .next()
                     .map_or(0, |c: &VideoClip| c.get_id());
                 let mut vs: VideoSession = VideoSession::new(proj);
+                d.attach_shared_video_pools(&mut vs);
                 vs.mark_saved();
                 d.extras.video_clip.set(first_clip);
                 d.extras.video.set(vs);
