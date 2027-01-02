@@ -20,6 +20,8 @@ pub(crate) struct LruNode {
     pub(crate) frame: Arc<Rgba32FImage>,
     /// Exact pixel buffer footprint in bytes.
     pub(crate) bytes: usize,
+    /// Shared per-project atomic byte counter matching the reservation that admitted this entry.
+    pub(crate) proj_counter: Arc<AtomicUsize>,
     /// Global monotonic access clock stamp for cross-shard LRU comparison.
     pub(crate) access_seq: u64,
     /// Index of the next older node toward `head` (`None` if this node is LRU).

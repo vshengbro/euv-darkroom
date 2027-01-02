@@ -107,45 +107,48 @@ fn shard_get(
     Some(Arc::clone(&node.frame))
 }
 
-/// Removes `key` from `shard` in O(1), returning its exact resident byte size when present.
+/// Removes `key` from `shard` in O(1), returning the removed [`LruNode`] for counter accounting and out-of-lock drop.
 ///
 /// # Arguments
 /// - `&mut CacheShard` - Target shard.
 /// - `WorkspaceCacheKey` - Composite frame key to remove.
 ///
 /// # Returns
-/// - `Option<usize>` - Resident byte size of the removed entry if found.
-fn shard_remove(shard: &mut CacheShard, key: WorkspaceCacheKey) -> Option<usize> {
+/// - `Option<LruNode>` - Removed arena node if present.
+fn shard_remove(shard: &mut CacheShard, key: WorkspaceCacheKey) -> Option<LruNode> {
     let idx: usize = shard.index.remove(&key)?;
     shard_unlink(shard, idx);
     let node: LruNode = shard.slots[idx].take()?;
     shard.free_slots.push(idx);
-    Some(node.bytes)
+    Some(node)
 }
 
-/// Inserts or replaces `key` at the MRU tail of `shard`, returning replaced byte count if any.
+/// Inserts or replaces `key` at the MRU tail of `shard`, returning any replaced [`LruNode`].
 ///
 /// # Arguments
 /// - `&mut CacheShard` - Target shard.
 /// - `WorkspaceCacheKey` - Composite frame key.
 /// - `Arc<Rgba32FImage>` - Shared linear frame payload.
 /// - `usize` - Exact byte footprint of `frame`.
+/// - `Arc<AtomicUsize>` - Exact per-project byte counter on which `bytes` was reserved.
 /// - `u64` - Global monotonic access sequence number.
 ///
 /// # Returns
-/// - `Option<usize>` - Previous entry's byte size if `key` was already present.
+/// - `Option<LruNode>` - Previous node if `key` was already present.
 fn shard_insert(
     shard: &mut CacheShard,
     key: WorkspaceCacheKey,
     frame: Arc<Rgba32FImage>,
     bytes: usize,
+    proj_counter: Arc<AtomicUsize>,
     access_seq: u64,
-) -> Option<usize> {
-    let replaced: Option<usize> = shard_remove(shard, key);
+) -> Option<LruNode> {
+    let replaced: Option<LruNode> = shard_remove(shard, key);
     let node: LruNode = LruNode {
         key,
         frame,
         bytes,
+        proj_counter,
         access_seq,
         prev: None,
         next: None,
@@ -199,12 +202,12 @@ where
 /// - `Option<u64>` - Optional exclusive upper bound on `cache_epoch`.
 ///
 /// # Returns
-/// - `(usize, usize)` - `(removed_count, removed_bytes)`.
+/// - `Vec<LruNode>` - Removed nodes carrying their exact reservation counters for atomic accounting and out-of-lock drop.
 fn shard_remove_project(
     shard: &mut CacheShard,
     project_id: u64,
     min_epoch: Option<u64>,
-) -> (usize, usize) {
+) -> Vec<LruNode> {
     let victims: Vec<WorkspaceCacheKey> = shard
         .index
         .keys()
@@ -213,38 +216,29 @@ fn shard_remove_project(
             k.project_id == project_id && min_epoch.is_none_or(|ep: u64| k.cache_epoch < ep)
         })
         .collect();
-    let mut count: usize = 0;
-    let mut bytes: usize = 0;
+    let mut removed: Vec<LruNode> = Vec::with_capacity(victims.len());
     for k in victims {
-        if let Some(b) = shard_remove(shard, k) {
-            count += 1;
-            bytes += b;
+        if let Some(node) = shard_remove(shard, k) {
+            removed.push(node);
         }
     }
-    (count, bytes)
+    removed
 }
 
-/// Clears all entries in `shard` and returns per-project `(removed_count, removed_bytes)` totals.
+/// Drains all live [`LruNode`] entries from `shard` for atomic counter accounting and out-of-lock drop.
 ///
 /// # Arguments
 /// - `&mut CacheShard` - Target shard to drain.
 ///
 /// # Returns
-/// - `(usize, usize, HashMap<u64, usize>)` - `(total_count, total_bytes, per_project_bytes)`.
-fn shard_drain_all(shard: &mut CacheShard) -> (usize, usize, HashMap<u64, usize>) {
-    let mut total_count: usize = 0;
-    let mut total_bytes: usize = 0;
-    let mut per_proj: HashMap<u64, usize> = HashMap::new();
-    for node in shard.slots.drain(..).flatten() {
-        total_count += 1;
-        total_bytes += node.bytes;
-        *per_proj.entry(node.key.project_id).or_insert(0) += node.bytes;
-    }
+/// - `Vec<LruNode>` - Drained arena nodes carrying their exact reservation counters.
+fn shard_drain_all(shard: &mut CacheShard) -> Vec<LruNode> {
+    let drained: Vec<LruNode> = shard.slots.drain(..).flatten().collect();
     shard.free_slots.clear();
     shard.index.clear();
     shard.head = None;
     shard.tail = None;
-    (total_count, total_bytes, per_proj)
+    drained
 }
 
 /// Retrieves or lazily creates the per-project atomic byte counter for `project_id`.
@@ -393,32 +387,25 @@ where
         }
     }
     let (victim_shard, victim_key, _): (usize, WorkspaceCacheKey, u64) = best?;
-    let proj_counter_opt: Option<Arc<AtomicUsize>> =
-        find_project_counter(cache, victim_key.project_id);
-    let (removed, emptied_project): (Option<usize>, bool) = {
+    let (removed_node, emptied_project): (Option<LruNode>, bool) = {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[victim_shard]);
-        let rem: Option<usize> = shard_remove(&mut guard, victim_key);
+        let rem: Option<LruNode> = shard_remove(&mut guard, victim_key);
         let mut became_zero: bool = false;
-        if let Some(bytes) = rem {
+        if let Some(node) = rem.as_ref() {
             let _: usize = cache.entry_count.fetch_sub(1, Ordering::AcqRel);
-            let _: usize = cache.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
-            if let Some(counter) = proj_counter_opt.as_ref() {
-                let prev: usize = counter.fetch_sub(bytes, Ordering::AcqRel);
-                became_zero = prev == bytes;
-            }
+            let _: usize = cache.used_bytes.fetch_sub(node.bytes, Ordering::AcqRel);
+            let prev: usize = node.proj_counter.fetch_sub(node.bytes, Ordering::AcqRel);
+            became_zero = prev == node.bytes;
             let _: u64 = cache.evictions.fetch_add(1, Ordering::Relaxed);
         }
         (rem, became_zero)
     };
-    drop(proj_counter_opt);
+    let evicted: bool = removed_node.is_some();
+    drop(removed_node);
     if emptied_project {
         prune_unused_project_counters(cache, Some(victim_key.project_id));
     }
-    if removed.is_some() {
-        Some(true)
-    } else {
-        Some(false)
-    }
+    if evicted { Some(true) } else { Some(false) }
 }
 
 /// Evicts one victim to restore global RAM budget while protecting projects at or below their fair share.
@@ -563,14 +550,17 @@ pub(crate) fn workspace_cache_insert(
     };
     let target_shard: usize = workspace_shard_index(key);
     let proj_counter: Arc<AtomicUsize> = get_or_create_project_counter(cache, project_id);
-    {
+    let old_node: Option<LruNode> = {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[target_shard]);
-        if let Some(old_bytes) = shard_remove(&mut guard, key) {
+        let rem: Option<LruNode> = shard_remove(&mut guard, key);
+        if let Some(node) = rem.as_ref() {
             let _: usize = cache.entry_count.fetch_sub(1, Ordering::AcqRel);
-            let _: usize = cache.used_bytes.fetch_sub(old_bytes, Ordering::AcqRel);
-            let _: usize = proj_counter.fetch_sub(old_bytes, Ordering::AcqRel);
+            let _: usize = cache.used_bytes.fetch_sub(node.bytes, Ordering::AcqRel);
+            let _: usize = node.proj_counter.fetch_sub(node.bytes, Ordering::AcqRel);
         }
-    }
+        rem
+    };
+    drop(old_node);
     let mut reserved: bool = false;
     let mut stalls: usize = 0;
     while stalls < MAX_EVICT_STALLS {
@@ -613,16 +603,25 @@ pub(crate) fn workspace_cache_insert(
         return false;
     }
     let seq: u64 = cache.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
-    {
+    let replaced_node: Option<LruNode> = {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[target_shard]);
-        let replaced: Option<usize> = shard_insert(&mut guard, key, frame, frame_bytes, seq);
-        if let Some(replaced_bytes) = replaced {
-            let _: usize = cache.used_bytes.fetch_sub(replaced_bytes, Ordering::AcqRel);
-            let _: usize = proj_counter.fetch_sub(replaced_bytes, Ordering::AcqRel);
+        let replaced: Option<LruNode> = shard_insert(
+            &mut guard,
+            key,
+            frame,
+            frame_bytes,
+            Arc::clone(&proj_counter),
+            seq,
+        );
+        if let Some(old) = replaced.as_ref() {
+            let _: usize = cache.used_bytes.fetch_sub(old.bytes, Ordering::AcqRel);
+            let _: usize = old.proj_counter.fetch_sub(old.bytes, Ordering::AcqRel);
         } else {
             let _: usize = cache.entry_count.fetch_add(1, Ordering::AcqRel);
         }
-    }
+        replaced
+    };
+    drop(replaced_node);
     true
 }
 
@@ -640,25 +639,27 @@ pub(crate) fn workspace_cache_evict_project(
     project_id: u64,
     min_epoch: Option<u64>,
 ) -> usize {
-    let proj_counter_opt: Option<Arc<AtomicUsize>> = find_project_counter(cache, project_id);
     let mut total_count: usize = 0;
     for shard_mutex in &cache.shards {
-        let cnt: usize = {
+        let removed_nodes: Vec<LruNode> = {
             let mut guard: MutexGuard<'_, CacheShard> = lock_shard(shard_mutex);
-            let (c, b): (usize, usize) = shard_remove_project(&mut guard, project_id, min_epoch);
+            let nodes: Vec<LruNode> = shard_remove_project(&mut guard, project_id, min_epoch);
+            let c: usize = nodes.len();
             if c > 0 {
-                let _: usize = cache.entry_count.fetch_sub(c, Ordering::AcqRel);
-                let _: usize = cache.used_bytes.fetch_sub(b, Ordering::AcqRel);
-                if let Some(counter) = proj_counter_opt.as_ref() {
-                    let _: usize = counter.fetch_sub(b, Ordering::AcqRel);
+                let mut total_bytes: usize = 0;
+                for node in &nodes {
+                    total_bytes += node.bytes;
+                    let _: usize = node.proj_counter.fetch_sub(node.bytes, Ordering::AcqRel);
                 }
+                let _: usize = cache.entry_count.fetch_sub(c, Ordering::AcqRel);
+                let _: usize = cache.used_bytes.fetch_sub(total_bytes, Ordering::AcqRel);
                 let _: u64 = cache.evictions.fetch_add(c as u64, Ordering::Relaxed);
             }
-            c
+            nodes
         };
-        total_count += cnt;
+        total_count += removed_nodes.len();
+        drop(removed_nodes);
     }
-    drop(proj_counter_opt);
     if min_epoch.is_none() {
         prune_unused_project_counters(cache, Some(project_id));
     }
@@ -671,20 +672,22 @@ pub(crate) fn workspace_cache_evict_project(
 /// - `&VideoWorkspaceCache` - Shared workspace cache to clear.
 pub(crate) fn workspace_cache_clear(cache: &VideoWorkspaceCache) {
     for shard_mutex in &cache.shards {
-        let shard_proj: HashMap<u64, usize> = {
+        let drained: Vec<LruNode> = {
             let mut guard: MutexGuard<'_, CacheShard> = lock_shard(shard_mutex);
-            let (c, b, per_proj): (usize, usize, HashMap<u64, usize>) = shard_drain_all(&mut guard);
+            let nodes: Vec<LruNode> = shard_drain_all(&mut guard);
+            let c: usize = nodes.len();
             if c > 0 {
+                let mut total_bytes: usize = 0;
+                for node in &nodes {
+                    total_bytes += node.bytes;
+                    let _: usize = node.proj_counter.fetch_sub(node.bytes, Ordering::AcqRel);
+                }
                 let _: usize = cache.entry_count.fetch_sub(c, Ordering::AcqRel);
-                let _: usize = cache.used_bytes.fetch_sub(b, Ordering::AcqRel);
+                let _: usize = cache.used_bytes.fetch_sub(total_bytes, Ordering::AcqRel);
             }
-            per_proj
+            nodes
         };
-        for (pid, b) in shard_proj {
-            if let Some(counter) = find_project_counter(cache, pid) {
-                let _: usize = counter.fetch_sub(b, Ordering::AcqRel);
-            }
-        }
+        drop(drained);
     }
     cache.hits.store(0, Ordering::Relaxed);
     cache.misses.store(0, Ordering::Relaxed);

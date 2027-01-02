@@ -795,6 +795,69 @@ fn workspace_cache_evicts_over_256_small_frames_to_admit_valid_large_frame() {
     assert_eq!(live_sum, 16 * 1024);
 }
 
+#[test]
+fn workspace_cache_concurrent_evict_project_never_leaks_project_bytes() {
+    let tight: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(4 * 1024, 4 * 1024));
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    for tid in 0..4u64 {
+        let c: Arc<VideoWorkspaceCache> = Arc::clone(&tight);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let tile: Arc<Rgba32FImage> = solid_rgba_frame(8, 8, [0.4, 0.5, 0.6, 1.0]);
+            for step in 0..2_000u64 {
+                let pid: u64 = ((tid + step) % 8) + 1;
+                let _: bool = c.insert(pid, 0, (step % 4) * 33, Arc::clone(&tile));
+            }
+            let _: usize = d.fetch_add(1, Ordering::Release);
+        }));
+    }
+    for tid in 0..4u64 {
+        let c: Arc<VideoWorkspaceCache> = Arc::clone(&tight);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let mut step: u64 = 0;
+            while d.load(Ordering::Acquire) < 4 {
+                let pid: u64 = ((tid + step) % 8) + 1;
+                let _: usize = c.evict_project(pid);
+                step += 1;
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    tight.clear();
+    assert_eq!(tight.used_bytes(), 0);
+    assert_eq!(tight.entry_count(), 0);
+    let leaked_tight: usize = (1..=8u64).map(|pid: u64| tight.project_bytes(pid)).sum();
+    assert_eq!(leaked_tight, 0);
+
+    let fresh: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(64 * 1024, 64 * 1024));
+    let f1: Arc<VideoWorkspaceCache> = Arc::clone(&fresh);
+    let h_ins: JoinHandle<()> = thread::spawn(move || {
+        let tile: Arc<Rgba32FImage> = solid_rgba_frame(8, 8, [0.2, 0.7, 0.3, 1.0]);
+        for pid in 1..=2_000u64 {
+            let _: bool = f1.insert(pid, 0, 100, Arc::clone(&tile));
+        }
+    });
+    let f2: Arc<VideoWorkspaceCache> = Arc::clone(&fresh);
+    let h_ev: JoinHandle<()> = thread::spawn(move || {
+        for pid in 1..=2_000u64 {
+            let _: usize = f2.evict_project(pid);
+        }
+    });
+    h_ins.join().unwrap();
+    h_ev.join().unwrap();
+    fresh.clear();
+    assert_eq!(fresh.used_bytes(), 0);
+    assert_eq!(fresh.entry_count(), 0);
+    let leaked_fresh: usize = (1..=2_000u64)
+        .map(|pid: u64| fresh.project_bytes(pid))
+        .sum();
+    assert_eq!(leaked_fresh, 0);
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 #[test]
