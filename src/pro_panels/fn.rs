@@ -664,19 +664,28 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
         ]);
     }
     nodes.push(equal_row(vec![
-        button(PRO_MORE_BLENDS_BTN, show_more, move || {
-            let next: bool = !d.extras.more_blends.get_untracked();
-            d.extras.more_blends.set(next);
-        }),
-        button(PRO_FREQ_SEP_BTN, false, move || {
+        button(
+            i18n::tr(loc, i18n::L_PRO_MORE_BLENDS),
+            show_more,
+            move || {
+                let next: bool = !d.extras.more_blends.get_untracked();
+                d.extras.more_blends.set(next);
+            },
+        ),
+        button(i18n::tr(loc, i18n::L_PRO_FREQ_SEP), false, move || {
             d.edit(Edit::FrequencySeparation(4));
         }),
     ]));
     if show_more {
         let ext_btns: Vec<NodeId> = PRO_EXT_BLENDS
             .into_iter()
-            .map(|(lbl, mode): (&str, Blend)| {
-                button(lbl, mode == layer.get_blend(), move || {
+            .enumerate()
+            .map(|(idx, (lbl, mode)): (usize, (&str, Blend))| {
+                let caption: &str = match loc {
+                    StudioLocale::Zh => lbl,
+                    StudioLocale::En => i18n::L_EXT_BLENDS_EN[idx],
+                };
+                button(caption, mode == layer.get_blend(), move || {
                     d.edit(Edit::Blend(mode));
                 })
             })
@@ -686,25 +695,27 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
         }
     }
     nodes.extend([
-        control(PRO_FILL_OP_LABEL, fill_op, 0.0, 1.0),
+        control(i18n::tr(loc, i18n::L_PRO_FILL_OP), fill_op, 0.0, 1.0),
         equal_row(vec![
-            button(PRO_FILL_OP_APPLY, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_FILL_APPLY), false, move || {
                 d.edit(Edit::SetFillOpacity(fill_op.get_untracked()));
             }),
-            button(PRO_LOCK_ALPHA, lock_a, move || {
+            button(i18n::tr(loc, i18n::L_PRO_LOCK_A), lock_a, move || {
                 d.edit(Edit::SetLockAlpha(!lock_a));
             }),
-            button(PRO_LOCK_PIXELS, lock_p, move || {
+            button(i18n::tr(loc, i18n::L_PRO_LOCK_P), lock_p, move || {
                 d.edit(Edit::SetLockPixels(!lock_p));
             }),
         ]),
         equal_row(vec![
-            button(PRO_BLEND_IF_DARK, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_BIF_DARK), false, move || {
                 d.edit(Edit::SetBlendIf(Some([0.08, 0.28, 1.0, 1.0])));
             }),
-            button(PRO_BLEND_IF_LIGHT, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_BIF_LIGHT), false, move || {
                 d.edit(Edit::SetBlendIf(Some([0.0, 0.0, 0.72, 0.94])));
             }),
+        ]),
+        equal_row(vec![
             button(i18n::tr(loc, i18n::L_BLEND_IF_RGB), false, move || {
                 let mut cfg: BlendIfConfig = BlendIfConfig::default();
                 cfg.set_red(BlendIfChannel::new(
@@ -713,13 +724,13 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                 ));
                 d.edit(Edit::SetBlendIfConfig(Some(cfg)));
             }),
-            button(PRO_BLEND_IF_CLEAR, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_BIF_CLEAR), false, move || {
                 d.edit(Edit::SetBlendIfConfig(None));
             }),
         ]),
-        title(PRO_ADJ_TITLE),
+        title(i18n::tr(loc, i18n::L_PRO_ADJ_HDR)),
         equal_row(vec![
-            button(PRO_ADJ_EXP, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_EXP), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_EXP.to_owned(),
                     LayerAdjustment::Exposure {
@@ -729,7 +740,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_HSL, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_HSL), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_HSL.to_owned(),
                     LayerAdjustment::Hsl {
@@ -739,7 +750,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_BW, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_BW), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_BW.to_owned(),
                     LayerAdjustment::BlackAndWhite {
@@ -749,7 +760,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
             }),
         ]),
         equal_row(vec![
-            button(PRO_ADJ_VIB, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_VIB), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_VIB.to_owned(),
                     LayerAdjustment::Vibrance {
@@ -758,7 +769,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_LEVELS, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_LEVELS), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_LEVELS.to_owned(),
                     LayerAdjustment::Levels {
@@ -770,7 +781,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_BAL, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_BAL), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_BAL.to_owned(),
                     LayerAdjustment::ColorBalance {
@@ -782,7 +793,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
             }),
         ]),
         equal_row(vec![
-            button(PRO_ADJ_BC, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_BC), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_BC.to_owned(),
                     LayerAdjustment::BrightnessContrast {
@@ -791,7 +802,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_GMAP, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_GMAP), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_GMAP.to_owned(),
                     LayerAdjustment::GradientMap {
@@ -801,7 +812,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     },
                 ));
             }),
-            button(PRO_ADJ_THRESH, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_THRESH), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_THRESH.to_owned(),
                     LayerAdjustment::Threshold { level: 0.5 },
@@ -809,13 +820,13 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
             }),
         ]),
         equal_row(vec![
-            button(PRO_ADJ_INV, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_INV), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_INV.to_owned(),
                     LayerAdjustment::Invert,
                 ));
             }),
-            button(PRO_ADJ_POST, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ADJ_POST), false, move || {
                 d.edit(Edit::AddAdjustment(
                     PRO_ADJ_POST.to_owned(),
                     LayerAdjustment::Posterize { levels: 6 },
@@ -825,29 +836,33 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
         control(i18n::tr(loc, i18n::L_STYLE_SIZE), style_size, 1.0, 32.0),
         control(i18n::tr(loc, i18n::L_STYLE_DEPTH), style_depth, 0.1, 4.0),
         equal_row(vec![
-            button(PRO_STYLE_SHADOW, has_shadow, move || {
-                let sz: u32 = style_size.get_untracked().round().clamp(1.0, 64.0) as u32;
-                let op: f32 = (style_depth.get_untracked() * 0.45).clamp(0.1, 1.0);
-                d.change(move |current: &mut Document| {
-                    let mut st: LayerStyle = current.layers()[current.active()]
-                        .get_style()
-                        .cloned()
-                        .unwrap_or_default();
-                    if st.get_drop_shadow().is_some() {
-                        st.set_drop_shadow(None);
-                    } else {
-                        st.set_drop_shadow(Some(DropShadowStyle::new(
-                            (sz / 2).max(1) as i32,
-                            (sz / 2).max(1) as i32,
-                            sz,
-                            [0.0, 0.0, 0.0, op],
-                        )));
-                    }
-                    current.edit(Edit::SetLayerStyle(Some(st)))?;
-                    Ok(DONE.into())
-                });
-            }),
-            button(PRO_STYLE_GLOW, has_glow, move || {
+            button(
+                i18n::tr(loc, i18n::L_PRO_ST_SHADOW),
+                has_shadow,
+                move || {
+                    let sz: u32 = style_size.get_untracked().round().clamp(1.0, 64.0) as u32;
+                    let op: f32 = (style_depth.get_untracked() * 0.45).clamp(0.1, 1.0);
+                    d.change(move |current: &mut Document| {
+                        let mut st: LayerStyle = current.layers()[current.active()]
+                            .get_style()
+                            .cloned()
+                            .unwrap_or_default();
+                        if st.get_drop_shadow().is_some() {
+                            st.set_drop_shadow(None);
+                        } else {
+                            st.set_drop_shadow(Some(DropShadowStyle::new(
+                                (sz / 2).max(1) as i32,
+                                (sz / 2).max(1) as i32,
+                                sz,
+                                [0.0, 0.0, 0.0, op],
+                            )));
+                        }
+                        current.edit(Edit::SetLayerStyle(Some(st)))?;
+                        Ok(DONE.into())
+                    });
+                },
+            ),
+            button(i18n::tr(loc, i18n::L_PRO_ST_GLOW), has_glow, move || {
                 let sz: u32 = style_size.get_untracked().round().clamp(1.0, 64.0) as u32;
                 let sp: f32 = style_depth.get_untracked().clamp(0.2, 3.0);
                 d.change(move |current: &mut Document| {
@@ -864,26 +879,31 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     Ok(DONE.into())
                 });
             }),
-            button(PRO_STYLE_STROKE, has_stroke, move || {
-                let sz: u32 = (style_size.get_untracked() * 0.5).round().clamp(1.0, 32.0) as u32;
-                d.change(move |current: &mut Document| {
-                    let mut st: LayerStyle = current.layers()[current.active()]
-                        .get_style()
-                        .cloned()
-                        .unwrap_or_default();
-                    if st.get_stroke().is_some() {
-                        st.set_stroke(None);
-                    } else {
-                        st.set_stroke(Some(StrokeStyle::new(
-                            sz,
-                            [1.0, 1.0, 1.0, 0.95],
-                            StrokePosition::Outside,
-                        )));
-                    }
-                    current.edit(Edit::SetLayerStyle(Some(st)))?;
-                    Ok(DONE.into())
-                });
-            }),
+            button(
+                i18n::tr(loc, i18n::L_PRO_ST_STROKE),
+                has_stroke,
+                move || {
+                    let sz: u32 =
+                        (style_size.get_untracked() * 0.5).round().clamp(1.0, 32.0) as u32;
+                    d.change(move |current: &mut Document| {
+                        let mut st: LayerStyle = current.layers()[current.active()]
+                            .get_style()
+                            .cloned()
+                            .unwrap_or_default();
+                        if st.get_stroke().is_some() {
+                            st.set_stroke(None);
+                        } else {
+                            st.set_stroke(Some(StrokeStyle::new(
+                                sz,
+                                [1.0, 1.0, 1.0, 0.95],
+                                StrokePosition::Outside,
+                            )));
+                        }
+                        current.edit(Edit::SetLayerStyle(Some(st)))?;
+                        Ok(DONE.into())
+                    });
+                },
+            ),
         ]),
         equal_row(vec![
             button(i18n::tr(loc, i18n::L_STYLE_BEVEL), has_bevel, move || {
@@ -932,7 +952,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
                     });
                 },
             ),
-            button(PRO_STYLE_CLEAR, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_ST_CLEAR), false, move || {
                 d.edit(Edit::SetLayerStyle(None));
             }),
         ]),
@@ -1019,7 +1039,7 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
         ]
     });
     vec![
-        button(PRO_BACK, false, move || {
+        button(i18n::tr(loc, i18n::L_PRO_BACK), false, move || {
             d.extras.pro_astro.set(false);
         }),
         title(i18n::tr(loc, PRO_ASTRO_M4_TITLE)),
@@ -1155,20 +1175,24 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(PRO_STAR_DIAG, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_STAR_DIAG), false, move || {
                 scopes_ui::run_star_diagnostics(d);
                 d.extras.workspace.set(WorkspaceMode::Scopes);
             }),
         ]),
         tilt_card,
-        title(PRO_ASTRO_TITLE),
+        title(i18n::tr(loc, i18n::L_PRO_ASTRO_TITLE)),
         equal_row(vec![
-            button(PRO_DRIZZLE_2X, false, move || run_drizzle(d, 2)),
-            button(PRO_DRIZZLE_3X, false, move || run_drizzle(d, 3)),
+            button(i18n::tr(loc, i18n::L_PRO_DRIZZLE_2X), false, move || {
+                run_drizzle(d, 2)
+            }),
+            button(i18n::tr(loc, i18n::L_PRO_DRIZZLE_3X), false, move || {
+                run_drizzle(d, 3)
+            }),
         ]),
-        control(PRO_RL_SIGMA, psf, 0.5, 4.0),
-        control(PRO_RL_ITERS, iters, 1.0, 30.0),
-        button(PRO_RL_APPLY, false, move || {
+        control(i18n::tr(loc, i18n::L_PRO_RL_SIGMA), psf, 0.5, 4.0),
+        control(i18n::tr(loc, i18n::L_PRO_RL_ITERS), iters, 1.0, 30.0),
+        button(i18n::tr(loc, i18n::L_PRO_RL_APPLY), false, move || {
             let mut opts: DeconvolveOptions = DeconvolveOptions::default();
             opts.set_psf_sigma(psf.get_untracked())
                 .set_iterations(iters.get_untracked().round().max(1.0) as u32);
@@ -1178,9 +1202,9 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
                 Ok(DONE.into())
             });
         }),
-        control(PRO_COMET_DX, cdx, -20.0, 20.0),
-        control(PRO_COMET_DY, cdy, -20.0, 20.0),
-        button(PRO_COMET_STACK, false, move || {
+        control(i18n::tr(loc, i18n::L_PRO_COMET_DX), cdx, -20.0, 20.0),
+        control(i18n::tr(loc, i18n::L_PRO_COMET_DY), cdy, -20.0, 20.0),
+        button(i18n::tr(loc, i18n::L_PRO_COMET_STACK), false, move || {
             let mut opts: CometOptions = CometOptions::default();
             opts.set_velocity_dx(cdx.get_untracked())
                 .set_velocity_dy(cdy.get_untracked());
@@ -1195,13 +1219,13 @@ pub(crate) fn pro_astro_panel(d: Desk) -> Vec<NodeId> {
             });
         }),
         equal_row(vec![
-            button(PRO_MASTER_BIAS, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_MASTER_BIAS), false, move || {
                 run_master(d, MasterKind::Bias)
             }),
-            button(PRO_MASTER_DARK, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_MASTER_DARK), false, move || {
                 run_master(d, MasterKind::Dark)
             }),
-            button(PRO_MASTER_FLAT, false, move || {
+            button(i18n::tr(loc, i18n::L_PRO_MASTER_FLAT), false, move || {
                 run_master(d, MasterKind::Flat)
             }),
         ]),

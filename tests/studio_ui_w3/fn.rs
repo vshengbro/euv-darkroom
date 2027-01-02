@@ -452,9 +452,228 @@ fn r83_r85_video_studio_effects_transitions_keyframes_audio_lufs_subtitles_marke
     run_r83_r85_video_studio()
 }
 
+fn collect_en_cjk_leaks(studio: &Studio) -> Vec<String> {
+    let cmds: &[DrawCommand] = studio
+        .get_app()
+        .get_renderer()
+        .get_display_list()
+        .get_commands();
+    let mut leaks: Vec<String> = Vec::new();
+    for cmd in cmds {
+        if let DrawCommand::TextRun { text, .. } = cmd {
+            let trimmed: &str = text.trim();
+            if trimmed == "中" {
+                continue;
+            }
+            if trimmed
+                .chars()
+                .any(|c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            {
+                leaks.push(trimmed.to_owned());
+            }
+        }
+    }
+    leaks
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_w3_bounce_194_regression() -> Result<(), String> {
+    let mut studio: Studio = Darkroom::session_with_document(
+        1440,
+        900,
+        true,
+        Document::new(synthetic_starfield(160, 120))?,
+    )?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w3_err)?;
+        click_w3(&mut ui, "EN")?;
+        assert_zero_w3_anomalies(&mut ui, "bounce194_photo_dark_en");
+    }
+    let photo_leaks: Vec<String> = collect_en_cjk_leaks(&studio);
+    assert!(
+        photo_leaks.is_empty(),
+        "Photo Dark EN leaked Chinese: {photo_leaks:?}"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w3(&mut ui, "Rulers")?;
+        click_w3(&mut ui, "Astro")?;
+        scroll_click_w3(&mut ui, "Pro Astro / Drizzle")?;
+        click_w3(&mut ui, "3×3 Tilt")?;
+        wait_w3_text(&mut ui, "★)")?;
+        wait_w3_idle(&mut ui)?;
+        assert_zero_w3_anomalies(&mut ui, "bounce194_astro_dark_en");
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W3_SCREENSHOT_DIR") {
+            save_w3_png(
+                &ui,
+                Path::new(&shot_dir),
+                "w3_astro_tilt_dark_en_1440x900.png",
+            )?;
+        }
+    }
+    let astro_leaks: Vec<String> = collect_en_cjk_leaks(&studio);
+    assert!(
+        astro_leaks.is_empty(),
+        "Astro Pro Dark EN leaked Chinese: {astro_leaks:?}"
+    );
+    {
+        let cmds: &[DrawCommand] = studio
+            .get_app()
+            .get_renderer()
+            .get_display_list()
+            .get_commands();
+        let ruler_bg_bottom: f32 = cmds
+            .iter()
+            .filter_map(|c: &DrawCommand| match c {
+                DrawCommand::FillRoundedRect { rect, .. }
+                    if rect.get_width() >= 20.0
+                        && rect.get_width() <= 28.0
+                        && rect.get_height() > 400.0 =>
+                {
+                    Some(rect.get_y() + rect.get_height())
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(ruler_bg_bottom > 400.0, "left vertical ruler bar not found");
+        for cmd in cmds {
+            if let DrawCommand::TextRun { rect, text, .. } = cmd
+                && rect.get_x() >= 50.0
+                && rect.get_x() <= 80.0
+                && rect.get_width() <= 25.0
+                && text.chars().all(|c: char| c.is_ascii_digit())
+            {
+                assert!(
+                    rect.get_y() + rect.get_height() <= ruler_bg_bottom + 0.5,
+                    "vertical ruler label '{text}' clipped at bottom: y={} h={} bottom={}",
+                    rect.get_y(),
+                    rect.get_height(),
+                    ruler_bg_bottom
+                );
+            }
+        }
+    }
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w3(&mut ui, "Rulers")?;
+        click_w3(&mut ui, "Light")?;
+        click_w3(&mut ui, "Layers")?;
+        assert_zero_w3_anomalies(&mut ui, "bounce194_layers_light_en");
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W3_SCREENSHOT_DIR") {
+            save_w3_png(&ui, Path::new(&shot_dir), "w3_layers_light_en_1440x900.png")?;
+        }
+    }
+    let layers_leaks: Vec<String> = collect_en_cjk_leaks(&studio);
+    assert!(
+        layers_leaks.is_empty(),
+        "Layers Light EN leaked Chinese: {layers_leaks:?}"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w3(&mut ui, "Agent")?;
+        assert_zero_w3_anomalies(&mut ui, "bounce194_agent_light_en");
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W3_SCREENSHOT_DIR") {
+            save_w3_png(&ui, Path::new(&shot_dir), "w3_agent_light_en_1440x900.png")?;
+        }
+    }
+    let agent_leaks: Vec<String> = collect_en_cjk_leaks(&studio);
+    assert!(
+        agent_leaks.is_empty(),
+        "Agent Light EN leaked Chinese: {agent_leaks:?}"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w3(&mut ui, "Video")?;
+        assert!(ui.exists(&UiSelector::ByText("Export".into())));
+        assert!(!ui.exists(&UiSelector::ByText("Export Modal".into())));
+        click_w3(&mut ui, "Audio")?;
+        click_w3(&mut ui, "+Audio")?;
+        assert!(!ui.exists(&UiSelector::ByTextContains("A2 A2".into())));
+        click_w3(&mut ui, "Measure LUFS")?;
+        wait_w3_text(&mut ui, "dBTP")?;
+        wait_w3_idle(&mut ui)?;
+        assert_zero_w3_anomalies(&mut ui, "bounce194_video_audio_light_en");
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_env = "ohos"))]
+        if let Some(shot_dir) = var_os("DARKROOM_W3_SCREENSHOT_DIR") {
+            save_w3_png(
+                &ui,
+                Path::new(&shot_dir),
+                "w3_video_audio_light_en_1440x900.png",
+            )?;
+        }
+    }
+    let video_leaks: Vec<String> = collect_en_cjk_leaks(&studio);
+    assert!(
+        video_leaks.is_empty(),
+        "Video Light EN leaked Chinese: {video_leaks:?}"
+    );
+    {
+        let cmds: &[DrawCommand] = studio
+            .get_app()
+            .get_renderer()
+            .get_display_list()
+            .get_commands();
+        let light_ruler_found: bool = cmds.iter().any(|c: &DrawCommand| match c {
+            DrawCommand::FillRoundedRect { rect, color, .. } => {
+                rect.get_y() > 650.0
+                    && rect.get_width() > 400.0
+                    && rect.get_height() >= 22.0
+                    && rect.get_height() <= 30.0
+                    && color.get_red() > 190
+                    && color.get_green() > 190
+                    && color.get_blue() > 190
+            }
+            _ => false,
+        });
+        assert!(
+            light_ruler_found,
+            "Video Studio timeline ruler/lanes stayed dark in Light theme"
+        );
+    }
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w3(&mut ui, "Dark")?;
+    }
+    {
+        let cmds: &[DrawCommand] = studio
+            .get_app()
+            .get_renderer()
+            .get_display_list()
+            .get_commands();
+        let bright_dark_tc: bool = cmds.iter().any(|c: &DrawCommand| match c {
+            DrawCommand::TextRun { text, style, .. } => {
+                text.starts_with("00:00:")
+                    && style.get_color().get_red() >= 0xc0
+                    && style.get_color().get_green() >= 0xc0
+                    && style.get_color().get_blue() >= 0xc0
+            }
+            _ => false,
+        });
+        assert!(
+            bright_dark_tc,
+            "Dark theme timeline ruler timestamps remain dim (< #cbd5e1)"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn r86_r90_locale_refresh_side_by_side_ssim_close_guard_drop_and_screenshots() -> Result<(), String>
 {
     run_r86_r90_polish_close_guard_and_drop()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w3_bounce_194_en_zero_zh_light_timeline_and_ruler_bounds() -> Result<(), String> {
+    run_w3_bounce_194_regression()
 }

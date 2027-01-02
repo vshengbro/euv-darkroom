@@ -487,30 +487,30 @@ pub(crate) fn agent_workspace_panel(d: Desk) -> Vec<NodeId> {
         title(i18n::tr(loc, AGENT_QA_HDR)),
         qa_card,
         equal_row(vec![
-            button(AGENT_PRESET_AUDIT, false, move || {
+            button(i18n::tr(loc, AGENT_PRESET_AUDIT), false, move || {
                 run_console_request(d, AGENT_JSON_AUDIT.to_owned());
             }),
-            button(AGENT_PRESET_CINEMA, false, move || {
+            button(i18n::tr(loc, AGENT_PRESET_CINEMA), false, move || {
                 run_console_request(d, AGENT_JSON_CINEMA.to_owned());
             }),
         ]),
         equal_row(vec![
-            button(AGENT_PRESET_ASTRO, false, move || {
+            button(i18n::tr(loc, AGENT_PRESET_ASTRO), false, move || {
                 run_console_request(d, AGENT_JSON_ASTRO.to_owned());
             }),
-            button(AGENT_PRESET_VIDEO, false, move || {
+            button(i18n::tr(loc, AGENT_PRESET_VIDEO), false, move || {
                 d.extras.workspace.set(WorkspaceMode::VideoStudio);
                 run_console_request(d, AGENT_JSON_VIDEO.to_owned());
             }),
         ]),
-        field(d.extras.agent_input, AGENT_INPUT_HINT),
+        field(d.extras.agent_input, i18n::tr(loc, AGENT_INPUT_HINT)),
         button(i18n::tr(loc, AGENT_RUN), true, move || {
             let payload: String = d.extras.agent_input.get_untracked();
             run_console_request(d, payload);
         }),
         output_box,
         title(i18n::tr(loc, AGENT_CATALOG_HDR)),
-        field(d.extras.agent_search, AGENT_SEARCH_HINT),
+        field(d.extras.agent_search, i18n::tr(loc, AGENT_SEARCH_HINT)),
         button(i18n::tr(loc, i18n::L_AGENT_SEARCH), false, move || {
             let kw: String = d.extras.agent_search.get_untracked();
             let mut s_args: Map<String, Value> = Map::new();

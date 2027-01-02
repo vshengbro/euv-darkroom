@@ -500,6 +500,33 @@ fn timeline_track_headers(d: Desk) -> NodeId {
     host
 }
 
+/// Localize default built-in video clip names for display in English mode while preserving ZH names.
+///
+/// # Arguments
+///
+/// - `StudioLocale` - Active UI language.
+/// - `&str` - Stored clip name.
+///
+/// # Returns
+///
+/// - `&str`: Display-localized clip name.
+fn display_clip_name(loc: StudioLocale, raw: &str) -> &str {
+    if loc == StudioLocale::Zh {
+        return raw;
+    }
+    if raw == VS_CLIP_SOLID_NAME {
+        i18n::L_VS_CLIP_SOLID_EN
+    } else if raw == VS_CLIP_TEXT_NAME {
+        i18n::L_VS_CLIP_TEXT_EN
+    } else if raw == VS_CLIP_PHOTO_NAME {
+        i18n::L_VS_CLIP_PHOTO_EN
+    } else if raw == VS_CLIP_GREEN_NAME {
+        i18n::L_VS_CLIP_GREEN_EN
+    } else {
+        raw
+    }
+}
+
 /// Renders the full visual multi-track timeline (Timecode Ruler, Track Headers, Clips, Transitions, Playhead).
 ///
 /// # Arguments
@@ -542,8 +569,16 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
     let play_btn: NodeId = row(Vec::new());
     Context::current().bind_children(play_btn, move || {
         let playing: bool = d.extras.video_playing.get();
+        let loc: StudioLocale = d.extras.locale.get();
         vec![button(
-            if playing { VS_PAUSE } else { VS_PLAY },
+            i18n::tr(
+                loc,
+                if playing {
+                    i18n::L_VS_PAUSE_PAIR
+                } else {
+                    i18n::L_VS_PLAY_PAIR
+                },
+            ),
             true,
             move || toggle_play(d),
         )]
@@ -556,17 +591,41 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
             return;
         }
         list.push(DrawCommand::PushClip(b));
+        let tok: ThemeTokens = live_theme();
+        let is_light: bool = tok.get_mode() == ThemeMode::Light;
+        let loc: StudioLocale = d.extras.locale.get_untracked();
         let vs: VideoSession = d.extras.video.get_untracked();
         let proj: &TimelineProject = vs.get_project();
         let fps: f64 = proj.get_fps().max(1.0);
         let dur: f64 = proj.duration_sec().max(1.0);
         let (win_start, win_span): (f64, f64) = timeline_window(d, dur);
+        let ruler_bg: Color = if is_light {
+            Color::hex(0xe2e8f0)
+        } else {
+            Color::hex(0x161b24)
+        };
+        let ruler_border: Color = tok.get_palette().get_border();
+        let tc_fg: Color = if is_light {
+            Color::hex(0x334155)
+        } else {
+            Color::hex(0xcbd5e1)
+        };
+        let major_tick: Color = if is_light {
+            Color::rgba(71, 85, 105, 210)
+        } else {
+            Color::rgba(203, 213, 225, 200)
+        };
+        let minor_tick: Color = if is_light {
+            Color::rgba(100, 116, 139, 150)
+        } else {
+            Color::rgba(148, 163, 184, 140)
+        };
         let ruler_rect: Rect = Rect::new(b.get_x(), b.get_y(), b.get_width(), VS_RULER_H);
         list.push(DrawCommand::FillRoundedRect {
             rect: ruler_rect,
-            color: Color::hex(0x161b24),
+            color: ruler_bg,
             radius: CornerRadius::all(0.0),
-            border: Border::new(1.0, Color::rgba(100, 116, 139, 90)),
+            border: Border::new(1.0, ruler_border),
         });
         let px_per_sec: f64 = f64::from(b.get_width()) / win_span;
         let tick_sec: f64 = if px_per_sec >= 180.0 {
@@ -581,7 +640,7 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
         let mut tc_style: TextStyle = TextStyle::default();
         let _: &mut TextStyle = tc_style
             .set_font_size(9.5)
-            .set_color(Color::hex(0x94a3b8))
+            .set_color(tc_fg)
             .set_line_height(1.15)
             .set_overflow(TextOverflow::Clip);
         let first_tick: f64 = (win_start / tick_sec).floor() * tick_sec;
@@ -595,7 +654,7 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                     list,
                     Point::new(tx, b.get_y() + VS_RULER_H - 9.0),
                     Point::new(tx, b.get_y() + VS_RULER_H),
-                    Color::rgba(148, 163, 184, 190),
+                    major_tick,
                     1.0,
                 );
                 list.push(DrawCommand::TextRun {
@@ -611,7 +670,7 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                     list,
                     Point::new(mid_x, b.get_y() + VS_RULER_H - 5.0),
                     Point::new(mid_x, b.get_y() + VS_RULER_H),
-                    Color::rgba(100, 116, 139, 130),
+                    minor_tick,
                     1.0,
                 );
             }
@@ -628,15 +687,22 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
             .set_overflow(TextOverflow::Clip);
         for (ti, track) in tracks.iter().enumerate() {
             let lane_y: f32 = b.get_y() + VS_RULER_H + ti as f32 * VS_LANE_H;
+            let lane_bg: Color = if is_light {
+                if ti.is_multiple_of(2) {
+                    Color::hex(0xf1f5f9)
+                } else {
+                    Color::hex(0xf8fafc)
+                }
+            } else if ti.is_multiple_of(2) {
+                Color::hex(0x11151d)
+            } else {
+                Color::hex(0x0d1118)
+            };
             list.push(DrawCommand::FillRoundedRect {
                 rect: Rect::new(b.get_x(), lane_y, b.get_width(), VS_LANE_H),
-                color: if ti.is_multiple_of(2) {
-                    Color::hex(0x11151d)
-                } else {
-                    Color::hex(0x0d1118)
-                },
+                color: lane_bg,
                 radius: CornerRadius::all(0.0),
-                border: Border::new(0.5, Color::rgba(51, 65, 85, 110)),
+                border: Border::new(0.5, ruler_border),
             });
             let dim_alpha: u8 = if track.get_visible() { 215 } else { 95 };
             let mut labels_pass: Vec<(Rect, f32, String)> = Vec::new();
@@ -711,7 +777,11 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                     );
                 }
                 if clip_w - text_offset >= 28.0 {
-                    labels_pass.push((clip_r, text_offset, clip.get_name().clone()));
+                    labels_pass.push((
+                        clip_r,
+                        text_offset,
+                        display_clip_name(loc, clip.get_name()).to_owned(),
+                    ));
                 }
             }
             for (clip_r, text_offset, name) in labels_pass {
@@ -732,11 +802,16 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
         }
         for (ai, atrack) in atracks.iter().enumerate() {
             let lane_y: f32 = b.get_y() + VS_RULER_H + (tracks.len() + ai) as f32 * VS_LANE_H;
+            let audio_lane_bg: Color = if is_light {
+                Color::hex(0xfef3c7)
+            } else {
+                Color::hex(0x131117)
+            };
             list.push(DrawCommand::FillRoundedRect {
                 rect: Rect::new(b.get_x(), lane_y, b.get_width(), VS_LANE_H),
-                color: Color::hex(0x131117),
+                color: audio_lane_bg,
                 radius: CornerRadius::all(0.0),
-                border: Border::new(0.5, Color::rgba(71, 55, 45, 110)),
+                border: Border::new(0.5, ruler_border),
             });
             let col: Color = if atrack.get_muted() {
                 Color::rgba(110, 110, 122, 115)
@@ -818,12 +893,20 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
     };
     let strip: NodeId = Context::current().canvas(strip_style, painter);
     Context::current().bind_style(strip, move || {
+        let _: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
+        let strip_bg: Color = if tok.get_mode() == ThemeMode::Light {
+            Color::hex(0xf1f5f9)
+        } else {
+            Color::hex(0x0e1219)
+        };
         let vs: VideoSession = d.extras.video.get();
         let proj: &TimelineProject = vs.get_project();
         let lanes: usize = (proj.get_video_tracks().len() + proj.get_audio_tracks().len()).max(2);
         let h: f32 = VS_RULER_H + lanes as f32 * VS_LANE_H;
         style! {
             strip_style
+            Paint::Background(strip_bg)
             Height::Size(Length::Number(h))
         }
     });
@@ -853,6 +936,8 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
         dragging.set(false);
     });
     canvas::watch(strip, move || {
+        let _: StudioTheme = d.extras.studio_theme.get();
+        let _: StudioLocale = d.extras.locale.get();
         let _: VideoSession = d.extras.video.get();
         let _: u64 = d.extras.video_clip.get();
         let _: f32 = d.extras.timeline_zoom.get();
@@ -878,19 +963,30 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
         Space::Gap(Length::Number(4.0))
     };
     let timeline_body: NodeId = view! { row{style:timeline_body_style {headers} {strip}} };
-    stack_panel(vec![
-        row(vec![
+    let transport_bar: NodeId = dynamic(move || {
+        let loc: StudioLocale = d.extras.locale.get();
+        vec![row(vec![
             play_btn,
-            button(VS_PREV, false, move || step_playhead(d, -1.0)),
-            button(VS_NEXT, false, move || step_playhead(d, 1.0)),
-            button(VS_SPLIT, false, move || split_selected_clip(d)),
-            button(UNDO, false, move || video_undo_redo(d, true)),
-            button(REDO, false, move || video_undo_redo(d, false)),
-            button(VS_TZOOM_OUT, false, move || {
+            button(i18n::tr(loc, i18n::L_VS_PREV_PAIR), false, move || {
+                step_playhead(d, -1.0)
+            }),
+            button(i18n::tr(loc, i18n::L_VS_NEXT_PAIR), false, move || {
+                step_playhead(d, 1.0)
+            }),
+            button(i18n::tr(loc, i18n::L_VS_SPLIT_PAIR), false, move || {
+                split_selected_clip(d)
+            }),
+            button(i18n::tr(loc, i18n::L_UNDO), false, move || {
+                video_undo_redo(d, true)
+            }),
+            button(i18n::tr(loc, i18n::L_REDO), false, move || {
+                video_undo_redo(d, false)
+            }),
+            button(i18n::tr(loc, i18n::L_VS_TZOOM_OUT_PAIR), false, move || {
                 let next: f32 = (d.extras.timeline_zoom.get_untracked() * 0.75).clamp(0.5, 8.0);
                 let _: bool = d.extras.timeline_zoom.set(next);
             }),
-            button(VS_TZOOM_IN, false, move || {
+            button(i18n::tr(loc, i18n::L_VS_TZOOM_IN_PAIR), false, move || {
                 let next: f32 = (d.extras.timeline_zoom.get_untracked() * 1.35).clamp(0.5, 8.0);
                 let _: bool = d.extras.timeline_zoom.set(next);
             }),
@@ -904,14 +1000,14 @@ pub(crate) fn video_timeline_bar(d: Desk) -> NodeId {
                 let next: f32 = (d.extras.video_zoom.get_untracked() * 1.25).clamp(0.25, 8.0);
                 d.extras.video_zoom.set(next);
             }),
-            button(FIT, false, move || {
+            button(i18n::tr(loc, i18n::L_FIT), false, move || {
                 d.extras.video_zoom.set(1.0);
                 d.extras.video_pan.set((0.0, 0.0));
             }),
             time_label,
-        ]),
-        timeline_body,
-    ])
+        ])]
+    });
+    stack_panel(vec![transport_bar, timeline_body])
 }
 
 /// Seeks the timeline playhead from a pointer position and optionally selects a clicked clip.
@@ -1448,6 +1544,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             let _: bool = blur.set_if_changed(grade.get_blur_radius());
             let _: bool = glitch.set_if_changed(grade.get_glitch_amount());
         }
+        let cur_loc: StudioLocale = d.extras.locale.get();
         let mut rows: Vec<NodeId> = Vec::new();
         for (ti, track) in vs.get_project().get_video_tracks().iter().enumerate() {
             let track_tag: String = if track.get_adjustment_track() {
@@ -1460,7 +1557,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 let caption: String = format!(
                     "{track_tag} · #{} {} ({:.1}s–{:.1}s)",
                     cid,
-                    clip.get_name(),
+                    display_clip_name(cur_loc, clip.get_name()),
                     clip.get_timeline_start_sec(),
                     clip.timeline_end_sec()
                 );
@@ -1487,14 +1584,16 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
     );
     let active_sub: usize = d.extras.video_panel_tab.get();
     let mut header_nodes: Vec<NodeId> = vec![
-        title(VS_TITLE),
+        title(i18n::tr(loc, i18n::L_VS_TITLE_PAIR)),
         equal_row(vec![
-            button(VS_BACK, false, move || {
+            button(i18n::tr(loc, i18n::L_VS_BACK_PAIR), false, move || {
                 d.extras.video_playing.set(false);
                 d.extras.workspace.set(WorkspaceMode::Photo);
             }),
-            button(VS_TO_PHOTO, false, move || send_frame_to_photo(d)),
-            button(VS_TO_SCOPES, false, move || {
+            button(i18n::tr(loc, i18n::L_VS_TO_PHOTO_PAIR), false, move || {
+                send_frame_to_photo(d)
+            }),
+            button(i18n::tr(loc, i18n::L_VS_TO_SCOPES_PAIR), false, move || {
                 d.extras.workspace.set(WorkspaceMode::Scopes);
                 scopes_ui::refresh_video_scopes(d);
             }),
@@ -2452,7 +2551,7 @@ fn video_audio_tab_panel(
                     move || {
                         let mut cur: VideoSession = d.extras.video.get_untracked();
                         let idx: usize = cur.get_project().get_audio_tracks().len() + 1;
-                        let _: u64 = cur.add_audio_track(format!("A{idx}"));
+                        let _: u64 = cur.add_audio_track(format!("Audio {idx}"));
                         d.extras.video.set(cur);
                         d.message(DONE);
                     },
@@ -2466,57 +2565,77 @@ fn video_audio_tab_panel(
                 }),
             ]),
             equal_row(vec![
-                button(VS_DSP_EQ, eq_on, move || {
-                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
-                        let mut e: AudioEffects = t.get_effects();
-                        let mut mid: EqBand = e.get_eq_mid();
-                        mid.set_gain_db(if mid.get_gain_db().abs() > 0.1 {
-                            0.0
-                        } else {
-                            3.0
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_DSP_EQ_PAIR),
+                    eq_on,
+                    move || {
+                        mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                            let mut e: AudioEffects = t.get_effects();
+                            let mut mid: EqBand = e.get_eq_mid();
+                            mid.set_gain_db(if mid.get_gain_db().abs() > 0.1 {
+                                0.0
+                            } else {
+                                3.0
+                            });
+                            e.set_eq_mid(mid);
+                            t.set_effects(e);
                         });
-                        e.set_eq_mid(mid);
-                        t.set_effects(e);
-                    });
-                }),
-                button(VS_DSP_COMP, comp_on, move || {
-                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
-                        let mut e: AudioEffects = t.get_effects();
-                        let mut c: CompressorSettings = e.get_compressor();
-                        c.set_enabled(!c.get_enabled());
-                        e.set_compressor(c);
-                        t.set_effects(e);
-                    });
-                }),
-                button(VS_DSP_LIM, lim_on, move || {
-                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
-                        let mut e: AudioEffects = t.get_effects();
-                        let mut l: LimiterSettings = e.get_limiter();
-                        l.set_enabled(!l.get_enabled());
-                        e.set_limiter(l);
-                        t.set_effects(e);
-                    });
-                }),
+                    },
+                ),
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_DSP_COMP_PAIR),
+                    comp_on,
+                    move || {
+                        mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                            let mut e: AudioEffects = t.get_effects();
+                            let mut c: CompressorSettings = e.get_compressor();
+                            c.set_enabled(!c.get_enabled());
+                            e.set_compressor(c);
+                            t.set_effects(e);
+                        });
+                    },
+                ),
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_DSP_LIM_PAIR),
+                    lim_on,
+                    move || {
+                        mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                            let mut e: AudioEffects = t.get_effects();
+                            let mut l: LimiterSettings = e.get_limiter();
+                            l.set_enabled(!l.get_enabled());
+                            e.set_limiter(l);
+                            t.set_effects(e);
+                        });
+                    },
+                ),
             ]),
             equal_row(vec![
-                button(VS_DSP_GATE, gate_on, move || {
-                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
-                        let mut e: AudioEffects = t.get_effects();
-                        let mut g: NoiseGateSettings = e.get_noise_gate();
-                        g.set_enabled(!g.get_enabled());
-                        e.set_noise_gate(g);
-                        t.set_effects(e);
-                    });
-                }),
-                button(VS_DSP_DUCK, duck_on, move || {
-                    mutate_primary_audio_track(d, |t: &mut AudioTrack| {
-                        let mut e: AudioEffects = t.get_effects();
-                        let mut sc: SidechainDucking = e.get_sidechain();
-                        sc.set_enabled(!sc.get_enabled());
-                        e.set_sidechain(sc);
-                        t.set_effects(e);
-                    });
-                }),
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_DSP_GATE_PAIR),
+                    gate_on,
+                    move || {
+                        mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                            let mut e: AudioEffects = t.get_effects();
+                            let mut g: NoiseGateSettings = e.get_noise_gate();
+                            g.set_enabled(!g.get_enabled());
+                            e.set_noise_gate(g);
+                            t.set_effects(e);
+                        });
+                    },
+                ),
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_DSP_DUCK_PAIR),
+                    duck_on,
+                    move || {
+                        mutate_primary_audio_track(d, |t: &mut AudioTrack| {
+                            let mut e: AudioEffects = t.get_effects();
+                            let mut sc: SidechainDucking = e.get_sidechain();
+                            sc.set_enabled(!sc.get_enabled());
+                            e.set_sidechain(sc);
+                            t.set_effects(e);
+                        });
+                    },
+                ),
             ]),
             button(
                 i18n::tr(cur_loc, i18n::L_VS_MEASURE_LUFS),

@@ -15,8 +15,8 @@ pub(crate) const L_CMD_BTN: (&str, &str) = ("⌘K", "⌘K");
 pub(crate) const L_OPEN: (&str, &str) = ("打开", "Open");
 pub(crate) const L_ADD_LAYER: (&str, &str) = ("导入图层", "Add Layer");
 pub(crate) const L_SAVE: (&str, &str) = ("存工程", "Save");
-pub(crate) const L_UNDO: (&str, &str) = ("撤销", "Undo");
-pub(crate) const L_REDO: (&str, &str) = ("重做", "Redo");
+pub(crate) const L_UNDO: (&str, &str) = (UNDO, "Undo");
+pub(crate) const L_REDO: (&str, &str) = (REDO, "Redo");
 pub(crate) const L_EXPORT: (&str, &str) = ("导出", "Export");
 pub(crate) const L_NEW_TAB: (&str, &str) = ("+新标签", "+Tab");
 pub(crate) const L_TAB_PREFIX: (&str, &str) = ("画布", "Canvas");
@@ -63,7 +63,7 @@ pub(crate) const L_LINEAR: (&str, &str) = ("关闭拉伸", "Linear");
 pub(crate) const L_RULERS: (&str, &str) = ("标尺", "Rulers");
 pub(crate) const L_GUIDE: (&str, &str) = ("网格", "Grid");
 pub(crate) const L_NAV: (&str, &str) = ("导航", "Nav");
-pub(crate) const L_FIT: (&str, &str) = ("适屏", "Fit");
+pub(crate) const L_FIT: (&str, &str) = (FIT, "Fit");
 pub(crate) const L_APPLY_CROP: (&str, &str) = ("应用裁切", "Apply Crop");
 pub(crate) const L_CANCEL_CROP: (&str, &str) = ("取消裁切", "Cancel");
 pub(crate) const L_SCOPES_HDR: (&str, &str) = ("专业广播级示波器  /  SCOPES", "BROADCAST SCOPES");
@@ -165,7 +165,7 @@ pub(crate) const L_VS_DEL_KEY: (&str, &str) = ("删关键帧", "-Key");
 pub(crate) const L_VS_ADD_MARKER: (&str, &str) = ("+标记", "+Marker");
 pub(crate) const L_VS_DEL_MARKER: (&str, &str) = ("删标记", "-Marker");
 pub(crate) const L_VS_PROXY: (&str, &str) = ("代理模式", "Proxy");
-pub(crate) const L_VS_EXPORT_MODAL: (&str, &str) = ("高级导出", "Export Modal");
+pub(crate) const L_VS_EXPORT_MODAL: (&str, &str) = ("高级导出", "Export");
 pub(crate) const L_VS_ADD_AUDIO_TR: (&str, &str) = ("+音轨", "+Audio");
 pub(crate) const L_VS_APPLY_MIX: (&str, &str) = ("应用混音", "Apply Mix");
 pub(crate) const L_VS_MEASURE_LUFS: (&str, &str) = ("测响度 LUFS", "Measure LUFS");
@@ -207,4 +207,160 @@ pub(crate) const L_TRACK_EN: [&str; 19] = [
     "Sky Gradient",
     "Chroma Noise",
     "Hot Pixels",
+];
+pub(crate) const L_STATUS_EN_MAP: [(&str, &str); 23] = [
+    (DONE, "Done"),
+    (READY, "Ready"),
+    (WORK, "Working..."),
+    (BEFORE_MSG, "Showing original"),
+    (DISPLAY_ONLY, "Display stretch preview"),
+    (video_studio::VS_STATUS_READY, "Video frame rendered"),
+    (video_studio::VS_STATUS_SENT_PHOTO, "Frame sent to Photo"),
+    (video_studio::VS_STATUS_NO_CLIP, "Select a video clip first"),
+    (COMPARE_SPLIT_MSG, "Split compare · drag divider"),
+    (COMPARE_SIDE_MSG, "Side-by-side · Original / Edited"),
+    (RULERS_ON_MSG, "Pixel rulers enabled"),
+    (RULERS_OFF_MSG, "Pixel rulers hidden"),
+    (GUIDE_THIRDS_MSG, "Guides · Rule of Thirds"),
+    (GUIDE_GOLDEN_MSG, "Guides · Golden Ratio"),
+    (GUIDE_PIXEL_MSG, "Guides · Pixel Grid"),
+    (GUIDE_OFF_MSG, "Guides hidden"),
+    (NAV_ON_MSG, "Navigator enabled"),
+    (NAV_OFF_MSG, "Navigator hidden"),
+    (QUICK_MASK_ON_MSG, "Quick Mask (Rubylith) enabled"),
+    (QUICK_MASK_OFF_MSG, "Quick Mask hidden"),
+    (SPACE_PAN_ON_MSG, "Hand pan mode (Space)"),
+    (SPACE_PAN_OFF_MSG, "Tool mode restored"),
+    (ACTUAL_PIXELS_MSG, "1:1 Actual Pixels"),
+];
+pub(crate) const L_VS_TITLE_PAIR: (&str, &str) = (video_studio::VS_TITLE, "VIDEO STUDIO");
+pub(crate) const L_VS_BACK_PAIR: (&str, &str) = (video_studio::VS_BACK, "Photo");
+pub(crate) const L_VS_TO_PHOTO_PAIR: (&str, &str) = (video_studio::VS_TO_PHOTO, "To Photo");
+pub(crate) const L_VS_TO_SCOPES_PAIR: (&str, &str) = (video_studio::VS_TO_SCOPES, "Scopes");
+pub(crate) const L_VS_PLAY_PAIR: (&str, &str) = (video_studio::VS_PLAY, "Play");
+pub(crate) const L_VS_PAUSE_PAIR: (&str, &str) = (video_studio::VS_PAUSE, "Pause");
+pub(crate) const L_VS_PREV_PAIR: (&str, &str) = (video_studio::VS_PREV, "Prev");
+pub(crate) const L_VS_NEXT_PAIR: (&str, &str) = (video_studio::VS_NEXT, "Next");
+pub(crate) const L_VS_SPLIT_PAIR: (&str, &str) = (video_studio::VS_SPLIT, "Split");
+pub(crate) const L_VS_TZOOM_OUT_PAIR: (&str, &str) = (video_studio::VS_TZOOM_OUT, "T-");
+pub(crate) const L_VS_TZOOM_IN_PAIR: (&str, &str) = (video_studio::VS_TZOOM_IN, "T+");
+pub(crate) const L_VS_DSP_EQ_PAIR: (&str, &str) = (video_studio::VS_DSP_EQ, "3-Band EQ");
+pub(crate) const L_VS_DSP_COMP_PAIR: (&str, &str) = (video_studio::VS_DSP_COMP, "Comp");
+pub(crate) const L_VS_DSP_LIM_PAIR: (&str, &str) = (video_studio::VS_DSP_LIM, "Limiter");
+pub(crate) const L_VS_DSP_GATE_PAIR: (&str, &str) = (video_studio::VS_DSP_GATE, "Gate");
+pub(crate) const L_VS_DSP_DUCK_PAIR: (&str, &str) = (video_studio::VS_DSP_DUCK, "Ducking");
+pub(crate) const L_VS_CLIP_SOLID_EN: &str = "Backdrop";
+pub(crate) const L_VS_CLIP_TEXT_EN: &str = "Title";
+pub(crate) const L_VS_CLIP_PHOTO_EN: &str = "Photo Clip";
+pub(crate) const L_VS_CLIP_GREEN_EN: &str = "Green Screen";
+pub(crate) const L_PRO_ASTRO_BTN: (&str, &str) = (pro_panels::PRO_ASTRO_BTN, "Pro Astro / Drizzle");
+pub(crate) const L_PRO_BACK: (&str, &str) = (pro_panels::PRO_BACK, "Back");
+pub(crate) const L_PRO_STAR_DIAG: (&str, &str) = (pro_panels::PRO_STAR_DIAG, "Star FWHM/HFR");
+pub(crate) const L_PRO_ASTRO_TITLE: (&str, &str) =
+    (pro_panels::PRO_ASTRO_TITLE, "DRIZZLE & DECONVOLUTION");
+pub(crate) const L_PRO_DRIZZLE_2X: (&str, &str) = (pro_panels::PRO_DRIZZLE_2X, "2× Drizzle");
+pub(crate) const L_PRO_DRIZZLE_3X: (&str, &str) = (pro_panels::PRO_DRIZZLE_3X, "3× Drizzle");
+pub(crate) const L_PRO_RL_SIGMA: (&str, &str) = (pro_panels::PRO_RL_SIGMA, "PSF Sigma");
+pub(crate) const L_PRO_RL_ITERS: (&str, &str) = (pro_panels::PRO_RL_ITERS, "Iterations");
+pub(crate) const L_PRO_RL_APPLY: (&str, &str) = (pro_panels::PRO_RL_APPLY, "RL Deconvolve");
+pub(crate) const L_PRO_COMET_DX: (&str, &str) = (pro_panels::PRO_COMET_DX, "Comet dX");
+pub(crate) const L_PRO_COMET_DY: (&str, &str) = (pro_panels::PRO_COMET_DY, "Comet dY");
+pub(crate) const L_PRO_COMET_STACK: (&str, &str) = (pro_panels::PRO_COMET_STACK, "Comet Stack");
+pub(crate) const L_PRO_MASTER_BIAS: (&str, &str) = (pro_panels::PRO_MASTER_BIAS, "Master Bias");
+pub(crate) const L_PRO_MASTER_DARK: (&str, &str) = (pro_panels::PRO_MASTER_DARK, "Master Dark");
+pub(crate) const L_PRO_MASTER_FLAT: (&str, &str) = (pro_panels::PRO_MASTER_FLAT, "Master Flat");
+pub(crate) const L_LYR_CHANNEL: (&str, &str) = (CHANNEL_PANEL, "Channels");
+pub(crate) const L_LYR_ADD: (&str, &str) = (ADD_LAYER, "New");
+pub(crate) const L_LYR_CLONE: (&str, &str) = (CLONE, "Clone");
+pub(crate) const L_LYR_DEL: (&str, &str) = (DELETE_LAYER, "Delete");
+pub(crate) const L_LYR_UP: (&str, &str) = (RAISE, "Up");
+pub(crate) const L_LYR_DOWN: (&str, &str) = (LOWER, "Down");
+pub(crate) const L_LYR_VIS: (&str, &str) = (VISIBLE, "Toggle");
+pub(crate) const L_LYR_CLIP: (&str, &str) = (CLIP, "Clip");
+pub(crate) const L_LYR_SOLO: (&str, &str) = (SOLO, "Solo");
+pub(crate) const L_LYR_OTHERS: (&str, &str) = (SHOW_OTHERS, "Show Others");
+pub(crate) const L_LYR_MASK_TITLE: (&str, &str) = (MASK_TITLE, "LAYER MASK");
+pub(crate) const L_LYR_MASK_WHITE: (&str, &str) = (MASK_WHITE, "Add White Mask");
+pub(crate) const L_LYR_MASK_ON: (&str, &str) = (MASK_ON, "Enable Mask");
+pub(crate) const L_LYR_MASK_OFF: (&str, &str) = (MASK_OFF, "Disable Mask");
+pub(crate) const L_LYR_MASK_INV: (&str, &str) = (INVERT_MASK, "Invert Mask");
+pub(crate) const L_LYR_MASK_DEL: (&str, &str) = (NO_MASK, "Remove Mask");
+pub(crate) const L_LYR_MASK_REP: (&str, &str) = (MASK_REPLACE, "Replace Mask");
+pub(crate) const L_LYR_MASK_APPLY: (&str, &str) = (MASK_APPLY, "Apply Mask");
+pub(crate) const L_LYR_MASK_TO_SEL: (&str, &str) = (MASK_TO_SELECTION, "Mask to Sel");
+pub(crate) const L_LYR_MASK_SHOW: (&str, &str) = (MASK_SHOW, "Reveal Sel");
+pub(crate) const L_LYR_MASK_SHOW_REP: (&str, &str) = (MASK_SHOW_REPLACE, "Replace & Reveal");
+pub(crate) const L_LYR_MASK_BTN: (&str, &str) = (MASK_BUTTON, "Sel to Mask");
+pub(crate) const L_LYR_MASK_GUIDE: (&str, &str) =
+    (MASK_GUIDE, "Mask hides, reveal shows. White is visible.");
+pub(crate) const L_LYR_MASK_HIDDEN: (&str, &str) =
+    (MASK_HIDDEN, "Disabled · mask transforms with layer");
+pub(crate) const L_LYR_MASK_SEL_HINT: (&str, &str) = (
+    MASK_SELECTION_HINT,
+    "Reveal clears selection; Sel to Mask hides selection.",
+);
+pub(crate) const L_LYR_OPACITY: (&str, &str) = (OPACITY, "Opacity");
+pub(crate) const L_LYR_BLENDING: (&str, &str) = (BLENDING, "BLEND MODE");
+pub(crate) const L_LYR_MERGE: (&str, &str) = (MERGE_DOWN, "Merge Down");
+pub(crate) const L_LYR_FLATTEN: (&str, &str) = (FLATTEN, "Flatten");
+pub(crate) const L_LYR_TEXT_HINT: (&str, &str) = (TEXT_HINT, "Text / Layer Name");
+pub(crate) const L_LYR_RENAME: (&str, &str) = (NAME_BUTTON, "Rename");
+pub(crate) const L_LYR_HINT: (&str, &str) = (LAYER_HINT, "Top to bottom: foreground to background");
+pub(crate) const L_SURFACES_EN: [&str; 12] = [
+    "Normal",
+    "Multiply",
+    "Screen",
+    "Overlay",
+    "Lighten",
+    "Darken",
+    "Difference",
+    "Color Dodge",
+    "Color Burn",
+    "Soft Light",
+    "Hard Light",
+    "Exclusion",
+];
+pub(crate) const L_PRO_MORE_BLENDS: (&str, &str) =
+    (pro_panels::PRO_MORE_BLENDS_BTN, "All 27 Blends");
+pub(crate) const L_PRO_FREQ_SEP: (&str, &str) = (pro_panels::PRO_FREQ_SEP_BTN, "Freq Sep (4px)");
+pub(crate) const L_PRO_FILL_OP: (&str, &str) = (pro_panels::PRO_FILL_OP_LABEL, "Fill Opacity");
+pub(crate) const L_PRO_FILL_APPLY: (&str, &str) = (pro_panels::PRO_FILL_OP_APPLY, "Apply Fill");
+pub(crate) const L_PRO_LOCK_A: (&str, &str) = (pro_panels::PRO_LOCK_ALPHA, "Lock Alpha");
+pub(crate) const L_PRO_LOCK_P: (&str, &str) = (pro_panels::PRO_LOCK_PIXELS, "Lock Pixels");
+pub(crate) const L_PRO_BIF_DARK: (&str, &str) = (pro_panels::PRO_BLEND_IF_DARK, "BlendIf:Dark");
+pub(crate) const L_PRO_BIF_LIGHT: (&str, &str) = (pro_panels::PRO_BLEND_IF_LIGHT, "BlendIf:Light");
+pub(crate) const L_PRO_BIF_CLEAR: (&str, &str) = (pro_panels::PRO_BLEND_IF_CLEAR, "Clear BlendIf");
+pub(crate) const L_PRO_ADJ_HDR: (&str, &str) =
+    (pro_panels::PRO_ADJ_TITLE, "ADJUSTMENT LAYERS & FX");
+pub(crate) const L_PRO_ADJ_EXP: (&str, &str) = (pro_panels::PRO_ADJ_EXP, "+Exposure");
+pub(crate) const L_PRO_ADJ_HSL: (&str, &str) = (pro_panels::PRO_ADJ_HSL, "+HSL");
+pub(crate) const L_PRO_ADJ_BW: (&str, &str) = (pro_panels::PRO_ADJ_BW, "+B&W");
+pub(crate) const L_PRO_ADJ_VIB: (&str, &str) = (pro_panels::PRO_ADJ_VIB, "+Vibrance");
+pub(crate) const L_PRO_ADJ_LEVELS: (&str, &str) = (pro_panels::PRO_ADJ_LEVELS, "+Levels");
+pub(crate) const L_PRO_ADJ_BAL: (&str, &str) = (pro_panels::PRO_ADJ_BAL, "+Color Bal");
+pub(crate) const L_PRO_ADJ_BC: (&str, &str) = (pro_panels::PRO_ADJ_BC, "+Bright/Con");
+pub(crate) const L_PRO_ADJ_GMAP: (&str, &str) = (pro_panels::PRO_ADJ_GMAP, "+Grad Map");
+pub(crate) const L_PRO_ADJ_THRESH: (&str, &str) = (pro_panels::PRO_ADJ_THRESH, "+Threshold");
+pub(crate) const L_PRO_ADJ_INV: (&str, &str) = (pro_panels::PRO_ADJ_INV, "+Invert");
+pub(crate) const L_PRO_ADJ_POST: (&str, &str) = (pro_panels::PRO_ADJ_POST, "+Posterize");
+pub(crate) const L_PRO_ST_SHADOW: (&str, &str) = (pro_panels::PRO_STYLE_SHADOW, "Shadow");
+pub(crate) const L_PRO_ST_GLOW: (&str, &str) = (pro_panels::PRO_STYLE_GLOW, "Glow");
+pub(crate) const L_PRO_ST_STROKE: (&str, &str) = (pro_panels::PRO_STYLE_STROKE, "Stroke");
+pub(crate) const L_PRO_ST_CLEAR: (&str, &str) = (pro_panels::PRO_STYLE_CLEAR, "Clear FX");
+pub(crate) const L_EXT_BLENDS_EN: [&str; 15] = [
+    "Dissolve",
+    "Linear Burn",
+    "Darker Color",
+    "Linear Dodge",
+    "Lighter Color",
+    "Vivid Light",
+    "Linear Light",
+    "Pin Light",
+    "Hard Mix",
+    "Subtract",
+    "Divide",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
 ];

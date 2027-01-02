@@ -940,11 +940,13 @@ fn draw_pixel_rulers(
                 tick_col,
                 1.0,
             );
-            list.push(DrawCommand::TextRun {
-                rect: Rect::new(sx + 2.0, bounds.get_y() + 2.0, 36.0, 11.0),
-                text: ix.to_string(),
-                style,
-            });
+            if sx + 38.0 <= bounds.get_x() + bounds.get_width() {
+                list.push(DrawCommand::TextRun {
+                    rect: Rect::new(sx + 2.0, bounds.get_y() + 2.0, 36.0, 11.0),
+                    text: ix.to_string(),
+                    style,
+                });
+            }
         }
         ix = ix.saturating_add(step_x);
     }
@@ -962,11 +964,13 @@ fn draw_pixel_rulers(
                 tick_col,
                 1.0,
             );
-            list.push(DrawCommand::TextRun {
-                rect: Rect::new(bounds.get_x() + 2.0, sy + 1.0, 21.0, 11.0),
-                text: iy.to_string(),
-                style,
-            });
+            if sy + 12.0 <= bounds.get_y() + bounds.get_height() {
+                list.push(DrawCommand::TextRun {
+                    rect: Rect::new(bounds.get_x() + 2.0, sy + 1.0, 21.0, 11.0),
+                    text: iy.to_string(),
+                    style,
+                });
+            }
         }
         iy = iy.saturating_add(step_y);
     }

@@ -890,6 +890,28 @@ fn resizable_studio_splitter(
     splitter
 }
 
+/// Translate common Chinese status messages to English when the UI locale is English.
+///
+/// # Arguments
+///
+/// - `StudioLocale` - Active studio UI language.
+/// - `&str` - Raw status bar message.
+///
+/// # Returns
+///
+/// - `&str`: Localized status bar text.
+fn localize_status_text(loc: StudioLocale, raw: &str) -> &str {
+    if loc == StudioLocale::Zh {
+        return raw;
+    }
+    for (zh, en) in i18n::L_STATUS_EN_MAP {
+        if raw == zh {
+            return en;
+        }
+    }
+    raw
+}
+
 /// Mount the reactive status bar text with WCAG-safe live theme foreground.
 ///
 /// # Arguments
@@ -903,8 +925,9 @@ fn resizable_studio_splitter(
 fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
     let info: NodeId =
         Context::current().reactive_text(label_style(12.0, status_fg(theme())), move || {
-            let msg: String = d.status.get();
+            let raw_msg: String = d.status.get();
             let loc: StudioLocale = d.extras.locale.get();
+            let msg: &str = localize_status_text(loc, &raw_msg);
             if d.extras.workspace.get() == WorkspaceMode::VideoStudio {
                 let vs: VideoSession = d.extras.video.get();
                 let proj: &TimelineProject = vs.get_project();
@@ -921,13 +944,13 @@ fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
             if d.library.get() == cut::PAGE {
-                return msg;
+                return msg.to_owned();
             }
             if size.get().get_width() < 780.0 {
-                return msg;
+                return msg.to_owned();
             }
             let Some(snap) = d.shot.try_get() else {
-                return msg;
+                return msg.to_owned();
             };
             if loc == StudioLocale::En {
                 let (dw, dh): (u32, u32) = snap.doc.active_image().dimensions();

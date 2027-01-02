@@ -12,8 +12,12 @@ pub(crate) const AGENT_HINT: (&str, &str) = (
     "MCP 2025-03-26 · 19 方案 · 检查点与质检",
     "MCP 2025-03-26 · 19 Recipes · Checkpoint QA",
 );
-pub(crate) const AGENT_INPUT_HINT: &str = "输入 AgentRequest JSON 指令";
-pub(crate) const AGENT_SEARCH_HINT: &str = "搜索 110+ 工具 (如 denoise / astro / video)…";
+pub(crate) const AGENT_INPUT_HINT: (&str, &str) =
+    ("输入 AgentRequest JSON 指令", "Enter AgentRequest JSON…");
+pub(crate) const AGENT_SEARCH_HINT: (&str, &str) = (
+    "搜索 110+ 工具 (如 denoise / astro / video)…",
+    "Search 110+ tools (denoise / astro / video)…",
+);
 pub(crate) const AGENT_RECIPES_HDR: (&str, &str) =
     ("19 套商业级 AI 方案  /  PRO RECIPES", "19 PRO AI RECIPES");
 pub(crate) const AGENT_QA_HDR: (&str, &str) = (
@@ -26,10 +30,10 @@ pub(crate) const AGENT_CATALOG_HDR: (&str, &str) = (
 );
 pub(crate) const AGENT_CATS: [&str; 6] = ["图层", "修图", "调色", "天文", "视频", "示波"];
 pub(crate) const AGENT_CATS_EN: [&str; 6] = ["Layer", "Edit", "Tone", "Astro", "Video", "Scope"];
-pub(crate) const AGENT_PRESET_AUDIT: &str = "AI 全维体检";
-pub(crate) const AGENT_PRESET_CINEMA: &str = "AI 电影调色";
-pub(crate) const AGENT_PRESET_ASTRO: &str = "AI 深空锐化";
-pub(crate) const AGENT_PRESET_VIDEO: &str = "AI 绿幕合成";
+pub(crate) const AGENT_PRESET_AUDIT: (&str, &str) = ("AI 全维体检", "AI Audit");
+pub(crate) const AGENT_PRESET_CINEMA: (&str, &str) = ("AI 电影调色", "AI Cinema");
+pub(crate) const AGENT_PRESET_ASTRO: (&str, &str) = ("AI 深空锐化", "AI Astro");
+pub(crate) const AGENT_PRESET_VIDEO: (&str, &str) = ("AI 绿幕合成", "AI Chroma");
 pub(crate) const AGENT_DEFAULT_REQ: &str =
     r#"{"tool":"inspect.summary","session_id":"live-photo","args":{}}"#;
 pub(crate) const AGENT_JSON_AUDIT: &str = r#"{"tool":"pipeline.run","session_id":"live-photo","args":{"steps":[{"tool":"inspect.summary","args":{}},{"tool":"inspect.light_meter","args":{}},{"tool":"inspect.scopes","args":{"scope_width":64,"scope_height":32,"vectorscope_size":32}}]}}"#;
