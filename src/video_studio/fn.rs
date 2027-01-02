@@ -2284,6 +2284,7 @@ fn video_effect_label(fx: &VideoEffect) -> (&'static str, &'static str) {
         VideoEffect::TimecodeBurnIn { .. } => VS_FX_TC_PAIR,
         VideoEffect::ChromaKey { .. } => VS_FX_CKEY_PAIR,
         VideoEffect::AnamorphicStreak { .. } => VS_FX_STREAK_PAIR,
+        VideoEffect::SkinBeautyDenoise { .. } => VS_FX_SKIN_BEAUTY_PAIR,
     }
 }
 

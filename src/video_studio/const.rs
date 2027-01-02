@@ -188,6 +188,7 @@ pub(crate) const VS_FX_TDN_PAIR: (&str, &str) = ("时域降噪", "Temporal Denoi
 pub(crate) const VS_FX_TC_PAIR: (&str, &str) = ("时间码烧录", "Timecode Burn-In");
 pub(crate) const VS_FX_CKEY_PAIR: (&str, &str) = ("色度抠像", "Chroma Key");
 pub(crate) const VS_FX_STREAK_PAIR: (&str, &str) = ("变形拉丝眩光", "Anamorphic Streak");
+pub(crate) const VS_FX_SKIN_BEAUTY_PAIR: (&str, &str) = ("人像美颜降噪", "Skin Beauty");
 pub(crate) const VS_AUDIO_TRACK_NEW: &str = "Audio Track";
 pub(crate) const VS_AUDIO_GAIN: (&str, &str) = ("轨道增益", "Track Gain");
 pub(crate) const VS_AUDIO_PAN: (&str, &str) = ("立体声像 Pan", "Stereo Pan");
