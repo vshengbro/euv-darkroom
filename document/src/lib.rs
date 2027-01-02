@@ -48,12 +48,12 @@ pub(crate) use {
     clone_stamp::*,
     comp::*,
     document::{
-        ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_MASK_DENSITY, ERROR_PROJECT_SIZE,
-        ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, HISTORY_INITIAL, History, IDENTITY_CURVES,
-        MAX_ARTBOARDS, MAX_FEATHER_RADIUS, MAX_GUIDES, MAX_LAYERS, MAX_NAME_BYTES, MAX_PIXELS,
-        MAX_PROJECT_BYTES, MAX_SLICES, MAX_STROKE_POINTS, PROJECT_MAGIC, PROJECT_VERSION,
-        PROJECT_VERSION_V4, State, Tone, validate_color, validate_group_hierarchy, validate_image,
-        validate_name,
+        ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_LAYER_INDEX, ERROR_MASK_DENSITY,
+        ERROR_PROJECT_SIZE, ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, HISTORY_INITIAL, History,
+        IDENTITY_CURVES, MAX_ARTBOARDS, MAX_FEATHER_RADIUS, MAX_GUIDES, MAX_LAYERS, MAX_NAME_BYTES,
+        MAX_PIXELS, MAX_PROJECT_BYTES, MAX_SLICES, MAX_STROKE_POINTS, PROJECT_MAGIC,
+        PROJECT_VERSION, PROJECT_VERSION_V4, State, Tone, validate_color, validate_group_hierarchy,
+        validate_image, validate_name,
     },
     effects::*,
     lasso::*,
@@ -70,7 +70,7 @@ pub(crate) use {
 pub(crate) use lombok_macros::{Data, Getter, New};
 
 use {
-    darkroom_core::{ColorMath, Resampler},
+    darkroom_core::{ColorMath, ImageMath, Resampler},
     flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder},
     image::{
         ImageBuffer, Luma, Rgba, Rgba32FImage, RgbaImage,

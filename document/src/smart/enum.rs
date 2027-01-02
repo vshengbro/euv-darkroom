@@ -79,4 +79,27 @@ pub enum SmartFilterKind {
         /// Row-major `[r, g]` displacement channels in `0..=1` (`0.5` = zero displacement).
         map_rg: Vec<[f32; 2]>,
     },
+    /// Physically inspired polygonal bokeh Lens Blur accelerated via 2D FFT convolution.
+    LensBlur {
+        /// Aperture bokeh radius in pixels (`0..=32`; `0` is identity).
+        radius: f32,
+        /// Iris blade count (`0` for circular disk, `3..=12` for regular polygon).
+        blades: u32,
+        /// Iris blade rotation angle in degrees (`-360..=360`).
+        rotation_deg: f32,
+        /// Specular highlight bloom boost in `0..=1`.
+        specular_brightness: f32,
+        /// Luminance threshold above which specular highlights bloom (`0..=10`).
+        specular_threshold: f32,
+    },
+    /// Rectangular morphological Minimum filter accelerated via O(1) Van Herk erosion (`radius` in `0..=64`).
+    Minimum {
+        /// Square window half-width in pixels (`0..=64`).
+        radius: u32,
+    },
+    /// Rectangular morphological Maximum filter accelerated via O(1) Van Herk dilation (`radius` in `0..=64`).
+    Maximum {
+        /// Square window half-width in pixels (`0..=64`).
+        radius: u32,
+    },
 }

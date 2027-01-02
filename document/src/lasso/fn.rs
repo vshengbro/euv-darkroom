@@ -133,54 +133,25 @@ pub(crate) fn apply_magic_wand(
                 && (px[3] - target[3]).abs() <= tolerance
         })
         .collect();
-    let mut coverage: Vec<f32> = vec![0.0; w_usize * h_usize];
-    if contiguous {
-        let start: usize = seed.1 as usize * w_usize + seed.0 as usize;
-        if matches[start] {
-            let mut visited: Vec<bool> = vec![false; w_usize * h_usize];
-            visited[start] = true;
-            let mut stack: Vec<usize> = vec![start];
-            while let Some(idx) = stack.pop() {
-                coverage[idx] = 1.0;
-                let x: usize = idx % w_usize;
-                let y: usize = idx / w_usize;
-                if x > 0 {
-                    let n: usize = idx - 1;
-                    if !visited[n] && matches[n] {
-                        visited[n] = true;
-                        stack.push(n);
-                    }
-                }
-                if x + 1 < w_usize {
-                    let n: usize = idx + 1;
-                    if !visited[n] && matches[n] {
-                        visited[n] = true;
-                        stack.push(n);
-                    }
-                }
-                if y > 0 {
-                    let n: usize = idx - w_usize;
-                    if !visited[n] && matches[n] {
-                        visited[n] = true;
-                        stack.push(n);
-                    }
-                }
-                if y + 1 < h_usize {
-                    let n: usize = idx + w_usize;
-                    if !visited[n] && matches[n] {
-                        visited[n] = true;
-                        stack.push(n);
-                    }
-                }
-            }
-        }
+    let coverage: Vec<f32> = if contiguous {
+        let filled: Vec<bool> = ImageMath::flood_fill_mask(
+            &matches,
+            w_usize,
+            h_usize,
+            seed.0 as usize,
+            seed.1 as usize,
+            false,
+        )?;
+        filled
+            .into_par_iter()
+            .map(|v: bool| if v { 1.0 } else { 0.0 })
+            .collect()
     } else {
-        for (dst, &matched) in coverage.iter_mut().zip(matches.iter()) {
-            if matched {
-                *dst = 1.0;
-            }
-        }
-    }
+        matches
+            .into_par_iter()
+            .map(|v: bool| if v { 1.0 } else { 0.0 })
+            .collect()
+    };
     let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), coverage, op)?;
     state.set_selection(Some(Arc::from(merged)));
     Ok(())
@@ -291,36 +262,16 @@ fn guided_filter_pass(
     radius: usize,
     eps: f32,
 ) -> Vec<f32> {
-    let n: usize = w * h;
-    let mean_i: Vec<f32> = box_mean_plane(guide, w, h, radius);
-    let mean_p: Vec<f32> = box_mean_plane(p, w, h, radius);
-    let ii: Vec<f32> = guide.par_iter().map(|&v: &f32| v * v).collect();
-    let ip: Vec<f32> = guide
-        .par_iter()
-        .zip(p.par_iter())
-        .map(|(&g, &m): (&f32, &f32)| g * m)
-        .collect();
-    let corr_i: Vec<f32> = box_mean_plane(&ii, w, h, radius);
-    let corr_ip: Vec<f32> = box_mean_plane(&ip, w, h, radius);
-    let mut a_plane: Vec<f32> = vec![0.0; n];
-    let mut b_plane: Vec<f32> = vec![0.0; n];
-    a_plane
-        .par_iter_mut()
-        .zip(b_plane.par_iter_mut())
-        .enumerate()
-        .for_each(|(idx, (a_slot, b_slot)): (usize, (&mut f32, &mut f32))| {
-            let var_i: f32 = (corr_i[idx] - mean_i[idx] * mean_i[idx]).max(0.0);
-            let cov_ip: f32 = corr_ip[idx] - mean_i[idx] * mean_p[idx];
-            let a_val: f32 = cov_ip / (var_i + eps);
-            *a_slot = a_val;
-            *b_slot = mean_p[idx] - a_val * mean_i[idx];
-        });
-    let mean_a: Vec<f32> = box_mean_plane(&a_plane, w, h, radius);
-    let mean_b: Vec<f32> = box_mean_plane(&b_plane, w, h, radius);
-    (0..n)
-        .into_par_iter()
-        .map(|idx: usize| (mean_a[idx] * guide[idx] + mean_b[idx]).clamp(0.0, 1.0))
-        .collect()
+    let mut out: Vec<f32> = ImageMath::guided_filter_plane(guide, p, w, h, radius, eps)
+        .unwrap_or_else(|_: String| p.to_vec());
+    out.par_iter_mut().for_each(|v: &mut f32| {
+        *v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    });
+    out
 }
 
 /// Refines the current selection along real image luminance edges via a two-stage guided filter.
@@ -1312,7 +1263,7 @@ pub(crate) fn apply_select_focus_area(
 /// # Returns
 ///
 /// - `[f64; 3]` - Perceptual OKLab `(L, a, b)`.
-fn linear_to_oklab_f64(rgb: [f64; 3]) -> [f64; 3] {
+pub(crate) fn linear_to_oklab_f64(rgb: [f64; 3]) -> [f64; 3] {
     let l: f64 =
         (0.412_221_470_8 * rgb[0] + 0.536_332_536_3 * rgb[1] + 0.051_445_992_9 * rgb[2]).cbrt();
     let m: f64 =
@@ -1335,7 +1286,7 @@ fn linear_to_oklab_f64(rgb: [f64; 3]) -> [f64; 3] {
 /// # Returns
 ///
 /// - `[f64; 3]` - Linear sRGB triplet.
-fn oklab_to_linear_f64(lab: [f64; 3]) -> [f64; 3] {
+pub(crate) fn oklab_to_linear_f64(lab: [f64; 3]) -> [f64; 3] {
     let l_: f64 = lab[0] + 0.396_337_777_4 * lab[1] + 0.215_803_757_3 * lab[2];
     let m_: f64 = lab[0] - 0.105_561_345_8 * lab[1] - 0.063_854_172_8 * lab[2];
     let s_: f64 = lab[0] - 0.089_484_177_5 * lab[1] - 1.291_485_548_0 * lab[2];

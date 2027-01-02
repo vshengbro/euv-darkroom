@@ -37,3 +37,6 @@ pub(crate) const MAX_STAMP_SPACING: f32 = 2.0;
 pub(crate) const LAYER_FREQ_GROUP: &str = "Frequency Separation";
 /// Deterministic initial seed for PatchMatch randomized search.
 pub(crate) const PATCHMATCH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+/// Error reported when Match Color parameters are outside valid finite ranges.
+pub(crate) const ERROR_MATCH_COLOR_PARAM: &str =
+    "match color requires luminance/color_intensity in 0..=2 and fade in 0..=1";

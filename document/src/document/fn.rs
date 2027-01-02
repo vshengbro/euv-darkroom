@@ -444,7 +444,7 @@ pub(super) fn gradient_weight(distance: f64) -> f32 {
     ((1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t)) as f32
 }
 
-/// Keep only the seed component, using the sign bit to mark visited spans.
+/// Keep only the seed component using `ImageMath::flood_fill_mask`.
 ///
 /// # Arguments
 ///
@@ -452,43 +452,24 @@ pub(super) fn gradient_weight(distance: f64) -> f32 {
 /// - `usize` - Source row stride in pixels.
 /// - `usize` - Row-major index of the sampled pixel.
 pub(super) fn retain_connected(values: &mut [f32], width: usize, seed: usize) {
-    let mut pending: Vec<usize> = vec![seed];
-    while let Some(index) = pending.pop() {
-        if values[index] <= 0.0 {
-            continue;
-        }
-        let row: usize = index - index % width;
-        let mut left: usize = index;
-        let mut end: usize = index + 1;
-        while left > row && values[left - 1] > 0.0 {
-            left -= 1;
-        }
-        while end < row + width && values[end] > 0.0 {
-            end += 1;
-        }
-        for value in &mut values[left..end] {
-            *value = -*value;
-        }
-        // Queue one seed per overlapping run, not one per pixel.
-        for start in [left.checked_sub(width), Some(left + width)]
-            .into_iter()
-            .flatten()
-        {
-            if start >= values.len() {
-                continue;
-            }
-            let mut positive: bool = false;
-            for (offset, &value) in values[start..start + (end - left)].iter().enumerate() {
-                if !positive && value > 0.0 {
-                    pending.push(start + offset);
-                }
-                positive = value > 0.0;
-            }
-        }
+    if width == 0 || values.is_empty() || seed >= values.len() {
+        return;
     }
-    for value in values {
-        *value = if *value < 0.0 { -*value } else { 0.0 };
-    }
+    let height: usize = values.len() / width;
+    let mask: Vec<bool> = values.par_iter().map(|&v: &f32| v > 0.0).collect();
+    let Ok(filled) =
+        ImageMath::flood_fill_mask(&mask, width, height, seed % width, seed / width, false)
+    else {
+        return;
+    };
+    values
+        .par_iter_mut()
+        .zip(filled.par_iter())
+        .for_each(|(val, &keep): (&mut f32, &bool)| {
+            if !keep {
+                *val = 0.0;
+            }
+        });
 }
 
 /// Merge one mutable span of fresh coverage with matching original values.
@@ -2447,6 +2428,11 @@ pub(crate) fn describe_edit(edit: &Edit) -> String {
         Edit::CloneStampStroke(_, _) => HISTORY_STAMP.to_owned(),
         Edit::HealingBrushStroke(_, _) => HISTORY_HEAL.to_owned(),
         Edit::GradientFillPro(_) => HISTORY_GRADIENT.to_owned(),
+        Edit::LensBlur(_, _, _, _, _) => HISTORY_LENS_BLUR.to_owned(),
+        Edit::MinimumFilter(_) => HISTORY_MINIMUM_FILTER.to_owned(),
+        Edit::MaximumFilter(_) => HISTORY_MAXIMUM_FILTER.to_owned(),
+        Edit::PerspectiveWarp { .. } => HISTORY_PERSPECTIVE_WARP.to_owned(),
+        Edit::MatchColor { .. } => HISTORY_MATCH_COLOR.to_owned(),
     }
 }
 

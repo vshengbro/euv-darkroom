@@ -102,6 +102,397 @@ pub(crate) fn apply_homography(
     Ok(())
 }
 
+/// Solves an 8x8 linear system in `f64` using Gaussian elimination with partial pivoting.
+///
+/// # Arguments
+///
+/// - `&mut [[f64; 9]; 8]` - Augmented matrix `[A | b]` modified in place.
+///
+/// # Returns
+///
+/// - `Option<[f64; 8]>` - Solution vector or `None` when the matrix is singular.
+fn solve_linear_8x8(aug: &mut [[f64; 9]; 8]) -> Option<[f64; 8]> {
+    for col in 0..8 {
+        let mut pivot_row: usize = col;
+        let mut max_abs: f64 = aug[col][col].abs();
+        for (row, r_vals) in aug.iter().enumerate().skip(col + 1) {
+            let v: f64 = r_vals[col].abs();
+            if v > max_abs {
+                max_abs = v;
+                pivot_row = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs <= 1.0e-12 {
+            return None;
+        }
+        if pivot_row != col {
+            aug.swap(col, pivot_row);
+        }
+        let inv_pivot: f64 = 1.0 / aug[col][col];
+        for slot in aug[col].iter_mut().skip(col) {
+            *slot *= inv_pivot;
+        }
+        let pivot_vals: [f64; 9] = aug[col];
+        for (row, r_vals) in aug.iter_mut().enumerate() {
+            if row == col {
+                continue;
+            }
+            let factor: f64 = r_vals[col];
+            if factor != 0.0 {
+                for c in col..9 {
+                    r_vals[c] -= factor * pivot_vals[c];
+                }
+            }
+        }
+    }
+    let mut sol: [f64; 8] = [0.0; 8];
+    for (i, slot) in sol.iter_mut().enumerate() {
+        let v: f64 = aug[i][8];
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    Some(sol)
+}
+
+/// Inverts a 3x3 matrix in `f64`, rejecting singular or non-finite inputs.
+///
+/// # Arguments
+///
+/// - `[[f64; 3]; 3]` - Input 3x3 matrix.
+///
+/// # Returns
+///
+/// - `Option<[[f64; 3]; 3]>` - Inverse matrix or `None` when singular.
+fn invert_3x3_f64(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c00: f64 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01: f64 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02: f64 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let c10: f64 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11: f64 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12: f64 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20: f64 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21: f64 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22: f64 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let det: f64 = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let inv_d: f64 = 1.0 / det;
+    let inv: [[f64; 3]; 3] = [
+        [c00 * inv_d, c10 * inv_d, c20 * inv_d],
+        [c01 * inv_d, c11 * inv_d, c21 * inv_d],
+        [c02 * inv_d, c12 * inv_d, c22 * inv_d],
+    ];
+    let finite: bool = inv
+        .iter()
+        .all(|r: &[f64; 3]| r.iter().all(|v: &f64| v.is_finite()));
+    if finite { Some(inv) } else { None }
+}
+
+/// Solves forward and inverse 3x3 homographies mapping canvas corners to `quad`, validating convexity.
+///
+/// # Arguments
+///
+/// - `u32` - Canvas width (`>= 2`).
+/// - `u32` - Canvas height (`>= 2`).
+/// - `[(f32, f32); 4]` - Destination corners `[tl, tr, br, bl]`.
+///
+/// # Returns
+///
+/// - `Result<(Mat3F64, Mat3F64), String>` - `(forward, inverse)` homographies or error.
+fn solve_quad_homography(
+    w: u32,
+    h: u32,
+    quad: [(f32, f32); 4],
+) -> Result<(Mat3F64, Mat3F64), String> {
+    let wf: f64 = (w - 1) as f64;
+    let hf: f64 = (h - 1) as f64;
+    let src: [(f64, f64); 4] = [(0.0, 0.0), (wf, 0.0), (wf, hf), (0.0, hf)];
+    let mut dst: [(f64, f64); 4] = [(0.0, 0.0); 4];
+    for i in 0..4 {
+        let ok: bool = quad[i].0.is_finite() && quad[i].1.is_finite();
+        if !ok {
+            return Err(ERROR_PERSPECTIVE_QUAD.to_owned());
+        }
+        dst[i] = (f64::from(quad[i].0), f64::from(quad[i].1));
+    }
+    let mut aug: [[f64; 9]; 8] = [[0.0; 9]; 8];
+    for i in 0..4 {
+        let (sx, sy): (f64, f64) = src[i];
+        let (dx, dy): (f64, f64) = dst[i];
+        aug[i * 2] = [sx, sy, 1.0, 0.0, 0.0, 0.0, -dx * sx, -dx * sy, dx];
+        aug[i * 2 + 1] = [0.0, 0.0, 0.0, sx, sy, 1.0, -dy * sx, -dy * sy, dy];
+    }
+    let sol: [f64; 8] =
+        solve_linear_8x8(&mut aug).ok_or_else(|| ERROR_PERSPECTIVE_QUAD.to_owned())?;
+    let forward: [[f64; 3]; 3] = [
+        [sol[0], sol[1], sol[2]],
+        [sol[3], sol[4], sol[5]],
+        [sol[6], sol[7], 1.0],
+    ];
+    for (sx, sy) in src {
+        let w_proj: f64 = forward[2][0] * sx + forward[2][1] * sy + forward[2][2];
+        if !w_proj.is_finite() || w_proj <= 1.0e-9 {
+            return Err(ERROR_PERSPECTIVE_QUAD.to_owned());
+        }
+    }
+    let inverse: [[f64; 3]; 3] =
+        invert_3x3_f64(forward).ok_or_else(|| ERROR_PERSPECTIVE_QUAD.to_owned())?;
+    Ok((forward, inverse))
+}
+
+/// Samples a straight-alpha RGBA image at `(sx, sy)` with transparent exterior and unclamped-alpha unpremultiplication.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Row-major source pixels.
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `f64` - Continuous source X coordinate.
+/// - `f64` - Continuous source Y coordinate.
+/// - `ResampleFilter` - Reconstruction kernel.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Finite straight-alpha RGBA sample with zero edge halo.
+fn sample_perspective_px(
+    src: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    sx: f64,
+    sy: f64,
+    filter: ResampleFilter,
+) -> [f32; 4] {
+    let out_x: bool = !sx.is_finite() || sx < -0.5 || sx > w as f64 - 0.5;
+    let out_y: bool = !sy.is_finite() || sy < -0.5 || sy > h as f64 - 0.5;
+    if out_x || out_y {
+        return [0.0; 4];
+    }
+    let wi: isize = w as isize;
+    let hi: isize = h as isize;
+    match filter {
+        ResampleFilter::Nearest => {
+            let ix: isize = sx.round() as isize;
+            let iy: isize = sy.round() as isize;
+            let in_bounds: bool = (0..wi).contains(&ix) && (0..hi).contains(&iy);
+            if !in_bounds {
+                return [0.0; 4];
+            }
+            let p: [f64; 4] = sanitize_liquify_px(src[iy as usize * w + ix as usize]);
+            [
+                saturate_f64_to_f32(p[0]),
+                saturate_f64_to_f32(p[1]),
+                saturate_f64_to_f32(p[2]),
+                p[3] as f32,
+            ]
+        }
+        ResampleFilter::Bilinear => {
+            let x0: isize = sx.floor() as isize;
+            let y0: isize = sy.floor() as isize;
+            let tx: f64 = sx - x0 as f64;
+            let ty: f64 = sy - y0 as f64;
+            let wx: [f64; 2] = [1.0 - tx, tx];
+            let wy: [f64; 2] = [1.0 - ty, ty];
+            let mut acc: [f64; 4] = [0.0; 4];
+            for (j, &wj) in wy.iter().enumerate() {
+                let iy: isize = y0 + j as isize;
+                if !(0..hi).contains(&iy) || wj == 0.0 {
+                    continue;
+                }
+                let row_off: usize = iy as usize * w;
+                for (i, &wi_val) in wx.iter().enumerate() {
+                    let ix: isize = x0 + i as isize;
+                    if !(0..wi).contains(&ix) || wi_val == 0.0 {
+                        continue;
+                    }
+                    let p: [f64; 4] = sanitize_liquify_px(src[row_off + ix as usize]);
+                    let pa: f64 = p[3] * wi_val * wj;
+                    acc[0] += p[0] * pa;
+                    acc[1] += p[1] * pa;
+                    acc[2] += p[2] * pa;
+                    acc[3] += pa;
+                }
+            }
+            if acc[3] <= 1.0e-6 {
+                return [0.0; 4];
+            }
+            let inv_a: f64 = 1.0 / acc[3];
+            let a: f64 = acc[3].clamp(0.0, 1.0);
+            [
+                saturate_f64_to_f32(acc[0] * inv_a),
+                saturate_f64_to_f32(acc[1] * inv_a),
+                saturate_f64_to_f32(acc[2] * inv_a),
+                a as f32,
+            ]
+        }
+        ResampleFilter::Bicubic | ResampleFilter::Lanczos3 => {
+            let x0: isize = sx.floor() as isize;
+            let y0: isize = sy.floor() as isize;
+            let wx: [f64; 4] = catmull_rom_weights_f64(sx - x0 as f64);
+            let wy: [f64; 4] = catmull_rom_weights_f64(sy - y0 as f64);
+            let mut acc: [f64; 4] = [0.0; 4];
+            for (j, &wj) in wy.iter().enumerate() {
+                let iy: isize = y0 + j as isize - 1;
+                if !(0..hi).contains(&iy) || wj == 0.0 {
+                    continue;
+                }
+                let row_off: usize = iy as usize * w;
+                let mut row_acc: [f64; 4] = [0.0; 4];
+                for (i, &wi_val) in wx.iter().enumerate() {
+                    let ix: isize = x0 + i as isize - 1;
+                    if !(0..wi).contains(&ix) || wi_val == 0.0 {
+                        continue;
+                    }
+                    let p: [f64; 4] = sanitize_liquify_px(src[row_off + ix as usize]);
+                    let pa: f64 = p[3] * wi_val;
+                    row_acc[0] += p[0] * pa;
+                    row_acc[1] += p[1] * pa;
+                    row_acc[2] += p[2] * pa;
+                    row_acc[3] += pa;
+                }
+                for c in 0..4 {
+                    acc[c] += row_acc[c] * wj;
+                }
+            }
+            if acc[3] <= 1.0e-6 {
+                return [0.0; 4];
+            }
+            let inv_a: f64 = 1.0 / acc[3];
+            let a: f64 = acc[3].clamp(0.0, 1.0);
+            [
+                saturate_f64_to_f32(acc[0] * inv_a),
+                saturate_f64_to_f32(acc[1] * inv_a),
+                saturate_f64_to_f32(acc[2] * inv_a),
+                a as f32,
+            ]
+        }
+    }
+}
+
+/// Applies a 4-corner perspective homography warp to the active layer and its linked mask.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `[(f32, f32); 4]` - Destination corners `[tl, tr, br, bl]` in document pixels.
+/// - `ResampleFilter` - Reconstruction kernel.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation/lock error.
+pub(crate) fn apply_perspective_warp(
+    state: &mut State,
+    quad: [(f32, f32); 4],
+    filter: ResampleFilter,
+) -> Result<(), String> {
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let all_finite: bool = quad
+        .iter()
+        .all(|&(qx, qy): &(f32, f32)| qx.is_finite() && qy.is_finite());
+    if !all_finite {
+        return Err(ERROR_PERSPECTIVE_QUAD.to_owned());
+    }
+    let (w, h): (u32, u32) = state.dimensions();
+    if w < 2 || h < 2 {
+        return Ok(());
+    }
+    let (forward, inv): (Mat3F64, Mat3F64) = solve_quad_homography(w, h, quad)?;
+    let w_usize: usize = w as usize;
+    let h_usize: usize = h as usize;
+    let src_arc: Arc<Rgba32FImage> = Arc::clone(state.get_layers()[active].get_image());
+    let src_px: &[[f32; 4]] = src_arc.as_raw().as_chunks::<4>().0;
+    let mut out_img: Rgba32FImage = Rgba32FImage::new(w, h);
+    out_img
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_chunks_exact_mut(w_usize)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let dy: f64 = y as f64;
+            let base_x: f64 = inv[0][1] * dy + inv[0][2];
+            let base_y: f64 = inv[1][1] * dy + inv[1][2];
+            let base_w: f64 = inv[2][1] * dy + inv[2][2];
+            for (x, slot) in row.iter_mut().enumerate() {
+                let dx: f64 = x as f64;
+                let denom: f64 = inv[2][0] * dx + base_w;
+                if !denom.is_finite() || denom.abs() <= 1.0e-9 {
+                    *slot = [0.0; 4];
+                    continue;
+                }
+                let inv_d: f64 = 1.0 / denom;
+                let sx: f64 = (inv[0][0] * dx + base_x) * inv_d;
+                let sy: f64 = (inv[1][0] * dx + base_y) * inv_d;
+                *slot = sample_perspective_px(src_px, w_usize, h_usize, sx, sy, filter);
+            }
+        });
+    if let Some(smart) = state.get_mut_layers()[active].smart_object.as_mut() {
+        let combined: [[f64; 3]; 3] = mat3_mul(forward, smart.get_transform());
+        smart.set_transform(combined);
+        smart.set_resample_filter(filter);
+    }
+    if state.get_layers()[active].get_mask_linked()
+        && let Some(mask) = state.get_layers()[active].mask()
+    {
+        let mut new_mask: Vec<f32> = vec![0.0; w_usize * h_usize];
+        let wi: isize = w_usize as isize;
+        let hi: isize = h_usize as isize;
+        new_mask.par_chunks_exact_mut(w_usize).enumerate().for_each(
+            |(y, row): (usize, &mut [f32])| {
+                let dy: f64 = y as f64;
+                let base_x: f64 = inv[0][1] * dy + inv[0][2];
+                let base_y: f64 = inv[1][1] * dy + inv[1][2];
+                let base_w: f64 = inv[2][1] * dy + inv[2][2];
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let dx: f64 = x as f64;
+                    let denom: f64 = inv[2][0] * dx + base_w;
+                    if !denom.is_finite() || denom.abs() <= 1.0e-9 {
+                        continue;
+                    }
+                    let inv_d: f64 = 1.0 / denom;
+                    let sx: f64 = (inv[0][0] * dx + base_x) * inv_d;
+                    let sy: f64 = (inv[1][0] * dx + base_y) * inv_d;
+                    let out_x: bool = !sx.is_finite() || sx < -0.5 || sx > w_usize as f64 - 0.5;
+                    let out_y: bool = !sy.is_finite() || sy < -0.5 || sy > h_usize as f64 - 0.5;
+                    if out_x || out_y {
+                        continue;
+                    }
+                    let x0: isize = sx.floor() as isize;
+                    let y0: isize = sy.floor() as isize;
+                    let tx: f64 = sx - x0 as f64;
+                    let ty: f64 = sy - y0 as f64;
+                    let wx: [f64; 2] = [1.0 - tx, tx];
+                    let wy: [f64; 2] = [1.0 - ty, ty];
+                    let mut val: f64 = 0.0;
+                    for (j, &wj) in wy.iter().enumerate() {
+                        let iy: isize = y0 + j as isize;
+                        if iy < 0 || iy >= hi {
+                            continue;
+                        }
+                        for (i, &wi_val) in wx.iter().enumerate() {
+                            let ix: isize = x0 + i as isize;
+                            if ix < 0 || ix >= wi {
+                                continue;
+                            }
+                            val +=
+                                f64::from(mask[iy as usize * w_usize + ix as usize]) * wi_val * wj;
+                        }
+                    }
+                    *slot = val.clamp(0.0, 1.0) as f32;
+                }
+            },
+        );
+        state.get_mut_layers()[active].set_mask(Some(Arc::from(new_mask)));
+    }
+    state.get_mut_layers()[active].set_image(Arc::new(out_img));
+    Ok(())
+}
+
 /// Sanitizes an RGBA pixel to finite double-precision values with clamped unit alpha.
 ///
 /// # Arguments

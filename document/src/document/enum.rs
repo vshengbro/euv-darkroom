@@ -391,4 +391,28 @@ pub enum Edit {
     HealingBrushStroke(Vec<Vec<(f32, f32)>>, StampStrokeConfig),
     /// Applies a pro multi-stop gradient fill supporting OKLab/Linear interpolation and dithering.
     GradientFillPro(GradientFillOptions),
+    /// Applies polygonal-bokeh Lens Blur accelerated via 2D FFT convolution `(radius, blades, rotation_deg, specular_brightness, specular_threshold)`.
+    LensBlur(f32, u32, f32, f32, f32),
+    /// Applies O(1) Van Herk rectangular Minimum morphological filter (`radius` in `0..=64`).
+    MinimumFilter(u32),
+    /// Applies O(1) Van Herk rectangular Maximum morphological filter (`radius` in `0..=64`).
+    MaximumFilter(u32),
+    /// Warps the active layer from canvas corners to a 4-corner perspective quad with zero-halo resampling.
+    PerspectiveWarp {
+        /// Target destination corners `[top_left, top_right, bottom_right, bottom_left]` in pixels.
+        quad: [(f32, f32); 4],
+        /// Reconstruction resampling kernel.
+        filter: ResampleFilter,
+    },
+    /// Transfers perceptual OKLab luminance and chroma statistics from `reference_layer` onto the active layer.
+    MatchColor {
+        /// Zero-based index of the reference layer providing target OKLab mean and standard deviation.
+        reference_layer: usize,
+        /// Luminance transfer multiplier in `0..=2` (`1.0` matches reference luminance).
+        luminance: f32,
+        /// Color saturation multiplier in `0..=2` (`1.0` matches reference chroma, `0.0` grayscale).
+        color_intensity: f32,
+        /// Blend back toward original active layer in `0..=1` (`0.0` full match, `1.0` unchanged).
+        fade: f32,
+    },
 }

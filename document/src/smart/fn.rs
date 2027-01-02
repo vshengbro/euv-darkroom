@@ -876,6 +876,271 @@ fn smart_displacement_map(
     out
 }
 
+/// Builds a normalized 4x4 supersampled circular or polygonal iris bokeh convolution kernel.
+///
+/// # Arguments
+///
+/// - `f32` - Aperture radius in pixels (`> 0`).
+/// - `u32` - Blade count (`0` for circle, `3..=12` for regular N-gon).
+/// - `f32` - Iris rotation angle in degrees.
+///
+/// # Returns
+///
+/// - `(Vec<f32>, usize)` - Row-major normalized kernel summing to `1.0` and its odd side length.
+fn build_bokeh_kernel(radius: f32, blades: u32, rotation_deg: f32) -> (Vec<f32>, usize) {
+    let r_int: usize = radius.ceil().max(1.0) as usize;
+    let k: usize = 2 * r_int + 1;
+    let r_f64: f64 = f64::from(radius);
+    let r2: f64 = r_f64 * r_f64;
+    let rot: f64 = f64::from(rotation_deg).to_radians();
+    let cos_r: f64 = rot.cos();
+    let sin_r: f64 = rot.sin();
+    let pi_d: f64 = f64::from(PI);
+    let sector: f64 = if blades >= 3 {
+        (2.0 * pi_d) / f64::from(blades)
+    } else {
+        0.0
+    };
+    let inradius: f64 = if blades >= 3 {
+        r_f64 * (pi_d / f64::from(blades)).cos()
+    } else {
+        r_f64
+    };
+    let mut raw: Vec<f64> = vec![0.0; k * k];
+    let mut sum: f64 = 0.0;
+    for ky in 0..k {
+        let base_y: f64 = ky as f64 - r_int as f64;
+        for kx in 0..k {
+            let base_x: f64 = kx as f64 - r_int as f64;
+            let mut hits: f64 = 0.0;
+            for sy in 0..4 {
+                let dy: f64 = base_y + ((sy as f64 + 0.5) * 0.25 - 0.5);
+                for sx in 0..4 {
+                    let dx: f64 = base_x + ((sx as f64 + 0.5) * 0.25 - 0.5);
+                    let inside: bool = if blades == 0 {
+                        dx * dx + dy * dy <= r2
+                    } else {
+                        let rx: f64 = dx * cos_r + dy * sin_r;
+                        let ry: f64 = -dx * sin_r + dy * cos_r;
+                        let dist: f64 = rx.hypot(ry);
+                        if dist <= 1.0e-12 {
+                            true
+                        } else {
+                            let ang: f64 = ry.atan2(rx);
+                            let folded: f64 =
+                                ((ang + 0.5 * sector).rem_euclid(sector)) - 0.5 * sector;
+                            dist * folded.cos() <= inradius
+                        }
+                    };
+                    if inside {
+                        hits += 1.0;
+                    }
+                }
+            }
+            let w_val: f64 = hits * 0.0625;
+            raw[ky * k + kx] = w_val;
+            sum += w_val;
+        }
+    }
+    let inv_sum: f64 = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+    let ker: Vec<f32> = raw.into_iter().map(|v: f64| (v * inv_sum) as f32).collect();
+    (ker, k)
+}
+
+/// Applies polygonal bokeh Lens Blur using `ImageMath::fft_convolve_2d` with premultiplied alpha and HDR scaling.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source straight-alpha image.
+/// - `f32` - Bokeh aperture radius in `0..=32`.
+/// - `u32` - Iris blade count (`0` or `3..=12`).
+/// - `f32` - Iris rotation angle in degrees.
+/// - `f32` - Specular highlight bloom strength in `0..=1`.
+/// - `f32` - Specular luminance threshold in `0..=10`.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Bokeh-blurred linear straight-alpha image.
+fn smart_lens_blur(
+    img: &Rgba32FImage,
+    radius: f32,
+    blades: u32,
+    rotation_deg: f32,
+    specular_brightness: f32,
+    specular_threshold: f32,
+) -> Rgba32FImage {
+    let (w, h): (u32, u32) = img.dimensions();
+    if w == 0 || h == 0 || radius <= 1.0e-4 {
+        return img.clone();
+    }
+    let w_usize: usize = w as usize;
+    let h_usize: usize = h as usize;
+    let n: usize = w_usize * h_usize;
+    let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
+    let mut all_opaque: bool = true;
+    let mut max_abs: f64 = 0.0;
+    for &p in src {
+        let s: [f32; 4] = sanitize_smart_px(p);
+        if s[3] < 1.0 {
+            all_opaque = false;
+        }
+        let m: f64 = f64::from(s[0].abs().max(s[1].abs()).max(s[2].abs()));
+        if m > max_abs {
+            max_abs = m;
+        }
+    }
+    let (scale, inv_scale): (f64, f64) = if max_abs > 1.0e15 {
+        (1.0e6 / max_abs, max_abs / 1.0e6)
+    } else {
+        (1.0, 1.0)
+    };
+    let mut pr: Vec<f32> = vec![0.0; n];
+    let mut pg: Vec<f32> = vec![0.0; n];
+    let mut pb: Vec<f32> = vec![0.0; n];
+    let mut pa: Vec<f32> = if all_opaque { Vec::new() } else { vec![0.0; n] };
+    let spec_b: f64 = f64::from(specular_brightness);
+    let spec_t: f64 = f64::from(specular_threshold);
+    for (i, &p) in src.iter().enumerate() {
+        let s: [f32; 4] = sanitize_smart_px(p);
+        let a: f64 = f64::from(s[3]);
+        let mut r: f64 = f64::from(s[0]);
+        let mut g: f64 = f64::from(s[1]);
+        let mut b: f64 = f64::from(s[2]);
+        if spec_b > 0.0 {
+            let lum: f64 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if lum > spec_t {
+                let excess: f64 = (lum - spec_t) * spec_b * 4.0;
+                let gain: f64 = 1.0 + excess / lum.max(1.0e-6);
+                r *= gain;
+                g *= gain;
+                b *= gain;
+            }
+        }
+        pr[i] = saturate_f64_to_f32(r * a * scale);
+        pg[i] = saturate_f64_to_f32(g * a * scale);
+        pb[i] = saturate_f64_to_f32(b * a * scale);
+        if !all_opaque {
+            pa[i] = s[3];
+        }
+    }
+    let (ker, k_size): (Vec<f32>, usize) = build_bokeh_kernel(radius, blades, rotation_deg);
+    let mut convolved: Vec<Vec<f32>> = [pr, pg, pb, pa]
+        .into_par_iter()
+        .map(|plane: Vec<f32>| {
+            if plane.is_empty() {
+                plane
+            } else {
+                ImageMath::fft_convolve_2d(&plane, w_usize, h_usize, &ker, k_size, k_size)
+                    .unwrap_or(plane)
+            }
+        })
+        .collect();
+    let ca: Vec<f32> = convolved.pop().unwrap_or_default();
+    let cb: Vec<f32> = convolved.pop().unwrap_or_default();
+    let cg: Vec<f32> = convolved.pop().unwrap_or_default();
+    let cr: Vec<f32> = convolved.pop().unwrap_or_default();
+    let mut out: Rgba32FImage = Rgba32FImage::new(w, h);
+    out.as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst): (usize, &mut [f32; 4])| {
+            if all_opaque {
+                *dst = [
+                    saturate_f64_to_f32(f64::from(cr[i]) * inv_scale),
+                    saturate_f64_to_f32(f64::from(cg[i]) * inv_scale),
+                    saturate_f64_to_f32(f64::from(cb[i]) * inv_scale),
+                    1.0,
+                ];
+            } else {
+                let raw_a: f64 = f64::from(ca[i]);
+                if !raw_a.is_finite() || raw_a <= 1.0e-6 {
+                    *dst = [0.0; 4];
+                } else {
+                    let inv_a: f64 = inv_scale / raw_a;
+                    *dst = [
+                        saturate_f64_to_f32(f64::from(cr[i]) * inv_a),
+                        saturate_f64_to_f32(f64::from(cg[i]) * inv_a),
+                        saturate_f64_to_f32(f64::from(cb[i]) * inv_a),
+                        raw_a.clamp(0.0, 1.0) as f32,
+                    ];
+                }
+            }
+        });
+    out
+}
+
+/// Applies O(1) Van Herk rectangular Minimum or Maximum morphological filtering via `darkroom-core`.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source straight-alpha image.
+/// - `u32` - Square window half-width in `0..=64`.
+/// - `bool` - Maximum (dilation) when `true`, Minimum (erosion) when `false`.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Morphologically filtered image.
+fn smart_morph_rect(img: &Rgba32FImage, radius: u32, dilate: bool) -> Rgba32FImage {
+    let (w, h): (u32, u32) = img.dimensions();
+    if w == 0 || h == 0 || radius == 0 {
+        return img.clone();
+    }
+    let w_usize: usize = w as usize;
+    let h_usize: usize = h as usize;
+    let n: usize = w_usize * h_usize;
+    let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
+    let mut pr: Vec<f32> = vec![0.0; n];
+    let mut pg: Vec<f32> = vec![0.0; n];
+    let mut pb: Vec<f32> = vec![0.0; n];
+    let mut pa: Vec<f32> = vec![0.0; n];
+    let mut all_opaque: bool = true;
+    for (i, &p) in src.iter().enumerate() {
+        let s: [f32; 4] = sanitize_smart_px(p);
+        pr[i] = s[0];
+        pg[i] = s[1];
+        pb[i] = s[2];
+        pa[i] = s[3];
+        if s[3] < 1.0 {
+            all_opaque = false;
+        }
+    }
+    let r: usize = radius as usize;
+    let alpha_in: Vec<f32> = if all_opaque { Vec::new() } else { pa };
+    let mut morphed: Vec<Vec<f32>> = [pr, pg, pb, alpha_in]
+        .into_par_iter()
+        .map(|plane: Vec<f32>| {
+            if plane.is_empty() {
+                plane
+            } else if dilate {
+                ImageMath::dilate_rect_plane(&plane, w_usize, h_usize, r).unwrap_or(plane)
+            } else {
+                ImageMath::erode_rect_plane(&plane, w_usize, h_usize, r).unwrap_or(plane)
+            }
+        })
+        .collect();
+    let ma: Vec<f32> = morphed.pop().unwrap_or_default();
+    let mb: Vec<f32> = morphed.pop().unwrap_or_default();
+    let mg: Vec<f32> = morphed.pop().unwrap_or_default();
+    let mr: Vec<f32> = morphed.pop().unwrap_or_default();
+    let mut out: Rgba32FImage = Rgba32FImage::new(w, h);
+    out.as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst): (usize, &mut [f32; 4])| {
+            let a_val: f32 = if all_opaque {
+                1.0
+            } else {
+                ma[i].clamp(0.0, 1.0)
+            };
+            *dst = [mr[i], mg[i], mb[i], a_val];
+        });
+    out
+}
+
 /// Executes a single [`SmartFilterKind`] on an RGBA32F image.
 ///
 /// # Arguments
@@ -978,6 +1243,22 @@ pub(crate) fn run_smart_filter_kind(img: &Rgba32FImage, kind: &SmartFilterKind) 
             (*map_width, *map_height),
             map_rg,
         ),
+        SmartFilterKind::LensBlur {
+            radius,
+            blades,
+            rotation_deg,
+            specular_brightness,
+            specular_threshold,
+        } => smart_lens_blur(
+            img,
+            *radius,
+            *blades,
+            *rotation_deg,
+            *specular_brightness,
+            *specular_threshold,
+        ),
+        SmartFilterKind::Minimum { radius } => smart_morph_rect(img, *radius, false),
+        SmartFilterKind::Maximum { radius } => smart_morph_rect(img, *radius, true),
     }
 }
 
