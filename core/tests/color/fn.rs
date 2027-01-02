@@ -1214,6 +1214,60 @@ fn apply_matrix_3x3_rgba_slice_and_tone_lut_1d_match_scalar_oracles() {
     assert_eq!(single_lut[0][1], 0.4);
     assert!((single_lut[0][2] - 0.58).abs() < 1.0e-5);
     assert_eq!(single_lut[0][3], 0.9);
+    let gamma_lut: Vec<f32> = (0..1024)
+        .map(|i: usize| (i as f32 / 1023.0).powf(2.2))
+        .collect();
+    let flat_lut: Vec<f32> = vec![0.5; 1024];
+    let mut tiny_dom: Vec<[f32; 4]> = vec![[0.5e-37, 0.25e-37, 0.75e-37, 1.0]; 5];
+    ColorMath::apply_tone_lut_1d_rgba_slice(
+        &mut tiny_dom,
+        &gamma_lut,
+        &flat_lut,
+        &gamma_lut,
+        0.0,
+        1.0e-37,
+    );
+    let exp_r: f32 = 0.5_f32.powf(2.2);
+    let exp_b: f32 = 0.75_f32.powf(2.2);
+    for (idx, px) in tiny_dom.iter().enumerate() {
+        assert!(
+            px.iter().all(|c: &f32| c.is_finite()),
+            "tiny domain non-finite at {idx}: {px:?}"
+        );
+        assert!(
+            (px[0] - exp_r).abs() < 1.0e-4,
+            "tiny dom R at {idx}: {}",
+            px[0]
+        );
+        assert!(
+            (px[1] - 0.5).abs() < 1.0e-6,
+            "tiny dom G at {idx}: {}",
+            px[1]
+        );
+        assert!(
+            (px[2] - exp_b).abs() < 1.0e-4,
+            "tiny dom B at {idx}: {}",
+            px[2]
+        );
+        assert_eq!(px[3], 1.0);
+    }
+    let mut subnorm_dom: Vec<[f32; 4]> =
+        vec![[f32::MIN_POSITIVE * 0.5, 0.0, f32::MIN_POSITIVE, 0.5]; 5];
+    ColorMath::apply_tone_lut_1d_rgba_slice(
+        &mut subnorm_dom,
+        &gamma_lut,
+        &flat_lut,
+        &gamma_lut,
+        0.0,
+        f32::MIN_POSITIVE,
+    );
+    for px in subnorm_dom.iter() {
+        assert!(px.iter().all(|c: &f32| c.is_finite()));
+        assert!((px[0] - exp_r).abs() < 1.0e-4);
+        assert!((px[1] - 0.5).abs() < 1.0e-6);
+        assert!((px[2] - 1.0).abs() < 1.0e-6);
+        assert_eq!(px[3], 0.5);
+    }
 }
 
 #[test]

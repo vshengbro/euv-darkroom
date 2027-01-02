@@ -2118,7 +2118,7 @@ fn sample_tone_lut_1d_val(lut: &[f32], v: f32, d_min: f64, d_max: f64, scale: f6
     }
     let pos: f64 = (v_d - d_min) * scale;
     let idx: usize = (pos as usize).min(lut.len() - 2);
-    let frac: f64 = pos - idx as f64;
+    let frac: f64 = (pos - idx as f64).clamp(0.0, 1.0);
     let y0: f64 = f64::from(lut[idx]);
     let y1: f64 = f64::from(lut[idx + 1]);
     (y0 + (y1 - y0) * frac) as f32
@@ -2174,11 +2174,14 @@ pub(crate) fn apply_tone_lut_1d_rgba_chunk(
 ) {
     let (d_min, d_max): (f64, f64) = domain;
     if lut_r.len() >= 2 && lut_g.len() >= 2 && lut_b.len() >= 2 {
-        let inv_span: f64 = 1.0 / (d_max - d_min);
+        let span: f64 = d_max - d_min;
+        let inv_span: f64 = 1.0 / span;
         let scale_r: f64 = (lut_r.len() - 1) as f64 * inv_span;
         let scale_g: f64 = (lut_g.len() - 1) as f64 * inv_span;
         let scale_b: f64 = (lut_b.len() - 1) as f64 * inv_span;
-        let use_f32: bool = (d_max - d_min) <= 1.0e18 && d_min.abs() <= 1.0e18;
+        let domain_ok: bool = (1.0e-18..=1.0e18).contains(&span) && d_min.abs() <= 1.0e18;
+        let scales_ok: bool = scale_r <= 1.0e18 && scale_g <= 1.0e18 && scale_b <= 1.0e18;
+        let use_f32: bool = domain_ok && scales_ok;
         if use_f32 {
             let dmin_f: f32 = d_min as f32;
             let dmax_f: f32 = d_max as f32;
@@ -2203,7 +2206,7 @@ pub(crate) fn apply_tone_lut_1d_rgba_chunk(
                     } else if vr > dmin_f {
                         let pos: f32 = (vr - dmin_f) * sr;
                         let idx: usize = (pos as usize).min(max_r);
-                        let frac: f32 = pos - idx as f32;
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
                         lut_r[idx] + (lut_r[idx + 1] - lut_r[idx]) * frac
                     } else {
                         first_r
@@ -2214,7 +2217,7 @@ pub(crate) fn apply_tone_lut_1d_rgba_chunk(
                     } else if vg > dmin_f {
                         let pos: f32 = (vg - dmin_f) * sg;
                         let idx: usize = (pos as usize).min(max_g);
-                        let frac: f32 = pos - idx as f32;
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
                         lut_g[idx] + (lut_g[idx + 1] - lut_g[idx]) * frac
                     } else {
                         first_g
@@ -2225,7 +2228,7 @@ pub(crate) fn apply_tone_lut_1d_rgba_chunk(
                     } else if vb > dmin_f {
                         let pos: f32 = (vb - dmin_f) * sb;
                         let idx: usize = (pos as usize).min(max_b);
-                        let frac: f32 = pos - idx as f32;
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
                         lut_b[idx] + (lut_b[idx + 1] - lut_b[idx]) * frac
                     } else {
                         first_b
