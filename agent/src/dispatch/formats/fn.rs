@@ -33,6 +33,8 @@ pub(crate) fn dispatch_formats(
         }
         TOOL_FORMATS_INSPECT_BIGTIFF => Some(formats_inspect_bigtiff(engine, args)),
         TOOL_FORMATS_INSPECT_ISOBMFF => Some(formats_inspect_isobmff(engine, args)),
+        TOOL_FORMATS_ENCODE_CMYK_TIFF => Some(formats_encode_cmyk_tiff(engine, sid, args)),
+        TOOL_FORMATS_ENCODE_PSD_ICC => Some(formats_encode_psd_icc(engine, sid, args)),
         _ => None,
     }
 }
@@ -267,10 +269,10 @@ fn formats_export_animation(
 /// # Arguments
 /// - `&AgentEngine` - Engine state.
 /// - `Option<&str>` - Optional session ID.
-/// - `&Value` - Arguments (`output_path`, `bit_depth`, `color_space`).
+/// - `&Value` - Arguments (`output_path`, `bit_depth`, `compression`, `color_space`).
 ///
 /// # Returns
-/// `Result<(Option<String>, u64, Value), String>` - Output path, bit depth and byte count.
+/// `Result<(Option<String>, u64, Value), String>` - Output path, bit depth, compression and byte count.
 fn formats_encode_exr(
     engine: &AgentEngine,
     sid: Option<&str>,
@@ -284,9 +286,16 @@ fn formats_encode_exr(
     } else {
         ExportBitDepth::Float16
     };
+    let compression: ExrCompression = match args.get(K_COMPRESSION) {
+        Some(v) => validation::deserialize_at(v, K_COMPRESSION)?,
+        None => ExrCompression::Zip,
+    };
+    let comp_label: &str = opt_str(args, K_COMPRESSION).unwrap_or(V_EXR_ZIP);
     let color_space: WorkingColorSpace = parse_working_color_space(opt_str(args, K_COLOR_SPACE));
     let mut opts: ExportOptions = ExportOptions::default();
-    opts.set_bit_depth(bit_depth).set_color_space(color_space);
+    opts.set_bit_depth(bit_depth)
+        .set_exr_compression(compression)
+        .set_color_space(color_space);
     read_photo(engine, sid, |doc: &Document| {
         let rendered: Rgba32FImage = doc.render();
         let bytes: Vec<u8> = Formats::encode_with_options(&rendered, EXT_EXR, &opts)?;
@@ -299,6 +308,10 @@ fn formats_encode_exr(
         out.insert(
             K_BIT_DEPTH.to_string(),
             Value::String(depth_str.to_string()),
+        );
+        out.insert(
+            K_COMPRESSION.to_string(),
+            Value::String(comp_label.to_string()),
         );
         out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
         Ok(Value::Object(out))
@@ -579,4 +592,121 @@ fn formats_inspect_isobmff(
     out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
     out.insert(K_INFO.to_string(), to_value(&info).unwrap_or(Value::Null));
     Ok((None, 0, Value::Object(out)))
+}
+
+/// Encodes the rendered photo composite as an 8-bit or 16-bit prepress CMYK TIFF file.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`output_path`, optional `bit_depth`, `compression`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Output path, dimensions, encoding settings and byte count.
+fn formats_encode_cmyk_tiff(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let output_path: &str = req_str(args, K_OUTPUT_PATH)?;
+    let _: PathBuf = engine.get_sandbox().validate_write_path(output_path)?;
+    let depth_str: &str = opt_str(args, K_BIT_DEPTH).unwrap_or(V_BITS16);
+    let bit_depth: ExportBitDepth = if depth_str == V_BITS8 {
+        ExportBitDepth::Bits8
+    } else {
+        ExportBitDepth::Bits16
+    };
+    let compression: TiffCompression = match args.get(K_COMPRESSION) {
+        Some(v) => validation::deserialize_at(v, K_COMPRESSION)?,
+        None => TiffCompression::Deflate,
+    };
+    let comp_label: &str = opt_str(args, K_COMPRESSION).unwrap_or(V_DEFLATE);
+    read_photo(engine, sid, |doc: &Document| {
+        let rendered: Rgba32FImage = doc.render();
+        let (w, h): (u32, u32) = rendered.dimensions();
+        let bytes: Vec<u8> = Formats::encode_cmyk_tiff(&rendered, bit_depth, compression)?;
+        write_sandboxed_file(engine.get_sandbox(), output_path, &bytes)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_OUTPUT_PATH.to_string(),
+            Value::String(output_path.to_string()),
+        );
+        out.insert(K_WIDTH.to_string(), Value::from(w));
+        out.insert(K_HEIGHT.to_string(), Value::from(h));
+        out.insert(
+            K_BIT_DEPTH.to_string(),
+            Value::String(depth_str.to_string()),
+        );
+        out.insert(
+            K_COMPRESSION.to_string(),
+            Value::String(comp_label.to_string()),
+        );
+        out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Encodes all photo document layers into an 8-bit or 16-bit Adobe PSD with embedded ICC profile.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`output_path`, optional `bit_depth`, `color_space`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Output path, layer count, encoding settings and byte count.
+fn formats_encode_psd_icc(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let output_path: &str = req_str(args, K_OUTPUT_PATH)?;
+    let _: PathBuf = engine.get_sandbox().validate_write_path(output_path)?;
+    let depth_str: &str = opt_str(args, K_BIT_DEPTH).unwrap_or(V_BITS16);
+    let bit_depth: ExportBitDepth = if depth_str == V_BITS8 {
+        ExportBitDepth::Bits8
+    } else {
+        ExportBitDepth::Bits16
+    };
+    let space_str: &str = opt_str(args, K_COLOR_SPACE).unwrap_or(V_LINEAR_SRGB_FMT);
+    let color_space: WorkingColorSpace = parse_working_color_space(Some(space_str));
+    read_photo(engine, sid, |doc: &Document| {
+        let psd_layers: Vec<PsdLayer> = doc
+            .layers()
+            .iter()
+            .map(|l: &Layer| {
+                let mut pl: PsdLayer = PsdLayer::new(
+                    l.get_name_ref().clone(),
+                    l.get_visible(),
+                    l.get_opacity(),
+                    PsdBlend::from_core(l.get_blend().to_core_mode()),
+                    l.graded_image(),
+                )?
+                .with_clipped(l.get_clipped());
+                if let Some(m) = l.mask() {
+                    pl = pl.with_mask(m.to_vec(), l.get_mask_enabled())?;
+                }
+                Ok(pl)
+            })
+            .collect::<Result<Vec<PsdLayer>, String>>()?;
+        let layer_count: usize = psd_layers.len();
+        let bytes: Vec<u8> = Formats::encode_psd_with_icc(&psd_layers, bit_depth, color_space)?;
+        write_sandboxed_file(engine.get_sandbox(), output_path, &bytes)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_OUTPUT_PATH.to_string(),
+            Value::String(output_path.to_string()),
+        );
+        out.insert(K_LAYER_COUNT.to_string(), Value::from(layer_count));
+        out.insert(
+            K_BIT_DEPTH.to_string(),
+            Value::String(depth_str.to_string()),
+        );
+        out.insert(
+            K_COLOR_SPACE.to_string(),
+            Value::String(space_str.to_string()),
+        );
+        out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
+        Ok(Value::Object(out))
+    })
 }

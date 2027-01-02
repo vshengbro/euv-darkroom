@@ -32,3 +32,5 @@ pub(crate) const V_MODE_SESSIONS: &str = "sessions";
 pub(crate) const PREFIX_MULTIPAGE_LAYER: &str = "Page ";
 pub(crate) const PREFIX_MULTIPAGE_SESSION: &str = "tiff-";
 pub(crate) const ERR_EMPTY_TIFF_PAGES: &str = "multi-page TIFF decoded zero pages";
+pub(crate) const V_EXR_ZIP: &str = "Zip";
+pub(crate) const V_LINEAR_SRGB_FMT: &str = "linear_srgb";

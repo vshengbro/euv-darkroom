@@ -39,6 +39,18 @@ pub(crate) fn dispatch_astro_pro(
             Some(astro_stack_with_rejection_maps(engine, sid, args))
         }
         TOOL_ASTRO_BLEND_NARROWBAND => Some(astro_blend_narrowband(engine, sid, args)),
+        TOOL_ASTRO_EXTRACT_BACKGROUND_DBE => Some(astro_extract_background_dbe(engine, sid, args)),
+        TOOL_ASTRO_REDUCE_STARS_MORPH => Some(astro_reduce_stars_morph(engine, sid, args)),
+        TOOL_ASTRO_REPAIR_STAR_CORES => Some(astro_repair_star_cores(engine, sid, args)),
+        TOOL_ASTRO_DECONVOLVE_WIENER_PSF => Some(astro_deconvolve_wiener_psf(engine, sid, args)),
+        TOOL_ASTRO_ALIGN_SURFACE_FFT => Some(astro_align_surface_fft(engine, sid, args)),
+        TOOL_ASTRO_HDR_MULTISCALE_TRANSFORM => {
+            Some(astro_hdr_multiscale_transform(engine, sid, args))
+        }
+        TOOL_ASTRO_REPROJECT_WCS_MOSAIC => Some(astro_reproject_wcs_mosaic(engine, args)),
+        TOOL_ASTRO_PROJECT_CATALOG_OBJECTS => Some(astro_project_catalog_objects(args)),
+        TOOL_ASTRO_WCS_TRANSFORM => Some(astro_wcs_transform(args)),
+        TOOL_ASTRO_ESTIMATE_PSF => Some(astro_estimate_psf(engine, sid, args)),
         _ => None,
     }
 }
@@ -914,6 +926,393 @@ fn astro_blend_narrowband(
         out.insert(K_PALETTE.to_string(), palette_val);
         out.insert(K_WIDTH.to_string(), Value::from(w));
         out.insert(K_HEIGHT.to_string(), Value::from(h));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Runs Dynamic Background Extraction (DBE) thin-plate spline sky modeling with atomic budget enforcement.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `options`, optional `sky_model_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Corrected dimensions and optional sky model session ID.
+fn astro_extract_background_dbe(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: DbeOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => DbeOptions::default(),
+    };
+    let sky_sid_opt: Option<String> = opt_str(args, K_SKY_MODEL_SESSION_ID).map(str::to_string);
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    if sky_sid_opt.as_deref() == Some(src_sid.as_str()) {
+        return Err(ERR_DUPLICATE_SKY_MODEL_ID.to_string());
+    }
+    let (corrected, sky_model): (Rgba32FImage, Rgba32FImage) = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        Astro::extract_background_dbe(doc.active_image(), &opts)?
+    };
+    let (w, h): (u32, u32) = corrected.dimensions();
+    let staged_sky: Option<(String, Document)> = if let Some(ref sky_sid) = sky_sid_opt {
+        let sky_doc: Document = Document::new(sky_model)?;
+        engine.check_session_budget(sky_sid, sandbox::estimate_document_bytes(&sky_doc))?;
+        Some((sky_sid.clone(), sky_doc))
+    } else {
+        None
+    };
+    let (res_sid, rev, _): (Option<String>, u64, Value) =
+        mutate_photo(engine, Some(&src_sid), |doc: &mut Document| {
+            doc.edit(Edit::Filter(corrected))?;
+            Ok(Value::Null)
+        })?;
+    if let Some((sky_sid, sky_doc)) = staged_sky {
+        engine.attach_photo(sky_sid, sky_doc);
+        engine.set_active_session(Some(src_sid));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert(
+        K_MODE.to_string(),
+        to_value(opts.get_mode()).unwrap_or(Value::Null),
+    );
+    if let Some(sky_sid) = sky_sid_opt {
+        out.insert(K_SKY_MODEL_SESSION_ID.to_string(), Value::String(sky_sid));
+    }
+    Ok((res_sid, rev, Value::Object(out)))
+}
+
+/// Applies non-destructive nebula-preserving morphological star reduction to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied star reduction parameters.
+fn astro_reduce_stars_morph(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: StarReduceOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => StarReduceOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let reduced: Rgba32FImage = Astro::reduce_stars_morph(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(reduced))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_AMOUNT.to_string(), Value::from(opts.get_amount()));
+        out.insert(K_RADIUS.to_string(), Value::from(opts.get_radius()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Restores clipped star-core chromaticity and circularizes elongated stars on the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied star core repair confirmation.
+fn astro_repair_star_cores(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: StarRepairOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => StarRepairOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let repaired: Rgba32FImage = Astro::repair_star_cores(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(repaired))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies frequency-domain FFT Wiener PSF deconvolution with optional empirical Moffat PSF estimation.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`estimate_psf`, `psf_detect_sigma`, `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Deconvolution confirmation and optional estimated PSF.
+fn astro_deconvolve_wiener_psf(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let estimate_psf: bool = opt_bool(args, K_ESTIMATE_PSF, false);
+    let detect_sigma: f32 = opt_f32(args, K_PSF_DETECT_SIGMA, 3.5);
+    let mut opts: WienerDeconvolveOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => WienerDeconvolveOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let mut est_json: Option<Value> = None;
+        if estimate_psf
+            && opts.try_get_psf().is_none()
+            && let Ok(psf) = Astro::estimate_moffat_psf(doc.active_image(), detect_sigma)
+        {
+            let psf_val: Value = to_value(&psf).unwrap_or(Value::Null);
+            let _: &mut WienerDeconvolveOptions = opts.set_psf(Some(psf));
+            est_json = Some(psf_val);
+        }
+        let res: Rgba32FImage = Astro::deconvolve_wiener_psf(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_PSF_SIGMA.to_string(), Value::from(opts.get_psf_sigma()));
+        if let Some(pv) = est_json {
+            out.insert(K_ESTIMATED_PSF.to_string(), pv);
+        }
+        Ok(Value::Object(out))
+    })
+}
+
+/// Aligns the active photo layer to a reference session via FFT phase correlation surface registration.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional target session ID.
+/// - `&Value` - Arguments (`reference_session_id`, optional `filter`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Subpixel translation `(dx, dy)` and correlation `score`.
+fn astro_align_surface_fft(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let ref_sid: &str = req_str(args, K_REF_SESSION_ID)?;
+    let filter: ResampleFilter = parse_filter(opt_str(args, K_FILTER));
+    let ref_img: Rgba32FImage = engine
+        .photo_document(ref_sid)
+        .ok_or_else(|| ERR_NO_SESSION.to_string())?
+        .render();
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let (aligned, dx, dy, score): (Rgba32FImage, f32, f32, f32) =
+            Astro::align_surface_fft(&ref_img, doc.active_image(), filter)?;
+        doc.edit(Edit::Filter(aligned))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert("dx".to_string(), Value::from(dx));
+        out.insert("dy".to_string(), Value::from(dy));
+        out.insert(K_SCORE_FFT.to_string(), Value::from(score));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Compresses bright nebula/galaxy cores via multi-scale HDR Multiscale Transform on the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `options`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied HDRMT summary.
+fn astro_hdr_multiscale_transform(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: HdrMtOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => HdrMtOptions::default(),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let res: Rgba32FImage = Astro::hdr_multiscale_transform(doc.active_image(), &opts)?;
+        doc.edit(Edit::Filter(res))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_LAYERS.to_string(), Value::from(opts.get_layers()));
+        out.insert(K_ITERATIONS.to_string(), Value::from(opts.get_iterations()));
+        out.insert(K_AMOUNT.to_string(), Value::from(opts.get_amount()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Reprojects and feather-blends multiple WCS-solved photo sessions into a new sky mosaic session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&Value` - Arguments (`panels`, optional `options`, `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - New mosaic session ID, dimensions and output WCS.
+fn astro_reproject_wcs_mosaic(
+    engine: &mut AgentEngine,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_panels: &Vec<Value> = args
+        .get(K_PANELS)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PANELS}"))?;
+    if raw_panels.is_empty() {
+        return Err(ERR_EMPTY_WCS_PANELS.to_string());
+    }
+    let opts: WcsMosaicOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => WcsMosaicOptions::default(),
+    };
+    let mut owned: Vec<(Rgba32FImage, WcsSolution)> = Vec::with_capacity(raw_panels.len());
+    for (idx, item) in raw_panels.iter().enumerate() {
+        let psid: &str = req_str(item, KEY_SESSION_ID)?;
+        let raw_wcs: &Value = item
+            .get(K_WCS)
+            .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PANELS}[{idx}].{K_WCS}"))?;
+        let wcs: WcsSolution =
+            validation::deserialize_with_defaults(raw_wcs, &format!("{K_PANELS}[{idx}].{K_WCS}"))?;
+        let img: Rgba32FImage = engine
+            .photo_document(psid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?
+            .render();
+        owned.push((img, wcs));
+    }
+    let refs: Vec<(&Rgba32FImage, &WcsSolution)> = owned
+        .iter()
+        .map(|(img, wcs): &(Rgba32FImage, WcsSolution)| (img, wcs))
+        .collect();
+    let (mosaic, out_wcs): (Rgba32FImage, WcsSolution) = Astro::reproject_wcs_mosaic(&refs, &opts)?;
+    let (w, h): (u32, u32) = mosaic.dimensions();
+    let new_doc: Document = Document::new(mosaic)?;
+    let target_sid: String = opt_str(args, K_OUTPUT_SESSION)
+        .map(str::to_string)
+        .unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_document_bytes(&new_doc))?;
+    engine.attach_photo(target_sid.clone(), new_doc);
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert(K_PANEL_COUNT.to_string(), Value::from(owned.len()));
+    out.insert(
+        K_OUTPUT_WCS.to_string(),
+        to_value(&out_wcs).unwrap_or(Value::Null),
+    );
+    Ok((Some(target_sid), 0, Value::Object(out)))
+}
+
+/// Projects celestial sky catalog entries through a FITS WCS TAN+SIP solution into image pixel coordinates.
+///
+/// # Arguments
+/// - `&Value` - Arguments (`wcs`, `width`, `height`, `entries`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Projected [`AnnotatedObject`] list and in-bounds count.
+fn astro_project_catalog_objects(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+    let raw_wcs: &Value = args
+        .get(K_WCS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_WCS}"))?;
+    let wcs: WcsSolution = validation::deserialize_with_defaults(raw_wcs, K_WCS)?;
+    let width: u32 = req_u32(args, K_WIDTH)?;
+    let height: u32 = req_u32(args, K_HEIGHT)?;
+    let raw_entries: &Vec<Value> = args
+        .get(K_ENTRIES)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_ENTRIES}"))?;
+    let mut entries: Vec<SkyCatalogEntry> = Vec::with_capacity(raw_entries.len());
+    for (idx, item) in raw_entries.iter().enumerate() {
+        let entry: SkyCatalogEntry =
+            validation::deserialize_with_defaults(item, &format!("{K_ENTRIES}[{idx}]"))?;
+        entries.push(entry);
+    }
+    let objects: Vec<AnnotatedObject> =
+        Astro::project_catalog_objects(&wcs, width, height, &entries)?;
+    let in_bounds: usize = objects
+        .iter()
+        .filter(|o: &&AnnotatedObject| o.get_in_bounds())
+        .count();
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_COUNT.to_string(), Value::from(objects.len()));
+    out.insert(K_IN_BOUNDS_COUNT.to_string(), Value::from(in_bounds));
+    out.insert(
+        K_OBJECTS.to_string(),
+        to_value(&objects).unwrap_or(Value::Null),
+    );
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Transforms pixel coordinates to J2000 `(RA, Dec)` or sky coordinates to pixels using a FITS WCS solution.
+///
+/// # Arguments
+/// - `&Value` - Arguments (`wcs`, `direction`, `points`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Transformed coordinate pairs.
+fn astro_wcs_transform(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+    let raw_wcs: &Value = args
+        .get(K_WCS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_WCS}"))?;
+    let wcs: WcsSolution = validation::deserialize_with_defaults(raw_wcs, K_WCS)?;
+    let direction: &str = req_str(args, K_DIRECTION)?;
+    let raw_pts: &Value = args
+        .get(K_POINTS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_POINTS}"))?;
+    let pts: Vec<[f64; 2]> = validation::deserialize_at(raw_pts, K_POINTS)?;
+    let mut converted: Vec<Value> = Vec::with_capacity(pts.len());
+    for [a, b] in pts {
+        let (x, y): (f64, f64) = match direction {
+            V_PIXEL_TO_SKY => Astro::wcs_pixel_to_sky(&wcs, a, b)?,
+            V_SKY_TO_PIXEL => Astro::wcs_sky_to_pixel(&wcs, a, b)?,
+            other => return Err(format!("{ERR_INVALID_ARG}: {other}")),
+        };
+        converted.push(Value::Array(vec![Value::from(x), Value::from(y)]));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        K_DIRECTION.to_string(),
+        Value::String(direction.to_string()),
+    );
+    out.insert(K_COUNT.to_string(), Value::from(converted.len()));
+    out.insert(K_POINTS.to_string(), Value::Array(converted));
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Estimates the empirical elliptical Moffat PSF from unsaturated field stars without mutating the document.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `sigma`, `include_kernel`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized [`MoffatPsf`] JSON.
+fn astro_estimate_psf(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let sigma: f32 = opt_f32(args, K_SIGMA, 3.5);
+    let include_kernel: bool = opt_bool(args, K_INCLUDE_KERNEL, true);
+    read_photo(engine, sid, |doc: &Document| {
+        let psf: MoffatPsf = Astro::estimate_moffat_psf(doc.active_image(), sigma)?;
+        let mut psf_val: Value = to_value(&psf).unwrap_or(Value::Null);
+        if !include_kernel && let Some(obj) = psf_val.as_object_mut() {
+            let _: Option<Value> = obj.remove(K_KERNEL);
+        }
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_PSF.to_string(), psf_val);
         Ok(Value::Object(out))
     })
 }

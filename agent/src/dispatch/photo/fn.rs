@@ -1669,12 +1669,12 @@ fn transform_perspective(
     })
 }
 
-/// Applies a Liquify displacement stroke to the active layer.
+/// Applies single-stroke or multi-stroke Liquify displacement to the active layer.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
 /// - `Option<&str>` - Session ID.
-/// - `&Value` - Stroke points, radius, strength and Liquify mode.
+/// - `&Value` - Either multi-stroke `strokes` + `filter`, or single-stroke `points`, `radius`, `strength`, and `mode`.
 ///
 /// # Returns
 /// `Result<(Option<String>, u64, Value), String>` - Updated state.
@@ -1683,6 +1683,34 @@ fn transform_liquify(
     sid: Option<&str>,
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
+    if let Some(raw_strokes) = args.get(K_STROKES) {
+        let items: &Vec<Value> = raw_strokes
+            .as_array()
+            .ok_or_else(|| format!("{ERR_INVALID_ARG}: {K_STROKES}"))?;
+        let mut strokes: Vec<LiquifyStroke> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let obj: &Map<String, Value> = item
+                .as_object()
+                .ok_or_else(|| format!("{ERR_INVALID_ARG}: {K_STROKES}[{idx}]"))?;
+            let mut patched: Map<String, Value> = obj.clone();
+            if !patched.contains_key(K_LIQ_DENSITY) {
+                patched.insert(K_LIQ_DENSITY.to_string(), Value::from(0.5));
+            }
+            if !patched.contains_key(K_LIQ_PRESSURE) {
+                patched.insert(K_LIQ_PRESSURE.to_string(), Value::from(0.5));
+            }
+            let stroke: LiquifyStroke = validation::deserialize_at(
+                &Value::Object(patched),
+                &format!("{K_STROKES}[{idx}]"),
+            )?;
+            strokes.push(stroke);
+        }
+        let filter: ResampleFilter = parse_filter(opt_str(args, K_FILTER));
+        return mutate_photo(engine, sid, |doc: &mut Document| {
+            doc.edit(Edit::ApplyLiquify(strokes, filter))?;
+            Ok(layers_json(doc))
+        });
+    }
     let pts: Vec<(f32, f32)> = parse_points_f32(
         args.get(K_POINTS)
             .ok_or_else(|| ERR_MISSING_ARG.to_string())?,
@@ -1692,6 +1720,8 @@ fn transform_liquify(
     let mode_str: &str = req_str(args, K_MODE)?;
     let mode: LiquifyMode = match mode_str.to_ascii_lowercase().as_str() {
         V_PUSH => LiquifyMode::Push,
+        V_FORWARD_WARP => LiquifyMode::ForwardWarp,
+        V_RECONSTRUCT => LiquifyMode::Reconstruct,
         V_BLOAT => LiquifyMode::Bloat,
         V_PUCKER => LiquifyMode::Pucker,
         V_TWIRL_CW => LiquifyMode::TwirlCw,

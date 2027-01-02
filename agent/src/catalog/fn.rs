@@ -69,6 +69,14 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_INSPECT_METADATA
             | TOOL_INSPECT_PREVIEW_IMAGE
             | TOOL_INSPECT_COMPARE_SNAPSHOTS
+            | TOOL_INSPECT_LAYER_OPAQUE_BOUNDS
+            | TOOL_DEVELOP_ESTIMATE_HORIZON_ANGLE
+            | TOOL_DEVELOP_CIE_1931_GAMUT
+            | TOOL_ASTRO_PROJECT_CATALOG_OBJECTS
+            | TOOL_ASTRO_WCS_TRANSFORM
+            | TOOL_ASTRO_ESTIMATE_PSF
+            | TOOL_VIDEO_DETECT_BEATS
+            | TOOL_VIDEO_AUDIT_HEALTH
             | TOOL_UI_GET_STATE
     );
     let destructive: bool = !read_only
@@ -101,12 +109,17 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_FORMATS_ENCODE_EXR
                 | TOOL_FORMATS_ENCODE_DNG
                 | TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE
+                | TOOL_FORMATS_ENCODE_CMYK_TIFF
+                | TOOL_FORMATS_ENCODE_PSD_ICC
+                | TOOL_EXPORT_ARTBOARDS
+                | TOOL_EXPORT_SLICES
                 | TOOL_VIDEO_SAVE_PROJECT
                 | TOOL_VIDEO_REMOVE_CLIP
                 | TOOL_VIDEO_EXPORT
                 | TOOL_VIDEO_EXPORT_SUBTITLES
                 | TOOL_VIDEO_EXPORT_EDL
                 | TOOL_VIDEO_EXPORT_FCPXML
+                | TOOL_VIDEO_EXPORT_CHAPTERS
                 | TOOL_VIDEO_GENERATE_PROXY
                 | TOOL_PIPELINE_RUN
                 | TOOL_MACRO_PLAY
@@ -140,6 +153,9 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_VIDEO_SET_TRANSITION
                 | TOOL_VIDEO_SET_PROXY
                 | TOOL_VIDEO_APPLY_LAYOUT_PRESET
+                | TOOL_DEVELOP_EXPORT_CUBE_LUT
+                | TOOL_VIDEO_NORMALIZE_LOUDNESS
+                | TOOL_VIDEO_MIXDOWN_AUDIO
                 | TOOL_UI_SET_VIEW
                 | TOOL_UI_FOCUS_PANEL
                 | TOOL_UI_SELECT_TOOL
@@ -169,6 +185,11 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_FORMATS_ENCODE_DNG
             | TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE
             | TOOL_FORMATS_DECODE_TIFF_MULTIPAGE
+            | TOOL_FORMATS_ENCODE_CMYK_TIFF
+            | TOOL_FORMATS_ENCODE_PSD_ICC
+            | TOOL_EXPORT_ARTBOARDS
+            | TOOL_EXPORT_SLICES
+            | TOOL_DEVELOP_EXPORT_CUBE_LUT
             | TOOL_LAYER_ADD
             | TOOL_VIDEO_OPEN_PROJECT
             | TOOL_VIDEO_SAVE_PROJECT
@@ -183,6 +204,7 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_VIDEO_EXPORT_EDL
             | TOOL_VIDEO_IMPORT_EDL
             | TOOL_VIDEO_EXPORT_FCPXML
+            | TOOL_VIDEO_EXPORT_CHAPTERS
             | TOOL_VIDEO_DETECT_SCENE_CUTS
             | TOOL_VIDEO_DETECT_SILENCE_REGIONS
             | TOOL_VIDEO_EXTRACT_FILMSTRIP

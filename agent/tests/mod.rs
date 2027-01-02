@@ -4,6 +4,7 @@ mod wave2;
 mod wave3;
 mod wave4;
 mod wave5;
+mod wave6;
 
 use darkroom_agent::{
     AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, AgentUiBridge, InMemoryUiBridge,
@@ -27,7 +28,9 @@ use serde_json::{Map, Value, from_str, json, to_value};
 use std::os::unix::fs::symlink;
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env,
+    f32::consts::PI,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,

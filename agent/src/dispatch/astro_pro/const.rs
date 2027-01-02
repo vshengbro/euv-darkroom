@@ -35,3 +35,20 @@ pub(crate) const PREFIX_REJECT_LOW: &str = "astro-reject-low-";
 pub(crate) const PREFIX_REJECT_HIGH: &str = "astro-reject-high-";
 pub(crate) const ERR_DUPLICATE_REJECTION_IDS: &str =
     "stacked, low_rejection_session_id and high_rejection_session_id must be distinct";
+pub(crate) const K_SKY_MODEL_SESSION_ID: &str = "sky_model_session_id";
+pub(crate) const K_PANELS: &str = "panels";
+pub(crate) const K_WCS: &str = "wcs";
+pub(crate) const K_OUTPUT_WCS: &str = "output_wcs";
+pub(crate) const K_PANEL_COUNT: &str = "panel_count";
+pub(crate) const K_ENTRIES: &str = "entries";
+pub(crate) const K_OBJECTS: &str = "objects";
+pub(crate) const K_IN_BOUNDS_COUNT: &str = "in_bounds_count";
+pub(crate) const K_SCORE_FFT: &str = "score";
+pub(crate) const K_PSF: &str = "psf";
+pub(crate) const K_INCLUDE_KERNEL: &str = "include_kernel";
+pub(crate) const K_KERNEL: &str = "kernel";
+pub(crate) const V_PIXEL_TO_SKY: &str = "pixel_to_sky";
+pub(crate) const V_SKY_TO_PIXEL: &str = "sky_to_pixel";
+pub(crate) const ERR_EMPTY_WCS_PANELS: &str = "reproject_wcs_mosaic requires at least one panel";
+pub(crate) const ERR_DUPLICATE_SKY_MODEL_ID: &str =
+    "sky_model_session_id must differ from source session_id";
