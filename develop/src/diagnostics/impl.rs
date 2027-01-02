@@ -109,8 +109,16 @@ impl Develop {
         overlay_rgb: [f32; 3],
     ) -> Rgba32FImage {
         let (w, h): (u32, u32) = image.dimensions();
+        let mut out: Rgba32FImage = image.clone();
         if w < 3 || h < 3 {
-            return image.clone();
+            for px in out.as_mut().as_chunks_mut::<4>().0 {
+                for ch in px.iter_mut().take(3) {
+                    if !ch.is_finite() {
+                        *ch = 0.0;
+                    }
+                }
+            }
+            return out;
         }
         let wu: usize = w as usize;
         let hu: usize = h as usize;
@@ -132,7 +140,6 @@ impl Develop {
                 }
             })
             .collect();
-        let mut out: Rgba32FImage = image.clone();
         out.as_mut()
             .par_chunks_exact_mut(wu * 4)
             .enumerate()
@@ -145,6 +152,21 @@ impl Develop {
                     if row[base + 3] <= 0.0 {
                         continue;
                     }
+                    let r: f32 = if row[base].is_finite() {
+                        row[base]
+                    } else {
+                        0.0
+                    };
+                    let g: f32 = if row[base + 1].is_finite() {
+                        row[base + 1]
+                    } else {
+                        0.0
+                    };
+                    let b: f32 = if row[base + 2].is_finite() {
+                        row[base + 2]
+                    } else {
+                        0.0
+                    };
                     let xm: usize = x.saturating_sub(1);
                     let xp: usize = (x + 1).min(wu - 1);
                     let gx: f32 =
@@ -156,9 +178,13 @@ impl Develop {
                     let mag: f32 = (gx * gx + gy * gy).sqrt() * 0.25;
                     if mag > thr {
                         let blend: f32 = ((mag - thr) / thr).clamp(0.0, 1.0);
-                        row[base] = row[base] + (overlay_rgb[0] - row[base]) * blend;
-                        row[base + 1] = row[base + 1] + (overlay_rgb[1] - row[base + 1]) * blend;
-                        row[base + 2] = row[base + 2] + (overlay_rgb[2] - row[base + 2]) * blend;
+                        row[base] = r + (overlay_rgb[0] - r) * blend;
+                        row[base + 1] = g + (overlay_rgb[1] - g) * blend;
+                        row[base + 2] = b + (overlay_rgb[2] - b) * blend;
+                    } else {
+                        row[base] = r;
+                        row[base + 1] = g;
+                        row[base + 2] = b;
                     }
                 }
             });

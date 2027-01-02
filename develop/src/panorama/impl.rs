@@ -105,7 +105,7 @@ impl Develop {
             return Err(ERROR_PANO_FRAMES.to_owned());
         }
         for frame in frames {
-            if frame.width() == 0 || frame.height() == 0 {
+            if frame.width() < 2 || frame.height() < 2 {
                 return Err(ERROR_PANO_FRAMES.to_owned());
             }
         }

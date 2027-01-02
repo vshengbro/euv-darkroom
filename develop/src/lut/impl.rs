@@ -491,9 +491,9 @@ impl Develop {
                     let src_px: &[[f32; 4]] = src_chunk.as_chunks::<4>().0;
                     for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
                         let mut norm: [f32; 3] = [
-                            ((src[0] - dmin[0]) * inv_span[0]).clamp(0.0, 1.0),
-                            ((src[1] - dmin[1]) * inv_span[1]).clamp(0.0, 1.0),
-                            ((src[2] - dmin[2]) * inv_span[2]).clamp(0.0, 1.0),
+                            sanitize_lut_coord(src[0], dmin[0], inv_span[0]),
+                            sanitize_lut_coord(src[1], dmin[1], inv_span[1]),
+                            sanitize_lut_coord(src[2], dmin[2], inv_span[2]),
                         ];
                         if has_shaper {
                             norm = sample_1d_table(shaper, norm);
@@ -508,9 +508,12 @@ impl Develop {
                             dst[1] = mapped[1];
                             dst[2] = mapped[2];
                         } else {
-                            dst[0] = src[0] + (mapped[0] - src[0]) * amount;
-                            dst[1] = src[1] + (mapped[1] - src[1]) * amount;
-                            dst[2] = src[2] + (mapped[2] - src[2]) * amount;
+                            let s0: f32 = if src[0].is_finite() { src[0] } else { 0.0 };
+                            let s1: f32 = if src[1].is_finite() { src[1] } else { 0.0 };
+                            let s2: f32 = if src[2].is_finite() { src[2] } else { 0.0 };
+                            dst[0] = s0 + (mapped[0] - s0) * amount;
+                            dst[1] = s1 + (mapped[1] - s1) * amount;
+                            dst[2] = s2 + (mapped[2] - s2) * amount;
                         }
                         dst[3] = src[3];
                     }
@@ -542,9 +545,12 @@ impl Develop {
                             dst[1] = l1;
                             dst[2] = l2;
                         } else {
-                            dst[0] = src[0] + (l0 - src[0]) * amount;
-                            dst[1] = src[1] + (l1 - src[1]) * amount;
-                            dst[2] = src[2] + (l2 - src[2]) * amount;
+                            let b0: f32 = if src[0].is_finite() { src[0] } else { 0.0 };
+                            let b1: f32 = if src[1].is_finite() { src[1] } else { 0.0 };
+                            let b2: f32 = if src[2].is_finite() { src[2] } else { 0.0 };
+                            dst[0] = b0 + (l0 - b0) * amount;
+                            dst[1] = b1 + (l1 - b1) * amount;
+                            dst[2] = b2 + (l2 - b2) * amount;
                         }
                         dst[3] = src[3];
                     }
@@ -554,9 +560,9 @@ impl Develop {
                         let s1: f32 = fast_lin_to_srgb(src[1], l2s);
                         let s2: f32 = fast_lin_to_srgb(src[2], l2s);
                         let mut norm: [f32; 3] = [
-                            ((s0 - dmin[0]) * inv_span[0]).clamp(0.0, 1.0),
-                            ((s1 - dmin[1]) * inv_span[1]).clamp(0.0, 1.0),
-                            ((s2 - dmin[2]) * inv_span[2]).clamp(0.0, 1.0),
+                            sanitize_lut_coord(s0, dmin[0], inv_span[0]),
+                            sanitize_lut_coord(s1, dmin[1], inv_span[1]),
+                            sanitize_lut_coord(s2, dmin[2], inv_span[2]),
                         ];
                         if has_shaper {
                             norm = sample_1d_table(shaper, norm);
@@ -574,9 +580,12 @@ impl Develop {
                             dst[1] = l1;
                             dst[2] = l2;
                         } else {
-                            dst[0] = src[0] + (l0 - src[0]) * amount;
-                            dst[1] = src[1] + (l1 - src[1]) * amount;
-                            dst[2] = src[2] + (l2 - src[2]) * amount;
+                            let b0: f32 = if src[0].is_finite() { src[0] } else { 0.0 };
+                            let b1: f32 = if src[1].is_finite() { src[1] } else { 0.0 };
+                            let b2: f32 = if src[2].is_finite() { src[2] } else { 0.0 };
+                            dst[0] = b0 + (l0 - b0) * amount;
+                            dst[1] = b1 + (l1 - b1) * amount;
+                            dst[2] = b2 + (l2 - b2) * amount;
                         }
                         dst[3] = src[3];
                     }

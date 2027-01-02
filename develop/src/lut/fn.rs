@@ -90,6 +90,24 @@ pub(crate) fn fast_srgb_to_lin(s: f32, lut: &[f32]) -> f32 {
     lo + (lut[idx + 1] - lo) * frac
 }
 
+/// Normalize one channel value against `[dmin, dmax]` while sanitizing `NaN` and `±Inf` into `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Raw input channel value.
+/// - `f32` - Domain minimum for this channel.
+/// - `f32` - Precomputed `1.0 / (dmax - dmin)`.
+///
+/// # Returns
+///
+/// - `f32` - Strictly finite normalized coordinate in `[0, 1]`.
+pub(crate) fn sanitize_lut_coord(v: f32, dmin: f32, inv_span: f32) -> f32 {
+    if !v.is_finite() {
+        return if v == f32::INFINITY { 1.0 } else { 0.0 };
+    }
+    ((v - dmin) * inv_span).clamp(0.0, 1.0)
+}
+
 /// Sample a 1D per-channel lookup table using linear interpolation on `[0, 1]` coordinates.
 ///
 /// # Arguments
@@ -105,7 +123,12 @@ pub(crate) fn sample_1d_table(table: &[[f32; 3]], norm: [f32; 3]) -> [f32; 3] {
     let last_f: f32 = last_idx as f32;
     let mut out: [f32; 3] = [0.0; 3];
     for c in 0..3 {
-        let pos: f32 = norm[c].clamp(0.0, 1.0) * last_f;
+        let clamped: f32 = if norm[c].is_finite() {
+            norm[c].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pos: f32 = clamped * last_f;
         let i0: usize = (pos as usize).min(last_idx);
         let i1: usize = (i0 + 1).min(last_idx);
         let f: f32 = pos - i0 as f32;
@@ -129,9 +152,21 @@ pub(crate) fn sample_1d_table(table: &[[f32; 3]], norm: [f32; 3]) -> [f32; 3] {
 pub(crate) fn sample_tetrahedral_norm(table: &[[f32; 3]], n: usize, norm: [f32; 3]) -> [f32; 3] {
     let last: f32 = (n - 1) as f32;
     let n2: usize = n * n;
-    let rx: f32 = norm[0].clamp(0.0, 1.0) * last;
-    let gx: f32 = norm[1].clamp(0.0, 1.0) * last;
-    let bx: f32 = norm[2].clamp(0.0, 1.0) * last;
+    let rx: f32 = if norm[0].is_finite() {
+        norm[0].clamp(0.0, 1.0) * last
+    } else {
+        0.0
+    };
+    let gx: f32 = if norm[1].is_finite() {
+        norm[1].clamp(0.0, 1.0) * last
+    } else {
+        0.0
+    };
+    let bx: f32 = if norm[2].is_finite() {
+        norm[2].clamp(0.0, 1.0) * last
+    } else {
+        0.0
+    };
     let r0: usize = (rx as usize).min(n - 1);
     let g0: usize = (gx as usize).min(n - 1);
     let b0: usize = (bx as usize).min(n - 1);
@@ -220,9 +255,9 @@ pub(crate) fn evaluate_lut_pixel(lut: &CubeLut, rgb: [f32; 3]) -> [f32; 3] {
     let dmin: [f32; 3] = lut.get_domain_min();
     let dmax: [f32; 3] = lut.get_domain_max();
     let mut norm: [f32; 3] = [
-        ((rgb[0] - dmin[0]) / (dmax[0] - dmin[0]).max(1.0e-6)).clamp(0.0, 1.0),
-        ((rgb[1] - dmin[1]) / (dmax[1] - dmin[1]).max(1.0e-6)).clamp(0.0, 1.0),
-        ((rgb[2] - dmin[2]) / (dmax[2] - dmin[2]).max(1.0e-6)).clamp(0.0, 1.0),
+        sanitize_lut_coord(rgb[0], dmin[0], 1.0 / (dmax[0] - dmin[0]).max(1.0e-6)),
+        sanitize_lut_coord(rgb[1], dmin[1], 1.0 / (dmax[1] - dmin[1]).max(1.0e-6)),
+        sanitize_lut_coord(rgb[2], dmin[2], 1.0 / (dmax[2] - dmin[2]).max(1.0e-6)),
     ];
     let shaper: &[[f32; 3]] = lut.get_shaper_1d();
     if shaper.len() >= MIN_LUT_SIZE {

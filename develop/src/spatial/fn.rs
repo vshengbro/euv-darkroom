@@ -584,13 +584,24 @@ pub(crate) fn multiband_blend_frames(
         .collect();
     let depth: usize = weight_pyrs[0].len();
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for (c, ch_out) in channels.iter_mut().enumerate() {
+    let mut channel_max: [Vec<f32>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+    for c in 0..3 {
         let mut acc_pyr: Vec<(Vec<f32>, usize, usize)> = weight_pyrs[0]
             .iter()
             .map(|(_, lw, lh): &(Vec<f32>, usize, usize)| (vec![0.0; lw * lh], *lw, *lh))
             .collect();
+        let max_c: &mut Vec<f32> = &mut channel_max[c];
         for (f_idx, frame) in frames.iter().enumerate() {
             let raw: &[f32] = frame.as_raw();
+            max_c
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, slot): (usize, &mut f32)| {
+                    let v: f32 = finite_nonnegative(raw[i * 4 + c]);
+                    if v > *slot {
+                        *slot = v;
+                    }
+                });
             let plane: Vec<f32> = (0..n)
                 .into_par_iter()
                 .map(|i: usize| {
@@ -612,7 +623,7 @@ pub(crate) fn multiband_blend_frames(
                     });
             }
         }
-        *ch_out = collapse_laplacian_pyramid(&acc_pyr);
+        channels[c] = collapse_laplacian_pyramid(&acc_pyr);
     }
     let ref_raw: &[f32] = alpha_ref.as_raw();
     let mut out_raw: Vec<f32> = vec![0.0; n * 4];
@@ -620,12 +631,17 @@ pub(crate) fn multiband_blend_frames(
         .par_chunks_exact_mut(4)
         .enumerate()
         .for_each(|(i, dst): (usize, &mut [f32])| {
-            let y0: f32 = channels[0][i].clamp(0.0, 0.999_95);
-            let y1: f32 = channels[1][i].clamp(0.0, 0.999_95);
-            let y2: f32 = channels[2][i].clamp(0.0, 0.999_95);
-            dst[0] = finite_nonnegative(0.25 * y0 / (1.0 - y0));
-            dst[1] = finite_nonnegative(0.25 * y1 / (1.0 - y1));
-            dst[2] = finite_nonnegative(0.25 * y2 / (1.0 - y2));
+            for c in 0..3 {
+                let max_v: f64 = f64::from(channel_max[c][i]);
+                let max_y: f64 = max_v / (0.25 + max_v);
+                let y: f64 = f64::from(channels[c][i]).clamp(0.0, max_y);
+                let lin: f64 = if y >= 1.0 - 1.0e-7 {
+                    max_v
+                } else {
+                    (0.25 * y / (1.0 - y)).min(max_v)
+                };
+                dst[c] = finite_nonnegative(lin as f32);
+            }
             dst[3] = ref_raw[i * 4 + 3];
         });
     Rgba32FImage::from_raw(w_u32, h_u32, out_raw).unwrap_or_else(|| alpha_ref.clone())
@@ -871,7 +887,13 @@ pub(crate) fn warp_image_shift(image: &Rgba32FImage, ox: f32, oy: f32) -> Rgba32
             let sy: f32 = (y as f32 + oy).clamp(0.0, max_y);
             for x in 0..wu {
                 let sx: f32 = (x as f32 + ox).clamp(0.0, max_x);
-                let px: [f32; 4] = Resampler::sample(image, sx, sy, ResampleFilter::Bicubic, false);
+                let mut px: [f32; 4] =
+                    Resampler::sample(image, sx, sy, ResampleFilter::Bicubic, false);
+                if !px.iter().all(|v: &f32| v.is_finite()) {
+                    let nx: u32 = sx.round().clamp(0.0, max_x) as u32;
+                    let ny: u32 = sy.round().clamp(0.0, max_y) as u32;
+                    px = image.get_pixel(nx, ny).0;
+                }
                 let base: usize = x * 4;
                 row[base..base + 4].copy_from_slice(&px);
             }

@@ -151,3 +151,21 @@ fn stitch_panorama_feather_and_multiband_reject_invalid_and_uncorrelated_inputs(
     }
     assert!(Develop::stitch_panorama(&[&noise_a, &noise_b], &opts).is_err());
 }
+
+#[test]
+fn stitch_panorama_rejects_degenerate_one_pixel_frames_without_panicking() {
+    let px1: Rgba32FImage = solid(1, 1, [0.4, 0.4, 0.4], 1.0);
+    let col1: Rgba32FImage = solid(1, 32, [0.4, 0.4, 0.4], 1.0);
+    let row1: Rgba32FImage = solid(32, 1, [0.4, 0.4, 0.4], 1.0);
+    for proj in [
+        PanoramaProjection::Planar,
+        PanoramaProjection::Cylindrical,
+        PanoramaProjection::Spherical,
+    ] {
+        let mut opts: PanoramaOptions = PanoramaOptions::default();
+        opts.set_projection(proj);
+        assert!(Develop::stitch_panorama(&[&px1, &px1], &opts).is_err());
+        assert!(Develop::stitch_panorama(&[&col1, &col1], &opts).is_err());
+        assert!(Develop::stitch_panorama(&[&row1, &row1], &opts).is_err());
+    }
+}

@@ -182,7 +182,31 @@ fn cube_lut_supports_1d_cube_3dl_hald_clut_and_hdr_domain_shaper() {
 }
 
 #[test]
+fn hdr_lut_and_focus_peaking_sanitize_nonfinite_inputs() {
+    let hdr_cube_text: &str = "TITLE \"HdrGain\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 4.0 4.0 4.0\n\
+0.0 0.0 0.0\n2.0 0.0 0.0\n0.0 2.0 0.0\n2.0 2.0 0.0\n\
+0.0 0.0 2.0\n2.0 0.0 2.0\n0.0 2.0 2.0\n2.0 2.0 2.0\n";
+    let hdr_lut: CubeLut = CubeLut::parse_cube(hdr_cube_text).unwrap();
+    let eval_nan: [f32; 3] = hdr_lut.evaluate([f32::NAN, 2.0, 1.0]);
+    assert!(eval_nan.iter().all(|v: &f32| v.is_finite()));
+    close(eval_nan[1], 1.0, 1.0e-4);
+    close(eval_nan[2], 0.5, 1.0e-4);
+    let mut img: Rgba32FImage = solid(16, 16, [0.4, 0.4, 0.4], 1.0);
+    img.put_pixel(4, 4, Rgba([f32::NAN, 0.4, 0.5, 1.0]));
+    img.put_pixel(8, 8, Rgba([f32::INFINITY, f32::NEG_INFINITY, 0.5, 1.0]));
+    let lut_full: Rgba32FImage = Develop::apply_lut(&img, &hdr_lut, 1.0);
+    assert!(lut_full.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let lut_half: Rgba32FImage = Develop::apply_lut(&img, &hdr_lut, 0.5);
+    assert!(lut_half.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let peak: Rgba32FImage = Develop::render_focus_peaking(&img, 0.2, [1.0, 0.05, 0.05]);
+    assert!(peak.as_raw().iter().all(|v: &f32| v.is_finite()));
+}
+
+#[test]
 fn release_bench_4k_develop_and_apply_lut_throughput() {
+    let _bench_guard: MutexGuard<'_, ()> = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(|e: PoisonError<MutexGuard<'_, ()>>| e.into_inner());
     if cfg!(debug_assertions) {
         let tiny: Rgba32FImage = solid(16, 16, [0.3, 0.4, 0.5], 1.0);
         let lut: CubeLut = CubeLut::identity(17).unwrap();

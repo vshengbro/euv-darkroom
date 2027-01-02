@@ -241,3 +241,59 @@ fn hdr_merge_deghosted_aligns_shifted_brackets_and_suppresses_moving_ghosts() {
     );
     assert!(Develop::hdr_merge_deghosted(&[&dark, &mid], &[-2.0], 0.8).is_err());
 }
+
+#[test]
+fn focus_stack_aligned_and_exposure_fusion_bound_hdr_pyramid_ringing() {
+    let mut f0: Rgba32FImage = Rgba32FImage::new(64, 64);
+    let mut f1: Rgba32FImage = Rgba32FImage::new(64, 64);
+    for y in 0..64_u32 {
+        for x in 0..64_u32 {
+            let ripple: f32 = if (x + y).is_multiple_of(2) { 0.5 } else { -0.5 };
+            if x < 32 {
+                f0.put_pixel(x, y, Rgba([50.0 + ripple, 50.0, 50.0, 1.0]));
+                f1.put_pixel(x, y, Rgba([1.0, 1.0, 1.0, 1.0]));
+            } else {
+                f0.put_pixel(x, y, Rgba([1.0, 1.0, 1.0, 1.0]));
+                f1.put_pixel(x, y, Rgba([50.0 + ripple, 50.0, 50.0, 1.0]));
+            }
+        }
+    }
+    let stacked: Rgba32FImage = Develop::focus_stack_aligned(&[&f0, &f1], 2).unwrap();
+    let max_stack: f32 = stacked
+        .as_raw()
+        .iter()
+        .copied()
+        .fold(0.0_f32, |a: f32, b: f32| a.max(b));
+    assert!(
+        stacked.as_raw().iter().all(|v: &f32| v.is_finite()) && max_stack <= 51.0,
+        "HDR pyramid firefly blow-up in focus_stack_aligned: max={max_stack}"
+    );
+    let fused: Rgba32FImage = Develop::exposure_fusion(&[&f0, &f1]).unwrap();
+    let max_fused: f32 = fused
+        .as_raw()
+        .iter()
+        .copied()
+        .fold(0.0_f32, |a: f32, b: f32| a.max(b));
+    assert!(
+        fused.as_raw().iter().all(|v: &f32| v.is_finite()) && max_fused <= 51.0,
+        "HDR pyramid firefly blow-up in exposure_fusion: max={max_fused}"
+    );
+}
+
+#[test]
+fn hdr_merge_deghosted_sanitizes_nonfinite_pixels() {
+    let mut dark: Rgba32FImage = solid(32, 32, [0.125, 0.125, 0.125], 1.0);
+    let mut mid: Rgba32FImage = solid(32, 32, [0.25, 0.25, 0.25], 1.0);
+    let mut bright: Rgba32FImage = solid(32, 32, [0.5, 0.5, 0.5], 1.0);
+    mid.put_pixel(10, 10, Rgba([f32::NAN, 0.25, 0.25, 1.0]));
+    dark.put_pixel(20, 20, Rgba([f32::INFINITY, 0.125, 0.125, 1.0]));
+    bright.put_pixel(15, 15, Rgba([f32::NEG_INFINITY, 0.5, 0.5, 1.0]));
+    let merged: Rgba32FImage =
+        Develop::hdr_merge_deghosted(&[&dark, &mid, &bright], &[-1.0, 0.0, 1.0], 0.8).unwrap();
+    assert!(
+        merged.as_raw().iter().all(|v: &f32| v.is_finite()),
+        "non-finite pixel leaked from hdr_merge_deghosted"
+    );
+    let recovered: [f32; 4] = merged.get_pixel(10, 10).0;
+    close(recovered[0], 0.25, 0.05);
+}

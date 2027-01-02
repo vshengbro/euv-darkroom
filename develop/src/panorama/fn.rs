@@ -127,7 +127,7 @@ pub(crate) fn project_frame(
     let cx: f32 = (w as f32 - 1.0) * 0.5;
     let cy: f32 = (h as f32 - 1.0) * 0.5;
     let max_theta: f32 = (cx / f).atan();
-    let out_w: u32 = ((2.0 * f * max_theta).ceil() as u32).clamp(2, w);
+    let out_w: u32 = ((2.0 * f * max_theta).ceil() as u32).clamp(1, w);
     let out_h: u32 = h;
     let ocx: f32 = (out_w as f32 - 1.0) * 0.5;
     let ocy: f32 = (out_h as f32 - 1.0) * 0.5;
@@ -576,6 +576,9 @@ pub(crate) fn overlap_zncc(
     };
     let (dw, dh): (u32, u32) = dst.image.dimensions();
     let (sw, sh): (u32, u32) = src.image.dimensions();
+    if dw.min(dh) == 0 || sw.min(sh) < 2 {
+        return (-1.0, 0);
+    }
     let dwu: usize = dw as usize;
     let swu: usize = sw as usize;
     let shu: usize = sh as usize;
@@ -793,6 +796,9 @@ pub(crate) fn estimate_pairwise_transform(
 fn search_translation_zncc(dst: &ProjectedFrame, src: &ProjectedFrame) -> Option<[f64; 9]> {
     let (dw, dh): (u32, u32) = dst.image.dimensions();
     let (sw, sh): (u32, u32) = src.image.dimensions();
+    if dw.min(dh).min(sw).min(sh) < 2 {
+        return None;
+    }
     let dwu: usize = dw as usize;
     let dhu: usize = dh as usize;
     let swu: usize = sw as usize;
@@ -928,6 +934,9 @@ pub(crate) fn estimate_exposure_ratio(
     };
     let (dw, dh): (u32, u32) = dst.image.dimensions();
     let (sw, sh): (u32, u32) = src.image.dimensions();
+    if dw.min(dh) == 0 || sw.min(sh) < 2 {
+        return 1.0;
+    }
     let dwu: usize = dw as usize;
     let swu: usize = sw as usize;
     let step: usize = (dwu.max(dh as usize) / 64).max(1);

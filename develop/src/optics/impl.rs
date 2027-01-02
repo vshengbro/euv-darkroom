@@ -710,11 +710,50 @@ impl Develop {
         let hu: usize = dims.1 as usize;
         let log_irrad_plane: fn(&Rgba32FImage, f32) -> Vec<f32> =
             |img: &Rgba32FImage, gain: f32| {
+                let (sum, cnt): (f64, usize) = img
+                    .as_raw()
+                    .par_chunks_exact(4)
+                    .fold(
+                        || (0.0_f64, 0_usize),
+                        |(s, c): (f64, usize), px: &[f32]| {
+                            if px[0].is_finite()
+                                && px[1].is_finite()
+                                && px[2].is_finite()
+                                && px[3].is_finite()
+                                && px[3] > 0.0
+                            {
+                                let lum: f32 =
+                                    ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
+                                (s + f64::from((lum * gain + 0.01).ln()), c + 1)
+                            } else {
+                                (s, c)
+                            }
+                        },
+                    )
+                    .reduce(
+                        || (0.0_f64, 0_usize),
+                        |(s0, c0): (f64, usize), (s1, c1): (f64, usize)| (s0 + s1, c0 + c1),
+                    );
+                let fill: f32 = if cnt > 0 {
+                    (sum / cnt as f64) as f32
+                } else {
+                    0.01_f32.ln()
+                };
                 img.as_raw()
                     .par_chunks_exact(4)
                     .map(|px: &[f32]| {
-                        let lum: f32 = ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
-                        (lum * gain + 0.01).ln()
+                        if px[0].is_finite()
+                            && px[1].is_finite()
+                            && px[2].is_finite()
+                            && px[3].is_finite()
+                            && px[3] > 0.0
+                        {
+                            let lum: f32 =
+                                ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
+                            (lum * gain + 0.01).ln()
+                        } else {
+                            fill
+                        }
                     })
                     .collect()
             };
@@ -741,17 +780,28 @@ impl Develop {
                 let base: usize = i * 4;
                 let r_raw: &[f32] = aligned_owned[ref_idx].as_raw();
                 let r_px: [f32; 3] = [r_raw[base], r_raw[base + 1], r_raw[base + 2]];
-                let r_peak: f32 = r_px[0].max(r_px[1]).max(r_px[2]);
-                let r_lum: f32 = ColorMath::luminance(r_px);
-                if r_peak < 0.98 && r_lum > 0.005 {
-                    let g: f32 = gains[ref_idx];
-                    return ([r_px[0] * g, r_px[1] * g, r_px[2] * g], ref_idx);
+                let r_valid: bool = r_px.iter().all(|v: &f32| v.is_finite())
+                    && r_raw[base + 3].is_finite()
+                    && r_raw[base + 3] > 0.0;
+                if r_valid {
+                    let r_peak: f32 = r_px[0].max(r_px[1]).max(r_px[2]);
+                    let r_lum: f32 = ColorMath::luminance(r_px);
+                    if r_peak < 0.98 && r_lum > 0.005 {
+                        let g: f32 = gains[ref_idx];
+                        return ([r_px[0] * g, r_px[1] * g, r_px[2] * g], ref_idx);
+                    }
                 }
-                let mut best_k: usize = ref_idx;
+                let mut best_k: Option<usize> = None;
                 let mut best_score: f32 = -1.0;
                 for (k, img) in aligned_owned.iter().enumerate() {
                     let raw: &[f32] = img.as_raw();
                     let px: [f32; 3] = [raw[base], raw[base + 1], raw[base + 2]];
+                    if !px.iter().all(|v: &f32| v.is_finite())
+                        || !raw[base + 3].is_finite()
+                        || raw[base + 3] <= 0.0
+                    {
+                        continue;
+                    }
                     let peak: f32 = px[0].max(px[1]).max(px[2]);
                     let s_l: f32 =
                         ColorMath::linear_to_srgb(ColorMath::luminance(px).clamp(0.0, 1.0));
@@ -762,15 +812,19 @@ impl Develop {
                     };
                     if score > best_score {
                         best_score = score;
-                        best_k = k;
+                        best_k = Some(k);
                     }
                 }
-                let b_raw: &[f32] = aligned_owned[best_k].as_raw();
-                let g: f32 = gains[best_k];
-                (
-                    [b_raw[base] * g, b_raw[base + 1] * g, b_raw[base + 2] * g],
-                    best_k,
-                )
+                if let Some(bk) = best_k {
+                    let b_raw: &[f32] = aligned_owned[bk].as_raw();
+                    let g: f32 = gains[bk];
+                    (
+                        [b_raw[base] * g, b_raw[base + 1] * g, b_raw[base + 2] * g],
+                        bk,
+                    )
+                } else {
+                    ([0.0; 3], ref_idx)
+                }
             })
             .collect();
         let ghost_maps: Vec<Vec<f32>> = aligned_owned
@@ -787,6 +841,12 @@ impl Develop {
                             return 0.0;
                         }
                         let base: usize = i * 4;
+                        if !raw[base].is_finite()
+                            || !raw[base + 1].is_finite()
+                            || !raw[base + 2].is_finite()
+                        {
+                            return 1.0;
+                        }
                         let e0: f32 = raw[base] * g;
                         let e1: f32 = raw[base + 1] * g;
                         let e2: f32 = raw[base + 2] * g;
@@ -799,7 +859,7 @@ impl Develop {
                             .max(anc[2])
                             .max(e0.max(e1).max(e2))
                             .max(0.02);
-                        d / denom
+                        (d / denom).clamp(0.0, 4.0)
                     })
                     .collect();
                 box_blur_plane(&diff, dims.0, dims.1, 2)
@@ -819,6 +879,9 @@ impl Develop {
                     let base: usize = i * 4;
                     let raw: &[f32] = frame.as_raw();
                     let px: [f32; 4] = [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+                    if !px.iter().all(|v: &f32| v.is_finite()) || px[3] <= 0.0 {
+                        continue;
+                    }
                     let peak: f32 = px[0].max(px[1]).max(px[2]);
                     let luma: f32 = ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
                     let srgb_l: f32 = ColorMath::linear_to_srgb(luma);
