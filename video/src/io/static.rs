@@ -10,3 +10,7 @@ pub(crate) static LINEAR_TO_SRGB_F32_LUT: OnceLock<Vec<f32>> = OnceLock::new();
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) static FFMPEG_ENCODERS_CACHE: OnceLock<Vec<String>> = OnceLock::new();
+/// Cached runtime usability probe results for desktop hardware encoders (`encoder_name -> usable`).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) static FFMPEG_USABLE_HW_CACHE: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();

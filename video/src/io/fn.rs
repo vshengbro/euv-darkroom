@@ -358,6 +358,73 @@ fn has_ffmpeg_encoder(_encoder_name: &str) -> bool {
     false
 }
 
+/// Probes and caches whether a hardware FFmpeg encoder can actually encode a frame on this host GPU.
+///
+/// # Arguments
+/// - `&str` - Hardware FFmpeg encoder identifier (e.g. `h264_nvenc`, `h264_vaapi`, `h264_videotoolbox`).
+///
+/// # Returns
+/// - `bool` - True only when both compiled into FFmpeg and usable on the active host runtime.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn has_usable_hw_encoder(encoder_name: &str) -> bool {
+    if !has_ffmpeg_encoder(encoder_name) {
+        return false;
+    }
+    let cache: &Mutex<BTreeMap<String, bool>> =
+        FFMPEG_USABLE_HW_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    {
+        let guard: MutexGuard<'_, BTreeMap<String, bool>> = cache.lock().unwrap_or_else(
+            |e: PoisonError<MutexGuard<'_, BTreeMap<String, bool>>>| e.into_inner(),
+        );
+        if let Some(&cached) = guard.get(encoder_name) {
+            return cached;
+        }
+    }
+    let usable: bool = Command::new(resolve_ffmpeg_bin())
+        .args([
+            FFMPEG_ARG_NOSTDIN,
+            FFMPEG_ARG_HIDE_BANNER,
+            FFMPEG_ARG_LOGLEVEL,
+            FFMPEG_VAL_ERROR,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_LAVFI,
+            FFMPEG_ARG_INPUT,
+            FFMPEG_VAL_HW_PROBE_SRC,
+            FFMPEG_ARG_VFRAMES,
+            FFMPEG_VAL_ONE,
+            FFMPEG_ARG_VCODEC,
+            encoder_name,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_NULL,
+            FFMPEG_VAL_DASH,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s: ExitStatus| s.success())
+        .unwrap_or(false);
+    let mut guard: MutexGuard<'_, BTreeMap<String, bool>> = cache
+        .lock()
+        .unwrap_or_else(|e: PoisonError<MutexGuard<'_, BTreeMap<String, bool>>>| e.into_inner());
+    guard.insert(encoder_name.to_string(), usable);
+    usable
+}
+
+/// Non-desktop stub reporting no usable hardware FFmpeg encoders.
+///
+/// # Arguments
+/// - `&str` - Hardware FFmpeg encoder identifier.
+///
+/// # Returns
+/// - `bool` - Always false on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+fn has_usable_hw_encoder(_encoder_name: &str) -> bool {
+    false
+}
+
 /// Resolves the concrete FFmpeg encoder name for `(codec, hw_accel, bit_depth)` with software fallback.
 ///
 /// # Arguments
@@ -380,40 +447,40 @@ pub(crate) fn resolve_video_encoder_impl(
         || (matches!(hw_accel, HwAccel::Auto) && cfg!(target_os = "linux"));
     match codec {
         VideoCodec::H264 => {
-            if !is_10bit && try_vt && has_ffmpeg_encoder(FFMPEG_CODEC_H264_VT) {
+            if !is_10bit && try_vt && has_usable_hw_encoder(FFMPEG_CODEC_H264_VT) {
                 return FFMPEG_CODEC_H264_VT;
             }
-            if !is_10bit && try_nvenc && has_ffmpeg_encoder(FFMPEG_CODEC_H264_NVENC) {
+            if !is_10bit && try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_H264_NVENC) {
                 return FFMPEG_CODEC_H264_NVENC;
             }
-            if !is_10bit && try_vaapi && has_ffmpeg_encoder(FFMPEG_CODEC_H264_VAAPI) {
+            if !is_10bit && try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_H264_VAAPI) {
                 return FFMPEG_CODEC_H264_VAAPI;
             }
             FFMPEG_CODEC_H264
         }
         VideoCodec::H265 => {
-            if !is_10bit && try_vt && has_ffmpeg_encoder(FFMPEG_CODEC_HEVC_VT) {
+            if !is_10bit && try_vt && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_VT) {
                 return FFMPEG_CODEC_HEVC_VT;
             }
-            if try_nvenc && has_ffmpeg_encoder(FFMPEG_CODEC_HEVC_NVENC) {
+            if try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_NVENC) {
                 return FFMPEG_CODEC_HEVC_NVENC;
             }
-            if try_vaapi && has_ffmpeg_encoder(FFMPEG_CODEC_HEVC_VAAPI) {
+            if try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_VAAPI) {
                 return FFMPEG_CODEC_HEVC_VAAPI;
             }
             FFMPEG_CODEC_H265
         }
         VideoCodec::ProRes => {
-            if try_vt && has_ffmpeg_encoder(FFMPEG_CODEC_PRORES_VT) {
+            if try_vt && has_usable_hw_encoder(FFMPEG_CODEC_PRORES_VT) {
                 return FFMPEG_CODEC_PRORES_VT;
             }
             FFMPEG_CODEC_PRORES
         }
         VideoCodec::Av1 => {
-            if try_nvenc && has_ffmpeg_encoder(FFMPEG_CODEC_AV1_NVENC) {
+            if try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_AV1_NVENC) {
                 return FFMPEG_CODEC_AV1_NVENC;
             }
-            if try_vaapi && has_ffmpeg_encoder(FFMPEG_CODEC_AV1_VAAPI) {
+            if try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_AV1_VAAPI) {
                 return FFMPEG_CODEC_AV1_VAAPI;
             }
             if has_ffmpeg_encoder(FFMPEG_CODEC_SVTAV1) {

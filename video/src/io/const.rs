@@ -356,3 +356,19 @@ pub(crate) const FFMPEG_FILTER_ATEMPO_DN: &str = "atempo=0.5";
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) const FFMPEG_VAL_VT_QUALITY: &str = "65";
+/// FFmpeg null muxer format identifier for hardware encoder runtime probes.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_NULL: &str = "null";
+/// FFmpeg synthetic 1-frame lavfi source used to probe hardware encoder usability at runtime.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_HW_PROBE_SRC: &str = "color=c=black:s=64x64:d=0.04";
+/// FFmpeg single-frame count token for runtime probes.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_ONE: &str = "1";
+/// FFmpeg null output sink path token.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_DASH: &str = "-";
