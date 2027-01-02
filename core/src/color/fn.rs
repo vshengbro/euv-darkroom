@@ -566,28 +566,161 @@ pub(crate) fn srgb_to_linear_f32_with_lut(lut: &[f32; SRGB_DEC_LUT_LEN], value: 
 ///
 /// # Arguments
 ///
-/// - `f32` - Finite input value (positive, negative, or zero).
+/// - `f32` - Input value (positive, negative, zero, extreme finite, or non-finite).
 ///
 /// # Returns
 ///
-/// - `f32` - Real cube root with matching sign.
+/// - `f32` - Real cube root matching `f32::cbrt` across the full IEEE-754 range.
 pub(crate) fn fast_cbrt(value: f32) -> f32 {
     let bits: u32 = value.to_bits();
     let sign: u32 = bits & 0x8000_0000;
     let abs_bits: u32 = bits & 0x7fff_ffff;
+    if abs_bits >= 0x7d00_0000 {
+        return value.cbrt();
+    }
     let is_normal: bool = abs_bits >= 0x0080_0000;
     let safe_bits: u32 = if is_normal { abs_bits } else { 0x3f80_0000 };
     let ax: f32 = f32::from_bits(safe_bits);
-    let guess_bits: u32 = ((u64::from(safe_bits) * 0x5555_5556) >> 32) as u32 + 0x2a51_7d47;
-    let y0: f32 = f32::from_bits(guess_bits);
+    let q0: u32 = (safe_bits >> 2) + (safe_bits >> 4);
+    let q1: u32 = q0 + (q0 >> 4);
+    let q2: u32 = q1 + (q1 >> 8);
+    let div3: u32 = q2 + (q2 >> 16);
+    let y0: f32 = f32::from_bits(div3 + 0x2a51_7d47);
     let y0_3: f32 = y0 * y0 * y0;
-    let y1: f32 = y0 * (y0_3 + 2.0 * ax) / (2.0 * y0_3 + ax);
+    let y1: f32 = y0 * ((y0_3 + 2.0 * ax) / (2.0 * y0_3 + ax));
     let y1_3: f32 = y1 * y1 * y1;
-    let y2: f32 = y1 * (y1_3 + 2.0 * ax) / (2.0 * y1_3 + ax);
+    let y2: f32 = y1 * ((y1_3 + 2.0 * ax) / (2.0 * y1_3 + ax));
     if is_normal {
         f32::from_bits(y2.to_bits() | sign)
     } else {
         0.0
+    }
+}
+
+/// Evaluate four cube roots simultaneously in 32-bit planar form for auto-vectorized SIMD execution.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Four input values.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Four cube roots accurate to `f32` precision with exact extreme/non-finite fallback.
+fn fast_cbrt_quad(vals: [f32; 4]) -> [f32; 4] {
+    let b0: u32 = vals[0].to_bits() & 0x7fff_ffff;
+    let b1: u32 = vals[1].to_bits() & 0x7fff_ffff;
+    let b2: u32 = vals[2].to_bits() & 0x7fff_ffff;
+    let b3: u32 = vals[3].to_bits() & 0x7fff_ffff;
+    if b0.max(b1).max(b2).max(b3) >= 0x7d00_0000 {
+        return [
+            vals[0].cbrt(),
+            vals[1].cbrt(),
+            vals[2].cbrt(),
+            vals[3].cbrt(),
+        ];
+    }
+    let mut out: [f32; 4] = [0.0; 4];
+    for i in 0..4 {
+        let bits: u32 = vals[i].to_bits();
+        let sign: u32 = bits & 0x8000_0000;
+        let abs_bits: u32 = bits & 0x7fff_ffff;
+        let is_normal: bool = abs_bits >= 0x0080_0000;
+        let safe_bits: u32 = if is_normal { abs_bits } else { 0x3f80_0000 };
+        let ax: f32 = f32::from_bits(safe_bits);
+        let q0: u32 = (safe_bits >> 2) + (safe_bits >> 4);
+        let q1: u32 = q0 + (q0 >> 4);
+        let q2: u32 = q1 + (q1 >> 8);
+        let div3: u32 = q2 + (q2 >> 16);
+        let y0: f32 = f32::from_bits(div3 + 0x2a51_7d47);
+        let y0_3: f32 = y0 * y0 * y0;
+        let y1: f32 = y0 * ((y0_3 + 2.0 * ax) / (2.0 * y0_3 + ax));
+        let y1_3: f32 = y1 * y1 * y1;
+        let y2: f32 = y1 * ((y1_3 + 2.0 * ax) / (2.0 * y1_3 + ax));
+        out[i] = if is_normal {
+            f32::from_bits(y2.to_bits() | sign)
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+/// Convert a contiguous slice of linear sRGB triplets to OKLab in 4-pixel planar SIMD quads.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Source linear sRGB slice.
+/// - `&mut [[f32; 3]]` - Destination OKLab slice.
+pub(crate) fn linear_to_oklab_chunk(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+    let (src_q, src_rem): (&[[[f32; 3]; 4]], &[[f32; 3]]) = src.as_chunks::<4>();
+    let (dst_q, dst_rem): (&mut [[[f32; 3]; 4]], &mut [[f32; 3]]) = dst.as_chunks_mut::<4>();
+    for (s_q, d_q) in src_q.iter().zip(dst_q.iter_mut()) {
+        let r: [f32; 4] = [s_q[0][0], s_q[1][0], s_q[2][0], s_q[3][0]];
+        let g: [f32; 4] = [s_q[0][1], s_q[1][1], s_q[2][1], s_q[3][1]];
+        let b: [f32; 4] = [s_q[0][2], s_q[1][2], s_q[2][2], s_q[3][2]];
+        let mut l: [f32; 4] = [0.0; 4];
+        let mut m: [f32; 4] = [0.0; 4];
+        let mut s: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            l[i] = 0.412_221_46 * r[i] + 0.536_332_55 * g[i] + 0.051_445_995 * b[i];
+            m[i] = 0.211_903_5 * r[i] + 0.680_699_5 * g[i] + 0.107_396_96 * b[i];
+            s[i] = 0.088_302_46 * r[i] + 0.281_718_84 * g[i] + 0.629_978_7 * b[i];
+        }
+        let l_: [f32; 4] = fast_cbrt_quad(l);
+        let m_: [f32; 4] = fast_cbrt_quad(m);
+        let s_: [f32; 4] = fast_cbrt_quad(s);
+        let mut out_l: [f32; 4] = [0.0; 4];
+        let mut out_a: [f32; 4] = [0.0; 4];
+        let mut out_b: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            out_l[i] = 0.210_454_26 * l_[i] + 0.793_617_8 * m_[i] - 0.004_072_047 * s_[i];
+            out_a[i] = 1.977_998_5 * l_[i] - 2.428_592_2 * m_[i] + 0.450_593_7 * s_[i];
+            out_b[i] = 0.025_904_037 * l_[i] + 0.782_771_77 * m_[i] - 0.808_675_77 * s_[i];
+        }
+        d_q[0] = [out_l[0], out_a[0], out_b[0]];
+        d_q[1] = [out_l[1], out_a[1], out_b[1]];
+        d_q[2] = [out_l[2], out_a[2], out_b[2]];
+        d_q[3] = [out_l[3], out_a[3], out_b[3]];
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        *d = linear_to_oklab_fast(*s);
+    }
+}
+
+/// Convert a contiguous slice of OKLab triplets back to linear sRGB in 4-pixel planar SIMD quads.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Source OKLab slice.
+/// - `&mut [[f32; 3]]` - Destination linear sRGB slice.
+pub(crate) fn oklab_to_linear_chunk(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+    let (src_q, src_rem): (&[[[f32; 3]; 4]], &[[f32; 3]]) = src.as_chunks::<4>();
+    let (dst_q, dst_rem): (&mut [[[f32; 3]; 4]], &mut [[f32; 3]]) = dst.as_chunks_mut::<4>();
+    for (s_q, d_q) in src_q.iter().zip(dst_q.iter_mut()) {
+        let ll: [f32; 4] = [s_q[0][0], s_q[1][0], s_q[2][0], s_q[3][0]];
+        let aa: [f32; 4] = [s_q[0][1], s_q[1][1], s_q[2][1], s_q[3][1]];
+        let bb: [f32; 4] = [s_q[0][2], s_q[1][2], s_q[2][2], s_q[3][2]];
+        let mut out_r: [f32; 4] = [0.0; 4];
+        let mut out_g: [f32; 4] = [0.0; 4];
+        let mut out_b: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            let l_: f32 = ll[i] + 0.396_337_78 * aa[i] + 0.215_803_76 * bb[i];
+            let m_: f32 = ll[i] - 0.105_561_346 * aa[i] - 0.063_854_17 * bb[i];
+            let s_: f32 = ll[i] - 0.089_484_18 * aa[i] - 1.291_485_5 * bb[i];
+            let l: f32 = l_ * l_ * l_;
+            let m: f32 = m_ * m_ * m_;
+            let s: f32 = s_ * s_ * s_;
+            out_r[i] = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s;
+            out_g[i] = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
+            out_b[i] = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+        }
+        d_q[0] = [out_r[0], out_g[0], out_b[0]];
+        d_q[1] = [out_r[1], out_g[1], out_b[1]];
+        d_q[2] = [out_r[2], out_g[2], out_b[2]];
+        d_q[3] = [out_r[3], out_g[3], out_b[3]];
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        *d = oklab_to_linear_fast(*s);
     }
 }
 

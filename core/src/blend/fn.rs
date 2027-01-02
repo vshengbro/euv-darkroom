@@ -786,6 +786,19 @@ fn blend_luminosity_rgb(d: [f32; 3], s: [f32; 3]) -> [f32; 3] {
     set_lum(safe_d, pdf_luma(safe_s), peak)
 }
 
+/// Sanitize an alpha, opacity, or mask scalar into `[0.0, 1.0]`, mapping NaN and negatives to `0.0`.
+///
+/// # Arguments
+///
+/// - `f32` - Raw alpha, opacity, or mask value.
+///
+/// # Returns
+///
+/// - `f32` - Finite value clamped to `[0.0, 1.0]`.
+pub(crate) fn sanitize_unit_alpha(value: f32) -> f32 {
+    if value > 0.0 { value.min(1.0) } else { 0.0 }
+}
+
 /// Composite four pixels in pure 4-lane planar form using a separable per-channel blend kernel.
 ///
 /// # Arguments
@@ -815,10 +828,11 @@ fn composite_quad_separable<F>(
     let mut out_a_arr: [f32; 4] = [0.0; 4];
     for i in 0..4 {
         let s_a: f32 = sa[i];
-        let d_a: f32 = da_raw[i].clamp(0.0, 1.0);
+        let d_a: f32 = sanitize_unit_alpha(da_raw[i]);
         let one_minus_sa: f32 = 1.0 - s_a;
         let out_a: f32 = s_a + d_a * one_minus_sa;
-        let safe_a: f32 = if out_a > 0.0 { out_a } else { 1.0 };
+        let valid_out: bool = out_a > 0.0;
+        let safe_a: f32 = if valid_out { out_a } else { 1.0 };
         let inv_da: f32 = 1.0 - d_a;
         let da_rem: f32 = d_a * one_minus_sa;
         let br: f32 = channel_fn(dr[i], sr[i]);
@@ -827,8 +841,9 @@ fn composite_quad_separable<F>(
         let r: f32 = (s_a * (inv_da * sr[i] + d_a * br) + da_rem * dr[i]) / safe_a;
         let g: f32 = (s_a * (inv_da * sg[i] + d_a * bg) + da_rem * dg[i]) / safe_a;
         let b: f32 = (s_a * (inv_da * sb[i] + d_a * bb) + da_rem * db[i]) / safe_a;
-        let keep: bool = s_a <= 0.0;
-        let clear: bool = !keep && out_a <= 0.0;
+        let valid_sa: bool = s_a > 0.0;
+        let keep: bool = !valid_sa;
+        let clear: bool = !keep && !valid_out;
         out_r[i] = if keep {
             dr[i]
         } else if clear {
@@ -876,9 +891,10 @@ fn composite_pixel_separable<F>(dst: &mut [f32; 4], src: [f32; 4], sa: f32, chan
 where
     F: Fn(f32, f32) -> f32,
 {
-    let da: f32 = dst[3].clamp(0.0, 1.0);
+    let da: f32 = sanitize_unit_alpha(dst[3]);
     let out_a: f32 = sa + da * (1.0 - sa);
-    let safe_out_a: f32 = if out_a > 0.0 { out_a } else { 1.0 };
+    let valid_out: bool = out_a > 0.0;
+    let safe_out_a: f32 = if valid_out { out_a } else { 1.0 };
     let br: f32 = channel_fn(dst[0], src[0]);
     let bg: f32 = channel_fn(dst[1], src[1]);
     let bb: f32 = channel_fn(dst[2], src[2]);
@@ -887,8 +903,9 @@ where
     let r: f32 = (sa * (inv_da * src[0] + da * br) + da_rem * dst[0]) / safe_out_a;
     let g: f32 = (sa * (inv_da * src[1] + da * bg) + da_rem * dst[1]) / safe_out_a;
     let b: f32 = (sa * (inv_da * src[2] + da * bb) + da_rem * dst[2]) / safe_out_a;
-    let keep: bool = sa <= 0.0;
-    let clear: bool = !keep && out_a <= 0.0;
+    let valid_sa: bool = sa > 0.0;
+    let keep: bool = !valid_sa;
+    let clear: bool = !keep && !valid_out;
     dst[0] = if keep {
         dst[0]
     } else if clear {
@@ -946,15 +963,25 @@ fn composite_row_separable<F>(
             let (mask_q, mask_rem): (&[[f32; 4]], &[f32]) = mask_row[..len].as_chunks::<4>();
             for ((d_q, s_q), m_q) in dst_q.iter_mut().zip(src_q.iter()).zip(mask_q.iter()) {
                 let sa: [f32; 4] = [
-                    (s_q[0][3].clamp(0.0, 1.0) * opacity * m_q[0].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[1][3].clamp(0.0, 1.0) * opacity * m_q[1].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[2][3].clamp(0.0, 1.0) * opacity * m_q[2].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[3][3].clamp(0.0, 1.0) * opacity * m_q[3].clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[0][3]) * opacity * sanitize_unit_alpha(m_q[0]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[1][3]) * opacity * sanitize_unit_alpha(m_q[1]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[2][3]) * opacity * sanitize_unit_alpha(m_q[2]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[3][3]) * opacity * sanitize_unit_alpha(m_q[3]),
+                    ),
                 ];
                 composite_quad_separable(d_q, s_q, sa, &channel_fn);
             }
             for ((d, s), &m) in dst_rem.iter_mut().zip(src_rem.iter()).zip(mask_rem.iter()) {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity * m.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let sa: f32 = sanitize_unit_alpha(
+                    sanitize_unit_alpha(s[3]) * opacity * sanitize_unit_alpha(m),
+                );
                 composite_pixel_separable(d, *s, sa, &channel_fn);
             }
         }
@@ -965,15 +992,15 @@ fn composite_row_separable<F>(
             let (src_q, src_rem): (&[[[f32; 4]; 4]], &[[f32; 4]]) = src[..len].as_chunks::<4>();
             for (d_q, s_q) in dst_q.iter_mut().zip(src_q.iter()) {
                 let sa: [f32; 4] = [
-                    (s_q[0][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[1][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[2][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[3][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[0][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[1][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[2][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[3][3]) * opacity),
                 ];
                 composite_quad_separable(d_q, s_q, sa, &channel_fn);
             }
             for (d, s) in dst_rem.iter_mut().zip(src_rem.iter()) {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0);
+                let sa: f32 = sanitize_unit_alpha(sanitize_unit_alpha(s[3]) * opacity);
                 composite_pixel_separable(d, *s, sa, &channel_fn);
             }
         }
@@ -992,17 +1019,19 @@ fn composite_pixel_branchless<F>(dst: &mut [f32; 4], src: [f32; 4], sa: f32, ble
 where
     F: Fn([f32; 3], [f32; 3]) -> [f32; 3],
 {
-    let da: f32 = dst[3].clamp(0.0, 1.0);
+    let da: f32 = sanitize_unit_alpha(dst[3]);
     let out_a: f32 = sa + da * (1.0 - sa);
-    let safe_out_a: f32 = if out_a > 0.0 { out_a } else { 1.0 };
+    let valid_out: bool = out_a > 0.0;
+    let safe_out_a: f32 = if valid_out { out_a } else { 1.0 };
     let blended: [f32; 3] = blend_fn([dst[0], dst[1], dst[2]], [src[0], src[1], src[2]]);
     let inv_da: f32 = 1.0 - da;
     let da_rem: f32 = da * (1.0 - sa);
     let r: f32 = (sa * (inv_da * src[0] + da * blended[0]) + da_rem * dst[0]) / safe_out_a;
     let g: f32 = (sa * (inv_da * src[1] + da * blended[1]) + da_rem * dst[1]) / safe_out_a;
     let b: f32 = (sa * (inv_da * src[2] + da * blended[2]) + da_rem * dst[2]) / safe_out_a;
-    let keep: bool = sa <= 0.0;
-    let clear: bool = !keep && out_a <= 0.0;
+    let valid_sa: bool = sa > 0.0;
+    let keep: bool = !valid_sa;
+    let clear: bool = !keep && !valid_out;
     dst[0] = if keep {
         dst[0]
     } else if clear {
@@ -1081,17 +1110,19 @@ fn composite_quad_branchless<F>(
     let mut out_a_arr: [f32; 4] = [0.0; 4];
     for i in 0..4 {
         let s_a: f32 = sa[i];
-        let d_a: f32 = da_raw[i].clamp(0.0, 1.0);
+        let d_a: f32 = sanitize_unit_alpha(da_raw[i]);
         let one_minus_sa: f32 = 1.0 - s_a;
         let out_a: f32 = s_a + d_a * one_minus_sa;
-        let safe_a: f32 = if out_a > 0.0 { out_a } else { 1.0 };
+        let valid_out: bool = out_a > 0.0;
+        let safe_a: f32 = if valid_out { out_a } else { 1.0 };
         let inv_da: f32 = 1.0 - d_a;
         let da_rem: f32 = d_a * one_minus_sa;
         let r: f32 = (s_a * (inv_da * sr[i] + d_a * br[i]) + da_rem * dr[i]) / safe_a;
         let g: f32 = (s_a * (inv_da * sg[i] + d_a * bg[i]) + da_rem * dg[i]) / safe_a;
         let b: f32 = (s_a * (inv_da * sb[i] + d_a * bb[i]) + da_rem * db[i]) / safe_a;
-        let keep: bool = s_a <= 0.0;
-        let clear: bool = !keep && out_a <= 0.0;
+        let valid_sa: bool = s_a > 0.0;
+        let keep: bool = !valid_sa;
+        let clear: bool = !keep && !valid_out;
         out_r[i] = if keep {
             dr[i]
         } else if clear {
@@ -1154,15 +1185,25 @@ fn composite_row_branchless<F>(
             let (mask_q, mask_rem): (&[[f32; 4]], &[f32]) = mask_row[..len].as_chunks::<4>();
             for ((d_q, s_q), m_q) in dst_q.iter_mut().zip(src_q.iter()).zip(mask_q.iter()) {
                 let sa: [f32; 4] = [
-                    (s_q[0][3].clamp(0.0, 1.0) * opacity * m_q[0].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[1][3].clamp(0.0, 1.0) * opacity * m_q[1].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[2][3].clamp(0.0, 1.0) * opacity * m_q[2].clamp(0.0, 1.0)).clamp(0.0, 1.0),
-                    (s_q[3][3].clamp(0.0, 1.0) * opacity * m_q[3].clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[0][3]) * opacity * sanitize_unit_alpha(m_q[0]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[1][3]) * opacity * sanitize_unit_alpha(m_q[1]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[2][3]) * opacity * sanitize_unit_alpha(m_q[2]),
+                    ),
+                    sanitize_unit_alpha(
+                        sanitize_unit_alpha(s_q[3][3]) * opacity * sanitize_unit_alpha(m_q[3]),
+                    ),
                 ];
                 composite_quad_branchless(d_q, s_q, sa, &blend_fn);
             }
             for ((d, s), &m) in dst_rem.iter_mut().zip(src_rem.iter()).zip(mask_rem.iter()) {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity * m.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let sa: f32 = sanitize_unit_alpha(
+                    sanitize_unit_alpha(s[3]) * opacity * sanitize_unit_alpha(m),
+                );
                 composite_pixel_branchless(d, *s, sa, &blend_fn);
             }
         }
@@ -1173,15 +1214,15 @@ fn composite_row_branchless<F>(
             let (src_q, src_rem): (&[[[f32; 4]; 4]], &[[f32; 4]]) = src[..len].as_chunks::<4>();
             for (d_q, s_q) in dst_q.iter_mut().zip(src_q.iter()) {
                 let sa: [f32; 4] = [
-                    (s_q[0][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[1][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[2][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
-                    (s_q[3][3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[0][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[1][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[2][3]) * opacity),
+                    sanitize_unit_alpha(sanitize_unit_alpha(s_q[3][3]) * opacity),
                 ];
                 composite_quad_branchless(d_q, s_q, sa, &blend_fn);
             }
             for (d, s) in dst_rem.iter_mut().zip(src_rem.iter()) {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0);
+                let sa: f32 = sanitize_unit_alpha(sanitize_unit_alpha(s[3]) * opacity);
                 composite_pixel_branchless(d, *s, sa, &blend_fn);
             }
         }
@@ -1214,13 +1255,17 @@ fn composite_row_nonseparable<F>(
                 .zip(src[..len].iter())
                 .zip(mask_row[..len].iter())
             {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity * m.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                if sa <= 0.0 {
+                let sa: f32 = sanitize_unit_alpha(
+                    sanitize_unit_alpha(s[3]) * opacity * sanitize_unit_alpha(m),
+                );
+                let active: bool = sa > 0.0;
+                if !active {
                     continue;
                 }
-                let da: f32 = d[3].clamp(0.0, 1.0);
+                let da: f32 = sanitize_unit_alpha(d[3]);
                 let out_a: f32 = sa + da * (1.0 - sa);
-                if out_a <= 0.0 {
+                let valid_out: bool = out_a > 0.0;
+                if !valid_out {
                     *d = [0.0; 4];
                     continue;
                 }
@@ -1236,13 +1281,15 @@ fn composite_row_nonseparable<F>(
         None => {
             let len: usize = dst.len().min(src.len());
             for (d, s) in dst[..len].iter_mut().zip(src[..len].iter()) {
-                let sa: f32 = (s[3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0);
-                if sa <= 0.0 {
+                let sa: f32 = sanitize_unit_alpha(sanitize_unit_alpha(s[3]) * opacity);
+                let active: bool = sa > 0.0;
+                if !active {
                     continue;
                 }
-                let da: f32 = d[3].clamp(0.0, 1.0);
+                let da: f32 = sanitize_unit_alpha(d[3]);
                 let out_a: f32 = sa + da * (1.0 - sa);
-                if out_a <= 0.0 {
+                let valid_out: bool = out_a > 0.0;
+                if !valid_out {
                     *d = [0.0; 4];
                     continue;
                 }
@@ -1283,11 +1330,12 @@ fn composite_row_dissolve(
                 .zip(mask_row[..len].iter())
                 .enumerate()
             {
-                let eff_a: f32 = s[3].clamp(0.0, 1.0) * opacity * m.clamp(0.0, 1.0);
-                if eff_a <= 0.0 || dissolve_threshold(x as u32, y) >= eff_a {
+                let eff_a: f32 = sanitize_unit_alpha(s[3]) * opacity * sanitize_unit_alpha(m);
+                let active: bool = eff_a > 0.0;
+                if !active || dissolve_threshold(x as u32, y) >= eff_a {
                     continue;
                 }
-                let da: f32 = d[3].clamp(0.0, 1.0);
+                let da: f32 = sanitize_unit_alpha(d[3]);
                 let inv_da: f32 = 1.0 - da;
                 let s0: f32 = finite_or(s[0], s[0]);
                 let s1: f32 = finite_or(s[1], s[1]);
@@ -1301,11 +1349,12 @@ fn composite_row_dissolve(
         None => {
             let len: usize = dst.len().min(src.len());
             for (x, (d, s)) in dst[..len].iter_mut().zip(src[..len].iter()).enumerate() {
-                let eff_a: f32 = s[3].clamp(0.0, 1.0) * opacity;
-                if eff_a <= 0.0 || dissolve_threshold(x as u32, y) >= eff_a {
+                let eff_a: f32 = sanitize_unit_alpha(s[3]) * opacity;
+                let active: bool = eff_a > 0.0;
+                if !active || dissolve_threshold(x as u32, y) >= eff_a {
                     continue;
                 }
-                let da: f32 = d[3].clamp(0.0, 1.0);
+                let da: f32 = sanitize_unit_alpha(d[3]);
                 let inv_da: f32 = 1.0 - da;
                 let s0: f32 = finite_or(s[0], s[0]);
                 let s1: f32 = finite_or(s[1], s[1]);
@@ -1337,10 +1386,10 @@ pub(crate) fn composite_row_dispatch(
     opacity: f32,
     y: u32,
 ) {
-    let clamped_opacity: f32 = opacity.clamp(0.0, 1.0);
-    if clamped_opacity <= 0.0 {
+    if !opacity.is_finite() || opacity <= 0.0 {
         return;
     }
+    let clamped_opacity: f32 = opacity.min(1.0);
     match mode {
         BlendMode::Normal | BlendMode::PassThrough => {
             composite_row_separable(dst, src, mask, clamped_opacity, normal_channel);

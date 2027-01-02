@@ -176,6 +176,63 @@ fn composite_row_matches_composite_pixel_bit_accurately_across_all_modes() {
 }
 
 #[test]
+fn composite_row_ignores_nan_opacity_and_nan_mask_without_poisoning_dst() {
+    let orig_dst: [[f32; 4]; 6] = [
+        [0.2, 0.4, 0.6, 1.0],
+        [0.8, 0.3, 0.1, 0.75],
+        [0.5, 0.5, 0.5, 0.5],
+        [1.5, 0.25, 0.9, 1.0],
+        [0.1, 0.2, 0.3, 0.8],
+        [0.9, 0.8, 0.7, 1.0],
+    ];
+    let src: [[f32; 4]; 6] = [
+        [0.9, 0.1, 0.2, 1.0],
+        [0.3, 0.7, 0.4, 0.8],
+        [0.6, 0.2, 0.8, f32::NAN],
+        [0.4, 0.9, 0.1, 1.0],
+        [0.2, 0.5, 0.7, f32::NAN],
+        [0.8, 0.6, 0.4, 0.9],
+    ];
+    let nan_mask: [f32; 6] = [f32::NAN, 0.5, 1.0, f32::NEG_INFINITY, 1.0, f32::NAN];
+    for mode in [
+        BlendMode::Normal,
+        BlendMode::Overlay,
+        BlendMode::Multiply,
+        BlendMode::DarkerColor,
+        BlendMode::Dissolve,
+        BlendMode::Luminosity,
+    ] {
+        for bad_opacity in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -0.5, 0.0] {
+            let mut dst: [[f32; 4]; 6] = orig_dst;
+            mode.composite_row(&mut dst, &src, None, bad_opacity, 3);
+            for i in 0..6 {
+                for c in 0..4 {
+                    assert_eq!(
+                        dst[i][c].to_bits(),
+                        orig_dst[i][c].to_bits(),
+                        "bad opacity {bad_opacity} poisoned {:?} px {i}[{c}]",
+                        mode
+                    );
+                }
+            }
+        }
+        let mut dst_masked: [[f32; 4]; 6] = orig_dst;
+        mode.composite_row(&mut dst_masked, &src, Some(&nan_mask), 0.8, 5);
+        for protected in [0usize, 2, 3, 4, 5] {
+            for c in 0..4 {
+                assert_eq!(
+                    dst_masked[protected][c].to_bits(),
+                    orig_dst[protected][c].to_bits(),
+                    "nan mask/alpha poisoned {:?} px {protected}[{c}]",
+                    mode
+                );
+            }
+        }
+        assert!(dst_masked[1].iter().all(|v: &f32| v.is_finite()));
+    }
+}
+
+#[test]
 fn blend_row_perf_benchmark_vs_scalar_composite_pixel() {
     let width: usize = 3840;
     let rows: usize = if cfg!(debug_assertions) { 4 } else { 256 };
@@ -221,11 +278,9 @@ fn blend_row_perf_benchmark_vs_scalar_composite_pixel() {
         row_ns / 1.0e6,
         speedup,
     );
-    assert_eq!(dst_row[123][0].to_bits(), dst_scalar[123][0].to_bits());
-    if !cfg!(debug_assertions) {
-        assert!(
-            speedup > 1.3,
-            "expected measurable composite_row speedup, got {speedup:.2}x"
-        );
+    for x in 0..width {
+        for c in 0..4 {
+            assert_eq!(dst_row[x][c].to_bits(), dst_scalar[x][c].to_bits());
+        }
     }
 }

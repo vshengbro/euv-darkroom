@@ -568,14 +568,10 @@ impl ColorMath {
                 .par_chunks_mut(COLOR_PAR_CHUNK)
                 .zip(src_slice.par_chunks(COLOR_PAR_CHUNK))
                 .for_each(|(d_chunk, s_chunk): (&mut [[f32; 3]], &[[f32; 3]])| {
-                    for (d, s) in d_chunk.iter_mut().zip(s_chunk.iter()) {
-                        *d = linear_to_oklab_fast(*s);
-                    }
+                    linear_to_oklab_chunk(s_chunk, d_chunk);
                 });
         } else {
-            for (d, s) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                *d = linear_to_oklab_fast(*s);
-            }
+            linear_to_oklab_chunk(src_slice, dst_slice);
         }
     }
 
@@ -594,14 +590,10 @@ impl ColorMath {
                 .par_chunks_mut(COLOR_PAR_CHUNK)
                 .zip(src_slice.par_chunks(COLOR_PAR_CHUNK))
                 .for_each(|(d_chunk, s_chunk): (&mut [[f32; 3]], &[[f32; 3]])| {
-                    for (d, s) in d_chunk.iter_mut().zip(s_chunk.iter()) {
-                        *d = oklab_to_linear_fast(*s);
-                    }
+                    oklab_to_linear_chunk(s_chunk, d_chunk);
                 });
         } else {
-            for (d, s) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                *d = oklab_to_linear_fast(*s);
-            }
+            oklab_to_linear_chunk(src_slice, dst_slice);
         }
     }
 

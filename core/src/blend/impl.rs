@@ -102,18 +102,19 @@ impl BlendMode {
     /// - `[f32; 4]` - Composited straight RGBA pixel.
     pub fn composite_pixel(self, backdrop: [f32; 4], source: [f32; 4], x: u32, y: u32) -> [f32; 4] {
         let sa: f32 = if self == Self::Dissolve {
-            if source[3] <= 0.0 || dissolve_threshold(x, y) >= source[3] {
+            let eff_a: f32 = sanitize_unit_alpha(source[3]);
+            if eff_a <= 0.0 || dissolve_threshold(x, y) >= eff_a {
                 0.0
             } else {
                 1.0
             }
         } else {
-            source[3].clamp(0.0, 1.0)
+            sanitize_unit_alpha(source[3])
         };
         if sa <= 0.0 {
             return backdrop;
         }
-        let da: f32 = backdrop[3].clamp(0.0, 1.0);
+        let da: f32 = sanitize_unit_alpha(backdrop[3]);
         let out_a: f32 = sa + da * (1.0 - sa);
         if out_a <= 0.0 {
             return [0.0; 4];
