@@ -515,18 +515,30 @@ fn r91_full_32_cell_anomaly_auditor_matrix() -> Result<(), String> {
                 let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
                 ui.step_frames(6).map_err(map_w4_err)?;
                 if light_theme {
-                    if ui.exists(&UiSelector::ByText("亮色".into())) {
-                        click_w4(&mut ui, "亮色")?;
+                    if ui.exists(&UiSelector::ByText("浅色".into())) {
+                        click_w4(&mut ui, "浅色")?;
                     } else if ui.exists(&UiSelector::ByText("Light".into())) {
                         click_w4(&mut ui, "Light")?;
+                    } else {
+                        click_w4(&mut ui, "文件")?;
+                        scroll_click_w4(&mut ui, "切换浅/深色主题")?;
+                        click_w4(&mut ui, "调色")?;
                     }
                 }
             }
+            let expected_theme: &str = if light_theme { "light" } else { "dark" };
             for (panel_key, ws_name) in workspaces {
                 let _: Value = dispatch_json_ok(
                     &mut studio,
                     json!({"tool": "ui.focus_panel", "args": {"panel": panel_key}}),
                 )?;
+                let st: Value =
+                    dispatch_json_ok(&mut studio, json!({"tool": "ui.get_state", "args": {}}))?;
+                assert_eq!(
+                    st["result"]["state"]["theme"].as_str(),
+                    Some(expected_theme),
+                    "{vp_name}_{theme_name}_{ws_name} theme mismatch"
+                );
                 let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
                 ui.step_frames(6).map_err(map_w4_err)?;
                 wait_w4_idle(&mut ui)?;
@@ -548,6 +560,16 @@ fn r91_full_32_cell_anomaly_auditor_matrix() -> Result<(), String> {
                 };
                 assert!(switched, "{cell_lbl} did not switch to panel {panel_key}");
                 assert_zero_w4_anomalies(&mut ui, &cell_lbl);
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                #[cfg(not(target_env = "ohos"))]
+                if light_theme
+                    && panel_key == "develop"
+                    && (w == 390 || w == 768)
+                    && let Some(shot_dir) = var_os("DARKROOM_W4_SCREENSHOT_DIR")
+                {
+                    let fname: String = format!("w4_{vp_name}_light.png");
+                    save_w4_png(&ui, Path::new(&shot_dir), &fname)?;
+                }
                 cells_checked += 1;
             }
         }
@@ -634,5 +656,196 @@ fn r92_deterministic_e2e_record_replay_and_verify_protocol() -> Result<(), Strin
     }
     assert_eq!(verdicts, vec![UiE2eVerdict::Passed, UiE2eVerdict::Passed]);
     assert_eq!(step_counts[0], step_counts[1]);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn w4_bounce_260_checkpoints_selective_ui_bridge_and_surface_fixes() -> Result<(), String> {
+    let doc: Document = Document::new(synthetic_w4_starfield(192, 128))?;
+    let mut studio: Studio = Darkroom::session_with_document(1440, 900, true, doc)?;
+    let before_sum: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "inspect.probe_color", "session_id": "live-photo", "args": {"x": 16, "y": 16}}),
+    )?;
+    let before_luma: f64 = before_sum["result"]["sample"]["linear_rgba"][0]
+        .as_f64()
+        .unwrap_or(0.0);
+    let cp_save: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "checkpoint.save",
+            "session_id": "live-photo",
+            "args": {"name": "before_grade"}
+        }),
+    )?;
+    assert_eq!(cp_save["result"]["checkpoint_count"].as_u64(), Some(1));
+    let _: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "develop.adjust",
+            "session_id": "live-photo",
+            "args": {"adjustments": {"exposure": 2.0}}
+        }),
+    )?;
+    let graded_sum: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "inspect.probe_color", "session_id": "live-photo", "args": {"x": 16, "y": 16}}),
+    )?;
+    let graded_luma: f64 = graded_sum["result"]["sample"]["linear_rgba"][0]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        graded_luma > before_luma + 0.05,
+        "exposure +2.0 did not brighten document ({before_luma} -> {graded_luma})"
+    );
+    let cp_list: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "checkpoint.list", "session_id": "live-photo", "args": {}}),
+    )?;
+    let cp_names: Vec<&str> = cp_list["result"]["checkpoints"]
+        .as_array()
+        .map(|arr: &Vec<Value>| {
+            arr.iter()
+                .filter_map(|v: &Value| v["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        cp_names.contains(&"before_grade"),
+        "checkpoint.list wiped checkpoints across calls: {cp_list}"
+    );
+    let _: Value = dispatch_json_ok(
+        &mut studio,
+        json!({
+            "tool": "checkpoint.restore",
+            "session_id": "live-photo",
+            "args": {"name": "before_grade"}
+        }),
+    )?;
+    let restored_sum: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "inspect.probe_color", "session_id": "live-photo", "args": {"x": 16, "y": 16}}),
+    )?;
+    let restored_luma: f64 = restored_sum["result"]["sample"]["linear_rgba"][0]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        (restored_luma - before_luma).abs() < 0.01,
+        "checkpoint.restore did not restore live canvas ({before_luma} vs {restored_luma})"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(6).map_err(map_w4_err)?;
+        click_w4(&mut ui, "EN")?;
+        click_w4(&mut ui, "Pro Develop")?;
+        assert!(ui.exists(&UiSelector::ByText("Portra 400".into())));
+    }
+    let _: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "ui.set_view", "args": {"zoom": 1.75}}),
+    )?;
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        ui.step_frames(4).map_err(map_w4_err)?;
+        assert!(
+            ui.exists(&UiSelector::ByText("Portra 400".into())),
+            "ui.set_view kicked user out of Pro Develop sub-panel"
+        );
+    }
+    let actual_px: Value = dispatch_json_ok(
+        &mut studio,
+        json!({"tool": "ui.set_view", "args": {"fit_mode": "actual_pixels"}}),
+    )?;
+    let actual_zoom: f64 = actual_px["result"]["state"]["zoom"].as_f64().unwrap_or(0.0);
+    assert!(
+        (actual_zoom - 1.0).abs() < 0.01,
+        "ui.set_view(fit_mode=actual_pixels) left zoom at {actual_zoom} instead of 1.0"
+    );
+    let after_actual: Value =
+        dispatch_json_ok(&mut studio, json!({"tool": "ui.get_state", "args": {}}))?;
+    let synced_zoom: f64 = after_actual["result"]["state"]["zoom"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        (synced_zoom - 1.0).abs() < 0.01,
+        "live GUI zoom did not update to 1.0 on fit_mode=actual_pixels (got {synced_zoom})"
+    );
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        assert!(ui.exists(&UiSelector::ByText("+0.20".into())));
+        let lbl_order: u32 = ui
+            .query(&UiSelector::ByText("Texture".into()))
+            .map_err(map_w4_err)?
+            .get_paint_order();
+        let mut target: Option<UiSelector> = None;
+        for slider in ui.query_all(&UiSelector::ByRole("slider".into())) {
+            if slider.get_paint_order() > lbl_order {
+                target = Some(UiSelector::ByNodeIndex(slider.get_node_index()));
+                break;
+            }
+        }
+        let target: UiSelector = target.ok_or_else(|| "missing Texture slider".to_owned())?;
+        let bounds: AiRect = ui.query(&target).map_err(map_w4_err)?.get_screen_bounds();
+        ui.click_at(
+            bounds.get_x() + bounds.get_width() - 2.0,
+            bounds.get_y() + bounds.get_height() * 0.5,
+        )
+        .map_err(map_w4_err)?;
+        ui.step_frames(4).map_err(map_w4_err)?;
+        assert!(
+            !ui.exists(&UiSelector::ByText("+0.20".into())),
+            "clicking Texture slider should move it away from +0.20"
+        );
+        click_w4(&mut ui, "Portra 400")?;
+        assert!(
+            !ui.exists(&UiSelector::ByText("+0.20".into())),
+            "clicking FilmStock pill tore down pro_grade_panel and reset Texture slider to +0.20"
+        );
+    }
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w4(&mut ui, "Layers")?;
+        scroll_click_w4(&mut ui, "Save Comp")?;
+        wait_w4_text(&mut ui, "Comp 1")?;
+        scroll_click_w4(&mut ui, "Save Comp")?;
+        wait_w4_text(&mut ui, "Comp 2")?;
+        scroll_click_w4(&mut ui, "×")?;
+        assert!(!ui.exists(&UiSelector::ByText("Comp 1".into())));
+        assert!(ui.exists(&UiSelector::ByText("Comp 2".into())));
+        scroll_click_w4(&mut ui, "Save Comp")?;
+        wait_w4_text(&mut ui, "Comp 3")?;
+        assert!(
+            ui.exists(&UiSelector::ByText("Comp 2".into()))
+                && ui.exists(&UiSelector::ByText("Comp 3".into())),
+            "Save Comp after deleting Comp 1 collided with Comp 2 instead of creating Comp 3"
+        );
+    }
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w4(&mut ui, "Agent")?;
+        click_w4(&mut ui, "Replay")?;
+        assert!(
+            !ui.exists(&UiSelector::ByTextContains("Macro replayed".into())),
+            "Replay before recording falsely reported Macro replayed success"
+        );
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("macro not found".into())),
+            "Replay before recording must surface actual error message"
+        );
+    }
+    {
+        let mut ui: UiAutomator<'_> = UiAutomator::new(studio.get_mut_app());
+        click_w4(&mut ui, "Video")?;
+        click_w4(&mut ui, "Audio")?;
+        click_w4(&mut ui, "Normalize -14 LUFS")?;
+        wait_w4_text(&mut ui, "-14.0 LUFS")?;
+        click_w4(&mut ui, "Measure LUFS")?;
+        wait_w4_idle(&mut ui)?;
+        assert!(
+            ui.exists(&UiSelector::ByTextContains("-14.0 LUFS".into())),
+            "Measure LUFS after Normalize -14 LUFS reverted instead of keeping normalized track gain"
+        );
+    }
     Ok(())
 }

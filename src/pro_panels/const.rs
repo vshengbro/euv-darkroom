@@ -228,6 +228,7 @@ pub(crate) const PRO_COMPS_TITLE: (&str, &str) = (
     "LAYER COMPS & SMART SELECT",
 );
 pub(crate) const PRO_COMP_SAVE: (&str, &str) = ("保存复合", "Save Comp");
+pub(crate) const PRO_COMP_PREFIX: &str = "Comp ";
 pub(crate) const PRO_COMP_APPLY: (&str, &str) = ("应用复合", "Apply Comp");
 pub(crate) const PRO_COMP_EMPTY: (&str, &str) = ("暂无已保存图层复合", "Save a Layer Comp first");
 pub(crate) const PRO_SEL_COLOR_RANGE: (&str, &str) = ("色彩范围", "Color Range");

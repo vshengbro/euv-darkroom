@@ -1571,8 +1571,16 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
     let loc: StudioLocale = d.extras.locale.get();
     let kf_param_idx: Signal<usize> = Signal::new(0);
     let kf_ease_idx: Signal<usize> = Signal::new(3);
-    let audio_gain: Signal<f32> = Signal::new(1.0);
-    let audio_pan: Signal<f32> = Signal::new(0.0);
+    let init_audio: (f32, f32) = d
+        .extras
+        .video
+        .get_untracked()
+        .get_project()
+        .get_audio_tracks()
+        .first()
+        .map_or((1.0, 0.0), |t: &AudioTrack| (t.get_gain(), t.get_pan()));
+    let audio_gain: Signal<f32> = Signal::new(init_audio.0);
+    let audio_pan: Signal<f32> = Signal::new(init_audio.1);
     let sub_tabs: NodeId = tabs(
         &[
             i18n::tr(loc, i18n::L_VS_TAB_EDIT),
@@ -2834,9 +2842,28 @@ fn video_audio_tab_panel(
                             }
                             let norm: Vec<f32> =
                                 AudioIo::normalize_loudness(&pcm, 2, sr, -14.0, -1.0)?;
-                            AudioIo::measure_loudness_pcm(&norm, 2, sr)
+                            let before_sq: f64 = pcm
+                                .iter()
+                                .map(|v: &f32| f64::from(*v) * f64::from(*v))
+                                .sum();
+                            let after_sq: f64 = norm
+                                .iter()
+                                .map(|v: &f32| f64::from(*v) * f64::from(*v))
+                                .sum();
+                            let ratio: f32 = if before_sq > 1.0e-12 {
+                                (after_sq / before_sq).sqrt() as f32
+                            } else {
+                                1.0
+                            };
+                            let target_gain: f32 = (g * ratio).clamp(0.05, 2.0);
+                            let rep: LoudnessReport = AudioIo::measure_loudness_pcm(&norm, 2, sr)?;
+                            Ok((rep, target_gain))
                         },
-                        move |rep: LoudnessReport| {
+                        move |(rep, target_gain): (LoudnessReport, f32)| {
+                            let _: bool = gain_sig.set(target_gain);
+                            mutate_primary_audio_track(d, move |t: &mut AudioTrack| {
+                                t.set_gain(target_gain);
+                            });
                             let _: bool = d.extras.video_lufs.set(Some(rep));
                             let msg: &str = i18n::t_untracked(d, VS_NORM_LUFS_DONE);
                             d.message(msg);

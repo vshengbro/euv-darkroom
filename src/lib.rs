@@ -49,8 +49,8 @@ use {
     canvas::*,
     controls::*,
     darkroom_agent::{
-        AgentEngine, AgentUiBridge, InMemoryUiBridge, McpServer, SessionEntry, ToolCatalog,
-        ToolDefinition, UiBridgeEvent, UiViewState,
+        AgentEngine, AgentUiBridge, InMemoryUiBridge, McpServer, SessionEntry, SessionPayload,
+        ToolCatalog, ToolDefinition, UiBridgeEvent, UiViewState,
     },
     darkroom_astro::{
         Astro, AutoStfOptions, Combine, CometOptions, DbeOptions, DeconvolveOptions,

@@ -32,7 +32,47 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
     let cal_r: Signal<f32> = Signal::new(0.08);
     let cal_g: Signal<f32> = Signal::new(0.0);
     let cal_b: Signal<f32> = Signal::new(-0.08);
-    let active_stock: Option<FilmStock> = d.extras.film_stock.get();
+    let film_pills: NodeId = dynamic(move || {
+        let active_stock: Option<FilmStock> = d.extras.film_stock.get();
+        vec![
+            equal_row(vec![
+                button(
+                    PRO_FILM_PORTRA,
+                    active_stock == Some(FilmStock::Portra400),
+                    move || apply_film_stock(d, FilmStock::Portra400),
+                ),
+                button(
+                    PRO_FILM_VELVIA,
+                    active_stock == Some(FilmStock::Velvia50),
+                    move || apply_film_stock(d, FilmStock::Velvia50),
+                ),
+            ]),
+            equal_row(vec![
+                button(
+                    PRO_FILM_KODA,
+                    active_stock == Some(FilmStock::Kodachrome64),
+                    move || apply_film_stock(d, FilmStock::Kodachrome64),
+                ),
+                button(
+                    PRO_FILM_CINESTILL,
+                    active_stock == Some(FilmStock::Cinestill800T),
+                    move || apply_film_stock(d, FilmStock::Cinestill800T),
+                ),
+            ]),
+            equal_row(vec![
+                button(
+                    PRO_FILM_TRIX,
+                    active_stock == Some(FilmStock::TriX400),
+                    move || apply_film_stock(d, FilmStock::TriX400),
+                ),
+                button(
+                    PRO_FILM_HP5,
+                    active_stock == Some(FilmStock::IlfordHp5),
+                    move || apply_film_stock(d, FilmStock::IlfordHp5),
+                ),
+            ]),
+        ]
+    });
     let cube_preview: NodeId = dynamic(move || {
         let preview: String = d.extras.cube_lut_preview.get();
         if preview.is_empty() {
@@ -54,42 +94,7 @@ pub(crate) fn pro_grade_panel(d: Desk) -> Vec<NodeId> {
             d.extras.pro_grade.set(false);
         }),
         title(i18n::tr(loc, PRO_FILM_TITLE)),
-        equal_row(vec![
-            button(
-                PRO_FILM_PORTRA,
-                active_stock == Some(FilmStock::Portra400),
-                move || apply_film_stock(d, FilmStock::Portra400),
-            ),
-            button(
-                PRO_FILM_VELVIA,
-                active_stock == Some(FilmStock::Velvia50),
-                move || apply_film_stock(d, FilmStock::Velvia50),
-            ),
-        ]),
-        equal_row(vec![
-            button(
-                PRO_FILM_KODA,
-                active_stock == Some(FilmStock::Kodachrome64),
-                move || apply_film_stock(d, FilmStock::Kodachrome64),
-            ),
-            button(
-                PRO_FILM_CINESTILL,
-                active_stock == Some(FilmStock::Cinestill800T),
-                move || apply_film_stock(d, FilmStock::Cinestill800T),
-            ),
-        ]),
-        equal_row(vec![
-            button(
-                PRO_FILM_TRIX,
-                active_stock == Some(FilmStock::TriX400),
-                move || apply_film_stock(d, FilmStock::TriX400),
-            ),
-            button(
-                PRO_FILM_HP5,
-                active_stock == Some(FilmStock::IlfordHp5),
-                move || apply_film_stock(d, FilmStock::IlfordHp5),
-            ),
-        ]),
+        film_pills,
         equal_row(vec![
             button(i18n::tr(loc, PRO_ORTON_BTN), false, move || {
                 d.filter(|img: &Rgba32FImage| Develop::orton_glow(img, 8, 0.35, 0.15));
@@ -589,7 +594,7 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
         equal_row(vec![
             button(i18n::tr(loc, PRO_COMP_SAVE), false, move || {
                 d.change(|current: &mut Document| {
-                    let cname: String = format!("Comp {}", current.layer_comps().len() + 1);
+                    let cname: String = next_layer_comp_name(current);
                     current.edit(Edit::SaveLayerComp(cname, String::new(), true, true, true))?;
                     Ok(DONE.into())
                 });
@@ -1484,6 +1489,33 @@ fn run_drizzle(d: Desk, scale: u32) {
         },
         move |next: Arc<Snapshot>| d.accept(next, true),
     );
+}
+
+/// Allocates the next non-colliding Layer Comp name (`Comp {max + 1}`) after any prior deletions.
+///
+/// # Arguments
+///
+/// - `&Document` - Active photo document.
+///
+/// # Returns
+///
+/// - `String`: Unique Layer Comp name guaranteed not to overwrite existing comps.
+fn next_layer_comp_name(doc: &Document) -> String {
+    let mut num: usize = doc
+        .layer_comps()
+        .iter()
+        .filter_map(|comp: &LayerComp| {
+            comp.get_name()
+                .strip_prefix(PRO_COMP_PREFIX)
+                .and_then(|s: &str| s.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    while doc.layer_comp(&format!("{PRO_COMP_PREFIX}{num}")).is_some() {
+        num = num.saturating_add(1);
+    }
+    format!("{PRO_COMP_PREFIX}{num}")
 }
 
 /// Applies a centered commercial Liquify quick preset stroke on the active layer.

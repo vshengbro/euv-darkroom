@@ -31,7 +31,7 @@ use {
 use {
     euv::{App, DrawCommand, KeyCode, KeyEvent, Modifiers, SystemEvent, WindowEvent, WindowId},
     euv_automation::{
-        AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator,
+        AiRect, AutomationError, UiAnomalyFinding, UiAnomalyReport, UiAnomalyRule, UiAutomator,
         UiE2eFlowV1, UiE2eLocator, UiE2eRecorder, UiE2eReplayer, UiE2eResultV1, UiE2eTargetV1,
         UiE2eVerdict, UiSelector, VerifyProtocolReportV1, VerifySuiteFilter, VerifyVerdict,
     },

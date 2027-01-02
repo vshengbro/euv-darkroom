@@ -33,8 +33,22 @@ impl AgentUiBridge for StudioUiBridge {
         fit_mode: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<UiViewState, String> {
+        let (resolved_zoom, resolved_px, resolved_py): (Option<f64>, Option<f64>, Option<f64>) =
+            match (zoom, fit_mode) {
+                (None, Some(UI_FIT_ACTUAL | UI_FIT_FIT)) => {
+                    (Some(1.0), pan_x.or(Some(0.0)), pan_y.or(Some(0.0)))
+                }
+                (None, Some(UI_FIT_FILL)) => (Some(1.25), pan_x.or(Some(0.0)), pan_y.or(Some(0.0))),
+                _ => (zoom, pan_x, pan_y),
+            };
         let mut guard: MutexGuard<'_, InMemoryUiBridge> = lock_bridge(self.get_inner());
-        guard.apply_view(zoom, pan_x, pan_y, fit_mode, session_id)
+        guard.apply_view(
+            resolved_zoom,
+            resolved_px,
+            resolved_py,
+            fit_mode,
+            session_id,
+        )
     }
 
     /// Validates and focuses a named Studio workspace or inspector panel.
