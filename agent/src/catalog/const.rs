@@ -1286,7 +1286,7 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         TOOL_TRANSFORM_LIQUIFY,
         "transform",
         "Apply single or multi-stroke Photoshop Liquify displacement (push, forward_warp, reconstruct, bloat, pucker, twirl_cw, twirl_ccw) to the active layer.",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"radius":{"type":"number","minimum":0.5,"maximum":512},"strength":{"type":"number","minimum":0,"maximum":2},"mode":{"$ref_schema":"LiquifyMode"},"strokes":{"type":"array","minItems":1,"items":{"$ref_schema":"LiquifyStroke"}},"filter":{"$ref_schema":"ResampleFilter"}}}"#,
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"points":{"$ref_schema":"PointList"},"radius":{"type":"number","minimum":0.5,"maximum":512},"strength":{"type":"number","minimum":0,"maximum":2},"mode":{"$ref_schema":"LiquifyMode"},"strokes":{"type":"array","minItems":1,"items":{"$ref_schema":"LiquifyStroke"}},"filter":{"$ref_schema":"ResampleFilter"}},"anyOf":[{"required":["strokes"]},{"required":["points","mode"]}]}"#,
     ),
     (
         TOOL_DEVELOP_ADJUST,
@@ -1982,7 +1982,7 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         TOOL_VIDEO_AUDIO_DSP,
         "video",
         "Configure non-destructive audio DSP rack (3-band EQ, compressor, limiter, gate, sidechain) on an audio track/clip, or run in-place DeEsser / StereoWidener AudioFilter DSP on interleaved PCM.",
-        r#"{"type":"object","properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"audio_clip_id":{"type":"integer","minimum":1},"effects":{"$ref_schema":"AudioEffects"},"filters":{"type":"array","minItems":1,"items":{"$ref_schema":"AudioFilter"}},"pcm_samples":{"type":"array","minItems":1,"items":{"type":"number"}},"channels":{"type":"integer","minimum":1,"maximum":16},"sample_rate":{"type":"integer","minimum":8000,"maximum":384000},"include_pcm":{"type":"boolean"}}}"#,
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"audio_clip_id":{"type":"integer","minimum":1},"effects":{"$ref_schema":"AudioEffects"},"filters":{"type":"array","minItems":1,"items":{"$ref_schema":"AudioFilter"}},"pcm_samples":{"type":"array","minItems":1,"items":{"type":"number"}},"channels":{"type":"integer","minimum":1,"maximum":16},"sample_rate":{"type":"integer","minimum":8000,"maximum":384000},"include_pcm":{"type":"boolean"}},"anyOf":[{"required":["effects","track_id"]},{"required":["effects","audio_clip_id"]},{"required":["pcm_samples","filters"]}]}"#,
     ),
     (
         TOOL_VIDEO_MEASURE_LOUDNESS_LUFS,

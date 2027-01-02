@@ -2023,7 +2023,7 @@ fn export_named_regions(
             let base: String = sanitize_export_stem(&raw_name);
             let mut candidate: String = base.clone();
             let mut seq: usize = 2;
-            while !used_stems.insert(candidate.clone()) {
+            while !used_stems.insert(candidate.to_ascii_lowercase()) {
                 candidate = format!("{base}_{seq}");
                 seq += 1;
             }

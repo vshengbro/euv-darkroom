@@ -113,6 +113,7 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_FORMATS_ENCODE_PSD_ICC
                 | TOOL_EXPORT_ARTBOARDS
                 | TOOL_EXPORT_SLICES
+                | TOOL_DEVELOP_EXPORT_CUBE_LUT
                 | TOOL_VIDEO_SAVE_PROJECT
                 | TOOL_VIDEO_REMOVE_CLIP
                 | TOOL_VIDEO_EXPORT
@@ -153,7 +154,6 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_VIDEO_SET_TRANSITION
                 | TOOL_VIDEO_SET_PROXY
                 | TOOL_VIDEO_APPLY_LAYOUT_PRESET
-                | TOOL_DEVELOP_EXPORT_CUBE_LUT
                 | TOOL_VIDEO_NORMALIZE_LOUDNESS
                 | TOOL_VIDEO_MIXDOWN_AUDIO
                 | TOOL_UI_SET_VIEW

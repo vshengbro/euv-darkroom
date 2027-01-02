@@ -177,3 +177,207 @@ fn validate_video_project_arg_paths(
     };
     sandbox::validate_timeline_project_paths(sandbox, &proj)
 }
+
+/// Reports whether a tool call requires a video timeline session given its argument payload.
+///
+/// # Arguments
+/// - `&str` - Dotted tool identifier.
+/// - `&Value` - Tool argument object.
+///
+/// # Returns
+/// `bool` - `true` when the tool targets a [`VideoSession`].
+pub(crate) fn tool_expects_video(tool: &str, args: &Value) -> bool {
+    if !tool.starts_with(PREFIX_VIDEO_TOOL) {
+        return false;
+    }
+    if matches!(
+        tool,
+        TOOL_VIDEO_CREATE
+            | TOOL_VIDEO_OPEN_PROJECT
+            | TOOL_VIDEO_IMPORT_EDL
+            | TOOL_VIDEO_PROBE
+            | TOOL_VIDEO_MEASURE_LOUDNESS_LUFS
+            | TOOL_VIDEO_AUDIO_WAVEFORM
+            | TOOL_VIDEO_DETECT_SILENCE_REGIONS
+            | TOOL_VIDEO_EXTRACT_FILMSTRIP
+            | TOOL_VIDEO_NORMALIZE_LOUDNESS
+            | TOOL_VIDEO_DETECT_BEATS
+            | TOOL_VIDEO_MIXDOWN_AUDIO
+            | TOOL_VIDEO_MATCH_CLIP_COLOR
+    ) {
+        return false;
+    }
+    if tool == TOOL_VIDEO_AUDIO_DSP
+        && args.get(KEY_ARG_PCM_SAMPLES).is_some()
+        && args.get(KEY_ARG_FILTERS).is_some()
+    {
+        return false;
+    }
+    if tool == TOOL_VIDEO_GENERATE_PROXY {
+        return args.get(KEY_ARG_ATTACH_CLIP_ID).is_some();
+    }
+    if tool == TOOL_VIDEO_DETECT_SCENE_CUTS {
+        return args.get(KEY_ARG_PATH).is_none();
+    }
+    true
+}
+
+/// Reports whether a tool call requires a photo document session given its argument payload.
+///
+/// # Arguments
+/// - `&str` - Dotted tool identifier.
+/// - `&Value` - Tool argument object.
+///
+/// # Returns
+/// `bool` - `true` when the tool targets a photo [`Document`].
+pub(crate) fn tool_expects_photo(tool: &str, args: &Value) -> bool {
+    if matches!(
+        tool,
+        TOOL_DEVELOP_RAW_OPEN
+            | TOOL_DEVELOP_EXPORT_CUBE_LUT
+            | TOOL_ASTRO_WCS_TRANSFORM
+            | TOOL_ASTRO_PROJECT_CATALOG_OBJECTS
+            | TOOL_ASTRO_REPROJECT_WCS_MOSAIC
+    ) {
+        return false;
+    }
+    if tool.starts_with(PREFIX_LAYER_TOOL)
+        || tool.starts_with(PREFIX_PAINT_TOOL)
+        || tool.starts_with(PREFIX_SELECTION_TOOL)
+        || tool.starts_with(PREFIX_SELECT_TOOL)
+        || tool.starts_with(PREFIX_TRANSFORM_TOOL)
+        || tool.starts_with(PREFIX_RETOUCH_TOOL)
+        || tool.starts_with(PREFIX_FILTER_TOOL)
+        || tool.starts_with(PREFIX_MASK_TOOL)
+        || tool.starts_with(PREFIX_VECTOR_TOOL)
+        || tool.starts_with(PREFIX_TEXT_TOOL)
+        || tool.starts_with(PREFIX_SMART_TOOL)
+        || tool.starts_with(PREFIX_LAYOUT_TOOL)
+        || tool.starts_with(PREFIX_COMP_TOOL)
+        || tool.starts_with(PREFIX_EXPORT_TOOL)
+        || tool.starts_with(PREFIX_DEVELOP_TOOL)
+        || tool.starts_with(PREFIX_ASTRO_TOOL)
+    {
+        return true;
+    }
+    if tool == TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE {
+        return args.get(KEY_ARG_SOURCE_SESSION_IDS).is_none();
+    }
+    matches!(
+        tool,
+        TOOL_SESSION_SAVE_PROJECT
+            | TOOL_SESSION_EXPORT_IMAGE
+            | TOOL_INSPECT_LAYER_OPAQUE_BOUNDS
+            | TOOL_INSPECT_LIGHT_METER
+            | TOOL_INSPECT_COVERAGE
+            | TOOL_FORMATS_EXPORT_PDF
+            | TOOL_FORMATS_EXPORT_SVG
+            | TOOL_FORMATS_EXPORT_ANIMATION
+            | TOOL_FORMATS_ENCODE_EXR
+            | TOOL_FORMATS_ENCODE_DNG
+            | TOOL_FORMATS_ENCODE_CMYK_TIFF
+            | TOOL_FORMATS_ENCODE_PSD_ICC
+    )
+}
+
+/// Registers any virtual photo or video sessions produced by a step during `pipeline.run(dry_run: true)`.
+///
+/// # Arguments
+/// - `usize` - Step index for deterministic virtual ID generation.
+/// - `&str` - Step tool identifier.
+/// - `&Value` - Step arguments object.
+/// - `Option<&str>` - Resolved target session ID for the step.
+/// - `&mut Option<String>` - Active pipeline session cursor updated when a step switches sessions.
+/// - `&mut BTreeMap<String, bool>` - Virtual session domain map (`true` = photo, `false` = video).
+///
+/// # Returns
+/// `Result<(), String>` - `Ok(())` or collision error (e.g., overwriting a video session with a photo output).
+pub(crate) fn register_dry_run_virtual_sessions(
+    idx: usize,
+    step_tool: &str,
+    step_args: &Value,
+    step_sid: Option<&str>,
+    current_sid: &mut Option<String>,
+    session_is_photo: &mut BTreeMap<String, bool>,
+) -> Result<(), String> {
+    if matches!(
+        step_tool,
+        TOOL_SESSION_CREATE_PHOTO
+            | TOOL_SESSION_OPEN_FILE
+            | TOOL_DEVELOP_RAW_OPEN
+            | TOOL_FORMATS_DECODE_TIFF_MULTIPAGE
+    ) {
+        let virtual_sid: String = step_sid
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{PREFIX_PHOTO_SESSION}dry-{idx}"));
+        session_is_photo.insert(virtual_sid.clone(), true);
+        *current_sid = Some(virtual_sid);
+        return Ok(());
+    }
+    if step_tool == TOOL_VIDEO_CREATE
+        || step_tool == TOOL_VIDEO_OPEN_PROJECT
+        || step_tool == TOOL_VIDEO_IMPORT_EDL
+    {
+        let virtual_sid: String = step_sid
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{PREFIX_VIDEO_SESSION}dry-{idx}"));
+        session_is_photo.insert(virtual_sid.clone(), false);
+        *current_sid = Some(virtual_sid);
+        return Ok(());
+    }
+    if step_tool == TOOL_ASTRO_REPROJECT_WCS_MOSAIC {
+        let virtual_sid: String = step_args
+            .get(KEY_ARG_OUTPUT_SESSION)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{PREFIX_PHOTO_SESSION}dry-{idx}"));
+        session_is_photo.insert(virtual_sid.clone(), true);
+        *current_sid = Some(virtual_sid);
+        return Ok(());
+    }
+    if step_tool == TOOL_VIDEO_MATCH_CLIP_COLOR {
+        let target_is_video: bool = step_sid
+            .and_then(|s: &str| session_is_photo.get(s))
+            .is_some_and(|&is_photo: &bool| !is_photo);
+        if let Some(out_sid) = step_args
+            .get(KEY_ARG_OUTPUT_SESSION)
+            .and_then(Value::as_str)
+        {
+            let out_is_video: bool = session_is_photo
+                .get(out_sid)
+                .is_some_and(|&is_photo: &bool| !is_photo);
+            if out_is_video || (target_is_video && step_sid == Some(out_sid)) {
+                return Err(ERR_DRY_VIDEO_OVERWRITE.to_string());
+            }
+            session_is_photo.insert(out_sid.to_string(), true);
+            *current_sid = Some(out_sid.to_string());
+        } else if target_is_video {
+            let virtual_sid: String = format!("{PREFIX_PHOTO_SESSION}dry-{idx}");
+            session_is_photo.insert(virtual_sid.clone(), true);
+            *current_sid = Some(virtual_sid);
+        }
+        return Ok(());
+    }
+    if step_tool == TOOL_SESSION_CLONE
+        && let Some(src) = step_sid
+        && let Some(&is_photo) = session_is_photo.get(src)
+        && let Some(dst) = step_args
+            .get(KEY_ARG_TARGET_SESSION)
+            .and_then(Value::as_str)
+    {
+        session_is_photo.insert(dst.to_string(), is_photo);
+    }
+    for aux_key in [
+        KEY_ARG_OUTPUT_SESSION,
+        KEY_ARG_SKY_MODEL_SESSION,
+        KEY_ARG_STARS_SESSION,
+        KEY_ARG_LOW_REJ_SESSION,
+        KEY_ARG_HIGH_REJ_SESSION,
+        KEY_ARG_TO_PHOTO_SESSION,
+    ] {
+        if let Some(aux_sid) = step_args.get(aux_key).and_then(Value::as_str) {
+            session_is_photo.insert(aux_sid.to_string(), true);
+        }
+    }
+    Ok(())
+}

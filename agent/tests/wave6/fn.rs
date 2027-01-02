@@ -1286,3 +1286,285 @@ fn wave6_real_media_dsc0148_nef_and_ride_mp4() {
         }
     }
 }
+
+#[test]
+fn wave6_bounce_dry_run_parity_case_insensitive_exports_video_guard_and_contracts() {
+    let dir: TempDir = tempdir().expect("tempdir");
+    let mut engine: AgentEngine = AgentEngine::new();
+    let img: Rgba32FImage = make_starfield_w6(32, 32, 0.0, 0.0, 0.12);
+    engine.attach_photo("p1".to_string(), Document::new(img.clone()).expect("p1"));
+    engine.attach_photo("p_ref".to_string(), Document::new(img).expect("p_ref"));
+    let vc: AgentResponse = engine.call(AgentRequest::new(
+        "video.create".to_string(),
+        Some("v1".to_string()),
+        json!({"name": "BounceVid", "width": 32, "height": 32, "fps": 10.0}),
+    ));
+    assert!(vc.get_ok());
+    let mut pcm: Vec<f32> = Vec::with_capacity(48000);
+    for i in 0..24000 {
+        let t: f32 = i as f32 / 24000.0;
+        let sig: f32 = 0.25 * (2.0 * PI * 440.0 * t).sin();
+        pcm.push(sig);
+        pcm.push(sig);
+    }
+    let wcs: Value = json!({
+        "crval1": 83.822, "crval2": -5.391,
+        "crpix1": 16.0, "crpix2": 16.0,
+        "cd1_1": -0.001, "cd1_2": 0.0, "cd2_1": 0.0, "cd2_2": 0.001
+    });
+    for (tool, args) in [
+        (
+            "video.match_clip_color",
+            json!({"reference_session_id": "p_ref", "strength": 0.5}),
+        ),
+        (
+            "video.normalize_loudness",
+            json!({"pcm_samples": pcm, "channels": 2, "sample_rate": 24000}),
+        ),
+        (
+            "video.detect_beats",
+            json!({"pcm_samples": pcm, "channels": 2, "sample_rate": 24000}),
+        ),
+        (
+            "video.mixdown_audio",
+            json!({"tracks": [{"pcm_samples": pcm, "gain": 0.8}], "channels": 2, "sample_rate": 24000}),
+        ),
+        (
+            "video.audio_dsp",
+            json!({"pcm_samples": pcm, "channels": 2, "sample_rate": 24000, "filters": [{"StereoWidener": {"width": 1.2, "mono_bass_hz": 120.0}}]}),
+        ),
+    ] {
+        let dry: AgentResponse = engine.call(AgentRequest::new(
+            "pipeline.run".to_string(),
+            Some("p1".to_string()),
+            json!({"dry_run": true, "steps": [{"tool": tool, "args": args}]}),
+        ));
+        assert!(
+            dry.get_ok(),
+            "dry_run false-reject on photo for {tool}: {:?}",
+            dry.error()
+        );
+    }
+    for (tool, args) in [
+        ("develop.export_cube_lut", json!({"size": 17})),
+        (
+            "astro.wcs_transform",
+            json!({"wcs": wcs, "direction": "pixel_to_sky", "points": [[16.0, 16.0]]}),
+        ),
+        (
+            "astro.project_catalog_objects",
+            json!({"wcs": wcs, "width": 32, "height": 32, "entries": []}),
+        ),
+    ] {
+        let dry: AgentResponse = engine.call(AgentRequest::new(
+            "pipeline.run".to_string(),
+            Some("v1".to_string()),
+            json!({"dry_run": true, "steps": [{"tool": tool, "args": args}]}),
+        ));
+        assert!(
+            dry.get_ok(),
+            "dry_run false-reject on video for {tool}: {:?}",
+            dry.error()
+        );
+    }
+    for (tool, args) in [
+        ("retouch.frequency_separation", json!({"radius": 3})),
+        ("filter.minimum", json!({"radius": 1})),
+        ("filter.maximum", json!({"radius": 1})),
+        ("filter.lens_blur", json!({"radius": 2.0})),
+        (
+            "export.artboards",
+            json!({"output_dir": dir.path().to_string_lossy()}),
+        ),
+        (
+            "export.slices",
+            json!({"output_dir": dir.path().to_string_lossy()}),
+        ),
+        (
+            "formats.encode_cmyk_tiff",
+            json!({"output_path": dir.path().join("bad.tiff").to_string_lossy()}),
+        ),
+        (
+            "formats.encode_psd_icc",
+            json!({"output_path": dir.path().join("bad.psd").to_string_lossy()}),
+        ),
+        ("inspect.layer_opaque_bounds", json!({})),
+    ] {
+        let dry: AgentResponse = engine.call(AgentRequest::new(
+            "pipeline.run".to_string(),
+            Some("v1".to_string()),
+            json!({"dry_run": true, "steps": [{"tool": tool, "args": args}]}),
+        ));
+        assert!(!dry.get_ok(), "dry_run false-accept on video for {tool}");
+    }
+    for (tool, args) in [
+        ("transform.liquify", json!({})),
+        ("video.audio_dsp", json!({})),
+        ("video.audio_dsp", json!({"effects": {}})),
+    ] {
+        let dry: AgentResponse = engine.call(AgentRequest::new(
+            "pipeline.run".to_string(),
+            Some("p1".to_string()),
+            json!({"dry_run": true, "steps": [{"tool": tool, "args": args}]}),
+        ));
+        assert!(
+            !dry.get_ok(),
+            "dry_run must reject incomplete args for {tool}"
+        );
+    }
+    let dry_virtual: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        Some("p1".to_string()),
+        json!({
+            "dry_run": true,
+            "steps": [
+                {"tool": "astro.extract_background_dbe", "args": {"sky_model_session_id": "v_sky"}},
+                {"tool": "filter.minimum", "args": {"session_id": "v_sky", "radius": 1}},
+                {"tool": "astro.reproject_wcs_mosaic", "args": {"panels": [{"session_id": "p1", "wcs": wcs}], "output_session_id": "v_mosaic"}},
+                {"tool": "filter.maximum", "args": {"session_id": "v_mosaic", "radius": 1}},
+                {"tool": "video.match_clip_color", "args": {"session_id": "v1", "reference_session_id": "p_ref", "output_session_id": "v_matched"}},
+                {"tool": "filter.minimum", "args": {"session_id": "v_matched", "radius": 1}}
+            ]
+        }),
+    ));
+    assert!(
+        dry_virtual.get_ok(),
+        "virtual photo session tracking: {:?}",
+        dry_virtual.error()
+    );
+    for (create_step, vsid) in [
+        (
+            json!({"tool": "astro.extract_background_dbe", "args": {"sky_model_session_id": "v_sky_neg"}}),
+            "v_sky_neg",
+        ),
+        (
+            json!({"tool": "astro.reproject_wcs_mosaic", "args": {"panels": [{"session_id": "p1", "wcs": wcs}], "output_session_id": "v_mosaic_neg"}}),
+            "v_mosaic_neg",
+        ),
+        (
+            json!({"tool": "video.match_clip_color", "args": {"session_id": "v1", "reference_session_id": "p_ref", "output_session_id": "v_matched_neg"}}),
+            "v_matched_neg",
+        ),
+    ] {
+        let dry_neg: AgentResponse = engine.call(AgentRequest::new(
+            "pipeline.run".to_string(),
+            Some("p1".to_string()),
+            json!({
+                "dry_run": true,
+                "steps": [
+                    create_step,
+                    {"tool": "video.audit_health", "args": {"session_id": vsid}}
+                ]
+            }),
+        ));
+        assert!(
+            !dry_neg.get_ok(),
+            "video tool must reject virtual photo session {vsid}"
+        );
+    }
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "layout.add_artboard".to_string(),
+                Some("p1".to_string()),
+                json!({"artboard": {"id": 1, "name": "Hero", "x": 0, "y": 0, "width": 8, "height": 8}}),
+            ))
+            .get_ok()
+    );
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "layout.add_artboard".to_string(),
+                Some("p1".to_string()),
+                json!({"artboard": {"id": 2, "name": "hero", "x": 0, "y": 0, "width": 16, "height": 16}}),
+            ))
+            .get_ok()
+    );
+    let case_dir: PathBuf = dir.path().join("case_ab");
+    let ab_res: AgentResponse = engine.call(AgentRequest::new(
+        "export.artboards".to_string(),
+        Some("p1".to_string()),
+        json!({"output_dir": case_dir.to_string_lossy(), "format": "png"}),
+    ));
+    assert!(ab_res.get_ok(), "case artboards: {:?}", ab_res.error());
+    assert_eq!(ab_res.get_result()["count"].as_u64(), Some(2));
+    let disk_entries: Vec<PathBuf> = fs::read_dir(&case_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e: DirEntry| e.path())
+        .collect();
+    assert_eq!(disk_entries.len(), 2);
+    let f0: &str = ab_res.get_result()["files"][0]["output_path"]
+        .as_str()
+        .expect("f0");
+    let f1: &str = ab_res.get_result()["files"][1]["output_path"]
+        .as_str()
+        .expect("f1");
+    assert_ne!(f0.to_ascii_lowercase(), f1.to_ascii_lowercase());
+    assert_eq!(
+        Formats::decode(&fs::read(f0).expect("r0"), "png").expect("d0")[0].dimensions(),
+        (8, 8)
+    );
+    assert_eq!(
+        Formats::decode(&fs::read(f1).expect("r1"), "png").expect("d1")[0].dimensions(),
+        (16, 16)
+    );
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "layout.add_slice".to_string(),
+                Some("p1".to_string()),
+                json!({"slice": {"id": 1, "name": "Card", "x": 0, "y": 0, "width": 6, "height": 6}}),
+            ))
+            .get_ok()
+    );
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "layout.add_slice".to_string(),
+                Some("p1".to_string()),
+                json!({"slice": {"id": 2, "name": "card", "x": 0, "y": 0, "width": 12, "height": 12}}),
+            ))
+            .get_ok()
+    );
+    let case_sl_dir: PathBuf = dir.path().join("case_sl");
+    let sl_res: AgentResponse = engine.call(AgentRequest::new(
+        "export.slices".to_string(),
+        Some("p1".to_string()),
+        json!({"output_dir": case_sl_dir.to_string_lossy(), "format": "png"}),
+    ));
+    assert!(sl_res.get_ok(), "case slices: {:?}", sl_res.error());
+    let sl_disk: Vec<PathBuf> = fs::read_dir(&case_sl_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e: DirEntry| e.path())
+        .collect();
+    assert_eq!(sl_disk.len(), 2);
+    let self_overwrite: AgentResponse = engine.call(AgentRequest::new(
+        "video.match_clip_color".to_string(),
+        Some("v1".to_string()),
+        json!({"reference_session_id": "p_ref", "output_session_id": "v1"}),
+    ));
+    assert!(!self_overwrite.get_ok());
+    assert!(engine.video_session("v1").is_some());
+    assert!(engine.photo_document("v1").is_none());
+    let dry_overwrite: AgentResponse = engine.call(AgentRequest::new(
+        "pipeline.run".to_string(),
+        Some("v1".to_string()),
+        json!({
+            "dry_run": true,
+            "steps": [{"tool": "video.match_clip_color", "args": {"reference_session_id": "p_ref", "output_session_id": "v1"}}]
+        }),
+    ));
+    assert!(!dry_overwrite.get_ok());
+    assert!(
+        ToolCatalog::annotations_for("develop.export_cube_lut").get_destructive_hint(),
+        "develop.export_cube_lut must have destructiveHint=true"
+    );
+    let bad_bpm: AgentResponse = engine.call(AgentRequest::new(
+        "video.detect_beats".to_string(),
+        None,
+        json!({"pcm_samples": pcm, "channels": 2, "sample_rate": 24000, "min_bpm": 200.0, "max_bpm": 60.0}),
+    ));
+    assert!(!bad_bpm.get_ok());
+}

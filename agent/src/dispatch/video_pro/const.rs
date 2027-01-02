@@ -116,3 +116,6 @@ pub(crate) const V_FORMAT_FFMPEG: &str = "ffmpeg";
 pub(crate) const ERR_AUDIO_DSP_ARGS: &str =
     "video.audio_dsp requires (track_id/audio_clip_id + effects) or (pcm_samples + filters)";
 pub(crate) const ERR_EMPTY_MIX_TRACKS: &str = "video.mixdown_audio requires at least one track";
+pub(crate) const ERR_MATCH_COLOR_VIDEO_COLLISION: &str =
+    "output_session_id cannot overwrite an existing video session";
+pub(crate) const ERR_INVALID_BPM_RANGE: &str = "min_bpm must be less than or equal to max_bpm";

@@ -30,7 +30,7 @@ use std::{
     collections::BTreeSet,
     env,
     f32::consts::PI,
-    fs,
+    fs::{self, DirEntry},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,

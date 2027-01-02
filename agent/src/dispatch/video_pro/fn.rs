@@ -1603,8 +1603,13 @@ fn video_match_clip_color(
     let ref_time_sec: f64 = opt_f64(args, K_REF_TIME_SEC, 0.0);
     let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
     let target_sid: String = engine.resolve_session_id(sid)?;
-    let ref_img: Rgba32FImage = render_any_session_frame(engine, ref_sid, ref_time_sec)?;
     let is_photo: bool = engine.photo_document(&target_sid).is_some();
+    if let Some(ref out_id) = output_sid_opt
+        && (engine.video_session(out_id).is_some() || (out_id == &target_sid && !is_photo))
+    {
+        return Err(ERR_MATCH_COLOR_VIDEO_COLLISION.to_string());
+    }
+    let ref_img: Rgba32FImage = render_any_session_frame(engine, ref_sid, ref_time_sec)?;
     if is_photo && output_sid_opt.is_none() {
         return mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
             let matched: Rgba32FImage =
@@ -1691,6 +1696,9 @@ fn video_detect_beats(args: &Value) -> Result<(Option<String>, u64, Value), Stri
     let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000);
     let min_bpm: f32 = opt_f32(args, K_MIN_BPM, 60.0);
     let max_bpm: f32 = opt_f32(args, K_MAX_BPM, 200.0);
+    if min_bpm > max_bpm {
+        return Err(ERR_INVALID_BPM_RANGE.to_string());
+    }
     let beats: Vec<f64> = AudioIo::detect_beats(&samples, sample_rate, channels, min_bpm, max_bpm);
     let est_bpm: Option<f64> = if beats.len() >= 2 {
         let mut diffs: Vec<f64> = beats
