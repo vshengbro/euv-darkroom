@@ -236,9 +236,9 @@ pub(crate) fn ciede2000_distance(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
     let c1: f64 = a1.hypot(b1);
     let c2: f64 = a2.hypot(b2);
     let c_bar: f64 = 0.5 * (c1 + c2);
-    let c_bar7: f64 = c_bar.powi(7);
-    let pow25_7: f64 = 25.0_f64.powi(7);
-    let g: f64 = 0.5 * (1.0 - (c_bar7 / (c_bar7 + pow25_7)).sqrt());
+    let c_bar2: f64 = c_bar * c_bar;
+    let c_bar7: f64 = c_bar2 * c_bar2 * c_bar2 * c_bar;
+    let g: f64 = 0.5 * (1.0 - (c_bar7 / (c_bar7 + CIEDE2000_POW25_7)).sqrt());
     let a1p: f64 = (1.0 + g) * a1;
     let a2p: f64 = (1.0 + g) * a2;
     let c1p: f64 = a1p.hypot(b1);
@@ -284,10 +284,13 @@ pub(crate) fn ciede2000_distance(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
         + 0.24 * (2.0 * h_bar_p).to_radians().cos()
         + 0.32 * (3.0 * h_bar_p + 6.0).to_radians().cos()
         - 0.20 * (4.0 * h_bar_p - 63.0).to_radians().cos();
-    let d_theta: f64 = 30.0 * (-((h_bar_p - 275.0) / 25.0).powi(2)).exp();
-    let c_bar_p7: f64 = c_bar_p.powi(7);
-    let r_c: f64 = 2.0 * (c_bar_p7 / (c_bar_p7 + pow25_7)).sqrt();
-    let l_minus_50_sq: f64 = (l_bar_p - 50.0).powi(2);
+    let d_theta_term: f64 = (h_bar_p - 275.0) / 25.0;
+    let d_theta: f64 = 30.0 * (-d_theta_term * d_theta_term).exp();
+    let c_bar_p2: f64 = c_bar_p * c_bar_p;
+    let c_bar_p7: f64 = c_bar_p2 * c_bar_p2 * c_bar_p2 * c_bar_p;
+    let r_c: f64 = 2.0 * (c_bar_p7 / (c_bar_p7 + CIEDE2000_POW25_7)).sqrt();
+    let l_minus_50: f64 = l_bar_p - 50.0;
+    let l_minus_50_sq: f64 = l_minus_50 * l_minus_50;
     let s_l: f64 = 1.0 + (0.015 * l_minus_50_sq) / (20.0 + l_minus_50_sq).sqrt();
     let s_c: f64 = 1.0 + 0.045 * c_bar_p;
     let s_h: f64 = 1.0 + 0.015 * c_bar_p * t;
@@ -298,4 +301,682 @@ pub(crate) fn ciede2000_distance(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
     (term_l * term_l + term_c * term_c + term_h * term_h + r_t * term_c * term_h)
         .max(0.0)
         .sqrt() as f32
+}
+
+/// Evaluate exact scalar IEC 61966-2-1 linear-to-sRGB transfer in `f32`.
+///
+/// # Arguments
+///
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+///
+/// - `f32` - Display sRGB value in `[0, 1]`.
+fn exact_linear_to_srgb_scalar(value: f32) -> f32 {
+    let clamped: f32 = value.clamp(0.0, 1.0);
+    if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Evaluate exact scalar linear-to-sRGB 8-bit quantization for LUT calibration.
+///
+/// # Arguments
+///
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+///
+/// - `u8` - Exact rounded 8-bit sRGB code.
+fn exact_linear_to_srgb_u8_scalar(value: f32) -> u8 {
+    (exact_linear_to_srgb_scalar(value) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Evaluate exact `f64` IEC 61966-2-1 sRGB-to-linear decode for LUT initialization.
+///
+/// # Arguments
+///
+/// - `f64` - Normalized display sRGB value in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `f32` - Scene-referred linear value.
+fn exact_srgb_to_linear_f64(value: f64) -> f32 {
+    let clamped: f64 = value.clamp(0.0, 1.0);
+    let lin: f64 = if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    };
+    lin as f32
+}
+
+/// Return the cached 256-entry 8-bit sRGB to linear lookup table.
+///
+/// # Returns
+///
+/// - `&'static [f32; 256]` - Static lookup table mapping `0..=255` to linear light.
+pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    SRGB_U8_TO_LINEAR_LUT.get_or_init(|| {
+        let mut table: [f32; 256] = [0.0; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = exact_srgb_to_linear_f64(i as f64 / 255.0);
+        }
+        table[0] = 0.0;
+        table[255] = 1.0;
+        table
+    })
+}
+
+/// Return the cached 65536-entry 16-bit sRGB to linear lookup table.
+///
+/// # Returns
+///
+/// - `&'static [f32; 65536]` - Static lookup table mapping `0..=65535` to linear light.
+pub(crate) fn srgb_u16_to_linear_lut() -> &'static [f32; 65536] {
+    SRGB_U16_TO_LINEAR_LUT.get_or_init(|| {
+        let mut vec_table: Vec<f32> = vec![0.0; 65536];
+        for (i, slot) in vec_table.iter_mut().enumerate() {
+            *slot = exact_srgb_to_linear_f64(i as f64 / 65535.0);
+        }
+        vec_table[0] = 0.0;
+        vec_table[65535] = 1.0;
+        match vec_table.into_boxed_slice().try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        }
+    })
+}
+
+/// Return the cached exact 0-ULP bucket-and-threshold LUT for linear-to-sRGB8 encoding.
+///
+/// # Returns
+///
+/// - `&'static SrgbU8Lut` - Static exact lookup table.
+pub(crate) fn linear_to_srgb_u8_lut() -> &'static SrgbU8Lut {
+    LINEAR_TO_SRGB_U8_LUT.get_or_init(|| {
+        let zero_bits: u32 = 0.0_f32.to_bits();
+        let one_bits: u32 = 1.0_f32.to_bits();
+        let mut code_thresh: [f32; 256] = [f32::INFINITY; 256];
+        code_thresh[0] = 0.0;
+        for target in 1..=255u8 {
+            let mut lo: u32 = zero_bits;
+            let mut hi: u32 = one_bits;
+            while lo < hi {
+                let mid: u32 = lo + (hi - lo) / 2;
+                let v: f32 = f32::from_bits(mid);
+                if exact_linear_to_srgb_u8_scalar(v) >= target {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            code_thresh[usize::from(target)] = f32::from_bits(lo);
+        }
+        let mut entries_vec: Vec<(f32, u8)> = vec![(f32::INFINITY, 0); SRGB_U8_LUT_LEN];
+        for (i, slot) in entries_vec.iter_mut().enumerate().take(SRGB_U8_LUT_BUCKETS) {
+            let left: f32 = i as f32 / SRGB_U8_LUT_BUCKETS as f32;
+            let code: u8 = exact_linear_to_srgb_u8_scalar(left);
+            let thresh: f32 = if code < 255 {
+                code_thresh[usize::from(code) + 1]
+            } else {
+                f32::INFINITY
+            };
+            *slot = (thresh, code);
+        }
+        entries_vec[SRGB_U8_LUT_BUCKETS] = (f32::INFINITY, 255);
+        let entries: Box<[(f32, u8); SRGB_U8_LUT_LEN]> =
+            match entries_vec.into_boxed_slice().try_into() {
+                Ok(arr) => arr,
+                Err(_) => unreachable!(),
+            };
+        SrgbU8Lut { entries }
+    })
+}
+
+/// Return the cached IEEE-754 float-bit lookup table for linear-to-sRGB encoding.
+///
+/// # Returns
+///
+/// - `&'static [f32; SRGB_F32_LUT_LEN]` - Static float-bit indexed sRGB curve table.
+pub(crate) fn linear_to_srgb_f32_lut() -> &'static [f32; SRGB_F32_LUT_LEN] {
+    LINEAR_TO_SRGB_F32_LUT.get_or_init(|| {
+        let mut vec_table: Vec<f32> = vec![0.0; SRGB_F32_LUT_LEN];
+        for (i, slot) in vec_table.iter_mut().enumerate() {
+            let bits: u32 = SRGB_F32_LUT_MIN_BITS + ((i as u32) << SRGB_F32_LUT_SHIFT);
+            let x: f64 = f64::from(f32::from_bits(bits));
+            *slot = (1.055 * x.powf(1.0 / 2.4) - 0.055) as f32;
+        }
+        vec_table[SRGB_F32_LUT_LEN - 1] = 1.0;
+        match vec_table.into_boxed_slice().try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        }
+    })
+}
+
+/// Return the cached uniform lookup table for sRGB-to-linear power-segment decoding.
+///
+/// # Returns
+///
+/// - `&'static [f32; SRGB_DEC_LUT_LEN]` - Static uniform sRGB decode table.
+pub(crate) fn srgb_to_linear_f32_lut() -> &'static [f32; SRGB_DEC_LUT_LEN] {
+    SRGB_TO_LINEAR_F32_LUT.get_or_init(|| {
+        let mut vec_table: Vec<f32> = vec![0.0; SRGB_DEC_LUT_LEN];
+        for (i, slot) in vec_table.iter_mut().enumerate() {
+            let x: f64 = i as f64 / SRGB_DEC_LUT_BUCKETS as f64;
+            *slot = ((x + 0.055) / 1.055).powf(2.4) as f32;
+        }
+        vec_table[SRGB_DEC_LUT_BUCKETS] = 1.0;
+        match vec_table.into_boxed_slice().try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        }
+    })
+}
+
+/// Quantize a linear channel to 8-bit sRGB with 0-ULP accuracy using a pre-fetched LUT.
+///
+/// # Arguments
+///
+/// - `&SrgbU8Lut` - Pre-fetched exact 8-bit sRGB LUT.
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+///
+/// - `u8` - Exact 8-bit display sRGB byte.
+pub(crate) fn linear_to_srgb_u8_with_lut(lut: &SrgbU8Lut, value: f32) -> u8 {
+    let clamped: f32 = value.clamp(0.0, 1.0);
+    let idx: usize = ((clamped * SRGB_U8_LUT_BUCKETS as f32) as usize).min(SRGB_U8_LUT_BUCKETS);
+    let (thresh, base): (f32, u8) = lut.entries[idx];
+    base + u8::from(clamped >= thresh)
+}
+
+/// Encode a linear channel to display sRGB `[0, 1]` using a pre-fetched float-bit LUT.
+///
+/// # Arguments
+///
+/// - `&[f32; SRGB_F32_LUT_LEN]` - Pre-fetched linear-to-sRGB float-bit LUT.
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+///
+/// - `f32` - Display sRGB channel in `[0, 1]`.
+pub(crate) fn linear_to_srgb_f32_with_lut(lut: &[f32; SRGB_F32_LUT_LEN], value: f32) -> f32 {
+    if value <= 0.0 || value.is_nan() {
+        return 0.0;
+    }
+    if value >= 1.0 {
+        return 1.0;
+    }
+    if value <= 0.003_130_8 {
+        return value * 12.92;
+    }
+    let offset: u32 = value.to_bits() - SRGB_F32_LUT_MIN_BITS;
+    let idx: usize = ((offset >> SRGB_F32_LUT_SHIFT) as usize).min(SRGB_F32_LUT_LEN - 2);
+    let frac: f32 = (offset & SRGB_F32_LUT_MASK) as f32 * SRGB_F32_LUT_FRAC_SCALE;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// Quantize a linear channel to 16-bit sRGB (`<= 1` ULP) using a pre-fetched float-bit LUT.
+///
+/// # Arguments
+///
+/// - `&[f32; SRGB_F32_LUT_LEN]` - Pre-fetched linear-to-sRGB float-bit LUT.
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+///
+/// - `u16` - Display 16-bit sRGB code.
+pub(crate) fn linear_to_srgb_u16_with_lut(lut: &[f32; SRGB_F32_LUT_LEN], value: f32) -> u16 {
+    (linear_to_srgb_f32_with_lut(lut, value) * 65535.0).round() as u16
+}
+
+/// Decode a display sRGB `[0, 1]` sample to linear light using a pre-fetched uniform LUT.
+///
+/// # Arguments
+///
+/// - `&[f32; SRGB_DEC_LUT_LEN]` - Pre-fetched sRGB decode LUT.
+/// - `f32` - Display sRGB channel value.
+///
+/// # Returns
+///
+/// - `f32` - Linear light channel in `[0, 1]`.
+pub(crate) fn srgb_to_linear_f32_with_lut(lut: &[f32; SRGB_DEC_LUT_LEN], value: f32) -> f32 {
+    if value <= 0.0 || value.is_nan() {
+        return 0.0;
+    }
+    if value >= 1.0 {
+        return 1.0;
+    }
+    if value <= 0.04045 {
+        return value / 12.92;
+    }
+    let scaled: f32 = value * SRGB_DEC_LUT_BUCKETS as f32;
+    let idx: usize = (scaled as usize).min(SRGB_DEC_LUT_BUCKETS - 1);
+    let frac: f32 = scaled - idx as f32;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// Compute a branchless, auto-vectorizable cube root accurate to `f32` precision via Halley iteration.
+///
+/// # Arguments
+///
+/// - `f32` - Finite input value (positive, negative, or zero).
+///
+/// # Returns
+///
+/// - `f32` - Real cube root with matching sign.
+pub(crate) fn fast_cbrt(value: f32) -> f32 {
+    let bits: u32 = value.to_bits();
+    let sign: u32 = bits & 0x8000_0000;
+    let abs_bits: u32 = bits & 0x7fff_ffff;
+    let is_normal: bool = abs_bits >= 0x0080_0000;
+    let safe_bits: u32 = if is_normal { abs_bits } else { 0x3f80_0000 };
+    let ax: f32 = f32::from_bits(safe_bits);
+    let guess_bits: u32 = ((u64::from(safe_bits) * 0x5555_5556) >> 32) as u32 + 0x2a51_7d47;
+    let y0: f32 = f32::from_bits(guess_bits);
+    let y0_3: f32 = y0 * y0 * y0;
+    let y1: f32 = y0 * (y0_3 + 2.0 * ax) / (2.0 * y0_3 + ax);
+    let y1_3: f32 = y1 * y1 * y1;
+    let y2: f32 = y1 * (y1_3 + 2.0 * ax) / (2.0 * y1_3 + ax);
+    if is_normal {
+        f32::from_bits(y2.to_bits() | sign)
+    } else {
+        0.0
+    }
+}
+
+/// Convert one linear sRGB triplet to OKLab using branchless Halley cube roots.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - Linear sRGB triplet.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Perceptual OKLab triplet `[L, a, b]`.
+pub(crate) fn linear_to_oklab_fast(rgb: [f32; 3]) -> [f32; 3] {
+    let l: f32 = 0.412_221_46 * rgb[0] + 0.536_332_55 * rgb[1] + 0.051_445_995 * rgb[2];
+    let m: f32 = 0.211_903_5 * rgb[0] + 0.680_699_5 * rgb[1] + 0.107_396_96 * rgb[2];
+    let s: f32 = 0.088_302_46 * rgb[0] + 0.281_718_84 * rgb[1] + 0.629_978_7 * rgb[2];
+    let l_: f32 = fast_cbrt(l);
+    let m_: f32 = fast_cbrt(m);
+    let s_: f32 = fast_cbrt(s);
+    [
+        0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+        1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+        0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+    ]
+}
+
+/// Convert one OKLab triplet back to linear sRGB.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - Perceptual OKLab triplet `[L, a, b]`.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Linear sRGB triplet.
+pub(crate) fn oklab_to_linear_fast(lab: [f32; 3]) -> [f32; 3] {
+    let l_: f32 = lab[0] + 0.396_337_78 * lab[1] + 0.215_803_76 * lab[2];
+    let m_: f32 = lab[0] - 0.105_561_346 * lab[1] - 0.063_854_17 * lab[2];
+    let s_: f32 = lab[0] - 0.089_484_18 * lab[1] - 1.291_485_5 * lab[2];
+    let l: f32 = l_ * l_ * l_;
+    let m: f32 = m_ * m_ * m_;
+    let s: f32 = s_ * s_ * s_;
+    [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
+}
+
+/// Convert a contiguous slice of packed RGBA8 pixels into linear RGBA32F pixels.
+///
+/// # Arguments
+///
+/// - `&[f32; 256]` - Pre-fetched sRGB8-to-linear LUT.
+/// - `&[u8]` - Packed RGBA8 input slice.
+/// - `&mut [f32]` - Packed linear RGBA32F output slice.
+pub(crate) fn srgb8_to_linear_rgba_chunk(lut: &[f32; 256], src: &[u8], dst: &mut [f32]) {
+    let inv_255: f32 = 1.0 / 255.0;
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = lut[usize::from(s[0])];
+        d[1] = lut[usize::from(s[1])];
+        d[2] = lut[usize::from(s[2])];
+        d[3] = f32::from(s[3]) * inv_255;
+    }
+}
+
+/// Convert a contiguous slice of packed linear RGBA32F pixels into packed RGBA8 sRGB pixels.
+///
+/// # Arguments
+///
+/// - `&SrgbU8Lut` - Pre-fetched exact 0-ULP linear-to-sRGB8 LUT.
+/// - `&[f32]` - Packed linear RGBA32F input slice.
+/// - `&mut [u8]` - Packed RGBA8 output slice.
+pub(crate) fn linear_rgba_to_srgb8_chunk(lut: &SrgbU8Lut, src: &[f32], dst: &mut [u8]) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = linear_to_srgb_u8_with_lut(lut, s[0]);
+        d[1] = linear_to_srgb_u8_with_lut(lut, s[1]);
+        d[2] = linear_to_srgb_u8_with_lut(lut, s[2]);
+        d[3] = (s[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+/// Convert a contiguous slice of packed linear RGBA32F pixels into packed RGBA16 sRGB pixels.
+///
+/// # Arguments
+///
+/// - `&[f32; SRGB_F32_LUT_LEN]` - Pre-fetched float-bit linear-to-sRGB LUT.
+/// - `&[f32]` - Packed linear RGBA32F input slice.
+/// - `&mut [u16]` - Packed RGBA16 output slice.
+pub(crate) fn linear_rgba_to_srgb16_chunk(
+    lut: &[f32; SRGB_F32_LUT_LEN],
+    src: &[f32],
+    dst: &mut [u16],
+) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = linear_to_srgb_u16_with_lut(lut, s[0]);
+        d[1] = linear_to_srgb_u16_with_lut(lut, s[1]);
+        d[2] = linear_to_srgb_u16_with_lut(lut, s[2]);
+        d[3] = (s[3].clamp(0.0, 1.0) * 65535.0).round() as u16;
+    }
+}
+
+/// Apply a 3x3 row-major matrix in place to RGB channels of RGBA pixels, preserving alpha.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `[[f32; 3]; 3]` - Row-major 3x3 color matrix.
+pub(crate) fn apply_matrix3_chunk(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]) {
+    let m00: f32 = matrix[0][0];
+    let m01: f32 = matrix[0][1];
+    let m02: f32 = matrix[0][2];
+    let m10: f32 = matrix[1][0];
+    let m11: f32 = matrix[1][1];
+    let m12: f32 = matrix[1][2];
+    let m20: f32 = matrix[2][0];
+    let m21: f32 = matrix[2][1];
+    let m22: f32 = matrix[2][2];
+    for px in pixels.iter_mut() {
+        let r: f32 = px[0];
+        let g: f32 = px[1];
+        let b: f32 = px[2];
+        px[0] = m00 * r + m01 * g + m02 * b;
+        px[1] = m10 * r + m11 * g + m12 * b;
+        px[2] = m20 * r + m21 * g + m22 * b;
+    }
+}
+
+/// Apply a transfer function across a contiguous `f32` chunk with hoisted mode dispatch.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Mutable channel sample chunk.
+/// - `TransferFunction` - Transfer curve to apply.
+/// - `bool` - Decode to linear when `true`, encode from linear when `false`.
+pub(crate) fn apply_transfer_chunk(values: &mut [f32], tf: TransferFunction, to_linear: bool) {
+    match (tf, to_linear) {
+        (TransferFunction::Srgb, true) => {
+            let lut: &'static [f32; SRGB_DEC_LUT_LEN] = srgb_to_linear_f32_lut();
+            for v in values.iter_mut() {
+                *v = srgb_to_linear_f32_with_lut(lut, *v);
+            }
+        }
+        (TransferFunction::Srgb, false) => {
+            let lut: &'static [f32; SRGB_F32_LUT_LEN] = linear_to_srgb_f32_lut();
+            for v in values.iter_mut() {
+                *v = linear_to_srgb_f32_with_lut(lut, *v);
+            }
+        }
+        (TransferFunction::SrgbExtended, true) => {
+            for v in values.iter_mut() {
+                *v = ColorMath::srgb_to_linear_extended(*v);
+            }
+        }
+        (TransferFunction::SrgbExtended, false) => {
+            for v in values.iter_mut() {
+                *v = ColorMath::linear_to_srgb_extended(*v);
+            }
+        }
+        (_, true) => {
+            for v in values.iter_mut() {
+                *v = transfer_to_linear(tf, *v);
+            }
+        }
+        (_, false) => {
+            for v in values.iter_mut() {
+                *v = transfer_from_linear(tf, *v);
+            }
+        }
+    }
+}
+
+/// Return the 3x3 matrix converting a working color space into linear sRGB.
+///
+/// # Arguments
+///
+/// - `WorkingColorSpace` - Source working color space.
+///
+/// # Returns
+///
+/// - `[[f32; 3]; 3]` - Row-major conversion matrix.
+pub(crate) fn working_space_to_srgb_matrix(space: WorkingColorSpace) -> [[f32; 3]; 3] {
+    match space {
+        WorkingColorSpace::LinearSrgb => IDENTITY_MAT3,
+        WorkingColorSpace::DisplayP3 => DISPLAY_P3_TO_SRGB,
+        WorkingColorSpace::AdobeRgb => ADOBE_RGB_TO_SRGB,
+        WorkingColorSpace::AcesCg => ACESCG_TO_SRGB,
+        WorkingColorSpace::Rec2020 => REC2020_TO_SRGB,
+    }
+}
+
+/// Return the 3x3 matrix converting linear sRGB into a working color space.
+///
+/// # Arguments
+///
+/// - `WorkingColorSpace` - Target working color space.
+///
+/// # Returns
+///
+/// - `[[f32; 3]; 3]` - Row-major conversion matrix.
+pub(crate) fn working_space_from_srgb_matrix(space: WorkingColorSpace) -> [[f32; 3]; 3] {
+    match space {
+        WorkingColorSpace::LinearSrgb => IDENTITY_MAT3,
+        WorkingColorSpace::DisplayP3 => SRGB_TO_DISPLAY_P3,
+        WorkingColorSpace::AdobeRgb => SRGB_TO_ADOBE_RGB,
+        WorkingColorSpace::AcesCg => SRGB_TO_ACESCG,
+        WorkingColorSpace::Rec2020 => SRGB_TO_REC2020,
+    }
+}
+
+/// Evaluate Stephen Hill's ACES RRT+ODT rational polynomial curve on one AP1 channel.
+///
+/// # Arguments
+///
+/// - `f32` - Non-negative AP1 linear channel value.
+///
+/// # Returns
+///
+/// - `f32` - Tone-mapped AP1 channel value.
+pub(crate) fn aces_rrt_odt_channel(value: f32) -> f32 {
+    let v: f32 = value.max(0.0);
+    let a: f32 = v * (v + 0.024_578_6) - 0.000_090_537;
+    let b: f32 = v * (0.983_729 * v + 0.432_951) + 0.238_081;
+    a / b
+}
+
+/// Evaluate Benjamin Wrensch's 6th-order polynomial AgX default contrast sigmoid on `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Normalized log2 AgX channel value in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `f32` - Sigmoid-mapped display-encoded value.
+pub(crate) fn agx_contrast_channel(x: f32) -> f32 {
+    let p: f32 =
+        (((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232;
+    p.clamp(0.0, 1.0)
+}
+
+/// Evaluate McCamy's cubic approximation for correlated color temperature from CIE 1931 `xy`.
+///
+/// # Arguments
+///
+/// - `f64` - CIE 1931 `x` chromaticity coordinate.
+/// - `f64` - CIE 1931 `y` chromaticity coordinate.
+///
+/// # Returns
+///
+/// - `f64` - Estimated correlated color temperature in Kelvin.
+pub(crate) fn cct_mccamy(x: f64, y: f64) -> f64 {
+    let denom: f64 = 0.1858 - y;
+    if denom.abs() <= 1.0e-9 {
+        return 6504.0;
+    }
+    let n: f64 = (x - 0.3320) / denom;
+    ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33
+}
+
+/// Evaluate Hernandez-Andres et al. (1999) exponential CCT approximation for high color temperatures.
+///
+/// # Arguments
+///
+/// - `f64` - CIE 1931 `x` chromaticity coordinate.
+/// - `f64` - CIE 1931 `y` chromaticity coordinate.
+///
+/// # Returns
+///
+/// - `f64` - Estimated correlated color temperature in Kelvin.
+pub(crate) fn cct_hernandez(x: f64, y: f64) -> f64 {
+    let denom: f64 = y - 0.1735;
+    if denom.abs() <= 1.0e-9 {
+        return 6504.0;
+    }
+    let n: f64 = (x - 0.3366) / denom;
+    let t: f64 = -949.863_15
+        + 6_253.803_38 * (-n / 0.921_59).exp()
+        + 28.705_99 * (-n / 0.200_39).exp()
+        + 0.000_04 * (-n / 0.071_25).exp();
+    if t > 50_000.0 {
+        let denom2: f64 = y - 0.1691;
+        if denom2.abs() <= 1.0e-9 {
+            return 50_000.0;
+        }
+        let n2: f64 = (x - 0.3356) / denom2;
+        36_284.489_53 + 0.002_28 * (-n2 / 0.078_61).exp() + 5.4535e-36 * (-n2 / 0.015_43).exp()
+    } else {
+        t
+    }
+}
+
+/// Check whether an RGB triplet lies within `[0, 1]^3` up to tolerance `eps`.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - RGB triplet to test.
+/// - `f32` - Non-negative boundary tolerance.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all three channels are in `[-eps, 1 + eps]`.
+pub(crate) fn rgb_in_unit_cube(rgb: [f32; 3], eps: f32) -> bool {
+    let lo: f32 = -eps;
+    let hi: f32 = 1.0 + eps;
+    (lo..=hi).contains(&rgb[0]) && (lo..=hi).contains(&rgb[1]) && (lo..=hi).contains(&rgb[2])
+}
+
+/// Evaluate exact 6-simplex tetrahedral interpolation inside a `.cube`-ordered 3D LUT (`R` fastest).
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Flattened 3D LUT lattice entries (`size^3` elements, `idx = (b * size + g) * size + r`).
+/// - `usize` - Lattice edge dimension (`>= 2`).
+/// - `[f32; 3]` - Normalized RGB coordinates in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Tetrahedrally interpolated RGB output.
+pub(crate) fn sample_lut_3d_tetrahedral_inner(
+    lut: &[[f32; 3]],
+    size: usize,
+    rgb: [f32; 3],
+) -> [f32; 3] {
+    let needed: usize = size.saturating_mul(size).saturating_mul(size);
+    if size < 2 || lut.len() < needed {
+        return rgb;
+    }
+    let max_cell: usize = size - 2;
+    let scale: f32 = (size - 1) as f32;
+    let rf: f32 = rgb[0].clamp(0.0, 1.0) * scale;
+    let gf: f32 = rgb[1].clamp(0.0, 1.0) * scale;
+    let bf: f32 = rgb[2].clamp(0.0, 1.0) * scale;
+    let r0: usize = (rf.floor() as usize).min(max_cell);
+    let g0: usize = (gf.floor() as usize).min(max_cell);
+    let b0: usize = (bf.floor() as usize).min(max_cell);
+    let dr: f32 = rf - r0 as f32;
+    let dg: f32 = gf - g0 as f32;
+    let db: f32 = bf - b0 as f32;
+    let stride_g: usize = size;
+    let stride_b: usize = size * size;
+    let base: usize = b0 * stride_b + g0 * stride_g + r0;
+    let c000: [f32; 3] = lut[base];
+    let c111: [f32; 3] = lut[base + stride_b + stride_g + 1];
+    let (v1, v2, w1, w2, w3): ([f32; 3], [f32; 3], f32, f32, f32) = if dr >= dg {
+        if dg >= db {
+            (lut[base + 1], lut[base + stride_g + 1], dr, dg, db)
+        } else if dr >= db {
+            (lut[base + 1], lut[base + stride_b + 1], dr, db, dg)
+        } else {
+            (lut[base + stride_b], lut[base + stride_b + 1], db, dr, dg)
+        }
+    } else if db > dg {
+        (
+            lut[base + stride_b],
+            lut[base + stride_b + stride_g],
+            db,
+            dg,
+            dr,
+        )
+    } else if db > dr {
+        (
+            lut[base + stride_g],
+            lut[base + stride_b + stride_g],
+            dg,
+            db,
+            dr,
+        )
+    } else {
+        (lut[base + stride_g], lut[base + stride_g + 1], dg, dr, db)
+    };
+    [
+        c000[0] + w1 * (v1[0] - c000[0]) + w2 * (v2[0] - v1[0]) + w3 * (c111[0] - v2[0]),
+        c000[1] + w1 * (v1[1] - c000[1]) + w2 * (v2[1] - v1[1]) + w3 * (c111[1] - v2[1]),
+        c000[2] + w1 * (v1[2] - c000[2]) + w2 * (v2[2] - v1[2]) + w3 * (c111[2] - v2[2]),
+    ]
 }

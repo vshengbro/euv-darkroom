@@ -39,3 +39,9 @@ pub struct ColorSample {
     #[get(type(copy))]
     pub(crate) ev_vs_gray: Option<f32>,
 }
+
+/// Exact 0-ULP bucket-and-threshold table for linear-to-sRGB8 quantization.
+pub(crate) struct SrgbU8Lut {
+    /// Interleaved `(threshold, base_code)` entries keeping both fields in one cache line.
+    pub(crate) entries: Box<[(f32, u8); SRGB_U8_LUT_LEN]>,
+}

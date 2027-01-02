@@ -129,4 +129,24 @@ impl BlendMode {
         }
         out
     }
+
+    /// Composite a full straight-alpha source row over a backdrop row with hoisted mode dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable backdrop straight RGBA row.
+    /// - `&[[f32; 4]]` - Source straight RGBA row.
+    /// - `Option<&[f32]>` - Optional per-pixel mask in `[0, 1]`.
+    /// - `f32` - Layer opacity in `[0, 1]`.
+    /// - `u32` - Pixel row coordinate (used for Dissolve).
+    pub fn composite_row(
+        self,
+        dst: &mut [[f32; 4]],
+        src: &[[f32; 4]],
+        mask: Option<&[f32]>,
+        opacity: f32,
+        y: u32,
+    ) {
+        composite_row_dispatch(self, dst, src, mask, opacity, y);
+    }
 }
