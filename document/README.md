@@ -4,7 +4,7 @@
 
 # darkroom-document
 
-**Layered linear-HDR Photoshop engine with groups, 10 layer styles, Smart Objects, vector/text layers, retouching, warps and lossless v4 projects.**
+**Layered linear-HDR Photoshop engine with 16-way sharded multi-project cache, zero-copy CoW forking, 10 layer styles, Smart Objects, vector/text and lossless v4 projects.**
 
 ![Crates.io](https://img.shields.io/badge/crates.io-unpublished-525866?style=flat-square)
 ![Docs.rs](https://img.shields.io/badge/docs.rs-local_only-525866?style=flat-square)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-`darkroom-document` owns straight-alpha linear RGBA32F documents and provides a thread-safe, copy-on-write layer stack with bounded 64-state undo/redo history, region-tiled caching, and lossless `.darkroom` v4 persistence (with full v1–v3 backwards compatibility). Capabilities include all 27 HDR-safe Photoshop blend modes, nested `LayerGroup` hierarchies (Pass Through and Normal isolation), 23 non-destructive `LayerAdjustment` and fill layer types, 10 composable `LayerStyle` effects (`DropShadow`, `InnerShadow`, `OuterGlow`, `InnerGlow`, `BevelEmboss`, `Satin`, `ColorOverlay`, `GradientOverlay`, `PatternOverlay`, `Stroke`) with shared `GlobalLight` and O(N) 2D EDT distance fields, RGB `BlendIfConfig` ramps, `LayerComp` snapshots, cubic Bezier `VectorPath`/`ShapeLayer`/`VectorMask` with boolean ops, editable `TextLayerData`, `SmartObject` containers with composable `SmartFilter` chains (including FFT-accelerated polygonal `LensBlur` and Van Herk `Minimum`/`Maximum`), `BrushPreset`, `MixerBrushConfig`, `PatternStamp`, multi-dab `CloneStampStroke`, Poisson `HealingBrushStroke`, `ContentAwareFill`, `FrequencySeparation`, `MatchColor`, `QuickSelect`, `SelectSubject`, Guided `EdgeDecontaminate`, `ColorRange`, `Luminosity`, multi-stop Linear/OKLab `GradientFillPro`, 7-mode `Liquify`, `PerspectiveWarp`, `MeshWarp`, `PuppetWarp`, tight `layer_opaque_bounds`, and `Artboard`/`Slice`/`Guide`/`GridConfig` export.
+`darkroom-document` owns straight-alpha linear RGBA32F documents and provides a thread-safe, copy-on-write layer stack with bounded 64-state undo/redo history, a 16-way sharded per-document render cache (`Document::doc_id`, `Document::evict_render_cache`, `Document::render_cache_stats` -> `RenderCacheStats`), O(1) zero-copy `Document::fork_cow()` branching, memory accounting and history compaction (`Document::memory_footprint_bytes`, `Document::compact_history_to_budget`), parallel multi-document batch rendering (`Document::render_batch_parallel`, `Document::render_region_batch_parallel`), and lossless `.darkroom` v4 persistence (with full v1–v3 backwards compatibility). Capabilities include all 27 HDR-safe Photoshop blend modes, nested `LayerGroup` hierarchies (Pass Through and Normal isolation), 23 non-destructive `LayerAdjustment` and fill layer types, 10 composable `LayerStyle` effects (`DropShadow`, `InnerShadow`, `OuterGlow`, `InnerGlow`, `BevelEmboss`, `Satin`, `ColorOverlay`, `GradientOverlay`, `PatternOverlay`, `Stroke`) with shared `GlobalLight` and O(N) 2D EDT distance fields, RGB `BlendIfConfig` ramps, `LayerComp` snapshots, cubic Bezier `VectorPath`/`ShapeLayer`/`VectorMask` with boolean ops, editable `TextLayerData`, `SmartObject` containers with composable `SmartFilter` chains (including FFT-accelerated polygonal `LensBlur` and Van Herk `Minimum`/`Maximum`), `BrushPreset`, `MixerBrushConfig`, `PatternStamp`, multi-dab `CloneStampStroke`, Poisson `HealingBrushStroke`, `ContentAwareFill`, `FrequencySeparation`, `MatchColor`, `QuickSelect`, `SelectSubject`, Guided `EdgeDecontaminate`, `ColorRange`, `Luminosity`, multi-stop Linear/OKLab `GradientFillPro`, 7-mode `Liquify`, `PerspectiveWarp`, `MeshWarp`, `PuppetWarp`, tight `layer_opaque_bounds`, and `Artboard`/`Slice`/`Guide`/`GridConfig` export.
 
 ## Installation
 
@@ -52,6 +52,13 @@ fn main() -> Result<(), String> {
     let bounds = document.layer_opaque_bounds(0)?;
     assert!(bounds.is_some());
 
+    let fork = document.fork_cow();
+    assert_ne!(fork.doc_id(), document.doc_id());
+    let rendered = Document::render_batch_parallel(&[&document, &fork]);
+    assert_eq!(rendered.len(), 2);
+    assert!(document.memory_footprint_bytes() > 0);
+    fork.evict_render_cache();
+
     let encoded = document.encode()?;
     let restored = Document::decode(&encoded)?;
     assert_eq!(restored.render(), document.render());
@@ -61,7 +68,7 @@ fn main() -> Result<(), String> {
 
 ### Document contract
 
-- **Thread safety and history**: `Document` is `Clone + Send + Sync`; cloning shares storage until an edit. History retains up to 64 snapshots via `undo()`, `redo()`, `history_position()`, and `seek_history(index)`. All edits are transactional: validation errors leave the document and history unchanged.
+- **Multi-project isolation and history**: `Document` is `Clone + Send + Sync`; `fork_cow()` shares immutable pixel buffers in O(1) with a fresh `doc_id()`, while the 16-way sharded render cache isolates concurrent projects with fair per-document quotas (`evict_render_cache()`, `render_cache_stats()`). History retains up to 64 snapshots via `undo()`, `redo()`, `history_position()`, `seek_history(index)`, and `compact_history_to_budget(max_bytes)`. All edits are transactional: validation errors leave the document and history unchanged.
 - **Layer model**: Layers are stored bottom-first with limits of 256 layers, 67,108,864 pixels per canvas, and 1 GiB encoded `.darkroom` v4 projects. RGB samples are finite linear HDR floats; alpha, opacity, fill opacity, mask density, and selection coverage are finite in `0..=1`.
 - **Non-destructive primitives**: `Document::render()`, `Document::render_region(x, y, w, h)`, `Document::sample_composite(x, y)`, `Document::meter()`, `Document::coverage_stats()`, `Document::coverage_preview(channel, max_side)`, `Document::layer_opaque_bounds(layer_index)`, `Document::export_artboards()`, and `Document::export_slices()` evaluate masks, clipping chains, groups, styles, adjustments, and Smart Filters consistently without mutating stored layer pixels.
 - **Serialization**: `Document::encode()` writes lossless Zlib-compressed v4 `.darkroom` payloads preserving full layer trees, styles, adjustments, vectors, text, Smart Objects, Layer Comps, artboards, slices, and guides; `Document::decode()` opens v1–v4 projects with full bounds and finiteness validation.
