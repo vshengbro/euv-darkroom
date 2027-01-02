@@ -386,4 +386,37 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
     let pois_hdr_patch: Rgba32FImage =
         ImageMath::solve_poisson_blend_rgba(&blk_img, &max_img, &half_mask, true).unwrap();
     assert!(pois_hdr_patch.as_raw().iter().all(|v: &f32| v.is_finite()));
+    for (global_cap, owner_cap) in [
+        (0_u64, 0_u64),
+        (0, 64),
+        (64, 0),
+        (1, 1),
+        (16, 8),
+        (128, 256),
+        (u64::MAX, u64::MAX),
+    ] {
+        let fcache: ShardedOwnerCache<u64, u64> = ShardedOwnerCache::new(global_cap, owner_cap);
+        for owner_id in [0_u64, 1, 15, 16, u64::MAX] {
+            for size in [0_u64, 1, 7, 16, 128, u64::MAX] {
+                let _ok: bool = fcache.insert(owner_id, size, owner_id ^ size, size);
+                assert!(fcache.used_bytes() <= global_cap);
+                assert!(fcache.owner_bytes(owner_id) <= owner_cap.min(global_cap));
+            }
+            let _purged: usize = fcache.evict_owner(owner_id);
+            assert_eq!(fcache.owner_bytes(owner_id), 0);
+        }
+        assert_eq!(fcache.used_bytes(), 0);
+        let fbudget: MemoryBudget = MemoryBudget::new(global_cap);
+        let ratio: f64 = fbudget.pressure_ratio();
+        assert!(ratio.is_finite() && (0.0..=1.0).contains(&ratio));
+        for owner_id in [0_u64, 1, u64::MAX] {
+            let _ok: bool = fbudget.try_reserve(owner_id, owner_cap);
+            assert!(fbudget.used_bytes() <= global_cap);
+            let _freed: u64 = fbudget.release(owner_id, u64::MAX);
+            assert_eq!(fbudget.owner_usage(owner_id), 0);
+        }
+        assert_eq!(fbudget.used_bytes(), 0);
+    }
+    let fsched: ParallelScheduler = ParallelScheduler::new(0, 0);
+    assert_eq!(fsched.run_bounded(|| 5_u32), 5);
 }
