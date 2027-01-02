@@ -2692,6 +2692,72 @@ fn solve_poisson_blend_rgba_converges_below_1e4_residual_and_matches_analytical_
 }
 
 #[test]
+fn solve_poisson_blend_rgba_converges_on_full_canvas_mixed_and_single_anchor_masks() {
+    let nw: u32 = 96;
+    let nh: u32 = 80;
+    let n_tgt: Rgba32FImage = Rgba32FImage::from_fn(nw, nh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / nw as f32;
+        let fy: f32 = y as f32 / nh as f32;
+        Rgba([
+            0.3 + 0.4 * (fx * 9.0).sin() * (fy * 7.0).cos(),
+            0.5 + 0.25 * fx - 0.15 * fy,
+            0.2 + 0.3 * fy * fy,
+            1.0,
+        ])
+    });
+    let n_src: Rgba32FImage = Rgba32FImage::from_fn(nw, nh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / nw as f32;
+        let fy: f32 = y as f32 / nh as f32;
+        Rgba([
+            0.6 + 0.25 * (fx * 13.0).cos() + 0.15 * (fy * 11.0).sin(),
+            0.2 + 0.35 * (fx + fy),
+            0.7 - 0.2 * (fx * 5.0).sin(),
+            1.0,
+        ])
+    });
+    let full_mask: Vec<bool> = vec![true; (nw * nh) as usize];
+    let full_mixed: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&n_tgt, &n_src, &full_mask, true).unwrap();
+    let res_full_mixed: f64 =
+        oracle_poisson_max_residual(&n_tgt, &n_src, &full_mixed, &full_mask, true);
+    assert!(
+        res_full_mixed < 1.0e-4,
+        "full-canvas mixed Poisson residual too high: {res_full_mixed}"
+    );
+    let mut one_pin_mask: Vec<bool> = vec![true; (nw * nh) as usize];
+    one_pin_mask[0] = false;
+    for mixed in [false, true] {
+        let pin_out: Rgba32FImage =
+            ImageMath::solve_poisson_blend_rgba(&n_tgt, &n_src, &one_pin_mask, mixed).unwrap();
+        let res_pin: f64 =
+            oracle_poisson_max_residual(&n_tgt, &n_src, &pin_out, &one_pin_mask, mixed);
+        assert!(
+            res_pin < 1.0e-4,
+            "all-but-one-pixel Poisson (mixed={mixed}) residual too high: {res_pin}"
+        );
+        if !mixed {
+            let pin_t: [f32; 4] = n_tgt.get_pixel(0, 0).0;
+            let pin_s: [f32; 4] = n_src.get_pixel(0, 0).0;
+            let mut max_shift_err: f32 = 0.0;
+            for y in 0..nh {
+                for x in 0..nw {
+                    let g: [f32; 4] = pin_out.get_pixel(x, y).0;
+                    let s: [f32; 4] = n_src.get_pixel(x, y).0;
+                    for c in 0..3 {
+                        let exp: f32 = s[c] + (pin_t[c] - pin_s[c]);
+                        max_shift_err = max_shift_err.max((g[c] - exp).abs());
+                    }
+                }
+            }
+            assert!(
+                max_shift_err < 1.0e-4,
+                "all-but-one-pixel exact source+const shift mismatch: {max_shift_err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn math_wave6_perf_benchmark() {
     let (w4, h4): (usize, usize) = if cfg!(debug_assertions) {
         (128, 72)

@@ -7816,26 +7816,23 @@ pub(crate) fn warp_lens_distortion_rgba_inner(
     Rgba32FImage::from_raw(w_u, h_u, out_raw).ok_or_else(|| ERROR_EMPTY_IMAGE.to_owned())
 }
 
-/// Build the multi-grid Poisson level hierarchy from the fine masked bounding box down to coarse grids.
+/// Build the exact 2x2 Galerkin aggregation multi-grid hierarchy (`A_c = P^T A_f P`) preserving every Dirichlet anchor and Neumann edge.
 ///
 /// # Arguments
 ///
 /// - `&[bool]` - Full image edit mask (`w * h`).
 /// - `(usize, usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, bw, bh)`.
-/// - `bool` - When `true`, anchor the first active cell to `u = 0` so pure-Neumann domains remain SPD.
-/// - `bool` - When `true`, populate only `f32` degree arrays; otherwise populate `f64` degree arrays.
+/// - `bool` - When `true`, populate only `f32` operator arrays; otherwise populate `f64` arrays.
 ///
 /// # Returns
 ///
-/// - `Vec<PoissonLevel>` - Multi-grid levels ordered fine-to-coarse.
+/// - `Vec<PoissonLevel>` - Multi-grid levels ordered fine-to-coarse down to `<= 2x2`.
 fn build_poisson_hierarchy(
     mask: &[bool],
     bbox: (usize, usize, usize, usize, usize, usize),
-    anchor_first: bool,
     use_f32: bool,
 ) -> Vec<PoissonLevel> {
     let (w, h, bx0, by0, bw, bh): (usize, usize, usize, usize, usize, usize) = bbox;
-    let neumann: [bool; 4] = [bx0 == 0, bx0 + bw == w, by0 == 0, by0 + bh == h];
     let stride: usize = bw + 2;
     let cells: usize = stride * (bh + 2);
     let mut active: Vec<u8> = vec![0; cells];
@@ -7860,7 +7857,8 @@ fn build_poisson_hierarchy(
         Vec::new()
     };
     let mut full_interior_row: Vec<bool> = vec![false; bh + 2];
-    let mut anchored: bool = !anchor_first;
+    let mut active_count: usize = 0;
+    let mut first_active: usize = 0;
     for (gy, row_flag) in full_interior_row
         .iter_mut()
         .enumerate()
@@ -7872,12 +7870,11 @@ fn build_poisson_hierarchy(
         for gx in 1..=bw {
             let img_x: usize = bx0 + gx - 1;
             if mask[img_y * w + img_x] {
-                if !anchored {
-                    anchored = true;
-                    all_deg4 = false;
-                    continue;
-                }
                 let idx: usize = gy * stride + gx;
+                if active_count == 0 {
+                    first_active = idx;
+                }
+                active_count += 1;
                 active[idx] = 1;
                 let mut d: usize = 0;
                 if img_x > 0 {
@@ -7914,19 +7911,22 @@ fn build_poisson_hierarchy(
     levels.push(PoissonLevel {
         bw,
         bh,
+        active_count,
+        first_active,
         active,
         deg,
         inv_deg,
+        weights: Vec::new(),
         deg_f32,
         inv_deg_f32,
+        weights_f32: Vec::new(),
         full_interior_row,
-        neumann,
     });
-    while levels[levels.len() - 1].bw >= 5 && levels[levels.len() - 1].bh >= 5 {
+    while levels[levels.len() - 1].bw.max(levels[levels.len() - 1].bh) > 2 {
         let fine: &PoissonLevel = &levels[levels.len() - 1];
         let f_stride: usize = fine.bw + 2;
-        let cw: usize = (fine.bw - 1) / 2;
-        let ch: usize = (fine.bh - 1) / 2;
+        let cw: usize = fine.bw.div_ceil(2);
+        let ch: usize = fine.bh.div_ceil(2);
         let c_stride: usize = cw + 2;
         let c_cells: usize = c_stride * (ch + 2);
         let mut c_active: Vec<u8> = vec![0; c_cells];
@@ -7940,6 +7940,11 @@ fn build_poisson_hierarchy(
         } else {
             vec![0.0; c_cells]
         };
+        let mut c_weights: Vec<[f64; 4]> = if use_f32 {
+            Vec::new()
+        } else {
+            vec![[0.0; 4]; c_cells]
+        };
         let mut c_deg_f32: Vec<f32> = if use_f32 {
             vec![0.0; c_cells]
         } else {
@@ -7950,56 +7955,123 @@ fn build_poisson_hierarchy(
         } else {
             Vec::new()
         };
-        let mut c_full_row: Vec<bool> = vec![false; ch + 2];
+        let mut c_weights_f32: Vec<[f32; 4]> = if use_f32 {
+            vec![[0.0; 4]; c_cells]
+        } else {
+            Vec::new()
+        };
+        let is_lvl0: bool = levels.len() == 1;
         let mut c_count: usize = 0;
-        for (cy, row_flag) in c_full_row.iter_mut().enumerate().take(ch + 1).skip(1) {
-            let fy: usize = cy * 2;
-            let mut all_deg4: bool = true;
+        let mut c_first: usize = 0;
+        for cy in 1..=ch {
+            let fy0: usize = 2 * cy - 1;
+            let c_row: usize = cy * c_stride;
             for cx in 1..=cw {
-                let fx: usize = cx * 2;
-                let mut all_on: bool = true;
-                for dy in 0..3 {
-                    let row_off: usize = (fy + dy - 1) * f_stride;
-                    for dx in 0..3 {
-                        if fine.active[row_off + (fx + dx - 1)] == 0 {
-                            all_on = false;
+                let fx0: usize = 2 * cx - 1;
+                let mut on: bool = false;
+                let mut d_dir_sum: f64 = 0.0;
+                let mut wl_sum: f64 = 0.0;
+                let mut wr_sum: f64 = 0.0;
+                let mut wu_sum: f64 = 0.0;
+                let mut wd_sum: f64 = 0.0;
+                for dy in 0..2 {
+                    let fy: usize = fy0 + dy;
+                    if fy > fine.bh {
+                        continue;
+                    }
+                    let f_row: usize = fy * f_stride;
+                    for dx in 0..2 {
+                        let fx: usize = fx0 + dx;
+                        if fx > fine.bw {
+                            continue;
+                        }
+                        let f_idx: usize = f_row + fx;
+                        if fine.active[f_idx] == 0 {
+                            continue;
+                        }
+                        on = true;
+                        let (f_deg, wl, wr, wu, wd): (f64, f64, f64, f64, f64) = if is_lvl0 {
+                            let fd: f64 = if use_f32 {
+                                f64::from(fine.deg_f32[f_idx])
+                            } else {
+                                fine.deg[f_idx]
+                            };
+                            (
+                                fd,
+                                if fine.active[f_idx - 1] != 0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                                if fine.active[f_idx + 1] != 0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                                if fine.active[f_idx - f_stride] != 0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                                if fine.active[f_idx + f_stride] != 0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                            )
+                        } else if use_f32 {
+                            let wf: [f32; 4] = fine.weights_f32[f_idx];
+                            (
+                                f64::from(fine.deg_f32[f_idx]),
+                                f64::from(wf[0]),
+                                f64::from(wf[1]),
+                                f64::from(wf[2]),
+                                f64::from(wf[3]),
+                            )
+                        } else {
+                            let wd_v: [f64; 4] = fine.weights[f_idx];
+                            (fine.deg[f_idx], wd_v[0], wd_v[1], wd_v[2], wd_v[3])
+                        };
+                        let d_dir: f64 = (f_deg - (wl + wr + wu + wd)).max(0.0);
+                        d_dir_sum += d_dir;
+                        if dx == 0 && cx > 1 {
+                            wl_sum += wl;
+                        }
+                        if dx == 1 && cx < cw {
+                            wr_sum += wr;
+                        }
+                        if dy == 0 && cy > 1 {
+                            wu_sum += wu;
+                        }
+                        if dy == 1 && cy < ch {
+                            wd_sum += wd;
                         }
                     }
                 }
-                if all_on {
-                    let c_idx: usize = cy * c_stride + cx;
-                    c_active[c_idx] = 1;
-                    let mut d: usize = 0;
-                    if cx > 1 || !fine.neumann[0] {
-                        d += 1;
-                    }
-                    if cx < cw || !fine.neumann[1] {
-                        d += 1;
-                    }
-                    if cy > 1 || !fine.neumann[2] {
-                        d += 1;
-                    }
-                    if cy < ch || !fine.neumann[3] {
-                        d += 1;
-                    }
-                    if d != 4 {
-                        all_deg4 = false;
-                    }
-                    if d > 0 {
-                        if use_f32 {
-                            c_deg_f32[c_idx] = d as f32;
-                            c_inv_deg_f32[c_idx] = 1.0 / d as f32;
-                        } else {
-                            c_deg[c_idx] = d as f64;
-                            c_inv_deg[c_idx] = 1.0 / d as f64;
-                        }
+                if on {
+                    let c_idx: usize = c_row + cx;
+                    if c_count == 0 {
+                        c_first = c_idx;
                     }
                     c_count += 1;
-                } else {
-                    all_deg4 = false;
+                    c_active[c_idx] = 1;
+                    let d_tot: f64 = d_dir_sum + wl_sum + wr_sum + wu_sum + wd_sum;
+                    if use_f32 {
+                        c_weights_f32[c_idx] =
+                            [wl_sum as f32, wr_sum as f32, wu_sum as f32, wd_sum as f32];
+                        c_deg_f32[c_idx] = d_tot as f32;
+                        if d_tot > 0.0 {
+                            c_inv_deg_f32[c_idx] = (1.0 / d_tot) as f32;
+                        }
+                    } else {
+                        c_weights[c_idx] = [wl_sum, wr_sum, wu_sum, wd_sum];
+                        c_deg[c_idx] = d_tot;
+                        if d_tot > 0.0 {
+                            c_inv_deg[c_idx] = 1.0 / d_tot;
+                        }
+                    }
                 }
             }
-            *row_flag = all_deg4;
         }
         if c_count == 0 {
             break;
@@ -8007,61 +8079,134 @@ fn build_poisson_hierarchy(
         levels.push(PoissonLevel {
             bw: cw,
             bh: ch,
+            active_count: c_count,
+            first_active: c_first,
             active: c_active,
             deg: c_deg,
             inv_deg: c_inv_deg,
+            weights: c_weights,
             deg_f32: c_deg_f32,
             inv_deg_f32: c_inv_deg_f32,
-            full_interior_row: c_full_row,
-            neumann: fine.neumann,
+            weights_f32: c_weights_f32,
+            full_interior_row: Vec::new(),
         });
     }
     levels
 }
 
-/// Run Red-Black Gauss-Seidel / SOR relaxation sweeps on one Poisson multi-grid level.
+/// Subtract the arithmetic mean over active cells of `v` in `f64` for pure-Neumann subspace projection.
 ///
 /// # Arguments
 ///
-/// - `&PoissonLevel` - Grid topology and reciprocal degrees.
-/// - `&mut [f64]` - Unknown correction field `u` (padded with zero sentinel ring).
+/// - `&PoissonLevel` - Level 0 grid topology and active count.
+/// - `&mut [f64]` - Vector projected in place onto the zero-mean subspace.
+fn poisson_project_zero_mean_f64(lvl: &PoissonLevel, v: &mut [f64]) {
+    if lvl.active_count == 0 {
+        return;
+    }
+    let stride: usize = lvl.bw + 2;
+    let mut sum: f64 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                sum += v[idx];
+            }
+        }
+    }
+    let mean: f64 = sum / lvl.active_count as f64;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                v[idx] -= mean;
+            }
+        }
+    }
+}
+
+/// Subtract the arithmetic mean over active cells of `v` in `f32` (with `f64` accumulator) for pure-Neumann projection.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Level 0 grid topology and active count.
+/// - `&mut [f32]` - Vector projected in place onto the zero-mean subspace.
+fn poisson_project_zero_mean_f32(lvl: &PoissonLevel, v: &mut [f32]) {
+    if lvl.active_count == 0 {
+        return;
+    }
+    let stride: usize = lvl.bw + 2;
+    let mut sum: f64 = 0.0;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                sum += f64::from(v[idx]);
+            }
+        }
+    }
+    let mean: f32 = (sum / lvl.active_count as f64) as f32;
+    for gy in 1..=lvl.bh {
+        let row_off: usize = gy * stride;
+        for gx in 1..=lvl.bw {
+            let idx: usize = row_off + gx;
+            if lvl.active[idx] != 0 {
+                v[idx] -= mean;
+            }
+        }
+    }
+}
+
+/// Run Red-Black Gauss-Seidel relaxation sweeps on one `f64` Galerkin Poisson level.
+///
+/// # Arguments
+///
+/// - `&PoissonLevel` - Grid topology, diagonal, and coarse Galerkin coupling weights.
+/// - `&mut [f64]` - Unknown field `u` (padded with zero sentinel ring).
 /// - `&[f64]` - Right-hand side `b` (padded).
-/// - `usize` - Number of full Red+Black sweeps.
-/// - `f64` - SOR relaxation factor (`1.0` for standard Gauss-Seidel).
-/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for symmetric preconditioning.
+/// - `usize` - Number of Red+Black sweeps.
+/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for exact symmetry.
+/// - `bool` - When `true`, add `+1.0` to `first_active`'s diagonal so a pure-Neumann coarsest level is SPD.
 fn poisson_smooth_rb(
     lvl: &PoissonLevel,
     u: &mut [f64],
     b: &[f64],
     iters: usize,
-    omega: f64,
     reverse: bool,
+    pin_coarsest: bool,
 ) {
     let bw: usize = lvl.bw;
     let bh: usize = lvl.bh;
     let stride: usize = bw + 2;
-    let use_sor: bool = (omega - 1.0).abs() > 1.0e-9;
-    let one_m_w: f64 = 1.0 - omega;
+    let weighted: bool = !lvl.weights.is_empty();
     let colors: [usize; 2] = if reverse { [1, 0] } else { [0, 1] };
     for _ in 0..iters {
         for color in colors {
             for gy in 1..=bh {
                 let row_off: usize = gy * stride;
-                let gx_start: usize = 1 + ((gy + color) & 1);
-                let mut gx: usize = gx_start;
+                let mut gx: usize = 1 + ((gy + color) & 1);
                 while gx <= bw {
                     let idx: usize = row_off + gx;
                     if lvl.active[idx] != 0 {
-                        let inv_d: f64 = lvl.inv_deg[idx];
+                        let inv_d: f64 = if pin_coarsest && idx == lvl.first_active {
+                            1.0 / (lvl.deg[idx] + 1.0)
+                        } else {
+                            lvl.inv_deg[idx]
+                        };
                         if inv_d > 0.0 {
-                            let nb: f64 =
-                                u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride];
-                            let gs: f64 = (b[idx] + nb) * inv_d;
-                            u[idx] = if use_sor {
-                                one_m_w * u[idx] + omega * gs
+                            let nb: f64 = if weighted {
+                                let wv: [f64; 4] = lvl.weights[idx];
+                                wv[0] * u[idx - 1]
+                                    + wv[1] * u[idx + 1]
+                                    + wv[2] * u[idx - stride]
+                                    + wv[3] * u[idx + stride]
                             } else {
-                                gs
+                                u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride]
                             };
+                            u[idx] = (b[idx] + nb) * inv_d;
                         }
                     }
                     gx += 2;
@@ -8071,36 +8216,7 @@ fn poisson_smooth_rb(
     }
 }
 
-/// Evaluate fine residual `b - A u` at one fine grid index (`0.0` for inactive cells).
-///
-/// # Arguments
-///
-/// - `&PoissonLevel` - Fine grid topology.
-/// - `&[f64]` - Fine unknown `u`.
-/// - `&[f64]` - Fine right-hand side `b`.
-/// - `usize` - Linear cell index.
-/// - `usize` - Fine row stride (`bw + 2`).
-///
-/// # Returns
-///
-/// - `f64` - Residual at cell `idx`.
-fn poisson_cell_res(
-    fine: &PoissonLevel,
-    u_fine: &[f64],
-    b_fine: &[f64],
-    idx: usize,
-    f_stride: usize,
-) -> f64 {
-    if fine.active[idx] == 0 {
-        0.0
-    } else {
-        let nb: f64 =
-            u_fine[idx - 1] + u_fine[idx + 1] + u_fine[idx - f_stride] + u_fine[idx + f_stride];
-        b_fine[idx] - (fine.deg[idx] * u_fine[idx] - nb)
-    }
-}
-
-/// Compute fine residual `r = b - A u` and restrict via exact vertex-centered full-weighting (`R = 4 P^T`).
+/// Fuse fine `f64` residual computation and exact 2x2 Galerkin restriction (`R = P^T`, sum over each 2x2 block).
 ///
 /// # Arguments
 ///
@@ -8118,33 +8234,33 @@ fn poisson_restrict_residual(
 ) {
     let f_stride: usize = fine.bw + 2;
     let c_stride: usize = coarse.bw + 2;
+    let weighted: bool = !fine.weights.is_empty();
     b_coarse.fill(0.0);
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let row_m: usize = (fy - 1) * f_stride;
-        let row_0: usize = fy * f_stride;
-        let row_p: usize = (fy + 1) * f_stride;
-        for cx in 1..=coarse.bw {
-            let c_idx: usize = cy * c_stride + cx;
-            if coarse.active[c_idx] == 0 {
+    for gy in 1..=fine.bh {
+        let row_off: usize = gy * f_stride;
+        let cy: usize = gy.div_ceil(2);
+        let c_row: usize = cy * c_stride;
+        for gx in 1..=fine.bw {
+            let idx: usize = row_off + gx;
+            if fine.active[idx] == 0 {
                 continue;
             }
-            let fx: usize = cx * 2;
-            let rc: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx, f_stride);
-            let rl: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx - 1, f_stride);
-            let rr: f64 = poisson_cell_res(fine, u_fine, b_fine, row_0 + fx + 1, f_stride);
-            let ru: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx, f_stride);
-            let rd: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx, f_stride);
-            let rul: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx - 1, f_stride);
-            let rur: f64 = poisson_cell_res(fine, u_fine, b_fine, row_m + fx + 1, f_stride);
-            let rdl: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx - 1, f_stride);
-            let rdr: f64 = poisson_cell_res(fine, u_fine, b_fine, row_p + fx + 1, f_stride);
-            b_coarse[c_idx] = rc + 0.5 * (rl + rr + ru + rd) + 0.25 * (rul + rur + rdl + rdr);
+            let nb: f64 = if weighted {
+                let wv: [f64; 4] = fine.weights[idx];
+                wv[0] * u_fine[idx - 1]
+                    + wv[1] * u_fine[idx + 1]
+                    + wv[2] * u_fine[idx - f_stride]
+                    + wv[3] * u_fine[idx + f_stride]
+            } else {
+                u_fine[idx - 1] + u_fine[idx + 1] + u_fine[idx - f_stride] + u_fine[idx + f_stride]
+            };
+            let res: f64 = b_fine[idx] - (fine.deg[idx] * u_fine[idx] - nb);
+            b_coarse[c_row + gx.div_ceil(2)] += res;
         }
     }
 }
 
-/// Prolongate coarse `f64` error via the exact matrix transpose of full-weighting restriction (`P = R^T`).
+/// Prolongate coarse `f64` correction via scaled 2x2 piecewise-constant aggregation (`u_fine += scale * P u_coarse`).
 ///
 /// # Arguments
 ///
@@ -8152,46 +8268,29 @@ fn poisson_restrict_residual(
 /// - `&PoissonLevel` - Coarse grid topology.
 /// - `&[f64]` - Coarse error grid `e_coarse`.
 /// - `&mut [f64]` - Fine solution grid `u_fine` updated in place.
+/// - `f64` - Brandt-Braess coarse-grid over-relaxation factor.
 fn poisson_prolongate_add(
     fine: &PoissonLevel,
     coarse: &PoissonLevel,
     u_coarse: &[f64],
     u_fine: &mut [f64],
+    scale: f64,
 ) {
     let f_stride: usize = fine.bw + 2;
     let c_stride: usize = coarse.bw + 2;
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let rm: usize = (fy - 1) * f_stride;
-        let r0: usize = fy * f_stride;
-        let rp: usize = (fy + 1) * f_stride;
-        let c_off: usize = cy * c_stride;
-        for cx in 1..=coarse.bw {
-            let c_idx: usize = c_off + cx;
-            if coarse.active[c_idx] == 0 {
-                continue;
+    for gy in 1..=fine.bh {
+        let row_off: usize = gy * f_stride;
+        let c_row: usize = gy.div_ceil(2) * c_stride;
+        for gx in 1..=fine.bw {
+            let idx: usize = row_off + gx;
+            if fine.active[idx] != 0 {
+                u_fine[idx] += scale * u_coarse[c_row + gx.div_ceil(2)];
             }
-            let v: f64 = u_coarse[c_idx];
-            if v == 0.0 {
-                continue;
-            }
-            let fx: usize = cx * 2;
-            let hv: f64 = 0.5 * v;
-            let qv: f64 = 0.25 * v;
-            u_fine[r0 + fx] += v;
-            u_fine[r0 + fx - 1] += hv;
-            u_fine[r0 + fx + 1] += hv;
-            u_fine[rm + fx] += hv;
-            u_fine[rp + fx] += hv;
-            u_fine[rm + fx - 1] += qv;
-            u_fine[rm + fx + 1] += qv;
-            u_fine[rp + fx - 1] += qv;
-            u_fine[rp + fx + 1] += qv;
         }
     }
 }
 
-/// Execute one symmetric SPD recursive V-cycle on the multi-grid Poisson hierarchy starting at `lvl_idx`.
+/// Execute one symmetric SPD 2x2 Galerkin W-cycle on the `f64` Poisson hierarchy starting at `lvl_idx`.
 ///
 /// # Arguments
 ///
@@ -8199,11 +8298,13 @@ fn poisson_prolongate_add(
 /// - `usize` - Current level index (`0` = finest).
 /// - `&mut [Vec<f64>]` - Per-level unknown buffers `u`.
 /// - `&mut [Vec<f64>]` - Per-level right-hand side buffers `b`.
-fn poisson_vcycle(
+/// - `bool` - When `true`, pin the coarsest level's first active cell for pure-Neumann SPD preconditioning.
+fn poisson_wcycle(
     levels: &[PoissonLevel],
     lvl_idx: usize,
     u_all: &mut [Vec<f64>],
     b_all: &mut [Vec<f64>],
+    pure_neumann: bool,
 ) {
     let lvl: &PoissonLevel = &levels[lvl_idx];
     if lvl_idx + 1 >= levels.len() {
@@ -8213,16 +8314,16 @@ fn poisson_vcycle(
             &mut u_all[lvl_idx],
             &b_all[lvl_idx],
             half,
-            POISSON_COARSE_OMEGA,
             false,
+            pure_neumann,
         );
         poisson_smooth_rb(
             lvl,
             &mut u_all[lvl_idx],
             &b_all[lvl_idx],
             half,
-            POISSON_COARSE_OMEGA,
             true,
+            pure_neumann,
         );
         return;
     }
@@ -8231,7 +8332,7 @@ fn poisson_vcycle(
         &mut u_all[lvl_idx],
         &b_all[lvl_idx],
         POISSON_SMOOTH_ITERS,
-        1.0,
+        false,
         false,
     );
     let (b_left, b_right): (&mut [Vec<f64>], &mut [Vec<f64>]) = b_all.split_at_mut(lvl_idx + 1);
@@ -8243,27 +8344,36 @@ fn poisson_vcycle(
         &mut b_right[0],
     );
     u_all[lvl_idx + 1].fill(0.0);
-    poisson_vcycle(levels, lvl_idx + 1, u_all, b_all);
+    poisson_wcycle(levels, lvl_idx + 1, u_all, b_all, pure_neumann);
+    if lvl_idx + 2 < levels.len() {
+        poisson_wcycle(levels, lvl_idx + 1, u_all, b_all, pure_neumann);
+    }
     let (u_left, u_right): (&mut [Vec<f64>], &mut [Vec<f64>]) = u_all.split_at_mut(lvl_idx + 1);
-    poisson_prolongate_add(lvl, &levels[lvl_idx + 1], &u_right[0], &mut u_left[lvl_idx]);
+    poisson_prolongate_add(
+        lvl,
+        &levels[lvl_idx + 1],
+        &u_right[0],
+        &mut u_left[lvl_idx],
+        POISSON_GALERKIN_SCALE,
+    );
     poisson_smooth_rb(
         lvl,
         &mut u_all[lvl_idx],
         &b_all[lvl_idx],
         POISSON_SMOOTH_ITERS,
-        1.0,
         true,
+        false,
     );
 }
 
-/// Compute `r = b - A u` in `f64` across active cells on level 0 and return the maximum absolute residual.
+/// Compute true fine residual `r = b - A u` in `f64` across active cells on level 0 and return `max |r|`.
 ///
 /// # Arguments
 ///
 /// - `&PoissonLevel` - Finest level topology.
 /// - `&[f64]` - Finest unknown `u`.
-/// - `&[f64]` - Finest right-hand side `b`.
-/// - `&mut [f64]` - Output residual buffer `r` (overwritten on active cells).
+/// - `&[f64]` - Original right-hand side `b`.
+/// - `&mut [f64]` - Output residual buffer `r_out`.
 ///
 /// # Returns
 ///
@@ -8326,50 +8436,16 @@ fn poisson_apply_a_f64(lvl: &PoissonLevel, p: &[f64], ap: &mut [f64]) -> f64 {
     pap
 }
 
-/// Restrict a fine `f64` right-hand side via exact `P^T` full-weighting for Full Multigrid initialization.
-///
-/// # Arguments
-///
-/// - `&PoissonLevel` - Fine grid topology.
-/// - `&PoissonLevel` - Coarse grid topology.
-/// - `&[f64]` - Fine right-hand side `b_fine`.
-/// - `&mut [f64]` - Coarse right-hand side buffer (overwritten).
-fn poisson_restrict_rhs_f64(
-    fine: &PoissonLevel,
-    coarse: &PoissonLevel,
-    b_fine: &[f64],
-    b_coarse: &mut [f64],
-) {
-    let f_stride: usize = fine.bw + 2;
-    let c_stride: usize = coarse.bw + 2;
-    b_coarse.fill(0.0);
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let rm: &[f64] = &b_fine[(fy - 1) * f_stride..fy * f_stride];
-        let r0: &[f64] = &b_fine[fy * f_stride..(fy + 1) * f_stride];
-        let rp: &[f64] = &b_fine[(fy + 1) * f_stride..(fy + 2) * f_stride];
-        let c_off: usize = cy * c_stride;
-        for cx in 1..=coarse.bw {
-            let c_idx: usize = c_off + cx;
-            if coarse.active[c_idx] != 0 {
-                let fx: usize = cx * 2;
-                let edges: f64 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
-                let corners: f64 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
-                b_coarse[c_idx] = r0[fx] + 0.5 * edges + 0.25 * corners;
-            }
-        }
-    }
-}
-
-/// Solve one RGB channel of the seamless Poisson blend in `f64` precision via Full Multigrid + V-cycles.
+/// Solve one RGB channel of the seamless Poisson blend in `f64` precision via Galerkin W-cycle MGCG.
 ///
 /// # Arguments
 ///
 /// - `&[f32]` - Flattened raw target RGBA floats (`w * h * 4`).
 /// - `&[f32]` - Flattened raw source RGBA floats (`w * h * 4`).
-/// - `&[PoissonLevel]` - Prebuilt multi-grid hierarchy.
+/// - `&[PoissonLevel]` - Prebuilt 2x2 Galerkin multi-grid hierarchy.
 /// - `(usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, channel)`.
 /// - `bool` - When `true`, solve mixed-gradient `u = f - t`; otherwise solve harmonic `v = f - s`.
+/// - `bool` - When `true`, domain is pure-Neumann (zero-mean subspace projection active).
 ///
 /// # Returns
 ///
@@ -8380,20 +8456,15 @@ fn solve_poisson_channel(
     levels: &[PoissonLevel],
     meta: (usize, usize, usize, usize, usize),
     mixed_gradients: bool,
+    pure_neumann: bool,
 ) -> Vec<f64> {
     let (w, h, bx0, by0, ch): (usize, usize, usize, usize, usize) = meta;
     let fine: &PoissonLevel = &levels[0];
     let bw: usize = fine.bw;
     let bh: usize = fine.bh;
     let stride: usize = bw + 2;
-    let mut u_all: Vec<Vec<f64>> = levels
-        .iter()
-        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
-        .collect();
-    let mut b_all: Vec<Vec<f64>> = levels
-        .iter()
-        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
-        .collect();
+    let cells: usize = stride * (bh + 2);
+    let mut b0: Vec<f64> = vec![0.0; cells];
     let mut max_rhs: f64 = 0.0;
     if !mixed_gradients {
         for gy in 1..=bh {
@@ -8427,7 +8498,7 @@ fn solve_poisson_channel(
                         - f64::from(sanitize_finite_f32(raw_s[q_off]));
                 }
                 if rhs != 0.0 {
-                    b_all[0][idx] = rhs;
+                    b0[idx] = rhs;
                     if rhs.abs() > max_rhs {
                         max_rhs = rhs.abs();
                     }
@@ -8475,70 +8546,34 @@ fn solve_poisson_channel(
                     let g_pq: f64 = if dt.abs() > ds.abs() { dt } else { ds };
                     rhs += g_pq - dt;
                 }
-                b_all[0][idx] = rhs;
+                b0[idx] = rhs;
                 if rhs.abs() > max_rhs {
                     max_rhs = rhs.abs();
                 }
             }
         }
     }
-    if max_rhs <= 1.0e-12 {
-        return u_all.swap_remove(0);
-    }
-    let tol: f64 = (1.0e-6 * max_rhs).clamp(1.0e-6, 2.0e-5);
-    let num_levels: usize = levels.len();
-    let cells: usize = stride * (bh + 2);
-    if num_levels >= 2 {
-        for lvl_idx in 0..(num_levels - 1) {
-            let (b_left, b_right): (&mut [Vec<f64>], &mut [Vec<f64>]) =
-                b_all.split_at_mut(lvl_idx + 1);
-            poisson_restrict_rhs_f64(
-                &levels[lvl_idx],
-                &levels[lvl_idx + 1],
-                &b_left[lvl_idx],
-                &mut b_right[0],
-            );
-        }
-        let last: usize = num_levels - 1;
-        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
-        poisson_smooth_rb(
-            &levels[last],
-            &mut u_all[last],
-            &b_all[last],
-            half,
-            POISSON_COARSE_OMEGA,
-            false,
-        );
-        poisson_smooth_rb(
-            &levels[last],
-            &mut u_all[last],
-            &b_all[last],
-            half,
-            POISSON_COARSE_OMEGA,
-            true,
-        );
-        for lvl_idx in (0..last).rev() {
-            let (u_left, u_right): (&mut [Vec<f64>], &mut [Vec<f64>]) =
-                u_all.split_at_mut(lvl_idx + 1);
-            poisson_prolongate_add(
-                &levels[lvl_idx],
-                &levels[lvl_idx + 1],
-                &u_right[0],
-                &mut u_left[lvl_idx],
-            );
-            poisson_vcycle(levels, lvl_idx, &mut u_all, &mut b_all);
-        }
+    if pure_neumann {
+        poisson_project_zero_mean_f64(fine, &mut b0);
     }
     let mut sol: Vec<f64> = vec![0.0; cells];
-    sol.copy_from_slice(&u_all[0]);
-    let mut r_vec: Vec<f64> = vec![0.0; cells];
-    let init_r: f64 = poisson_compute_residual_f64(fine, &sol, &b_all[0], &mut r_vec);
-    if init_r <= tol {
+    if max_rhs <= 1.0e-12 {
         return sol;
     }
-    b_all[0].copy_from_slice(&r_vec);
-    u_all[0].fill(0.0);
-    poisson_vcycle(levels, 0, &mut u_all, &mut b_all);
+    let tol: f64 = (1.0e-6 * max_rhs).clamp(1.0e-6, 2.0e-5);
+    let mut u_all: Vec<Vec<f64>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut b_all: Vec<Vec<f64>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    b_all[0].copy_from_slice(&b0);
+    poisson_wcycle(levels, 0, &mut u_all, &mut b_all, pure_neumann);
+    if pure_neumann {
+        poisson_project_zero_mean_f64(fine, &mut u_all[0]);
+    }
     let mut p_vec: Vec<f64> = u_all[0].clone();
     let mut ap_vec: Vec<f64> = vec![0.0; cells];
     let mut rz: f64 = b_all[0]
@@ -8562,10 +8597,17 @@ fn solve_poisson_channel(
             }
         }
         if max_r <= tol {
-            break;
+            let true_r: f64 = poisson_compute_residual_f64(fine, &sol, &b0, &mut ap_vec);
+            if true_r <= tol {
+                break;
+            }
+            b_all[0].copy_from_slice(&ap_vec);
         }
         u_all[0].fill(0.0);
-        poisson_vcycle(levels, 0, &mut u_all, &mut b_all);
+        poisson_wcycle(levels, 0, &mut u_all, &mut b_all, pure_neumann);
+        if pure_neumann {
+            poisson_project_zero_mean_f64(fine, &mut u_all[0]);
+        }
         let rz_new: f64 = b_all[0]
             .iter()
             .zip(u_all[0].iter())
@@ -8580,39 +8622,41 @@ fn solve_poisson_channel(
             *p_s = z_s + beta * *p_s;
         }
     }
+    if pure_neumann {
+        poisson_project_zero_mean_f64(fine, &mut sol);
+    }
     sol
 }
 
-/// Run L2-resident `f32` Red-Black Gauss-Seidel / SOR sweeps with a zero-branch fast path for full interior rows.
+/// Run L2-resident `f32` Red-Black Gauss-Seidel sweeps on one Galerkin Poisson level with zero-branch level-0 fast path.
 ///
 /// # Arguments
 ///
-/// - `&PoissonLevel` - Grid topology and reciprocal degrees.
-/// - `&mut [f32]` - Single-precision unknown correction field `u`.
+/// - `&PoissonLevel` - Grid topology, diagonal, and coarse Galerkin weights.
+/// - `&mut [f32]` - Single-precision unknown field `u`.
 /// - `&[f32]` - Single-precision right-hand side `b`.
-/// - `usize` - Number of full Red+Black sweeps.
-/// - `f32` - SOR relaxation factor (`1.0` for Gauss-Seidel).
-/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for symmetric SPD preconditioning.
+/// - `usize` - Number of Red+Black sweeps.
+/// - `bool` - When `true`, sweep Black then Red (`[1, 0]`) for exact SPD symmetry.
+/// - `bool` - When `true`, add `+1.0` to `first_active`'s diagonal on a pure-Neumann coarsest level.
 fn poisson_smooth_rb_f32(
     lvl: &PoissonLevel,
     u: &mut [f32],
     b: &[f32],
     iters: usize,
-    omega: f32,
     reverse: bool,
+    pin_coarsest: bool,
 ) {
     let bw: usize = lvl.bw;
     let bh: usize = lvl.bh;
     let stride: usize = bw + 2;
-    let use_sor: bool = (omega - 1.0).abs() > 1.0e-6;
-    let one_m_w: f32 = 1.0 - omega;
+    let weighted: bool = !lvl.weights_f32.is_empty();
     let colors: [usize; 2] = if reverse { [1, 0] } else { [0, 1] };
     for _ in 0..iters {
         for color in colors {
             for gy in 1..=bh {
                 let row_off: usize = gy * stride;
                 let gx_start: usize = 1 + ((gy + color) & 1);
-                if !use_sor && lvl.full_interior_row[gy] {
+                if !weighted && !pin_coarsest && lvl.full_interior_row[gy] {
                     let b_row: &[f32] = &b[row_off..row_off + stride];
                     let (u_before, u_rest): (&mut [f32], &mut [f32]) = u.split_at_mut(row_off);
                     let (u_cur, u_after): (&mut [f32], &mut [f32]) = u_rest.split_at_mut(stride);
@@ -8638,23 +8682,45 @@ fn poisson_smooth_rb_f32(
                             * (b_row[gx] + u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx]);
                         gx += 2;
                     }
+                } else if !weighted {
+                    let mut gx: usize = gx_start;
+                    while gx <= bw {
+                        let idx: usize = row_off + gx;
+                        if lvl.active[idx] != 0 {
+                            let inv_d: f32 = if pin_coarsest && idx == lvl.first_active {
+                                1.0 / (lvl.deg_f32[idx] + 1.0)
+                            } else {
+                                lvl.inv_deg_f32[idx]
+                            };
+                            if inv_d > 0.0 {
+                                u[idx] = (b[idx]
+                                    + u[idx - 1]
+                                    + u[idx + 1]
+                                    + u[idx - stride]
+                                    + u[idx + stride])
+                                    * inv_d;
+                            }
+                        }
+                        gx += 2;
+                    }
                 } else {
                     let mut gx: usize = gx_start;
                     while gx <= bw {
                         let idx: usize = row_off + gx;
-                        let inv_d: f32 = lvl.inv_deg_f32[idx];
-                        if inv_d > 0.0 {
-                            let gs: f32 = (b[idx]
-                                + u[idx - 1]
-                                + u[idx + 1]
-                                + u[idx - stride]
-                                + u[idx + stride])
-                                * inv_d;
-                            u[idx] = if use_sor {
-                                one_m_w * u[idx] + omega * gs
+                        if lvl.active[idx] != 0 {
+                            let inv_d: f32 = if pin_coarsest && idx == lvl.first_active {
+                                1.0 / (lvl.deg_f32[idx] + 1.0)
                             } else {
-                                gs
+                                lvl.inv_deg_f32[idx]
                             };
+                            if inv_d > 0.0 {
+                                let wv: [f32; 4] = lvl.weights_f32[idx];
+                                let nb: f32 = wv[0] * u[idx - 1]
+                                    + wv[1] * u[idx + 1]
+                                    + wv[2] * u[idx - stride]
+                                    + wv[3] * u[idx + stride];
+                                u[idx] = (b[idx] + nb) * inv_d;
+                            }
                         }
                         gx += 2;
                     }
@@ -8664,7 +8730,7 @@ fn poisson_smooth_rb_f32(
     }
 }
 
-/// Compute fine `f32` residual into `r_buf` in one auto-vectorizable pass and restrict via full-weighting (`R = 4 P^T`).
+/// Fuse fine `f32` residual computation and exact 2x2 Galerkin restriction (`R = P^T`, zero scratch buffer).
 ///
 /// # Arguments
 ///
@@ -8672,73 +8738,73 @@ fn poisson_smooth_rb_f32(
 /// - `&PoissonLevel` - Coarse grid topology.
 /// - `&[f32]` - Fine unknown `u`.
 /// - `&[f32]` - Fine right-hand side `b`.
-/// - `&mut [f32]` - Reusable fine residual buffer (`(fine.bw + 2) * (fine.bh + 2)`).
 /// - `&mut [f32]` - Coarse right-hand side buffer (overwritten).
 fn poisson_restrict_residual_f32(
     fine: &PoissonLevel,
     coarse: &PoissonLevel,
     u_fine: &[f32],
     b_fine: &[f32],
-    r_buf: &mut [f32],
     b_coarse: &mut [f32],
 ) {
     let f_stride: usize = fine.bw + 2;
     let c_stride: usize = coarse.bw + 2;
+    let weighted: bool = !fine.weights_f32.is_empty();
+    b_coarse.fill(0.0);
     for gy in 1..=fine.bh {
         let row_off: usize = gy * f_stride;
+        let cy: usize = gy.div_ceil(2);
+        let c_off: usize = cy * c_stride;
+        let bc_row: &mut [f32] = &mut b_coarse[c_off..c_off + c_stride];
         let u_prev: &[f32] = &u_fine[row_off - f_stride..row_off];
         let u_cur: &[f32] = &u_fine[row_off..row_off + f_stride];
         let u_next: &[f32] = &u_fine[row_off + f_stride..row_off + 2 * f_stride];
         let b_cur: &[f32] = &b_fine[row_off..row_off + f_stride];
-        let r_cur: &mut [f32] = &mut r_buf[row_off..row_off + f_stride];
-        if fine.full_interior_row[gy] {
+        if !weighted && fine.full_interior_row[gy] {
+            let mut gx: usize = 1;
+            let mut cx: usize = 1;
+            while gx < fine.bw {
+                let r0: f32 = b_cur[gx]
+                    - (4.0 * u_cur[gx] - (u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx]));
+                let g1: usize = gx + 1;
+                let r1: f32 = b_cur[g1]
+                    - (4.0 * u_cur[g1] - (u_cur[g1 - 1] + u_cur[g1 + 1] + u_prev[g1] + u_next[g1]));
+                bc_row[cx] += r0 + r1;
+                gx += 2;
+                cx += 1;
+            }
+            if gx <= fine.bw {
+                let r0: f32 = b_cur[gx]
+                    - (4.0 * u_cur[gx] - (u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx]));
+                bc_row[cx] += r0;
+            }
+        } else if !weighted {
+            let act_row: &[u8] = &fine.active[row_off..row_off + f_stride];
+            let deg_row: &[f32] = &fine.deg_f32[row_off..row_off + f_stride];
             for gx in 1..=fine.bw {
-                let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
-                r_cur[gx] = b_cur[gx] - (4.0 * u_cur[gx] - nb);
+                if act_row[gx] != 0 {
+                    let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
+                    bc_row[gx.div_ceil(2)] += b_cur[gx] - (deg_row[gx] * u_cur[gx] - nb);
+                }
             }
         } else {
             let act_row: &[u8] = &fine.active[row_off..row_off + f_stride];
             let deg_row: &[f32] = &fine.deg_f32[row_off..row_off + f_stride];
+            let w_row: &[[f32; 4]] = &fine.weights_f32[row_off..row_off + f_stride];
             for gx in 1..=fine.bw {
-                r_cur[gx] = if act_row[gx] != 0 {
-                    let nb: f32 = u_cur[gx - 1] + u_cur[gx + 1] + u_prev[gx] + u_next[gx];
-                    b_cur[gx] - (deg_row[gx] * u_cur[gx] - nb)
-                } else {
-                    0.0
-                };
-            }
-        }
-    }
-    b_coarse.fill(0.0);
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let rm: &[f32] = &r_buf[(fy - 1) * f_stride..fy * f_stride];
-        let r0: &[f32] = &r_buf[fy * f_stride..(fy + 1) * f_stride];
-        let rp: &[f32] = &r_buf[(fy + 1) * f_stride..(fy + 2) * f_stride];
-        let c_off: usize = cy * c_stride;
-        let bc_row: &mut [f32] = &mut b_coarse[c_off..c_off + c_stride];
-        if coarse.full_interior_row[cy] {
-            for (cx, dst) in bc_row.iter_mut().enumerate().take(coarse.bw + 1).skip(1) {
-                let fx: usize = cx * 2;
-                let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
-                let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
-                *dst = r0[fx] + 0.5 * edges + 0.25 * corners;
-            }
-        } else {
-            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
-            for cx in 1..=coarse.bw {
-                if act_c[cx] != 0 {
-                    let fx: usize = cx * 2;
-                    let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
-                    let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
-                    bc_row[cx] = r0[fx] + 0.5 * edges + 0.25 * corners;
+                if act_row[gx] != 0 {
+                    let wv: [f32; 4] = w_row[gx];
+                    let nb: f32 = wv[0] * u_cur[gx - 1]
+                        + wv[1] * u_cur[gx + 1]
+                        + wv[2] * u_prev[gx]
+                        + wv[3] * u_next[gx];
+                    bc_row[gx.div_ceil(2)] += b_cur[gx] - (deg_row[gx] * u_cur[gx] - nb);
                 }
             }
         }
     }
 }
 
-/// Prolongate coarse `f32` error via the exact matrix transpose of full-weighting restriction (`P = R^T`).
+/// Prolongate coarse `f32` correction via scaled 2x2 piecewise-constant aggregation (`u_fine += scale * P u_coarse`).
 ///
 /// # Arguments
 ///
@@ -8746,64 +8812,47 @@ fn poisson_restrict_residual_f32(
 /// - `&PoissonLevel` - Coarse grid topology.
 /// - `&[f32]` - Coarse error grid `e_coarse`.
 /// - `&mut [f32]` - Fine solution grid `u_fine` updated in place.
+/// - `f32` - Brandt-Braess coarse-grid over-relaxation factor.
 fn poisson_prolongate_add_f32(
     fine: &PoissonLevel,
     coarse: &PoissonLevel,
     u_coarse: &[f32],
     u_fine: &mut [f32],
+    scale: f32,
 ) {
     let f_stride: usize = fine.bw + 2;
     let c_stride: usize = coarse.bw + 2;
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let rm: usize = (fy - 1) * f_stride;
-        let r0: usize = fy * f_stride;
-        let rp: usize = (fy + 1) * f_stride;
-        let c_off: usize = cy * c_stride;
+    let has_full: bool = !fine.full_interior_row.is_empty();
+    for gy in 1..=fine.bh {
+        let row_off: usize = gy * f_stride;
+        let c_off: usize = gy.div_ceil(2) * c_stride;
         let c_row: &[f32] = &u_coarse[c_off..c_off + c_stride];
-        if coarse.full_interior_row[cy] {
-            for (cx, &v) in c_row.iter().enumerate().take(coarse.bw + 1).skip(1) {
-                let fx: usize = cx * 2;
-                let hv: f32 = 0.5 * v;
-                let qv: f32 = 0.25 * v;
-                u_fine[r0 + fx] += v;
-                u_fine[r0 + fx - 1] += hv;
-                u_fine[r0 + fx + 1] += hv;
-                u_fine[rm + fx] += hv;
-                u_fine[rp + fx] += hv;
-                u_fine[rm + fx - 1] += qv;
-                u_fine[rm + fx + 1] += qv;
-                u_fine[rp + fx - 1] += qv;
-                u_fine[rp + fx + 1] += qv;
+        let uf_row: &mut [f32] = &mut u_fine[row_off..row_off + f_stride];
+        if has_full && fine.full_interior_row[gy] {
+            let mut gx: usize = 1;
+            let mut cx: usize = 1;
+            while gx < fine.bw {
+                let add: f32 = scale * c_row[cx];
+                uf_row[gx] += add;
+                uf_row[gx + 1] += add;
+                gx += 2;
+                cx += 1;
+            }
+            if gx <= fine.bw {
+                uf_row[gx] += scale * c_row[cx];
             }
         } else {
-            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
-            for cx in 1..=coarse.bw {
-                if act_c[cx] == 0 {
-                    continue;
+            let act_row: &[u8] = &fine.active[row_off..row_off + f_stride];
+            for gx in 1..=fine.bw {
+                if act_row[gx] != 0 {
+                    uf_row[gx] += scale * c_row[gx.div_ceil(2)];
                 }
-                let v: f32 = c_row[cx];
-                if v == 0.0 {
-                    continue;
-                }
-                let fx: usize = cx * 2;
-                let hv: f32 = 0.5 * v;
-                let qv: f32 = 0.25 * v;
-                u_fine[r0 + fx] += v;
-                u_fine[r0 + fx - 1] += hv;
-                u_fine[r0 + fx + 1] += hv;
-                u_fine[rm + fx] += hv;
-                u_fine[rp + fx] += hv;
-                u_fine[rm + fx - 1] += qv;
-                u_fine[rm + fx + 1] += qv;
-                u_fine[rp + fx - 1] += qv;
-                u_fine[rp + fx + 1] += qv;
             }
         }
     }
 }
 
-/// Execute one symmetric SPD recursive `f32` V-cycle on the multi-grid Poisson hierarchy starting at `lvl_idx`.
+/// Execute one symmetric SPD 2x2 Galerkin W-cycle on the `f32` Poisson hierarchy starting at `lvl_idx`.
 ///
 /// # Arguments
 ///
@@ -8811,27 +8860,33 @@ fn poisson_prolongate_add_f32(
 /// - `usize` - Current level index (`0` = finest).
 /// - `&mut [Vec<f32>]` - Per-level unknown buffers `u`.
 /// - `&mut [Vec<f32>]` - Per-level right-hand side buffers `b`.
-/// - `&mut [Vec<f32>]` - Per-level reusable fine residual scratch buffers `r`.
-fn poisson_vcycle_f32(
+/// - `bool` - When `true`, pin the coarsest level's first active cell for pure-Neumann SPD preconditioning.
+fn poisson_wcycle_f32(
     levels: &[PoissonLevel],
     lvl_idx: usize,
     u_all: &mut [Vec<f32>],
     b_all: &mut [Vec<f32>],
-    r_all: &mut [Vec<f32>],
+    pure_neumann: bool,
 ) {
     let lvl: &PoissonLevel = &levels[lvl_idx];
     if lvl_idx + 1 >= levels.len() {
         let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
-        let omega: f32 = POISSON_COARSE_OMEGA as f32;
         poisson_smooth_rb_f32(
             lvl,
             &mut u_all[lvl_idx],
             &b_all[lvl_idx],
             half,
-            omega,
             false,
+            pure_neumann,
         );
-        poisson_smooth_rb_f32(lvl, &mut u_all[lvl_idx], &b_all[lvl_idx], half, omega, true);
+        poisson_smooth_rb_f32(
+            lvl,
+            &mut u_all[lvl_idx],
+            &b_all[lvl_idx],
+            half,
+            true,
+            pure_neumann,
+        );
         return;
     }
     poisson_smooth_rb_f32(
@@ -8839,7 +8894,7 @@ fn poisson_vcycle_f32(
         &mut u_all[lvl_idx],
         &b_all[lvl_idx],
         POISSON_SMOOTH_ITERS,
-        1.0,
+        false,
         false,
     );
     let (b_left, b_right): (&mut [Vec<f32>], &mut [Vec<f32>]) = b_all.split_at_mut(lvl_idx + 1);
@@ -8848,30 +8903,38 @@ fn poisson_vcycle_f32(
         &levels[lvl_idx + 1],
         &u_all[lvl_idx],
         &b_left[lvl_idx],
-        &mut r_all[lvl_idx],
         &mut b_right[0],
     );
     u_all[lvl_idx + 1].fill(0.0);
-    poisson_vcycle_f32(levels, lvl_idx + 1, u_all, b_all, r_all);
+    poisson_wcycle_f32(levels, lvl_idx + 1, u_all, b_all, pure_neumann);
+    if lvl_idx + 2 < levels.len() {
+        poisson_wcycle_f32(levels, lvl_idx + 1, u_all, b_all, pure_neumann);
+    }
     let (u_left, u_right): (&mut [Vec<f32>], &mut [Vec<f32>]) = u_all.split_at_mut(lvl_idx + 1);
-    poisson_prolongate_add_f32(lvl, &levels[lvl_idx + 1], &u_right[0], &mut u_left[lvl_idx]);
+    poisson_prolongate_add_f32(
+        lvl,
+        &levels[lvl_idx + 1],
+        &u_right[0],
+        &mut u_left[lvl_idx],
+        POISSON_GALERKIN_SCALE as f32,
+    );
     poisson_smooth_rb_f32(
         lvl,
         &mut u_all[lvl_idx],
         &b_all[lvl_idx],
         POISSON_SMOOTH_ITERS,
-        1.0,
         true,
+        false,
     );
 }
 
-/// Compute `r = b - A u` in `f32` across active cells on level 0 and return the maximum absolute residual.
+/// Compute true fine residual `r = b - A u` in `f32` across active cells on level 0 and return `max |r|`.
 ///
 /// # Arguments
 ///
 /// - `&PoissonLevel` - Finest level topology.
 /// - `&[f32]` - Finest unknown `u`.
-/// - `&[f32]` - Finest right-hand side `b`.
+/// - `&[f32]` - Original right-hand side `b`.
 /// - `&mut [f32]` - Output residual buffer `r_out`.
 ///
 /// # Returns
@@ -8970,60 +9033,16 @@ fn poisson_apply_a_f32(lvl: &PoissonLevel, p: &[f32], ap: &mut [f32]) -> f64 {
     pap
 }
 
-/// Restrict a fine `f32` right-hand side via exact `P^T` full-weighting for Full Multigrid initialization.
-///
-/// # Arguments
-///
-/// - `&PoissonLevel` - Fine grid topology.
-/// - `&PoissonLevel` - Coarse grid topology.
-/// - `&[f32]` - Fine right-hand side `b_fine`.
-/// - `&mut [f32]` - Coarse right-hand side buffer (overwritten).
-fn poisson_restrict_rhs_f32(
-    fine: &PoissonLevel,
-    coarse: &PoissonLevel,
-    b_fine: &[f32],
-    b_coarse: &mut [f32],
-) {
-    let f_stride: usize = fine.bw + 2;
-    let c_stride: usize = coarse.bw + 2;
-    b_coarse.fill(0.0);
-    for cy in 1..=coarse.bh {
-        let fy: usize = cy * 2;
-        let rm: &[f32] = &b_fine[(fy - 1) * f_stride..fy * f_stride];
-        let r0: &[f32] = &b_fine[fy * f_stride..(fy + 1) * f_stride];
-        let rp: &[f32] = &b_fine[(fy + 1) * f_stride..(fy + 2) * f_stride];
-        let c_off: usize = cy * c_stride;
-        let bc_row: &mut [f32] = &mut b_coarse[c_off..c_off + c_stride];
-        if coarse.full_interior_row[cy] {
-            for (cx, dst) in bc_row.iter_mut().enumerate().take(coarse.bw + 1).skip(1) {
-                let fx: usize = cx * 2;
-                let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
-                let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
-                *dst = r0[fx] + 0.5 * edges + 0.25 * corners;
-            }
-        } else {
-            let act_c: &[u8] = &coarse.active[c_off..c_off + c_stride];
-            for cx in 1..=coarse.bw {
-                if act_c[cx] != 0 {
-                    let fx: usize = cx * 2;
-                    let edges: f32 = r0[fx - 1] + r0[fx + 1] + rm[fx] + rp[fx];
-                    let corners: f32 = rm[fx - 1] + rm[fx + 1] + rp[fx - 1] + rp[fx + 1];
-                    bc_row[cx] = r0[fx] + 0.5 * edges + 0.25 * corners;
-                }
-            }
-        }
-    }
-}
-
-/// Solve one RGB channel of the seamless Poisson blend in L2-resident `f32` precision via Full Multigrid + V-cycles.
+/// Solve one RGB channel of the seamless Poisson blend in L2-resident `f32` precision via Galerkin W-cycle MGCG.
 ///
 /// # Arguments
 ///
 /// - `&[f32]` - Flattened raw target RGBA floats (`w * h * 4`).
 /// - `&[f32]` - Flattened raw source RGBA floats (`w * h * 4`).
-/// - `&[PoissonLevel]` - Prebuilt multi-grid hierarchy.
+/// - `&[PoissonLevel]` - Prebuilt 2x2 Galerkin multi-grid hierarchy.
 /// - `(usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, channel)`.
 /// - `bool` - When `true`, solve mixed-gradient `u = f - t`; otherwise solve harmonic `v = f - s`.
+/// - `bool` - When `true`, domain is pure-Neumann (zero-mean subspace projection active).
 ///
 /// # Returns
 ///
@@ -9034,24 +9053,15 @@ fn solve_poisson_channel_f32(
     levels: &[PoissonLevel],
     meta: (usize, usize, usize, usize, usize),
     mixed_gradients: bool,
+    pure_neumann: bool,
 ) -> Vec<f32> {
     let (w, h, bx0, by0, ch): (usize, usize, usize, usize, usize) = meta;
     let fine: &PoissonLevel = &levels[0];
     let bw: usize = fine.bw;
     let bh: usize = fine.bh;
     let stride: usize = bw + 2;
-    let mut u_all: Vec<Vec<f32>> = levels
-        .iter()
-        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
-        .collect();
-    let mut b_all: Vec<Vec<f32>> = levels
-        .iter()
-        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
-        .collect();
-    let mut r_all: Vec<Vec<f32>> = levels
-        .iter()
-        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
-        .collect();
+    let cells: usize = stride * (bh + 2);
+    let mut b0: Vec<f32> = vec![0.0; cells];
     let mut max_rhs: f32 = 0.0;
     if !mixed_gradients {
         for gy in 1..=bh {
@@ -9081,7 +9091,7 @@ fn solve_poisson_channel_f32(
                     rhs += sanitize_finite_f32(raw_t[q_off]) - sanitize_finite_f32(raw_s[q_off]);
                 }
                 if rhs != 0.0 {
-                    b_all[0][idx] = rhs;
+                    b0[idx] = rhs;
                     if rhs.abs() > max_rhs {
                         max_rhs = rhs.abs();
                     }
@@ -9129,69 +9139,34 @@ fn solve_poisson_channel_f32(
                     let g_pq: f32 = if dt.abs() > ds.abs() { dt } else { ds };
                     rhs += g_pq - dt;
                 }
-                b_all[0][idx] = rhs;
+                b0[idx] = rhs;
                 if rhs.abs() > max_rhs {
                     max_rhs = rhs.abs();
                 }
             }
         }
     }
+    if pure_neumann {
+        poisson_project_zero_mean_f32(fine, &mut b0);
+    }
+    let mut sol: Vec<f32> = vec![0.0; cells];
     if max_rhs <= 1.0e-7 {
-        return u_all.swap_remove(0);
-    }
-    let tol: f32 = (3.5e-5 * max_rhs).clamp(1.5e-5, 4.5e-5);
-    let num_levels: usize = levels.len();
-    let cells: usize = stride * (bh + 2);
-    if num_levels >= 2 {
-        for lvl_idx in 0..(num_levels - 1) {
-            let (b_left, b_right): (&mut [Vec<f32>], &mut [Vec<f32>]) =
-                b_all.split_at_mut(lvl_idx + 1);
-            poisson_restrict_rhs_f32(
-                &levels[lvl_idx],
-                &levels[lvl_idx + 1],
-                &b_left[lvl_idx],
-                &mut b_right[0],
-            );
-        }
-        let last: usize = num_levels - 1;
-        let half: usize = (POISSON_COARSE_ITERS / 2).max(1);
-        let omega: f32 = POISSON_COARSE_OMEGA as f32;
-        poisson_smooth_rb_f32(
-            &levels[last],
-            &mut u_all[last],
-            &b_all[last],
-            half,
-            omega,
-            false,
-        );
-        poisson_smooth_rb_f32(
-            &levels[last],
-            &mut u_all[last],
-            &b_all[last],
-            half,
-            omega,
-            true,
-        );
-        for lvl_idx in (0..last).rev() {
-            let (u_left, u_right): (&mut [Vec<f32>], &mut [Vec<f32>]) =
-                u_all.split_at_mut(lvl_idx + 1);
-            poisson_prolongate_add_f32(
-                &levels[lvl_idx],
-                &levels[lvl_idx + 1],
-                &u_right[0],
-                &mut u_left[lvl_idx],
-            );
-            poisson_vcycle_f32(levels, lvl_idx, &mut u_all, &mut b_all, &mut r_all);
-        }
-    }
-    let mut sol: Vec<f32> = u_all[0].clone();
-    let init_r: f32 = poisson_compute_residual_f32(fine, &sol, &b_all[0], &mut r_all[0]);
-    if init_r <= tol {
         return sol;
     }
-    b_all[0].copy_from_slice(&r_all[0]);
-    u_all[0].fill(0.0);
-    poisson_vcycle_f32(levels, 0, &mut u_all, &mut b_all, &mut r_all);
+    let tol: f32 = (2.0e-5 * max_rhs).clamp(1.0e-5, 3.0e-5);
+    let mut u_all: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    let mut b_all: Vec<Vec<f32>> = levels
+        .iter()
+        .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
+        .collect();
+    b_all[0].copy_from_slice(&b0);
+    poisson_wcycle_f32(levels, 0, &mut u_all, &mut b_all, pure_neumann);
+    if pure_neumann {
+        poisson_project_zero_mean_f32(fine, &mut u_all[0]);
+    }
     let mut p_vec: Vec<f32> = u_all[0].clone();
     let mut ap_vec: Vec<f32> = vec![0.0; cells];
     let mut rz: f64 = b_all[0]
@@ -9215,10 +9190,17 @@ fn solve_poisson_channel_f32(
             }
         }
         if max_r <= tol {
-            break;
+            let true_r: f32 = poisson_compute_residual_f32(fine, &sol, &b0, &mut ap_vec);
+            if true_r <= tol {
+                break;
+            }
+            b_all[0].copy_from_slice(&ap_vec);
         }
         u_all[0].fill(0.0);
-        poisson_vcycle_f32(levels, 0, &mut u_all, &mut b_all, &mut r_all);
+        poisson_wcycle_f32(levels, 0, &mut u_all, &mut b_all, pure_neumann);
+        if pure_neumann {
+            poisson_project_zero_mean_f32(fine, &mut u_all[0]);
+        }
         let rz_new: f64 = b_all[0]
             .iter()
             .zip(u_all[0].iter())
@@ -9233,10 +9215,13 @@ fn solve_poisson_channel_f32(
             *p_s = z_s + beta * *p_s;
         }
     }
+    if pure_neumann {
+        poisson_project_zero_mean_f32(fine, &mut sol);
+    }
     sol
 }
 
-/// Seamlessly blend `source` into `target` inside `mask` using a Full Multigrid V-cycle Red-Black SOR Poisson solver.
+/// Seamlessly blend `source` into `target` inside `mask` using a 2x2 Galerkin W-cycle MGCG Poisson solver.
 ///
 /// # Arguments
 ///
@@ -9302,6 +9287,7 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
         return Rgba32FImage::from_raw(w_u, h_u, out_raw)
             .ok_or_else(|| ERROR_IMAGE_DIM_MISMATCH.to_owned());
     }
+    let pure_neumann: bool = !any_unmasked;
     let bw: usize = max_x - min_x + 1;
     let bh: usize = max_y - min_y + 1;
     let mut max_abs: f32 = 0.0;
@@ -9326,7 +9312,7 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
     }
     let use_f32: bool = max_abs <= 64.0;
     let levels: Vec<PoissonLevel> =
-        build_poisson_hierarchy(mask, (w, h, min_x, min_y, bw, bh), !any_unmasked, use_f32);
+        build_poisson_hierarchy(mask, (w, h, min_x, min_y, bw, bh), use_f32);
     let mut out_raw: Vec<f32> = vec![0.0; n * 4];
     let dst_px: &mut [[f32; 4]] = out_raw.as_chunks_mut::<4>().0;
     let src_t_px: &[[f32; 4]] = raw_t.as_chunks::<4>().0;
@@ -9367,6 +9353,7 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
                     &levels,
                     (w, h, min_x, min_y, ch),
                     mixed_gradients,
+                    pure_neumann,
                 )
             })
             .collect();
@@ -9395,6 +9382,7 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
                     &levels,
                     (w, h, min_x, min_y, ch),
                     mixed_gradients,
+                    pure_neumann,
                 )
             })
             .collect();

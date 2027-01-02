@@ -108,11 +108,11 @@ pub(crate) const CLAHE_BINS: usize = 256;
 pub(crate) const WARP_STRIP_ROWS: usize = 16;
 /// Horizontal tile width for L1-cache-blocked perspective and lens-distortion warps.
 pub(crate) const WARP_TILE_COLS: usize = 64;
-/// Maximum V-cycles run by the multi-grid Poisson seamless solver.
-pub(crate) const POISSON_MAX_VCYCLES: usize = 16;
-/// Pre/post Red-Black Gauss-Seidel smoothing sweeps per V-cycle level.
+/// Maximum preconditioned conjugate-gradient iterations run by the multi-grid Poisson solver.
+pub(crate) const POISSON_MAX_VCYCLES: usize = 48;
+/// Pre/post Red-Black Gauss-Seidel smoothing sweeps per W-cycle level.
 pub(crate) const POISSON_SMOOTH_ITERS: usize = 1;
-/// Coarsest-grid Red-Black SOR relaxation sweeps per V-cycle.
-pub(crate) const POISSON_COARSE_ITERS: usize = 32;
-/// Relaxation factor for coarsest-grid Red-Black SOR in the Poisson solver.
-pub(crate) const POISSON_COARSE_OMEGA: f64 = 1.35;
+/// Coarsest-grid symmetric Red-Black Gauss-Seidel sweeps (`half` forward + `half` reverse).
+pub(crate) const POISSON_COARSE_ITERS: usize = 16;
+/// Brandt-Braess coarse-grid over-relaxation factor (`< 2.0`, preserving strict SPD) for 2x2 Galerkin aggregation.
+pub(crate) const POISSON_GALERKIN_SCALE: f64 = 1.6;

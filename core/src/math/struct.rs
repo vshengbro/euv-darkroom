@@ -86,24 +86,30 @@ pub struct FlowField {
     pub(crate) dy: Vec<f32>,
 }
 
-/// One level of the V-cycle multi-grid Poisson hierarchy padded with a 1-pixel zero sentinel border.
+/// One level of the 2x2 Galerkin aggregation multi-grid Poisson hierarchy padded with a 1-pixel zero sentinel border.
 pub(crate) struct PoissonLevel {
     /// Active interior grid width (`stride = bw + 2`).
     pub(crate) bw: usize,
     /// Active interior grid height (`rows = bh + 2`).
     pub(crate) bh: usize,
+    /// Total number of active cells on this level.
+    pub(crate) active_count: usize,
+    /// Linear index of the first active cell (used only to pin the coarsest level on pure-Neumann domains).
+    pub(crate) first_active: usize,
     /// Per-cell active mask (`1` inside masked domain, `0` Dirichlet boundary or sentinel).
     pub(crate) active: Vec<u8>,
-    /// Valid in-image 4-neighbor degree (`0.0..=4.0`) for each cell.
+    /// Double-precision Galerkin diagonal `A_ii` (`empty` in `f32` fast-path mode).
     pub(crate) deg: Vec<f64>,
-    /// Reciprocal degree (`1.0 / deg` when active and `deg > 0`, else `0.0`).
+    /// Double-precision reciprocal diagonal `1 / A_ii` (`empty` in `f32` fast-path mode).
     pub(crate) inv_deg: Vec<f64>,
-    /// Single-precision degree (`0.0..=4.0`) for L2-resident fast-path multi-grid V-cycles.
+    /// Double-precision 4-neighbor Galerkin coupling weights `[w_l, w_r, w_u, w_d]` (`empty` on level 0 or `f32` mode).
+    pub(crate) weights: Vec<[f64; 4]>,
+    /// Single-precision Galerkin diagonal `A_ii` (`empty` in `f64` HDR mode).
     pub(crate) deg_f32: Vec<f32>,
-    /// Single-precision reciprocal degree (`0.0` when inactive or isolated) for fast-path smoothing.
+    /// Single-precision reciprocal diagonal `1 / A_ii` (`empty` in `f64` HDR mode).
     pub(crate) inv_deg_f32: Vec<f32>,
-    /// Per-row flag (`bh + 2`) set when every interior cell `1..=bw` on the row is active with `deg == 4`.
+    /// Single-precision 4-neighbor Galerkin coupling weights `[w_l, w_r, w_u, w_d]` (`empty` on level 0 or `f64` mode).
+    pub(crate) weights_f32: Vec<[f32; 4]>,
+    /// Per-row flag (`bh + 2`) set on level 0 when every cell `1..=bw` on the row is active with `deg == 4`.
     pub(crate) full_interior_row: Vec<bool>,
-    /// Boundary flags `[touch_left, touch_right, touch_top, touch_bottom]` indicating image-edge Neumann sides.
-    pub(crate) neumann: [bool; 4],
 }
