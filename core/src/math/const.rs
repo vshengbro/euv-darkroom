@@ -83,6 +83,10 @@ pub(crate) const SSIM_STRIP_ROWS: usize = 48;
 pub(crate) const SSIM_C1: f64 = 1.0e-4;
 /// Wang et al. SSIM contrast stability constant `C2 = (0.03)^2`.
 pub(crate) const SSIM_C2: f64 = 9.0e-4;
+/// Luminance threshold triggering exact 9-row column recomputation on vertical ring exit to prevent HDR cancellation.
+pub(crate) const SSIM_HDR_RECOMPUTE_LUMA: f64 = 1.0e3;
+/// Squared-moment threshold triggering exact 9-column window recomputation on horizontal slider exit.
+pub(crate) const SSIM_HDR_RECOMPUTE_SQ: f64 = 1.0e6;
 /// Finite PSNR cap in dB returned for identical images (`MSE <= 1e-100`).
 pub(crate) const PSNR_IDENTICAL_DB: f32 = 999.0;
 /// Pixels per Rayon chunk for 4K planar/RGBA swizzles and premul/unpremul passes.

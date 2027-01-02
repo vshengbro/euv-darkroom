@@ -1876,6 +1876,46 @@ fn perceptual_qa_ssim_psnr_and_delta_e_2000_stats_match_oracles() {
 }
 
 #[test]
+fn ssim_rgba_survives_isolated_extreme_hdr_stars_without_cancellation() {
+    let w: u32 = 64;
+    let h: u32 = 64;
+    let base_a: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let s: u32 =
+            (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)).wrapping_mul(83_492_791);
+        let v: f32 = 0.15 + ((s >> 16) % 701) as f32 / 1000.0;
+        Rgba([v, v, v, 1.0])
+    });
+    let base_b: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let s: u32 = ((x + 17).wrapping_mul(29_712_150) ^ (y + 31).wrapping_mul(48_913_328))
+            .wrapping_mul(15_485_863);
+        let v: f32 = 0.15 + ((s >> 16) % 701) as f32 / 1000.0;
+        Rgba([v, v, v, 1.0])
+    });
+    for star in [1.0e4_f32, 1.0e8, 1.0e10, 1.0e15] {
+        let mut a: Rgba32FImage = base_a.clone();
+        let mut b: Rgba32FImage = base_b.clone();
+        a.put_pixel(2, 2, Rgba([star, star, star, 1.0]));
+        b.put_pixel(2, 2, Rgba([star, star, star, 1.0]));
+        let got: f32 = ImageMath::ssim_rgba(&a, &b).unwrap();
+        let exp: f32 = oracle_ssim_box9(&a, &b);
+        assert!(
+            (got - exp).abs() < 1.0e-4,
+            "star={star:e} SSIM cancellation mismatch: got={got} exp={exp}"
+        );
+    }
+    let mut corner_a: Rgba32FImage = base_a.clone();
+    let mut corner_b: Rgba32FImage = base_b.clone();
+    corner_a.put_pixel(0, 0, Rgba([1.0e15, 1.0e15, 1.0e15, 1.0]));
+    corner_b.put_pixel(11, 7, Rgba([1.0e15, 1.0e15, 1.0e15, 1.0]));
+    let got_c: f32 = ImageMath::ssim_rgba(&corner_a, &corner_b).unwrap();
+    let exp_c: f32 = oracle_ssim_box9(&corner_a, &corner_b);
+    assert!(
+        (got_c - exp_c).abs() < 1.0e-4,
+        "corner/asymmetric 1e15 star SSIM mismatch: got={got_c} exp={exp_c}"
+    );
+}
+
+#[test]
 fn rgba_planar_swizzles_and_premul_unpremul_match_oracles() {
     let n: usize = 20_003;
     let orig: Vec<[f32; 4]> = (0..n)

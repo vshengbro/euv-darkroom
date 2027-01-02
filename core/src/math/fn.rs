@@ -5468,6 +5468,31 @@ fn eval_ssim_window_81_quad(q: &[[f64; 5]; 4]) -> f64 {
     (s0 + s1) + (s2 + s3)
 }
 
+/// Recompute a 9-column horizontal SSIM moment sum directly around `center_x` to eliminate HDR subtraction drift.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]]` - Packed vertical 9-row moment sums of length `width`.
+/// - `usize` - Target horizontal window center index.
+///
+/// # Returns
+///
+/// - `[f64; 5]` - Exact 9-column clamped moment sum `[sa, sb, saa, sbb, sab]`.
+fn ssim_horiz_recompute(vert: &[[f64; 5]], center_x: usize) -> [f64; 5] {
+    let r_i: isize = SSIM_RADIUS as isize;
+    let w_last: isize = (vert.len() - 1) as isize;
+    let cx: isize = center_x as isize;
+    let mut sum: [f64; 5] = [0.0; 5];
+    for dx in -r_i..=r_i {
+        let col: usize = (cx + dx).clamp(0, w_last) as usize;
+        let v: [f64; 5] = vert[col];
+        for c in 0..5 {
+            sum[c] += v[c];
+        }
+    }
+    sum
+}
+
 /// Slide a 9-column horizontal SSIM window across one packed `[f64; 5]` vertical-sum row with 4-wide register blocking.
 ///
 /// # Arguments
@@ -5504,11 +5529,16 @@ fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
     }
     let mut row_ssim: f64 = 0.0;
     if w > 2 * r + 1 {
+        let first_hdr: bool = first[2] > SSIM_HDR_RECOMPUTE_SQ || first[3] > SSIM_HDR_RECOMPUTE_SQ;
         for x in 0..r {
             row_ssim += eval_ssim_window_81(acc);
-            let add_v: [f64; 5] = vert[x + r + 1];
-            for c in 0..5 {
-                acc[c] += add_v[c] - first[c];
+            if first_hdr {
+                acc = ssim_horiz_recompute(vert, x + 1);
+            } else {
+                let add_v: [f64; 5] = vert[x + r + 1];
+                for c in 0..5 {
+                    acc[c] += add_v[c] - first[c];
+                }
             }
         }
         let mid_end: usize = w - 1 - r;
@@ -5517,10 +5547,14 @@ fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
             let mut blk: [[f64; 5]; 4] = [[0.0; 5]; 4];
             for (k, slot) in blk.iter_mut().enumerate() {
                 *slot = acc;
-                let add_v: [f64; 5] = vert[x + k + r + 1];
                 let sub_v: [f64; 5] = vert[x + k - r];
-                for c in 0..5 {
-                    acc[c] += add_v[c] - sub_v[c];
+                if sub_v[2] > SSIM_HDR_RECOMPUTE_SQ || sub_v[3] > SSIM_HDR_RECOMPUTE_SQ {
+                    acc = ssim_horiz_recompute(vert, x + k + 1);
+                } else {
+                    let add_v: [f64; 5] = vert[x + k + r + 1];
+                    for c in 0..5 {
+                        acc[c] += add_v[c] - sub_v[c];
+                    }
                 }
             }
             row_ssim += eval_ssim_window_81_quad(&blk);
@@ -5528,10 +5562,14 @@ fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
         }
         while x < mid_end {
             row_ssim += eval_ssim_window_81(acc);
-            let add_v: [f64; 5] = vert[x + r + 1];
             let sub_v: [f64; 5] = vert[x - r];
-            for c in 0..5 {
-                acc[c] += add_v[c] - sub_v[c];
+            if sub_v[2] > SSIM_HDR_RECOMPUTE_SQ || sub_v[3] > SSIM_HDR_RECOMPUTE_SQ {
+                acc = ssim_horiz_recompute(vert, x + 1);
+            } else {
+                let add_v: [f64; 5] = vert[x + r + 1];
+                for c in 0..5 {
+                    acc[c] += add_v[c] - sub_v[c];
+                }
             }
             x += 1;
         }
@@ -5539,8 +5577,12 @@ fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
             row_ssim += eval_ssim_window_81(acc);
             if x_tail + 1 < w {
                 let sub_v: [f64; 5] = vert[x_tail - r];
-                for c in 0..5 {
-                    acc[c] += last[c] - sub_v[c];
+                if sub_v[2] > SSIM_HDR_RECOMPUTE_SQ || sub_v[3] > SSIM_HDR_RECOMPUTE_SQ {
+                    acc = ssim_horiz_recompute(vert, x_tail + 1);
+                } else {
+                    for c in 0..5 {
+                        acc[c] += last[c] - sub_v[c];
+                    }
                 }
             }
         }
@@ -5548,10 +5590,14 @@ fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
         for x in 0..w {
             row_ssim += eval_ssim_window_81(acc);
             if x + 1 < w {
-                let add_v: [f64; 5] = vert[(x + r + 1).min(w - 1)];
                 let sub_v: [f64; 5] = vert[x.saturating_sub(r)];
-                for c in 0..5 {
-                    acc[c] += add_v[c] - sub_v[c];
+                if sub_v[2] > SSIM_HDR_RECOMPUTE_SQ || sub_v[3] > SSIM_HDR_RECOMPUTE_SQ {
+                    acc = ssim_horiz_recompute(vert, x + 1);
+                } else {
+                    let add_v: [f64; 5] = vert[(x + r + 1).min(w - 1)];
+                    for c in 0..5 {
+                        acc[c] += add_v[c] - sub_v[c];
+                    }
                 }
             }
         }
@@ -5621,6 +5667,7 @@ fn ssim_strip_sum(raw_a: &[f32], raw_b: &[f32], meta: (usize, usize, usize, usiz
     }
     let mut strip_sum: f64 = 0.0;
     let mut ring_head: usize = 0;
+    let mut recompute_cols: Vec<usize> = Vec::new();
     for y in y0..y1 {
         strip_sum += ssim_horizontal_row_sum(&vert);
         if y + 1 < y1 {
@@ -5630,24 +5677,45 @@ fn ssim_strip_sum(raw_a: &[f32], raw_b: &[f32], meta: (usize, usize, usize, usiz
             let pb: &[[f32; 4]] = raw_b[a_off..a_off + width * 4].as_chunks::<4>().0;
             let r_off: usize = ring_head * width;
             let drop_row: &mut [[f32; 2]] = &mut ring[r_off..r_off + width];
-            for (((v, r_slot), a), b) in vert
+            for (x, (((v, r_slot), a), b)) in vert
                 .iter_mut()
                 .zip(drop_row.iter_mut())
                 .zip(pa.iter())
                 .zip(pb.iter())
+                .enumerate()
             {
                 let dla: f64 = f64::from(r_slot[0]);
                 let dlb: f64 = f64::from(r_slot[1]);
                 let ala_f: f32 = ssim_pixel_luma_f32(a);
                 let alb_f: f32 = ssim_pixel_luma_f32(b);
                 *r_slot = [ala_f, alb_f];
-                let ala: f64 = f64::from(ala_f);
-                let alb: f64 = f64::from(alb_f);
-                v[0] += ala - dla;
-                v[1] += alb - dlb;
-                v[2] += ala * ala - dla * dla;
-                v[3] += alb * alb - dlb * dlb;
-                v[4] += ala * alb - dla * dlb;
+                if dla > SSIM_HDR_RECOMPUTE_LUMA || dlb > SSIM_HDR_RECOMPUTE_LUMA {
+                    recompute_cols.push(x);
+                } else {
+                    let ala: f64 = f64::from(ala_f);
+                    let alb: f64 = f64::from(alb_f);
+                    v[0] += ala - dla;
+                    v[1] += alb - dlb;
+                    v[2] += ala * ala - dla * dla;
+                    v[3] += alb * alb - dlb * dlb;
+                    v[4] += ala * alb - dla * dlb;
+                }
+            }
+            if !recompute_cols.is_empty() {
+                for x in recompute_cols.drain(..) {
+                    let mut acc_col: [f64; 5] = [0.0; 5];
+                    for slot_i in 0..win_h {
+                        let pair: [f32; 2] = ring[slot_i * width + x];
+                        let la: f64 = f64::from(pair[0]);
+                        let lb: f64 = f64::from(pair[1]);
+                        acc_col[0] += la;
+                        acc_col[1] += lb;
+                        acc_col[2] += la * la;
+                        acc_col[3] += lb * lb;
+                        acc_col[4] += la * lb;
+                    }
+                    vert[x] = acc_col;
+                }
             }
             ring_head = if ring_head + 1 == win_h {
                 0
