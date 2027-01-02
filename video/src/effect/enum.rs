@@ -99,4 +99,24 @@ pub enum VideoEffect {
         /// Normalized destination bottom-left corner `[x, y]`.
         bottom_left: [f32; 2],
     },
+    /// Motion-aware temporal bilateral denoiser smoothing static noise while rejecting moving edges without ghosting.
+    TemporalDenoise {
+        /// Temporal smoothing strength in `0.0..=1.0`.
+        strength: f32,
+        /// Per-pixel linear RGB delta above which neighbor frames are strictly rejected to prevent ghosting.
+        motion_threshold: f32,
+        /// Temporal half-window radius in frames (`1..=4`) sampled on each side during timeline rendering.
+        radius_frames: u8,
+    },
+    /// Crisp SMPTE `HH:MM:SS:FF` dailies timecode burn-in overlay rendered at exact timeline timestamp.
+    TimecodeBurnIn {
+        /// Reference SMPTE frame rate in frames per second (`1.0..=240.0`).
+        fps: f64,
+        /// Starting timecode offset in seconds added to the current timeline timestamp.
+        start_offset_sec: f64,
+        /// Relative font scale multiplier (`0.5..=3.0`, default `1.0`).
+        font_scale: f32,
+        /// Burn-in overlay opacity in `0.0..=1.0`.
+        opacity: f32,
+    },
 }

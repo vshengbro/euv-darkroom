@@ -136,7 +136,8 @@ fn parse_legacy_dcut_kv(lines: &[&str]) -> Result<TimelineProject, String> {
     let mut mask_feather: Option<f32> = None;
     let mut mask_invert: Option<bool> = None;
     let mut motion_spec: Option<&str> = None;
-    let mut effect_spec: String = String::new();
+    let mut effect_specs: Vec<String> = Vec::new();
+    let mut title_specs: Vec<&str> = Vec::new();
     let mut strength: f32 = 1.0;
     for &line in lines {
         if let Some(val) = line.strip_prefix(DCUT_PREFIX_SOURCE) {
@@ -199,51 +200,83 @@ fn parse_legacy_dcut_kv(lines: &[&str]) -> Result<TimelineProject, String> {
         } else if let Some(val) = line.strip_prefix(DCUT_PREFIX_MOTION) {
             motion_spec = Some(val.trim());
         } else if let Some(val) = line.strip_prefix(DCUT_PREFIX_EFFECT) {
-            effect_spec = val.trim().to_ascii_lowercase();
+            let trimmed: String = val.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                effect_specs.push(trimmed);
+            }
         } else if let Some(val) = line.strip_prefix(DCUT_PREFIX_STRENGTH) {
             strength = (val.trim().parse::<f32>().unwrap_or(100.0) / 100.0).clamp(0.0, 1.0);
+        } else if let Some(val) = line.strip_prefix(DCUT_PREFIX_TITLE_PRESET) {
+            let trimmed: &str = val.trim();
+            if !trimmed.is_empty() {
+                title_specs.push(trimmed);
+            }
         }
     }
-    if source.is_empty() {
+    if source.is_empty() && title_specs.is_empty() {
         return Err(ERR_DCUT_FORMAT.to_string());
     }
     let mut project: TimelineProject =
         TimelineProject::new(DEFAULT_PROJECT_NAME.to_string(), width, height, fps);
-    let clip_end: f64 = end.unwrap_or(start + 10.0);
-    let mut clip: VideoClip = VideoClip::from_video(
-        project.allocate_id(),
-        DEFAULT_CLIP_NAME.to_string(),
-        source,
-        0.0,
-        start,
-        clip_end,
-    );
-    clip.set_muted(muted)
-        .set_volume(volume)
-        .set_fade_in_sec(fade_in)
-        .set_fade_out_sec(fade_out);
-    if let Some(tok) = audio_token {
-        apply_dcut_audio_token(&mut clip, tok);
-    }
-    if let Some(spec) = crop_spec
-        && let Some(crop) = parse_dcut_crop(spec, width, height)
-    {
-        clip.set_crop(crop);
-    }
-    if let Some(spec) = mask_spec
-        && let Some(mask) = parse_dcut_mask(
+    if !source.is_empty() {
+        let clip_end: f64 = end.unwrap_or(start + 10.0);
+        let mut clip: VideoClip = VideoClip::from_video(
             project.allocate_id(),
-            spec,
-            mask_feather,
-            mask_invert,
-            motion_spec,
-            (width, height, start),
-        )
-    {
-        clip.get_mut_masks().push(mask);
+            DEFAULT_CLIP_NAME.to_string(),
+            source,
+            0.0,
+            start,
+            clip_end,
+        );
+        clip.set_muted(muted)
+            .set_volume(volume)
+            .set_fade_in_sec(fade_in)
+            .set_fade_out_sec(fade_out);
+        if let Some(tok) = audio_token {
+            apply_dcut_audio_token(&mut clip, tok);
+        }
+        if let Some(spec) = crop_spec
+            && let Some(crop) = parse_dcut_crop(spec, width, height)
+        {
+            clip.set_crop(crop);
+        }
+        if let Some(spec) = mask_spec
+            && let Some(mask) = parse_dcut_mask(
+                project.allocate_id(),
+                spec,
+                mask_feather,
+                mask_invert,
+                motion_spec,
+                (width, height, start),
+            )
+        {
+            clip.get_mut_masks().push(mask);
+        }
+        for spec in &effect_specs {
+            apply_dcut_effect(&mut clip, spec, strength, start);
+        }
+        project.get_mut_video_tracks()[0].get_mut_clips().push(clip);
     }
-    apply_dcut_effect(&mut clip, &effect_spec, strength, start);
-    project.get_mut_video_tracks()[0].get_mut_clips().push(clip);
+    let mut parsed_titles: Vec<VideoClip> = Vec::new();
+    for spec in title_specs {
+        if let Some(tclip) = parse_dcut_title_preset(project.allocate_id(), spec) {
+            parsed_titles.push(tclip);
+        }
+    }
+    if parsed_titles.is_empty() && project.get_video_tracks()[0].get_clips().is_empty() {
+        return Err(ERR_DCUT_FORMAT.to_string());
+    }
+    if !parsed_titles.is_empty() {
+        if project.get_video_tracks()[0].get_clips().is_empty() {
+            project.get_mut_video_tracks()[0].set_clips(parsed_titles);
+        } else {
+            let tid: u64 = project.allocate_id();
+            let mut overlay: VideoTrack =
+                VideoTrack::new(tid, DEFAULT_TRACK_TITLES.to_string(), false);
+            overlay.set_clips(parsed_titles);
+            project.get_mut_video_tracks().push(overlay);
+        }
+    }
     project.set_playhead_sec((playhead - start).max(0.0));
     Ok(project)
 }
@@ -529,6 +562,85 @@ fn apply_dcut_effect(clip: &mut VideoClip, spec: &str, default_strength: f32, cl
         None => (trimmed, None),
     };
     let name: String = name_raw.to_ascii_lowercase();
+    if name == DCUT_EFFECT_TEMPORAL_DENOISE {
+        let mut s_val: f32 = default_strength.clamp(0.0, 1.0);
+        let mut thresh: f32 = 0.12;
+        let mut radius: u8 = 2;
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(p0) = parts.first()
+                && let Ok(v) = p0.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                s_val = if v > 1.0 {
+                    (v / 100.0).clamp(0.0, 1.0)
+                } else {
+                    v.clamp(0.0, 1.0)
+                };
+            }
+            if let Some(p1) = parts.get(1)
+                && let Ok(v) = p1.trim().parse::<f32>()
+                && v.is_finite()
+                && v > 0.0
+            {
+                thresh = v.clamp(0.002, 2.0);
+            }
+            if let Some(p2) = parts.get(2)
+                && let Ok(v) = p2.trim().parse::<u8>()
+            {
+                radius = v.clamp(1, 4);
+            }
+        }
+        clip.add_effect(VideoEffect::TemporalDenoise {
+            strength: s_val,
+            motion_threshold: thresh,
+            radius_frames: radius,
+        });
+        return;
+    }
+    if name == DCUT_EFFECT_TIMECODE_BURNIN {
+        let mut tc_fps: f64 = DEFAULT_FPS;
+        let mut offset_sec: f64 = 0.0;
+        let mut font_scale: f32 = 1.0;
+        let mut opacity: f32 = 1.0;
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(p0) = parts.first()
+                && let Ok(v) = p0.trim().parse::<f64>()
+                && v.is_finite()
+                && v >= 1.0
+            {
+                tc_fps = v.clamp(1.0, 240.0);
+            }
+            if let Some(p1) = parts.get(1)
+                && let Ok(v) = p1.trim().parse::<f64>()
+                && v.is_finite()
+                && v >= 0.0
+            {
+                offset_sec = v;
+            }
+            if let Some(p2) = parts.get(2)
+                && let Ok(v) = p2.trim().parse::<f32>()
+                && v.is_finite()
+                && v > 0.0
+            {
+                font_scale = v.clamp(0.5, 3.0);
+            }
+            if let Some(p3) = parts.get(3)
+                && let Ok(v) = p3.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                opacity = v.clamp(0.0, 1.0);
+            }
+        }
+        clip.add_effect(VideoEffect::TimecodeBurnIn {
+            fps: tc_fps,
+            start_offset_sec: offset_sec,
+            font_scale,
+            opacity,
+        });
+        return;
+    }
     let mut scalar_strength: f32 = default_strength.clamp(0.0, 1.0);
     let mut curve: Vec<(f64, f32)> = Vec::new();
     if let Some(p_str) = param_opt {
@@ -554,7 +666,7 @@ fn apply_dcut_effect(clip: &mut VideoClip, spec: &str, default_strength: f32, cl
             scalar_strength = (pct / 100.0).clamp(0.0, 1.0);
         }
     }
-    let mut grade: VideoPsGrade = VideoPsGrade::default();
+    let mut grade: VideoPsGrade = clip.get_grade().clone();
     if name == DCUT_EFFECT_MONO {
         grade.get_mut_adjustments().set_saturation(-scalar_strength);
     } else if name == DCUT_EFFECT_WARM {
@@ -629,4 +741,221 @@ fn apply_dcut_effect(clip: &mut VideoClip, spec: &str, default_strength: f32, cl
             );
         }
     }
+}
+
+/// Percent-escapes `%`, `|`, `\n` and `\r` so `.dcut` delimited title fields stay single-line and unambiguous.
+///
+/// # Arguments
+/// - `&str` - Raw UTF-8 field text.
+///
+/// # Returns
+/// - `String` - Escaped `.dcut` field string.
+fn escape_dcut_field(raw: &str) -> String {
+    let mut out: String = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str(DCUT_ESC_PCT),
+            '|' => out.push_str(DCUT_ESC_PIPE),
+            '\n' => out.push_str(DCUT_ESC_LF),
+            '\r' => out.push_str(DCUT_ESC_CR),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Decodes a single ASCII hexadecimal byte into a 4-bit nibble.
+///
+/// # Arguments
+/// - `u8` - Candidate ASCII hex digit byte.
+///
+/// # Returns
+/// - `Option<u8>` - Decoded nibble in `0..=15` when valid.
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a percent-escaped `.dcut` delimited title field without slicing UTF-8 boundaries.
+///
+/// # Arguments
+/// - `&str` - Escaped field token.
+///
+/// # Returns
+/// - `String` - Decoded UTF-8 text.
+fn unescape_dcut_field(raw: &str) -> String {
+    let bytes: &[u8] = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Parses one `title_preset=<key>|<start>|<dur>|<title>|<subtitle>` `.dcut` directive into an animated [`VideoClip`].
+///
+/// # Arguments
+/// - `u64` - Allocated unique clip identifier.
+/// - `&str` - Delimited `.dcut` title preset payload.
+///
+/// # Returns
+/// - `Option<VideoClip>` - Reconstructed animated title clip when well-formed.
+fn parse_dcut_title_preset(clip_id: u64, spec: &str) -> Option<VideoClip> {
+    let parts: Vec<&str> = spec.split('|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let preset: TitlePreset = TitlePreset::from_key(parts[0])?;
+    let start: f64 = parts[1].trim().parse::<f64>().ok()?;
+    let dur: f64 = parts[2].trim().parse::<f64>().ok()?;
+    let valid: bool = start.is_finite() && start >= 0.0 && dur.is_finite() && dur >= 0.1;
+    if !valid {
+        return None;
+    }
+    let title: String = unescape_dcut_field(parts[3]);
+    let subtitle: String = parts
+        .get(4)
+        .map(|s: &&str| unescape_dcut_field(s))
+        .unwrap_or_default();
+    Some(VideoClip::from_title_preset(
+        clip_id, preset, title, subtitle, start, dur,
+    ))
+}
+
+/// Serializes a [`TimelineProject`] into `.dcut` key=value text preserving primary clip parameters, temporal/timecode effects and [`TitlePreset`] overlays.
+///
+/// # Arguments
+/// - `&TimelineProject` - Source timeline project.
+///
+/// # Returns
+/// - `String` - Portable `.dcut` key=value document.
+pub(crate) fn serialize_legacy_dcut(project: &TimelineProject) -> String {
+    let mut out: String = String::new();
+    let width: u32 = project.get_width();
+    let height: u32 = project.get_height();
+    let fps: f64 = project.get_fps();
+    out.push_str(&format!("{DCUT_PREFIX_WIDTH}{width}\n"));
+    out.push_str(&format!("{DCUT_PREFIX_HEIGHT}{height}\n"));
+    out.push_str(&format!("{DCUT_PREFIX_FPS}{fps:.4}\n"));
+    let mut primary_written: bool = false;
+    for track in project.get_video_tracks() {
+        for clip in track.get_clips() {
+            if !primary_written
+                && let ClipKind::VideoFile { path } | ClipKind::ImageFile { path } = clip.get_kind()
+            {
+                primary_written = true;
+                out.push_str(&format!("{DCUT_PREFIX_SOURCE}{path}\n"));
+                out.push_str(&format!(
+                    "{DCUT_PREFIX_START}{:.4}\n",
+                    clip.get_source_in_sec()
+                ));
+                out.push_str(&format!(
+                    "{DCUT_PREFIX_END}{:.4}\n",
+                    clip.get_source_out_sec()
+                ));
+                out.push_str(&format!(
+                    "{DCUT_PREFIX_PLAYHEAD}{:.4}\n",
+                    clip.get_source_in_sec() + project.get_playhead_sec()
+                ));
+                if clip.get_muted() {
+                    out.push_str(&format!("{DCUT_PREFIX_MUTE}{DCUT_LITERAL_TRUE}\n"));
+                }
+                let vol_pct: f32 = clip.get_volume() * 100.0;
+                out.push_str(&format!("{DCUT_PREFIX_VOLUME}{vol_pct:.2}\n"));
+                if clip.get_fade_in_sec() > 0.0 {
+                    out.push_str(&format!(
+                        "{DCUT_PREFIX_FADE_IN}{:.2}\n",
+                        clip.get_fade_in_sec() * 1000.0
+                    ));
+                }
+                if clip.get_fade_out_sec() > 0.0 {
+                    out.push_str(&format!(
+                        "{DCUT_PREFIX_FADE_OUT}{:.2}\n",
+                        clip.get_fade_out_sec() * 1000.0
+                    ));
+                }
+                let crop: CropRect = clip.get_crop();
+                if crop != CropRect::full() {
+                    out.push_str(&format!(
+                        "{DCUT_PREFIX_CROP}{:.4},{:.4},{:.4},{:.4}\n",
+                        crop.get_x(),
+                        crop.get_y(),
+                        crop.get_width(),
+                        crop.get_height()
+                    ));
+                }
+                if clip.get_grade().get_temporal_denoise() > 0.0 {
+                    let pct: f32 =
+                        (clip.get_grade().get_temporal_denoise() / 0.85 * 100.0).clamp(0.0, 100.0);
+                    out.push_str(&format!(
+                        "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_DENOISE_TEMPORAL}@{pct:.2}\n"
+                    ));
+                }
+                for fx in clip.get_effects() {
+                    match fx {
+                        VideoEffect::TemporalDenoise {
+                            strength,
+                            motion_threshold,
+                            radius_frames,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_TEMPORAL_DENOISE}@{strength:.4}:{motion_threshold:.4}:{radius_frames}\n"
+                            ));
+                        }
+                        VideoEffect::TimecodeBurnIn {
+                            fps: tc_fps,
+                            start_offset_sec,
+                            font_scale,
+                            opacity,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_TIMECODE_BURNIN}@{tc_fps:.4}:{start_offset_sec:.4}:{font_scale:.4}:{opacity:.4}\n"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(preset) = clip.title_preset()
+                && let ClipKind::TextOverlay(style) = clip.get_kind()
+            {
+                let text: &str = style.get_text();
+                let (title, subtitle): (&str, &str) = match text.split_once('\n') {
+                    Some((t, s)) => (t, s),
+                    None => (text, ""),
+                };
+                let esc_title: String = escape_dcut_field(title);
+                let esc_sub: String = escape_dcut_field(subtitle);
+                out.push_str(&format!(
+                    "{DCUT_PREFIX_TITLE_PRESET}{}|{:.4}|{:.4}|{esc_title}|{esc_sub}\n",
+                    preset.key(),
+                    clip.get_timeline_start_sec(),
+                    clip.timeline_duration_sec()
+                ));
+            }
+        }
+    }
+    if !primary_written {
+        out.push_str(&format!(
+            "{DCUT_PREFIX_PLAYHEAD}{:.4}\n",
+            project.get_playhead_sec()
+        ));
+    }
+    out
 }

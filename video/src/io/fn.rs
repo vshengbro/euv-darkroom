@@ -1225,8 +1225,7 @@ fn build_audio_filter_complex(
         }
         let pan: f32 = item.get_pan().clamp(-1.0, 1.0);
         if pan.abs() > 1.0e-3 {
-            let left: f32 = (1.0 - pan.max(0.0)).clamp(0.0, 1.0);
-            let right: f32 = (1.0 + pan.min(0.0)).clamp(0.0, 1.0);
+            let (left, right): (f32, f32) = constant_power_pan_gains_impl(pan);
             filters.push(FFMPEG_FILTER_STEREO.to_string());
             filters.push(format!("pan=stereo|c0={left:.4}*c0|c1={right:.4}*c1"));
         }

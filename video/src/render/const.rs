@@ -36,3 +36,35 @@ pub(crate) const IRIS_FEATHER_HALF: f32 = 0.03;
 pub(crate) const CLOCK_FEATHER_HALF: f32 = 0.02;
 /// Half-width of the luminance band used by [`TransitionKind::LumaMatte`].
 pub(crate) const LUMA_MATTE_FEATHER_HALF: f32 = 0.08;
+/// Default entry capacity of [`VideoFrameCache`] for rendered timeline scrubbing.
+pub(crate) const DEFAULT_RENDER_CACHE_CAPACITY: usize = 64;
+/// Microsecond scaling factor converting timeline seconds into integer cache keys.
+pub(crate) const RENDER_CACHE_US_SCALE: f64 = 1_000_000.0;
+/// Minimum exposure EV clamp matching [`Develop::develop`].
+pub(crate) const FUSED_MIN_EXPOSURE_EV: f32 = -10.0;
+/// Maximum exposure EV clamp matching [`Develop::develop`].
+pub(crate) const FUSED_MAX_EXPOSURE_EV: f32 = 10.0;
+/// Scene-referred mid-gray pivot matching [`Develop::develop`].
+pub(crate) const FUSED_SCENE_GRAY: f32 = 0.18;
+/// Highlight smoothstep lower bound matching [`Develop::develop`].
+pub(crate) const FUSED_HIGHLIGHT_START: f32 = 0.18;
+/// Highlight smoothstep upper bound matching [`Develop::develop`].
+pub(crate) const FUSED_HIGHLIGHT_END: f32 = 2.0;
+/// Shadow smoothstep upper bound matching [`Develop::develop`].
+pub(crate) const FUSED_SHADOW_END: f32 = 0.5;
+/// Whites smoothstep lower bound matching [`Develop::develop`].
+pub(crate) const FUSED_WHITE_START: f32 = 0.5;
+/// Whites smoothstep upper bound matching [`Develop::develop`].
+pub(crate) const FUSED_WHITE_END: f32 = 4.0;
+/// Tonal gain multiplier matching [`Develop::develop`].
+pub(crate) const FUSED_TONAL_GAIN: f32 = 1.5;
+/// Blacks lift factor matching [`Develop::develop`].
+pub(crate) const FUSED_BLACK_LIFT: f32 = 0.18;
+/// Temperature stop gain matching [`Develop::develop`].
+pub(crate) const FUSED_TEMPERATURE_GAIN: f32 = 0.6;
+/// Tint stop gain matching [`Develop::develop`].
+pub(crate) const FUSED_TINT_GAIN: f32 = 0.3;
+/// Arcsinh stretch softness constant matching [`Develop::develop`].
+pub(crate) const FUSED_STRETCH_SOFTNESS: f32 = 50.0;
+/// Numerical floor matching [`Develop::develop`].
+pub(crate) const FUSED_EPSILON: f32 = 1.0e-6;

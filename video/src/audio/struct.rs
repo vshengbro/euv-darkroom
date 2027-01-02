@@ -174,3 +174,17 @@ pub struct WaveformPeaks {
     /// Root-mean-square energy per bucket in `0..=1`.
     pub(crate) rms_peaks: Vec<f32>,
 }
+
+/// Broadcast lookahead True-Peak brickwall limiter enforcing an exact inter-sample ceiling without clipping.
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AudioLimiter {
+    /// Maximum allowed 4x oversampled True-Peak output ceiling in dBTP (`-24.0..=0.0`, default `-1.0`).
+    #[get(type(copy))]
+    pub(crate) ceiling_dbtp: f32,
+    /// Lookahead peak detection window in milliseconds (`0.5..=50.0`, default `5.0`).
+    #[get(type(copy))]
+    pub(crate) lookahead_ms: f32,
+    /// Exponential gain recovery release time in milliseconds (`5.0..=2000.0`, default `60.0`).
+    #[get(type(copy))]
+    pub(crate) release_ms: f32,
+}

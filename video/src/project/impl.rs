@@ -752,7 +752,190 @@ impl VideoClip {
             retiming: RetimingMode::Nearest,
             effects: Vec::new(),
             proxy_path: None,
+            title_preset: None,
         }
+    }
+
+    /// Creates an animated motion-graphics title overlay clip configured from a commercial [`TitlePreset`].
+    ///
+    /// # Arguments
+    /// - `u64` - Unique clip identifier (`0` to auto-allocate on insert).
+    /// - `TitlePreset` - Motion-graphics layout and keyframe choreography preset.
+    /// - `String` - Primary title headline text.
+    /// - `String` - Optional secondary subtitle or credit body text.
+    /// - `f64` - Timeline start position in seconds.
+    /// - `f64` - Clip duration in seconds (`>= 0.1`).
+    ///
+    /// # Returns
+    /// - `Self` - Keyframed title overlay clip ready for timeline compositing and `.dcut` persistence.
+    pub fn from_title_preset(
+        id: u64,
+        preset: TitlePreset,
+        title: String,
+        subtitle: String,
+        timeline_start_sec: f64,
+        duration_sec: f64,
+    ) -> Self {
+        let start: f64 = if timeline_start_sec.is_finite() {
+            timeline_start_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let dur: f64 = if duration_sec.is_finite() {
+            duration_sec.max(0.1)
+        } else {
+            3.0
+        };
+        let end: f64 = start + dur;
+        let combined: String = if subtitle.trim().is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{subtitle}")
+        };
+        let mut style: TextStyle = TextStyle::default();
+        style.set_text(combined);
+        let clip_name: String = if title.trim().is_empty() {
+            preset.key().to_string()
+        } else {
+            title
+        };
+        match preset {
+            TitlePreset::LowerThird => {
+                style
+                    .set_font_size(34)
+                    .set_color([1.0, 1.0, 1.0, 1.0])
+                    .set_bg_color([0.04, 0.06, 0.10, 0.80])
+                    .set_stroke_px(1)
+                    .set_stroke_color([0.0, 0.0, 0.0, 0.85])
+                    .set_pos_x(0.08)
+                    .set_pos_y(0.84)
+                    .set_align(TextAlign::Left)
+                    .set_max_width_frac(0.82);
+            }
+            TitlePreset::CenteredCard => {
+                style
+                    .set_font_size(48)
+                    .set_color([1.0, 1.0, 1.0, 1.0])
+                    .set_bg_color([0.03, 0.04, 0.06, 0.72])
+                    .set_stroke_px(2)
+                    .set_stroke_color([0.0, 0.0, 0.0, 0.90])
+                    .set_shadow_offset_x(2.0)
+                    .set_shadow_offset_y(2.0)
+                    .set_shadow_color([0.0, 0.0, 0.0, 0.75])
+                    .set_pos_x(0.5)
+                    .set_pos_y(0.5)
+                    .set_align(TextAlign::Center)
+                    .set_max_width_frac(0.86);
+            }
+            TitlePreset::EndCrawl => {
+                style
+                    .set_font_size(32)
+                    .set_color([0.96, 0.96, 0.98, 1.0])
+                    .set_bg_color([0.0, 0.0, 0.0, 0.0])
+                    .set_stroke_px(1)
+                    .set_stroke_color([0.0, 0.0, 0.0, 0.85])
+                    .set_pos_x(0.5)
+                    .set_pos_y(0.5)
+                    .set_align(TextAlign::Center)
+                    .set_line_height(1.4)
+                    .set_max_width_frac(0.80);
+            }
+        }
+        let mut clip: Self =
+            Self::with_kind(id, clip_name, ClipKind::TextOverlay(style), start, 0.0, dur);
+        clip.set_title_preset(Some(preset));
+        let intro: f64 = (dur * 0.25).min(0.45);
+        let outro: f64 = (dur * 0.20).min(0.35);
+        match preset {
+            TitlePreset::LowerThird => {
+                clip.set_keyframe(
+                    AnimParam::Tx,
+                    ScalarKeyframe::new(start, -0.35, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Tx,
+                    ScalarKeyframe::new(start + intro, 0.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(start, 0.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(start + intro, 1.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(
+                        (end - outro).max(start + intro),
+                        1.0,
+                        KeyframeInterp::Smooth,
+                    ),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(end, 0.0, KeyframeInterp::Smooth),
+                );
+            }
+            TitlePreset::CenteredCard => {
+                clip.set_keyframe(
+                    AnimParam::ScaleX,
+                    ScalarKeyframe::new(start, 0.85, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::ScaleX,
+                    ScalarKeyframe::new(start + intro, 1.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::ScaleY,
+                    ScalarKeyframe::new(start, 0.85, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::ScaleY,
+                    ScalarKeyframe::new(start + intro, 1.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(start, 0.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(start + intro, 1.0, KeyframeInterp::Smooth),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(
+                        (end - outro).max(start + intro),
+                        1.0,
+                        KeyframeInterp::Smooth,
+                    ),
+                );
+                clip.set_keyframe(
+                    AnimParam::Opacity,
+                    ScalarKeyframe::new(end, 0.0, KeyframeInterp::Smooth),
+                );
+            }
+            TitlePreset::EndCrawl => {
+                clip.set_keyframe(
+                    AnimParam::Ty,
+                    ScalarKeyframe::new(start, 0.55, KeyframeInterp::Linear),
+                );
+                clip.set_keyframe(
+                    AnimParam::Ty,
+                    ScalarKeyframe::new(end, -0.55, KeyframeInterp::Linear),
+                );
+            }
+        }
+        clip
+    }
+
+    /// Returns the optional [`TitlePreset`] metadata associated with this clip.
+    ///
+    /// # Returns
+    /// - `Option<TitlePreset>` - Preset tag when constructed via [`VideoClip::from_title_preset`].
+    pub fn title_preset(&self) -> Option<TitlePreset> {
+        let Self { title_preset, .. } = self;
+        *title_preset
     }
 
     /// Appends a composable [`VideoEffect`] to this clip's non-destructive effect stack.
@@ -1148,6 +1331,14 @@ impl TimelineProject {
         parse_legacy_dcut(text)
     }
 
+    /// Serializes this timeline project into `.dcut` key=value text including temporal effects, timecode burn-in and [`TitlePreset`] directives.
+    ///
+    /// # Returns
+    /// - `String` - Portable `.dcut` project representation.
+    pub fn to_legacy_dcut(&self) -> String {
+        serialize_legacy_dcut(self)
+    }
+
     /// Exports this timeline project as a CMX 3600 EDL interchange text document.
     ///
     /// # Returns
@@ -1202,12 +1393,54 @@ impl VideoSession {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             revision: 0,
+            cache_epoch: 0,
             saved_revision: 0,
             memory_sources: BTreeMap::new(),
             frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
+            render_cache: VideoFrameCache::new(DEFAULT_RENDER_CACHE_CAPACITY),
             lut_cache: BTreeMap::new(),
             stream_pool: Arc::new(Mutex::new(StreamingDecoderPool::new())),
         }
+    }
+
+    /// Invalidates all cached rendered timeline frames and advances the strictly monotonic cache epoch.
+    pub fn invalidate_render_cache(&mut self) {
+        let next_epoch: u64 = self.get_cache_epoch().wrapping_add(1);
+        self.set_cache_epoch(next_epoch);
+        self.get_mut_render_cache().invalidate();
+    }
+
+    /// Toggles project proxy playback mode and invalidates the rendered frame cache.
+    ///
+    /// # Arguments
+    /// - `bool` - True to decode configured low-resolution proxy files when available.
+    pub fn set_use_proxies(&mut self, enabled: bool) {
+        self.get_mut_project().set_use_proxies(enabled);
+        self.invalidate_render_cache();
+    }
+
+    /// Computes a lightweight revision key combining monotonic `cache_epoch` with key project geometry and proxy flags.
+    ///
+    /// # Returns
+    /// - `u64` - Combined cache revision tag.
+    fn render_cache_revision_key(&self) -> u64 {
+        let p: &TimelineProject = self.get_project();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let words: [u64; 8] = [
+            self.get_cache_epoch(),
+            self.get_revision(),
+            u64::from(p.get_use_proxies()),
+            u64::from(p.get_width()),
+            u64::from(p.get_height()),
+            p.get_fps().to_bits(),
+            p.get_next_id(),
+            ((p.get_video_tracks().len() as u64) << 16) ^ (p.get_subtitle_tracks().len() as u64),
+        ];
+        for w in words {
+            h ^= w;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
     }
 
     /// Returns total FFmpeg streaming decoder process spawns performed by this session's pool.
@@ -1254,6 +1487,7 @@ impl VideoSession {
         self.get_mut_memory_sources()
             .insert(source_id, Arc::new(frames));
         self.get_mut_frame_cache().clear();
+        self.invalidate_render_cache();
     }
 
     /// Records a named undo snapshot before applying a project mutation.
@@ -1270,6 +1504,7 @@ impl VideoSession {
         self.get_mut_redo_stack().clear();
         let rev: u64 = self.get_revision() + 1;
         self.set_revision(rev);
+        self.invalidate_render_cache();
     }
 
     /// Undoes the most recent timeline edit.
@@ -1286,6 +1521,7 @@ impl VideoSession {
         self.set_project(previous);
         let rev: u64 = self.get_revision().saturating_sub(1);
         self.set_revision(rev);
+        self.invalidate_render_cache();
         Ok(label)
     }
 
@@ -1303,6 +1539,7 @@ impl VideoSession {
         self.set_project(next);
         let rev: u64 = self.get_revision() + 1;
         self.set_revision(rev);
+        self.invalidate_render_cache();
         Ok(label)
     }
 
@@ -2084,6 +2321,89 @@ impl VideoSession {
         render_timeline_frame(self, time_sec)
     }
 
+    /// Renders or returns a revision-and-timestamp-cached linear RGBA32F timeline frame via O(1) [`Arc`] sharing for sub-millisecond scrubbing.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `Result<Arc<Rgba32FImage>, String>` - Shared handle to the rendered timeline frame.
+    pub fn render_frame_cached_at(&mut self, time_sec: f64) -> Result<Arc<Rgba32FImage>, String> {
+        if !time_sec.is_finite() || time_sec < 0.0 {
+            return Err(ERR_RENDER_TIME.to_string());
+        }
+        let rev_key: u64 = self.render_cache_revision_key();
+        let width: u32 = self.get_project().get_width();
+        let height: u32 = self.get_project().get_height();
+        if let Some(hit) = self
+            .get_mut_render_cache()
+            .get(rev_key, time_sec, width, height)
+        {
+            return Ok(hit);
+        }
+        let rendered: Arc<Rgba32FImage> = Arc::new(render_timeline_frame(self, time_sec)?);
+        self.get_mut_render_cache()
+            .insert(rev_key, time_sec, Arc::clone(&rendered));
+        Ok(rendered)
+    }
+
+    /// Inserts an animated motion-graphics [`TitlePreset`] clip onto `track_id` inside one atomic undo snapshot.
+    ///
+    /// # Arguments
+    /// - `u64` - Target video track identifier.
+    /// - `TitlePreset` - Preset layout and animation template.
+    /// - `String` - Primary headline text.
+    /// - `String` - Optional secondary subtitle or credits text.
+    /// - `f64` - Timeline start position in seconds.
+    /// - `f64` - Duration in seconds (`>= 0.1`).
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Assigned clip identifier or validation/lock error.
+    pub fn add_title_preset(
+        &mut self,
+        track_id: u64,
+        preset: TitlePreset,
+        title: String,
+        subtitle: String,
+        timeline_start_sec: f64,
+        duration_sec: f64,
+    ) -> Result<u64, String> {
+        if !timeline_start_sec.is_finite()
+            || timeline_start_sec < 0.0
+            || !duration_sec.is_finite()
+            || duration_sec < 0.1
+        {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let ti: usize = self
+            .get_project()
+            .get_video_tracks()
+            .iter()
+            .position(|t: &VideoTrack| t.get_id() == track_id)
+            .ok_or_else(|| ERR_TRACK_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        self.push_undo(UNDO_LABEL_TITLE);
+        let id: u64 = self.get_mut_project().allocate_id();
+        let clip: VideoClip = VideoClip::from_title_preset(
+            id,
+            preset,
+            title,
+            subtitle,
+            timeline_start_sec,
+            duration_sec,
+        );
+        let clips: &mut Vec<VideoClip> =
+            self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+        clips.push(clip);
+        clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+            a.get_timeline_start_sec()
+                .total_cmp(&b.get_timeline_start_sec())
+        });
+        Ok(id)
+    }
+
     /// Renders a single isolated clip (crop, transform and grade) without overlying tracks or alpha masks.
     ///
     /// # Arguments
@@ -2108,7 +2428,7 @@ impl VideoSession {
     /// # Returns
     /// - `Result<ImageScopes, String>` - Computed multi-dimensional scopes.
     pub fn scopes_at(&mut self, time_sec: f64) -> Result<ImageScopes, String> {
-        let frame: Rgba32FImage = self.render_frame_at(time_sec)?;
+        let frame: Arc<Rgba32FImage> = self.render_frame_cached_at(time_sec)?;
         Ok(Develop::compute_scopes(&frame, 256, 128, 128))
     }
 
@@ -2921,5 +3241,65 @@ impl AudioClip {
     /// - `f32` - Effective stereo pan in `-1.0..=1.0`.
     pub fn effective_pan_at(&self, time_sec: f64) -> f32 {
         sanitize_finite_f32(self.evaluate_param(AnimParam::Pan, time_sec), 0.0).clamp(-1.0, 1.0)
+    }
+}
+
+/// Inherent implementation of [`TitlePreset`].
+impl TitlePreset {
+    /// Returns the stable ASCII `.dcut` serialization key for this title preset.
+    ///
+    /// # Returns
+    /// - `&'static str` - Preset identifier (`lower_third`, `centered_card`, `end_crawl`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::LowerThird => TITLE_PRESET_KEY_LOWER_THIRD,
+            Self::CenteredCard => TITLE_PRESET_KEY_CENTERED_CARD,
+            Self::EndCrawl => TITLE_PRESET_KEY_END_CRAWL,
+        }
+    }
+
+    /// Parses a `.dcut` serialization key into a [`TitlePreset`].
+    ///
+    /// # Arguments
+    /// - `&str` - Preset identifier key (case-insensitive).
+    ///
+    /// # Returns
+    /// - `Option<Self>` - Parsed preset variant if recognized.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let lower: String = key.trim().to_ascii_lowercase();
+        if lower == TITLE_PRESET_KEY_LOWER_THIRD {
+            Some(Self::LowerThird)
+        } else if lower == TITLE_PRESET_KEY_CENTERED_CARD {
+            Some(Self::CenteredCard)
+        } else if lower == TITLE_PRESET_KEY_END_CRAWL {
+            Some(Self::EndCrawl)
+        } else {
+            None
+        }
+    }
+}
+
+/// Inherent implementation of [`VideoTrack`].
+impl VideoTrack {
+    /// Creates an empty visible unlocked video or adjustment track.
+    ///
+    /// # Arguments
+    /// - `u64` - Unique track identifier.
+    /// - `String` - User-visible track label.
+    /// - `bool` - True for a non-destructive adjustment track.
+    ///
+    /// # Returns
+    /// - `Self` - Initialized empty video track.
+    pub fn new(id: u64, name: String, adjustment_track: bool) -> Self {
+        Self {
+            id,
+            name,
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            adjustment_track,
+            clips: Vec::new(),
+        }
     }
 }

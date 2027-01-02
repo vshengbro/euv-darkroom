@@ -12,3 +12,15 @@ pub(crate) const MAX_BLUR_SAMPLES: u32 = 64;
 pub(crate) const INV_SQRT_2: f32 = 0.707_106_77;
 /// Pivot stability floor for projective corner-pin 8x8 linear solver.
 pub(crate) const HOMOGRAPHY_EPS: f64 = 1.0e-10;
+/// Default normalized motion rejection threshold for [`VideoEffect::TemporalDenoise`].
+pub(crate) const DEFAULT_TEMPORAL_MOTION_THRESHOLD: f32 = 0.12;
+/// Minimum normalized motion rejection threshold for [`VideoEffect::TemporalDenoise`].
+pub(crate) const MIN_TEMPORAL_MOTION_THRESHOLD: f32 = 0.002;
+/// Fallback frame rate for [`VideoEffect::TimecodeBurnIn`] when input fps is non-finite or below 1.
+pub(crate) const TIMECODE_DEFAULT_FPS: f64 = 30.0;
+/// Semi-transparent dark dailies pill background RGBA for [`VideoEffect::TimecodeBurnIn`].
+pub(crate) const TIMECODE_BG_RGBA: [f32; 4] = [0.03, 0.03, 0.04, 0.82];
+/// Crisp white dailies glyph foreground RGBA for [`VideoEffect::TimecodeBurnIn`].
+pub(crate) const TIMECODE_FG_RGBA: [f32; 4] = [0.98, 0.98, 0.98, 1.0];
+/// High-contrast outline stroke RGBA for [`VideoEffect::TimecodeBurnIn`].
+pub(crate) const TIMECODE_STROKE_RGBA: [f32; 4] = [0.0, 0.0, 0.0, 0.9];

@@ -11,9 +11,11 @@ mod streaming;
 mod subtitles;
 mod timeline;
 mod transitions;
+mod wave4_audio_fuzz;
+mod wave4_cache_fx;
 
 use darkroom_core::ColorMath;
-use darkroom_develop::{DenoiseMethod, DenoiseProfile, ImageScopes};
+use darkroom_develop::{Adjustments, DenoiseMethod, DenoiseProfile, Develop, ImageScopes};
 use darkroom_video::*;
 use image::{Rgba, Rgba32FImage};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

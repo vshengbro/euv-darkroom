@@ -124,3 +124,27 @@ pub(crate) const DCUT_EFFECT_DENOISE: &str = "denoise";
 pub(crate) const DCUT_EFFECT_DENOISE_STRONG: &str = "denoise-strong";
 /// Legacy `.dcut` temporal denoise effect keyword.
 pub(crate) const DCUT_EFFECT_DENOISE_TEMPORAL: &str = "denoise-temporal";
+/// Extended `.dcut` motion-aware temporal denoise [`VideoEffect::TemporalDenoise`] keyword.
+pub(crate) const DCUT_EFFECT_TEMPORAL_DENOISE: &str = "temporal_denoise";
+/// Extended `.dcut` SMPTE dailies [`VideoEffect::TimecodeBurnIn`] keyword.
+pub(crate) const DCUT_EFFECT_TIMECODE_BURNIN: &str = "timecode_burnin";
+/// Extended `.dcut` directive prefix for persisted motion-graphics [`TitlePreset`] overlays.
+pub(crate) const DCUT_PREFIX_TITLE_PRESET: &str = "title_preset=";
+/// Serialization key for [`TitlePreset::LowerThird`].
+pub(crate) const TITLE_PRESET_KEY_LOWER_THIRD: &str = "lower_third";
+/// Serialization key for [`TitlePreset::CenteredCard`].
+pub(crate) const TITLE_PRESET_KEY_CENTERED_CARD: &str = "centered_card";
+/// Serialization key for [`TitlePreset::EndCrawl`].
+pub(crate) const TITLE_PRESET_KEY_END_CRAWL: &str = "end_crawl";
+/// Default overlay track name created for `.dcut` imported title presets.
+pub(crate) const DEFAULT_TRACK_TITLES: &str = "Titles";
+/// Undo label for title preset insertion.
+pub(crate) const UNDO_LABEL_TITLE: &str = "TitlePreset";
+/// Percent-escape token for `%` in `.dcut` delimited fields.
+pub(crate) const DCUT_ESC_PCT: &str = "%25";
+/// Percent-escape token for `|` in `.dcut` delimited fields.
+pub(crate) const DCUT_ESC_PIPE: &str = "%7C";
+/// Percent-escape token for `\n` in `.dcut` delimited fields.
+pub(crate) const DCUT_ESC_LF: &str = "%0A";
+/// Percent-escape token for `\r` in `.dcut` delimited fields.
+pub(crate) const DCUT_ESC_CR: &str = "%0D";

@@ -140,17 +140,34 @@ pub(crate) fn sample_bilinear_transparent(
 /// # Returns
 /// - `Rgba32FImage` - Output frame after applying every effect.
 pub(crate) fn apply_video_effects(src: &Rgba32FImage, effects: &[VideoEffect]) -> Rgba32FImage {
+    apply_video_effects_at_time(src, effects, 0.0)
+}
+
+/// Applies an ordered sequence of [`VideoEffect`] passes onto a linear RGBA32F image at `time_sec`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Input frame.
+/// - `&[VideoEffect]` - Effect stack evaluated in order.
+/// - `f64` - Current timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Rgba32FImage` - Output frame after applying every effect.
+pub(crate) fn apply_video_effects_at_time(
+    src: &Rgba32FImage,
+    effects: &[VideoEffect],
+    time_sec: f64,
+) -> Rgba32FImage {
     if effects.is_empty() {
         return sanitize_image(src);
     }
-    let mut current: Rgba32FImage = apply_video_effect(src, &effects[0]);
+    let mut current: Rgba32FImage = apply_video_effect_at_time(src, &effects[0], time_sec);
     for effect in &effects[1..] {
-        current = apply_video_effect(&current, effect);
+        current = apply_video_effect_at_time(&current, effect, time_sec);
     }
     current
 }
 
-/// Dispatches one [`VideoEffect`] kernel onto a linear RGBA32F image.
+/// Dispatches one [`VideoEffect`] kernel onto a linear RGBA32F image at `time_sec = 0.0`.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Source frame.
@@ -159,6 +176,23 @@ pub(crate) fn apply_video_effects(src: &Rgba32FImage, effects: &[VideoEffect]) -
 /// # Returns
 /// - `Rgba32FImage` - Processed frame.
 pub(crate) fn apply_video_effect(src: &Rgba32FImage, effect: &VideoEffect) -> Rgba32FImage {
+    apply_video_effect_at_time(src, effect, 0.0)
+}
+
+/// Dispatches one [`VideoEffect`] kernel onto a linear RGBA32F image at timeline timestamp `time_sec`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source frame.
+/// - `&VideoEffect` - Effect variant and parameters.
+/// - `f64` - Current timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Rgba32FImage` - Processed frame.
+pub(crate) fn apply_video_effect_at_time(
+    src: &Rgba32FImage,
+    effect: &VideoEffect,
+    time_sec: f64,
+) -> Rgba32FImage {
     match effect {
         VideoEffect::GaussianBlur { radius } => apply_gaussian_blur(src, *radius),
         VideoEffect::MotionBlur {
@@ -218,6 +252,24 @@ pub(crate) fn apply_video_effect(src: &Rgba32FImage, effect: &VideoEffect) -> Rg
             bottom_right,
             bottom_left,
         } => apply_corner_pin(src, *top_left, *top_right, *bottom_right, *bottom_left),
+        VideoEffect::TemporalDenoise {
+            strength,
+            motion_threshold,
+            ..
+        } => apply_temporal_denoise_spatial(src, *strength, *motion_threshold),
+        VideoEffect::TimecodeBurnIn {
+            fps,
+            start_offset_sec,
+            font_scale,
+            opacity,
+        } => apply_timecode_burnin(
+            src,
+            time_sec,
+            *fps,
+            *start_offset_sec,
+            *font_scale,
+            *opacity,
+        ),
     }
 }
 
@@ -1191,6 +1243,257 @@ fn apply_corner_pin(
                 let sy: f32 = (v * sy_scale) as f32;
                 *slot = sanitize_pixel(sample_bilinear_clamped(src_px, w, h, sx, sy));
             }
+        });
+    out
+}
+
+/// Applies edge- and motion-aware temporal smoothing across a multi-frame window centered at `center_idx`, strictly rejecting high-delta moving pixels to prevent ghosting.
+///
+/// # Arguments
+/// - `&[&Rgba32FImage]` - Ordered frame slice containing `center_idx` and temporal neighbors.
+/// - `usize` - Index of the center frame to denoise.
+/// - `f32` - Smoothing strength in `0.0..=1.0`.
+/// - `f32` - Per-pixel linear RGB delta threshold above which neighbors receive zero weight.
+///
+/// # Returns
+/// - `Rgba32FImage` - Motion-safe temporally denoised linear RGBA32F frame.
+pub(crate) fn apply_temporal_denoise_frames(
+    frames: &[&Rgba32FImage],
+    center_idx: usize,
+    strength: f32,
+    motion_threshold: f32,
+) -> Rgba32FImage {
+    if frames.is_empty() {
+        return Rgba32FImage::new(0, 0);
+    }
+    let idx: usize = center_idx.min(frames.len() - 1);
+    let center: &Rgba32FImage = frames[idx];
+    let (w_u32, h_u32): (u32, u32) = center.dimensions();
+    let s: f32 = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if w_u32 == 0 || h_u32 == 0 || s <= 0.0 {
+        return sanitize_image(center);
+    }
+    let thresh: f32 = if motion_threshold.is_finite() && motion_threshold > 0.0 {
+        motion_threshold.clamp(MIN_TEMPORAL_MOTION_THRESHOLD, 2.0)
+    } else {
+        DEFAULT_TEMPORAL_MOTION_THRESHOLD
+    };
+    let count: usize = w_u32 as usize * h_u32 as usize;
+    let neighbors: Vec<(&[[f32; 4]], f32)> = frames
+        .iter()
+        .enumerate()
+        .filter(|&(k, img): &(usize, &&Rgba32FImage)| {
+            k != idx && img.dimensions() == (w_u32, h_u32)
+        })
+        .map(|(k, img): (usize, &&Rgba32FImage)| {
+            let dt: f32 = k.abs_diff(idx).max(1) as f32;
+            let t_weight: f32 = 1.0 / (1.0 + 0.35 * (dt - 1.0));
+            (&img.as_raw().as_chunks::<4>().0[..count], t_weight)
+        })
+        .collect();
+    if neighbors.is_empty() {
+        return apply_temporal_denoise_spatial(center, s, thresh);
+    }
+    let c_px: &[[f32; 4]] = &center.as_raw().as_chunks::<4>().0[..count];
+    let sigma: f32 = (thresh * 0.65).max(1.0e-4);
+    let inv_two_sigma2: f32 = 0.5 / (sigma * sigma);
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let dst: &mut [[f32; 4]] = &mut out.as_mut().as_chunks_mut::<4>().0[..count];
+    let row_w: usize = (w_u32 as usize).max(1);
+    dst.par_chunks_mut(row_w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let row_off: usize = y * row_w;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let pi: usize = row_off + x;
+                let c: [f32; 4] = sanitize_pixel(c_px[pi]);
+                let mut sum_r: f32 = c[0];
+                let mut sum_g: f32 = c[1];
+                let mut sum_b: f32 = c[2];
+                let mut w_sum: f32 = 1.0;
+                for &(n_px, t_w) in &neighbors {
+                    let n: [f32; 4] = sanitize_pixel(n_px[pi]);
+                    let dr: f32 = (n[0] - c[0]).abs();
+                    let dg: f32 = (n[1] - c[1]).abs();
+                    let db: f32 = (n[2] - c[2]).abs();
+                    let max_d: f32 = dr.max(dg).max(db);
+                    if max_d >= thresh {
+                        continue;
+                    }
+                    let d2_mean: f32 = (dr * dr + dg * dg + db * db) * (1.0 / 3.0);
+                    let w: f32 = s * t_w * (-d2_mean * inv_two_sigma2).exp();
+                    sum_r += n[0] * w;
+                    sum_g += n[1] * w;
+                    sum_b += n[2] * w;
+                    w_sum += w;
+                }
+                let inv: f32 = 1.0 / w_sum;
+                *slot = [sum_r * inv, sum_g * inv, sum_b * inv, c[3]];
+            }
+        });
+    out
+}
+
+/// Edge-preserving 3x3 spatial bilateral fallback used when [`VideoEffect::TemporalDenoise`] is evaluated on a single standalone frame.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source frame.
+/// - `f32` - Smoothing strength in `0.0..=1.0`.
+/// - `f32` - Range rejection threshold preserving high-contrast edges.
+///
+/// # Returns
+/// - `Rgba32FImage` - Edge-preserving denoised linear RGBA32F frame.
+fn apply_temporal_denoise_spatial(
+    src: &Rgba32FImage,
+    strength: f32,
+    motion_threshold: f32,
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = src.dimensions();
+    let s: f32 = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if w_u32 == 0 || h_u32 == 0 || s <= 0.0 {
+        return sanitize_image(src);
+    }
+    let thresh: f32 = if motion_threshold.is_finite() && motion_threshold > 0.0 {
+        motion_threshold.clamp(MIN_TEMPORAL_MOTION_THRESHOLD, 2.0)
+    } else {
+        DEFAULT_TEMPORAL_MOTION_THRESHOLD
+    };
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let src_px: &[[f32; 4]] = &src.as_raw().as_chunks::<4>().0[..w * h];
+    let sigma: f32 = (thresh * 0.65).max(1.0e-4);
+    let inv_two_sigma2: f32 = 0.5 / (sigma * sigma);
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let dst: &mut [[f32; 4]] = &mut out.as_mut().as_chunks_mut::<4>().0[..w * h];
+    dst.par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let y0: usize = y.saturating_sub(1);
+            let y1: usize = (y + 1).min(h - 1);
+            for (x, slot) in row.iter_mut().enumerate() {
+                let c: [f32; 4] = sanitize_pixel(src_px[y * w + x]);
+                let x0: usize = x.saturating_sub(1);
+                let x1: usize = (x + 1).min(w - 1);
+                let mut sum_r: f32 = c[0];
+                let mut sum_g: f32 = c[1];
+                let mut sum_b: f32 = c[2];
+                let mut w_sum: f32 = 1.0;
+                for ny in y0..=y1 {
+                    let r_off: usize = ny * w;
+                    for nx in x0..=x1 {
+                        if nx == x && ny == y {
+                            continue;
+                        }
+                        let n: [f32; 4] = sanitize_pixel(src_px[r_off + nx]);
+                        let dr: f32 = (n[0] - c[0]).abs();
+                        let dg: f32 = (n[1] - c[1]).abs();
+                        let db: f32 = (n[2] - c[2]).abs();
+                        if dr.max(dg).max(db) >= thresh {
+                            continue;
+                        }
+                        let d2_mean: f32 = (dr * dr + dg * dg + db * db) * (1.0 / 3.0);
+                        let wt: f32 = s * 0.5 * (-d2_mean * inv_two_sigma2).exp();
+                        sum_r += n[0] * wt;
+                        sum_g += n[1] * wt;
+                        sum_b += n[2] * wt;
+                        w_sum += wt;
+                    }
+                }
+                let inv: f32 = 1.0 / w_sum;
+                *slot = [sum_r * inv, sum_g * inv, sum_b * inv, c[3]];
+            }
+        });
+    out
+}
+
+/// Burns a crisp SMPTE `HH:MM:SS:FF` dailies timecode pill overlay onto `src` for timestamp `time_sec + start_offset_sec`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source linear RGBA32F frame.
+/// - `f64` - Current timeline timestamp in seconds.
+/// - `f64` - Reference SMPTE frame rate in frames per second.
+/// - `f64` - Starting timecode offset in seconds.
+/// - `f32` - Relative font scale multiplier (`0.5..=3.0`).
+/// - `f32` - Burn-in overlay opacity in `0.0..=1.0`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Frame with crisp dailies SMPTE timecode composited over the lower center.
+fn apply_timecode_burnin(
+    src: &Rgba32FImage,
+    time_sec: f64,
+    fps: f64,
+    start_offset_sec: f64,
+    font_scale: f32,
+    opacity: f32,
+) -> Rgba32FImage {
+    let (w, h): (u32, u32) = src.dimensions();
+    let op: f32 = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if w == 0 || h == 0 || op <= 0.0 {
+        return sanitize_image(src);
+    }
+    let eff_fps: f64 = if fps.is_finite() && fps >= 1.0 {
+        fps.clamp(1.0, 240.0)
+    } else {
+        TIMECODE_DEFAULT_FPS
+    };
+    let safe_t: f64 = if time_sec.is_finite() {
+        time_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_off: f64 = if start_offset_sec.is_finite() {
+        start_offset_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let scale: f32 = if font_scale.is_finite() && font_scale > 0.0 {
+        font_scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let tc_text: String = sec_to_smpte(safe_t + safe_off, eff_fps);
+    let font_px: u32 = ((h as f32 * 0.055 * scale).round().clamp(10.0, 96.0)) as u32;
+    let mut style: TextStyle = TextStyle::default();
+    style
+        .set_text(tc_text)
+        .set_font_size(font_px)
+        .set_color(TIMECODE_FG_RGBA)
+        .set_bg_color(TIMECODE_BG_RGBA)
+        .set_stroke_px(1)
+        .set_stroke_color(TIMECODE_STROKE_RGBA)
+        .set_pos_x(0.5)
+        .set_pos_y(0.92)
+        .set_align(TextAlign::Center)
+        .set_letter_spacing(1.5)
+        .set_max_width_frac(0.95);
+    let overlay: Rgba32FImage = render_text_overlay(&style, w, h);
+    let mut out: Rgba32FImage = sanitize_image(src);
+    let dst: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+    let ov: &[[f32; 4]] = overlay.as_raw().as_chunks::<4>().0;
+    dst.par_iter_mut()
+        .zip(ov.par_iter())
+        .for_each(|(d, s): (&mut [f32; 4], &[f32; 4])| {
+            let sa: f32 = (s[3] * op).clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                return;
+            }
+            let inv: f32 = 1.0 - sa;
+            d[0] = s[0] * sa + d[0] * inv;
+            d[1] = s[1] * sa + d[1] * inv;
+            d[2] = s[2] * sa + d[2] * inv;
+            d[3] = (sa + d[3] * inv).clamp(0.0, 1.0);
         });
     out
 }

@@ -68,7 +68,8 @@ fn render_timeline_frame_depth(
                             canvas.clone()
                         };
                         if !clip.get_effects().is_empty() {
-                            graded = apply_video_effects(&graded, clip.get_effects());
+                            graded =
+                                apply_video_effects_at_time(&graded, clip.get_effects(), time_sec);
                         }
                         let mask_weights: Option<Vec<f32>> =
                             combine_masks(clip.get_masks(), &mut graded, time_sec, false);
@@ -125,18 +126,30 @@ fn render_timeline_frame_depth(
                 continue;
             }
             let clip: &VideoClip = active[idx];
-            let placed: Rgba32FImage =
-                render_clip_prepared(session, clip, time_sec, (width, height, fps, depth))?;
-            let (trans_frame, trans_opacity): (Rgba32FImage, f32) =
-                apply_clip_transitions(placed, clip, time_sec);
-            let final_opacity: f32 =
-                (clip.effective_opacity_at(time_sec) * track_opacity * trans_opacity)
-                    .clamp(0.0, 1.0);
             let blend: BlendMode = if clip.get_blend() != BlendMode::Normal {
                 clip.get_blend()
             } else {
                 track.get_blend()
             };
+            let base_opacity: f32 =
+                (clip.effective_opacity_at(time_sec) * track_opacity).clamp(0.0, 1.0);
+            if try_composite_identity_fused(
+                session,
+                &mut canvas_opt,
+                clip,
+                time_sec,
+                base_opacity,
+                blend,
+                (width, height, depth),
+            )? {
+                idx += 1;
+                continue;
+            }
+            let placed: Rgba32FImage =
+                render_clip_prepared(session, clip, time_sec, (width, height, fps, depth))?;
+            let (trans_frame, trans_opacity): (Rgba32FImage, f32) =
+                apply_clip_transitions(placed, clip, time_sec);
+            let final_opacity: f32 = (base_opacity * trans_opacity).clamp(0.0, 1.0);
             composite_into_canvas(
                 &mut canvas_opt,
                 trans_frame,
@@ -212,13 +225,16 @@ fn composite_into_canvas(
         let row_len: usize = (width as usize).max(1);
         px.par_chunks_mut(row_len).for_each(|row: &mut [[f32; 4]]| {
             for p in row.iter_mut() {
-                let sa: f32 = (p[3] * opacity).clamp(0.0, 1.0);
+                let r: f32 = if p[0].is_finite() { p[0] } else { 0.0 };
+                let g: f32 = if p[1].is_finite() { p[1] } else { 0.0 };
+                let b: f32 = if p[2].is_finite() { p[2] } else { 0.0 };
+                let a: f32 = if p[3].is_finite() { p[3] } else { 0.0 };
+                let sa: f32 = (a * opacity).clamp(0.0, 1.0);
                 if sa < 1.0 - 1.0e-6 {
-                    p[0] *= sa;
-                    p[1] *= sa;
-                    p[2] *= sa;
+                    *p = [r * sa, g * sa, b * sa, 1.0];
+                } else {
+                    *p = [r, g, b, 1.0];
                 }
-                p[3] = 1.0;
             }
         });
         *canvas_opt = Some(layer);
@@ -313,16 +329,28 @@ fn render_clip_prepared(
         );
         let fx_mask: Option<Vec<f32>> =
             combine_masks(clip.get_masks(), &mut graded, time_sec, false);
-        blend_masked_grade(
-            &mut placed,
-            &graded,
-            fx_mask.as_deref(),
-            1.0,
-            BlendMode::Normal,
-        );
+        if fx_mask.is_some() {
+            blend_masked_grade(
+                &mut placed,
+                &graded,
+                fx_mask.as_deref(),
+                1.0,
+                BlendMode::Normal,
+            );
+        } else {
+            placed = graded;
+        }
     }
     if !clip.get_effects().is_empty() {
-        let mut effected: Rgba32FImage = apply_video_effects(&placed, clip.get_effects());
+        let mut effected: Rgba32FImage = apply_clip_effects_with_context(
+            session,
+            clip,
+            &placed,
+            (time_sec, src_time, local_t),
+            (eff_crop, eff_transform),
+            &eff_grade,
+            ctx,
+        );
         let fx_mask: Option<Vec<f32>> =
             combine_masks(clip.get_masks(), &mut effected, time_sec, false);
         if fx_mask.is_some() {
@@ -425,9 +453,516 @@ pub(crate) fn render_single_clip_frame(
             apply_video_ps_grade_with_lut(&placed, &eff_grade, None, None, cached_lut.as_deref());
     }
     if !clip.get_effects().is_empty() {
-        placed = apply_video_effects(&placed, clip.get_effects());
+        placed = apply_video_effects_at_time(&placed, clip.get_effects(), clamped_t);
     }
     Ok(placed)
+}
+
+/// Evaluates a clip's [`VideoEffect`] stack with full temporal-neighbor access for [`VideoEffect::TemporalDenoise`] and exact timestamps for [`VideoEffect::TimecodeBurnIn`].
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session for fetching temporal neighbors.
+/// - `&VideoClip` - Clip owning the effect stack.
+/// - `&Rgba32FImage` - Placed and graded center frame.
+/// - `(f64, f64, f64)` - Timing tuple `(time_sec, src_time, local_t)`.
+/// - `(CropRect, ClipTransform)` - Geometry tuple `(eff_crop, eff_transform)`.
+/// - `&VideoPsGrade` - Evaluated clip grading specification.
+/// - `(u32, u32, f64, u8)` - Render context `(width, height, fps, depth)`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Processed frame after all clip video effects.
+fn apply_clip_effects_with_context(
+    session: &mut VideoSession,
+    clip: &VideoClip,
+    placed: &Rgba32FImage,
+    timing: (f64, f64, f64),
+    geom: (CropRect, ClipTransform),
+    eff_grade: &VideoPsGrade,
+    ctx: (u32, u32, f64, u8),
+) -> Rgba32FImage {
+    let (time_sec, src_time, local_t): (f64, f64, f64) = timing;
+    let (eff_crop, eff_transform): (CropRect, ClipTransform) = geom;
+    let (width, height, fps, depth): (u32, u32, f64, u8) = ctx;
+    let effects: &[VideoEffect] = clip.get_effects();
+    let has_temporal: bool = effects
+        .iter()
+        .any(|fx: &VideoEffect| matches!(fx, VideoEffect::TemporalDenoise { .. }));
+    if !has_temporal {
+        return apply_video_effects_at_time(placed, effects, time_sec);
+    }
+    let mut current: Rgba32FImage = placed.clone();
+    let step: f64 = 1.0 / fps.max(1.0);
+    let src_in: f64 = clip.get_source_in_sec();
+    let src_out: f64 = clip.get_source_out_sec();
+    let grade_active: bool = !eff_grade.is_neutral();
+    let cached_lut: Option<Arc<CubeLut>> = if grade_active {
+        resolve_cached_lut(session, eff_grade.lut_cube())
+    } else {
+        None
+    };
+    for fx in effects {
+        if let VideoEffect::TemporalDenoise {
+            strength,
+            motion_threshold,
+            radius_frames,
+        } = fx
+        {
+            let r: i32 = i32::from((*radius_frames).clamp(1, 4));
+            let mut before: Vec<Rgba32FImage> = Vec::new();
+            let mut after: Vec<Rgba32FImage> = Vec::new();
+            for offset in -r..=r {
+                if offset == 0 {
+                    continue;
+                }
+                let nt: f64 = (src_time + f64::from(offset) * step).clamp(src_in, src_out);
+                if (nt - src_time).abs() <= 1.0e-6 {
+                    continue;
+                }
+                if let Ok(raw_n) =
+                    fetch_clip_frame_depth(session, clip, nt, local_t, (width, height, depth))
+                {
+                    let mut placed_n: Rgba32FImage =
+                        crop_and_transform(&raw_n, width, height, eff_crop, eff_transform);
+                    if grade_active {
+                        placed_n = apply_video_ps_grade_with_lut(
+                            &placed_n,
+                            eff_grade,
+                            None,
+                            None,
+                            cached_lut.as_deref(),
+                        );
+                    }
+                    if offset < 0 {
+                        before.push(placed_n);
+                    } else {
+                        after.push(placed_n);
+                    }
+                }
+            }
+            let center_idx: usize = before.len();
+            let mut window: Vec<&Rgba32FImage> = Vec::with_capacity(before.len() + 1 + after.len());
+            for img in &before {
+                window.push(img);
+            }
+            window.push(&current);
+            for img in &after {
+                window.push(img);
+            }
+            current =
+                apply_temporal_denoise_frames(&window, center_idx, *strength, *motion_threshold);
+        } else {
+            current = apply_video_effect_at_time(&current, fx, time_sec);
+        }
+    }
+    current
+}
+
+/// Checks whether a [`VideoPsGrade`] uses only pointwise [`Adjustments`] with no spatial, LUT, or stylized passes.
+///
+/// # Arguments
+/// - `&VideoPsGrade` - Clip grading state to inspect.
+///
+/// # Returns
+/// - `bool` - True when the grade can be fused directly into a single-pass compositor.
+fn is_pointwise_only_grade(grade: &VideoPsGrade) -> bool {
+    if grade.lens().is_some()
+        || grade.denoise().is_some()
+        || grade.lut_cube().is_some()
+        || grade.unsharp().is_some()
+        || grade.get_temporal_denoise() > 0.0
+        || grade.get_blur_radius() > 0.5
+        || grade.get_pixelate_size() > 1
+        || grade.get_glitch_amount() > 0.0
+        || *grade.get_color_grade() != ColorGrade::default()
+    {
+        return false;
+    }
+    let adj: &Adjustments = grade.get_adjustments();
+    adj.get_hot_pixel() <= 0.0
+        && adj.get_clarity() == 0.0
+        && adj.get_dehaze() == 0.0
+        && adj.get_denoise() == 0.0
+        && adj.get_chroma_noise() == 0.0
+        && adj.get_sharpen() == 0.0
+        && adj.get_vignette() == 0.0
+        && adj.get_gradient() == 0.0
+}
+
+/// Clamps a potentially non-finite float to `[lo, hi]` matching [`Develop::develop`].
+///
+/// # Arguments
+/// - `f32` - Input parameter value.
+/// - `f32` - Lower bound.
+/// - `f32` - Upper bound.
+///
+/// # Returns
+/// - `f32` - Finite clamped value.
+fn fused_bounded(value: f32, lo: f32, hi: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps non-finite or negative linear RGB values to zero matching [`Develop::develop`].
+///
+/// # Arguments
+/// - `f32` - Raw linear channel value.
+///
+/// # Returns
+/// - `f32` - Finite non-negative linear channel value.
+fn fused_nonneg(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Smooth Hermite interpolation over `[edge0, edge1]` matching [`Develop::develop`].
+///
+/// # Arguments
+/// - `f32` - Lower smoothstep edge.
+/// - `f32` - Upper smoothstep edge.
+/// - `f32` - Input scalar value.
+///
+/// # Returns
+/// - `f32` - Smoothstep weight in `0..=1`.
+fn fused_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t: f32 = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Applies hoisted pointwise [`Adjustments`] math to one RGBA pixel, matching [`Develop::develop`] bit-closely without per-pixel transcendentals.
+///
+/// # Arguments
+/// - `[f32; 4]` - Source linear RGBA pixel.
+/// - `&[f32; 16]` - Pre-hoisted grading scalars `[exp_gain, r_wb, g_wb, b_wb, has_wb, contrast, contrast_exp, scene_ln, hi, sh, wh, bl, has_tonal, sat, vib, stretch]`.
+/// - `(f32, f32)` - Precomputed `(stretch_softness, stretch_norm)` pair.
+///
+/// # Returns
+/// - `[f32; 4]` - Graded linear RGBA pixel preserving original alpha.
+fn grade_pointwise_pixel(pixel: [f32; 4], p: &[f32; 16], stretch_terms: (f32, f32)) -> [f32; 4] {
+    if !pixel[3].is_finite() {
+        return [0.0; 4];
+    }
+    if pixel[3] <= 0.0 {
+        return sanitize_pixel(pixel);
+    }
+    let exp_gain: f32 = p[0];
+    let mut rgb: [f32; 3] = [
+        fused_nonneg(fused_nonneg(pixel[0]) * exp_gain),
+        fused_nonneg(fused_nonneg(pixel[1]) * exp_gain),
+        fused_nonneg(fused_nonneg(pixel[2]) * exp_gain),
+    ];
+    if p[4] != 0.0 {
+        rgb[0] = fused_nonneg(rgb[0] * p[1]);
+        rgb[1] = fused_nonneg(rgb[1] * p[2]);
+        rgb[2] = fused_nonneg(rgb[2] * p[3]);
+    }
+    if p[5] != 0.0 {
+        let exponent: f32 = p[6];
+        let scene_ln: f32 = p[7];
+        for v in &mut rgb {
+            if *v > 0.0 {
+                let log_v: f32 = scene_ln + (v.ln() - scene_ln) * exponent;
+                *v = fused_nonneg(log_v.exp());
+            }
+        }
+    }
+    if p[12] != 0.0 {
+        let luma: f32 = ColorMath::luminance(rgb);
+        let hi_mask: f32 = fused_smoothstep(FUSED_HIGHLIGHT_START, FUSED_HIGHLIGHT_END, luma);
+        let sh_mask: f32 = 1.0 - fused_smoothstep(0.0, FUSED_SHADOW_END, luma);
+        let wh_mask: f32 = fused_smoothstep(FUSED_WHITE_START, FUSED_WHITE_END, luma);
+        let tonal_gain: f32 =
+            ((p[8] * hi_mask + p[9] * sh_mask + p[10] * wh_mask) * FUSED_TONAL_GAIN).exp2();
+        let black_offset: f32 = p[11] * FUSED_BLACK_LIFT * sh_mask;
+        for v in &mut rgb {
+            *v = fused_nonneg(*v * tonal_gain + black_offset);
+        }
+    }
+    let sat: f32 = p[13];
+    let vib: f32 = p[14];
+    if sat != 0.0 || vib != 0.0 {
+        let adj_luma: f32 = ColorMath::luminance(rgb);
+        let maximum: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
+        let minimum: f32 = rgb[0].min(rgb[1]).min(rgb[2]);
+        let chroma: f32 = (maximum - minimum) / (maximum + FUSED_EPSILON);
+        let factor: f32 = (1.0 + sat) * (1.0 + vib * (1.0 - chroma.clamp(0.0, 1.0)));
+        for v in &mut rgb {
+            *v = fused_nonneg(adj_luma + (*v - adj_luma) * factor);
+        }
+    }
+    let stretch: f32 = p[15];
+    if stretch != 0.0 {
+        let (softness, norm): (f32, f32) = stretch_terms;
+        let inv_stretch: f32 = 1.0 - stretch;
+        for v in &mut rgb {
+            let mapped: f32 = (softness * *v).asinh() / norm;
+            *v = fused_nonneg(*v * inv_stretch + mapped * stretch);
+        }
+    }
+    [rgb[0], rgb[1], rgb[2], pixel[3]]
+}
+
+/// Attempts zero-copy identity-transform + fused color-grade/opacity/blend compositing directly into `canvas_opt`.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `&mut Option<Rgba32FImage>` - Lazily initialized destination canvas.
+/// - `&VideoClip` - Active clip to render.
+/// - `f64` - Current timeline timestamp in seconds.
+/// - `f32` - Effective clip + track opacity in `0..=1`.
+/// - `BlendMode` - Active compositing blend mode.
+/// - `(u32, u32, u8)` - Render context `(width, height, depth)`.
+///
+/// # Returns
+/// - `Result<bool, String>` - `Ok(true)` when handled via the zero-resample fused fast path, `Ok(false)` to fall back to general clip rendering.
+fn try_composite_identity_fused(
+    session: &mut VideoSession,
+    canvas_opt: &mut Option<Rgba32FImage>,
+    clip: &VideoClip,
+    time_sec: f64,
+    opacity: f32,
+    blend: BlendMode,
+    ctx: (u32, u32, u8),
+) -> Result<bool, String> {
+    if !clip.get_effects().is_empty()
+        || !clip.get_masks().is_empty()
+        || clip.get_transition_in().get_kind() != TransitionKind::None
+        || clip.get_transition_out().get_kind() != TransitionKind::None
+    {
+        return Ok(false);
+    }
+    let eff_crop: CropRect = clip.effective_crop_at(time_sec);
+    let eff_transform: ClipTransform = clip.effective_transform_at(time_sec);
+    let is_full_crop: bool = eff_crop.get_x() == 0.0
+        && eff_crop.get_y() == 0.0
+        && eff_crop.get_width() >= 1.0
+        && eff_crop.get_height() >= 1.0;
+    if !is_full_crop || eff_transform != ClipTransform::default() {
+        return Ok(false);
+    }
+    let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
+    if !eff_grade.is_neutral() && !is_pointwise_only_grade(&eff_grade) {
+        return Ok(false);
+    }
+    let (width, height, depth): (u32, u32, u8) = ctx;
+    let src_time: f64 = clip
+        .source_time_at(time_sec)
+        .unwrap_or_else(|| clip.get_source_in_sec());
+    let local_t: f64 = (time_sec - clip.get_timeline_start_sec()).max(0.0);
+    let adj_opt: Option<&Adjustments> = if *eff_grade.get_adjustments() != Adjustments::default() {
+        Some(eff_grade.get_adjustments())
+    } else {
+        None
+    };
+    if clip.get_retiming() == RetimingMode::Nearest
+        && let ClipKind::MemoryFrames {
+            source_id,
+            fps: src_fps,
+        } = clip.get_kind()
+    {
+        let frames: Arc<Vec<Rgba32FImage>> =
+            session
+                .get_memory_sources()
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
+        if frames.is_empty() {
+            return Err(ERR_MEMORY_SOURCE_MISSING.to_string());
+        }
+        let rate: f64 = if src_fps.is_finite() && *src_fps > 0.0 {
+            *src_fps
+        } else {
+            DEFAULT_FPS
+        };
+        let idx: usize = ((src_time * rate).round().max(0.0) as usize).min(frames.len() - 1);
+        let frame_ref: &Rgba32FImage = &frames[idx];
+        if frame_ref.dimensions() != (width, height) {
+            return Ok(false);
+        }
+        composite_identity_fused(
+            canvas_opt, frame_ref, adj_opt, opacity, blend, width, height,
+        );
+        return Ok(true);
+    }
+    let raw_frame: Arc<Rgba32FImage> =
+        fetch_retimed_clip_frame(session, clip, src_time, local_t, (width, height, depth))?;
+    if raw_frame.dimensions() != (width, height) {
+        return Ok(false);
+    }
+    composite_identity_fused(
+        canvas_opt, &raw_frame, adj_opt, opacity, blend, width, height,
+    );
+    Ok(true)
+}
+
+/// Executes the single-pass zero-resample Rayon fused color-grade, opacity and blend compositor for matching-dimension frames.
+///
+/// # Arguments
+/// - `&mut Option<Rgba32FImage>` - Lazily initialized destination canvas.
+/// - `&Rgba32FImage` - Source clip frame with exact dimensions `(width, height)`.
+/// - `Option<&Adjustments>` - Optional pointwise [`Adjustments`] grade fused inline.
+/// - `f32` - Effective compositing opacity in `0..=1`.
+/// - `BlendMode` - Active blend mode.
+/// - `u32` - Canvas width in pixels.
+/// - `u32` - Canvas height in pixels.
+fn composite_identity_fused(
+    canvas_opt: &mut Option<Rgba32FImage>,
+    src: &Rgba32FImage,
+    adj_opt: Option<&Adjustments>,
+    opacity: f32,
+    blend: BlendMode,
+    width: u32,
+    height: u32,
+) {
+    if opacity <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
+    let w: usize = width as usize;
+    let src_px: &[[f32; 4]] = src.as_raw().as_chunks::<4>().0;
+    let hoisted: Option<([f32; 16], (f32, f32))> = adj_opt.map(|adj: &Adjustments| {
+        let exp_gain: f32 = fused_bounded(
+            adj.get_exposure(),
+            FUSED_MIN_EXPOSURE_EV,
+            FUSED_MAX_EXPOSURE_EV,
+        )
+        .exp2();
+        let temp: f32 = fused_bounded(adj.get_temperature(), -1.0, 1.0);
+        let tint: f32 = fused_bounded(adj.get_tint(), -1.0, 1.0);
+        let has_wb: f32 = if temp != 0.0 || tint != 0.0 { 1.0 } else { 0.0 };
+        let warm: f32 = (temp * FUSED_TEMPERATURE_GAIN).exp2();
+        let cool: f32 = (-temp * FUSED_TEMPERATURE_GAIN).exp2();
+        let mag: f32 = (tint * FUSED_TINT_GAIN).exp2();
+        let contrast: f32 = fused_bounded(adj.get_contrast(), -1.0, 1.0);
+        let contrast_exp: f32 = contrast.exp2();
+        let hi: f32 = fused_bounded(adj.get_highlights(), -1.0, 1.0);
+        let sh: f32 = fused_bounded(adj.get_shadows(), -1.0, 1.0);
+        let wh: f32 = fused_bounded(adj.get_whites(), -1.0, 1.0);
+        let bl: f32 = fused_bounded(adj.get_blacks(), -1.0, 1.0);
+        let has_tonal: f32 = if hi != 0.0 || sh != 0.0 || wh != 0.0 || bl != 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let sat: f32 = fused_bounded(adj.get_saturation(), -1.0, 1.0);
+        let vib: f32 = fused_bounded(adj.get_vibrance(), -1.0, 1.0);
+        let stretch: f32 = fused_bounded(adj.get_stretch(), 0.0, 1.0);
+        let softness: f32 = 1.0 + stretch * (FUSED_STRETCH_SOFTNESS - 1.0);
+        let norm: f32 = softness.asinh().max(FUSED_EPSILON);
+        (
+            [
+                exp_gain,
+                warm * mag,
+                1.0 / mag,
+                cool * mag,
+                has_wb,
+                contrast,
+                contrast_exp,
+                FUSED_SCENE_GRAY.ln(),
+                hi,
+                sh,
+                wh,
+                bl,
+                has_tonal,
+                sat,
+                vib,
+                stretch,
+            ],
+            (softness, norm),
+        )
+    });
+    if canvas_opt.is_none() && blend == BlendMode::Normal {
+        let mut out: Rgba32FImage = Rgba32FImage::new(width, height);
+        let dst_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+        dst_px.par_chunks_mut(w).zip(src_px.par_chunks(w)).for_each(
+            |(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                if let Some((params, st_terms)) = hoisted {
+                    for (d, &s_in) in d_row.iter_mut().zip(s_row.iter()) {
+                        let g: [f32; 4] = grade_pointwise_pixel(s_in, &params, st_terms);
+                        let sa: f32 = fused_bounded(g[3] * opacity, 0.0, 1.0);
+                        if sa >= 1.0 - 1.0e-6 {
+                            *d = [g[0], g[1], g[2], 1.0];
+                        } else {
+                            *d = [g[0] * sa, g[1] * sa, g[2] * sa, 1.0];
+                        }
+                    }
+                } else {
+                    for (d, &s_raw) in d_row.iter_mut().zip(s_row.iter()) {
+                        let s_in: [f32; 4] = sanitize_pixel(s_raw);
+                        let sa: f32 = fused_bounded(s_in[3] * opacity, 0.0, 1.0);
+                        if sa >= 1.0 - 1.0e-6 {
+                            *d = [s_in[0], s_in[1], s_in[2], 1.0];
+                        } else {
+                            *d = [s_in[0] * sa, s_in[1] * sa, s_in[2] * sa, 1.0];
+                        }
+                    }
+                }
+            },
+        );
+        *canvas_opt = Some(out);
+        return;
+    }
+    let canvas: &mut Rgba32FImage =
+        canvas_opt.get_or_insert_with(|| new_opaque_black_canvas(width, height));
+    if hoisted.is_none() {
+        composite_over(canvas, src, opacity, blend);
+        return;
+    }
+    let Some((params, st_terms)) = hoisted else {
+        return;
+    };
+    let dst_px: &mut [[f32; 4]] = canvas.as_mut().as_chunks_mut::<4>().0;
+    if blend == BlendMode::Normal {
+        dst_px.par_chunks_mut(w).zip(src_px.par_chunks(w)).for_each(
+            |(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, &s_in) in d_row.iter_mut().zip(s_row.iter()) {
+                    let g: [f32; 4] = grade_pointwise_pixel(s_in, &params, st_terms);
+                    let sa: f32 = fused_bounded(g[3] * opacity, 0.0, 1.0);
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    if sa >= 1.0 - 1.0e-6 {
+                        *d = [g[0], g[1], g[2], 1.0];
+                        continue;
+                    }
+                    let da: f32 = d[3].clamp(0.0, 1.0);
+                    let out_a: f32 = sa + da * (1.0 - sa);
+                    if out_a <= 1.0e-6 {
+                        *d = [0.0; 4];
+                    } else {
+                        let inv_out: f32 = 1.0 / out_a;
+                        let w_dst: f32 = da * (1.0 - sa);
+                        *d = [
+                            (g[0] * sa + d[0] * w_dst) * inv_out,
+                            (g[1] * sa + d[1] * w_dst) * inv_out,
+                            (g[2] * sa + d[2] * w_dst) * inv_out,
+                            out_a,
+                        ];
+                    }
+                }
+            },
+        );
+        return;
+    }
+    dst_px
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, d_row): (usize, &mut [[f32; 4]])| {
+            let s_row: &[[f32; 4]] = &src_px[y * w..(y + 1) * w];
+            let y_u32: u32 = y as u32;
+            for (x, (d, &s_in)) in d_row.iter_mut().zip(s_row.iter()).enumerate() {
+                let mut g: [f32; 4] = grade_pointwise_pixel(s_in, &params, st_terms);
+                g[3] *= opacity;
+                if g[3] <= 0.0 {
+                    continue;
+                }
+                *d = blend.composite_pixel(*d, g, x as u32, y_u32);
+            }
+        });
 }
 
 /// Resolves and caches a parsed 3D `.cube` LUT on the active session so LUT text is parsed once.
@@ -917,9 +1452,11 @@ fn fetch_clip_frame_depth(
                 undo_stack: Vec::new(),
                 redo_stack: Vec::new(),
                 revision: 0,
+                cache_epoch: 0,
                 saved_revision: 0,
                 memory_sources: session.get_memory_sources().clone(),
                 frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
+                render_cache: VideoFrameCache::new(1),
                 lut_cache: session.get_lut_cache().clone(),
                 stream_pool: Arc::clone(session.get_stream_pool()),
             };
@@ -1204,45 +1741,61 @@ fn apply_video_ps_grade_with_lut(
     next: Option<&Rgba32FImage>,
     cached_lut: Option<&CubeLut>,
 ) -> Rgba32FImage {
-    let mut img: Rgba32FImage = source.clone();
+    let mut owned: Option<Rgba32FImage> = None;
     if let Some(lens) = grade.lens() {
-        img = Develop::lens_correct(&img, lens);
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::lens_correct(cur, lens));
     }
     if grade.get_temporal_denoise() > 0.0 {
-        img = apply_temporal_denoise(&img, prev, next, grade.get_temporal_denoise());
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(apply_temporal_denoise(
+            cur,
+            prev,
+            next,
+            grade.get_temporal_denoise(),
+        ));
     }
     if let Some(denoise) = grade.denoise() {
-        img = Develop::denoise_advanced(&img, denoise);
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::denoise_advanced(cur, denoise));
     }
     if *grade.get_adjustments() != Adjustments::default() {
-        img = Develop::develop(&img, grade.get_adjustments());
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::develop(cur, grade.get_adjustments()));
     }
     if *grade.get_color_grade() != ColorGrade::default() {
-        img = Develop::color_grade(&img, grade.get_color_grade());
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::color_grade(cur, grade.get_color_grade()));
     }
     if let Some(lut) = cached_lut {
-        img = Develop::apply_lut(&img, lut, 1.0);
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::apply_lut(cur, lut, 1.0));
     } else if let Some(cube_text) = grade.lut_cube()
         && let Ok(lut) = CubeLut::parse_cube(cube_text)
     {
-        img = Develop::apply_lut(&img, &lut, 1.0);
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::apply_lut(cur, &lut, 1.0));
     }
     if let Some(usm) = grade.unsharp() {
-        img = Develop::unsharp_mask(&img, usm);
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(Develop::unsharp_mask(cur, usm));
     }
     if grade.get_blur_radius() > 0.5 {
-        img = apply_rgba_box_blur(
-            &img,
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(apply_rgba_box_blur(
+            cur,
             grade.get_blur_radius().round().clamp(1.0, 64.0) as usize,
-        );
+        ));
     }
     if grade.get_pixelate_size() > 1 {
-        img = apply_pixelate(&img, grade.get_pixelate_size());
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(apply_pixelate(cur, grade.get_pixelate_size()));
     }
     if grade.get_glitch_amount() > 0.0 {
-        img = apply_glitch(&img, grade.get_glitch_amount());
+        let cur: &Rgba32FImage = owned.as_ref().unwrap_or(source);
+        owned = Some(apply_glitch(cur, grade.get_glitch_amount()));
     }
-    img
+    owned.unwrap_or_else(|| source.clone())
 }
 
 /// Applies motion-aware temporal bilateral blending across `[prev, curr, next]`.
@@ -1899,16 +2452,24 @@ fn composite_over(canvas: &mut Rgba32FImage, layer: &Rgba32FImage, opacity: f32,
         dst.par_chunks_mut(row_px)
             .zip(src.par_chunks(row_px))
             .for_each(|(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
-                for (d, s_raw) in d_row.iter_mut().zip(s_row.iter()) {
-                    let sa: f32 = (s_raw[3] * opacity).clamp(0.0, 1.0);
+                for (d, s_in) in d_row.iter_mut().zip(s_row.iter()) {
+                    let sr: f32 = if s_in[0].is_finite() { s_in[0] } else { 0.0 };
+                    let sg: f32 = if s_in[1].is_finite() { s_in[1] } else { 0.0 };
+                    let sb: f32 = if s_in[2].is_finite() { s_in[2] } else { 0.0 };
+                    let sa_raw: f32 = if s_in[3].is_finite() { s_in[3] } else { 0.0 };
+                    let sa: f32 = (sa_raw * opacity).clamp(0.0, 1.0);
                     if sa <= 0.0 {
                         continue;
                     }
                     if sa >= 1.0 - 1.0e-6 {
-                        *d = [s_raw[0], s_raw[1], s_raw[2], 1.0];
+                        *d = [sr, sg, sb, 1.0];
                         continue;
                     }
-                    let da: f32 = d[3].clamp(0.0, 1.0);
+                    let da: f32 = if d[3].is_finite() {
+                        d[3].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let out_a: f32 = sa + da * (1.0 - sa);
                     if out_a <= 1.0e-6 {
                         *d = [0.0; 4];
@@ -1916,9 +2477,9 @@ fn composite_over(canvas: &mut Rgba32FImage, layer: &Rgba32FImage, opacity: f32,
                         let inv_out: f32 = 1.0 / out_a;
                         let w_dst: f32 = da * (1.0 - sa);
                         *d = [
-                            (s_raw[0] * sa + d[0] * w_dst) * inv_out,
-                            (s_raw[1] * sa + d[1] * w_dst) * inv_out,
-                            (s_raw[2] * sa + d[2] * w_dst) * inv_out,
+                            (sr * sa + d[0] * w_dst) * inv_out,
+                            (sg * sa + d[1] * w_dst) * inv_out,
+                            (sb * sa + d[2] * w_dst) * inv_out,
                             out_a,
                         ];
                     }
@@ -1929,7 +2490,13 @@ fn composite_over(canvas: &mut Rgba32FImage, layer: &Rgba32FImage, opacity: f32,
     dst.par_iter_mut()
         .enumerate()
         .for_each(|(idx, d): (usize, &mut [f32; 4])| {
-            let mut s: [f32; 4] = src[idx];
+            let raw: [f32; 4] = src[idx];
+            let mut s: [f32; 4] = [
+                if raw[0].is_finite() { raw[0] } else { 0.0 },
+                if raw[1].is_finite() { raw[1] } else { 0.0 },
+                if raw[2].is_finite() { raw[2] } else { 0.0 },
+                if raw[3].is_finite() { raw[3] } else { 0.0 },
+            ];
             s[3] *= opacity;
             if s[3] <= 0.0 {
                 return;
@@ -2231,7 +2798,7 @@ fn over_straight_rgba(dst: [f32; 4], src: [f32; 4], cov: f32) -> [f32; 4] {
 ///
 /// # Returns
 /// - `Rgba32FImage` - Transparent RGBA32F canvas containing the anti-aliased overlay.
-fn render_text_overlay(style: &TextStyle, width: u32, height: u32) -> Rgba32FImage {
+pub(crate) fn render_text_overlay(style: &TextStyle, width: u32, height: u32) -> Rgba32FImage {
     let mut canvas: Rgba32FImage = Rgba32FImage::new(width, height);
     let text: &str = style.get_text();
     if text.is_empty() || width == 0 || height == 0 {

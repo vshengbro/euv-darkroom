@@ -262,6 +262,10 @@ pub struct VideoClip {
     #[get(skip)]
     #[serde(default)]
     pub(crate) proxy_path: Option<String>,
+    /// Optional motion-graphics [`TitlePreset`] metadata when this clip was constructed from a preset.
+    #[get(skip)]
+    #[serde(default)]
+    pub(crate) title_preset: Option<TitlePreset>,
 }
 
 /// One synchronized camera angle inside a [`ClipKind::MultiCam`] clip.
@@ -457,6 +461,9 @@ pub struct VideoSession {
     /// Monotonic revision counter incremented on every committed mutation.
     #[get(type(copy))]
     pub(crate) revision: u64,
+    /// Strictly monotonic cache invalidation epoch incremented on every edit, undo, redo or source update.
+    #[get(type(copy))]
+    pub(crate) cache_epoch: u64,
     /// Saved revision counter for accurate dirty tracking.
     #[get(type(copy))]
     pub(crate) saved_revision: u64,
@@ -464,6 +471,8 @@ pub struct VideoSession {
     pub(crate) memory_sources: BTreeMap<String, Arc<Vec<Rgba32FImage>>>,
     /// Bounded LRU cache of decoded source frames.
     pub(crate) frame_cache: FrameCache,
+    /// Revision-and-timestamp-keyed LRU cache of fully rendered timeline frames for sub-millisecond scrubbing.
+    pub(crate) render_cache: VideoFrameCache,
     /// Bounded cache of parsed 3D `.cube` LUT tables keyed by inline LUT text.
     pub(crate) lut_cache: BTreeMap<String, Arc<CubeLut>>,
     /// Shared pool of persistent FFmpeg streaming pipe decoders for high-speed sequential playback and export.

@@ -58,3 +58,17 @@ pub(crate) const SILENCE_WINDOWS_PER_SEC: u32 = 100;
 pub(crate) const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -40.0;
 /// Default minimum silence region duration in seconds when caller passes a non-finite bound.
 pub(crate) const DEFAULT_SILENCE_MIN_DUR_SEC: f64 = 0.25;
+/// Broadcast-standard default True-Peak limiter ceiling in dBTP (`-1.0 dBTP` EBU R128 / ITU-R BS.1770).
+pub(crate) const DEFAULT_LIMITER_CEILING_DBTP: f32 = -1.0;
+/// Default lookahead window in milliseconds for [`AudioLimiter`].
+pub(crate) const DEFAULT_LIMITER_LOOKAHEAD_MS: f32 = 5.0;
+/// Default release recovery constant in milliseconds for [`AudioLimiter`].
+pub(crate) const DEFAULT_LIMITER_RELEASE_MS: f32 = 60.0;
+/// Slight safety margin multiplier preventing inter-sample FIR ringing from exceeding the nominal ceiling.
+pub(crate) const LIMITER_TP_HEADROOM: f64 = 0.996;
+/// Maximum closed-loop refinement iterations during target-LUFS loudness normalization.
+pub(crate) const NORMALIZE_MAX_ITERS: usize = 6;
+/// Integrated loudness convergence tolerance in LU for [`AudioIo::normalize_loudness`].
+pub(crate) const NORMALIZE_TOLERANCE_LU: f64 = 0.08;
+/// Error returned when loudness normalization receives invalid target LUFS or ceiling parameters.
+pub(crate) const ERR_NORMALIZE_PARAMS: &str = "invalid loudness normalization parameters";

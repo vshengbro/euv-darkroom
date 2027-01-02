@@ -149,3 +149,173 @@ impl FrameCache {
         self.get_mut_entries().insert(key, frame);
     }
 }
+
+/// Inherent implementation of [`VideoFrameCache`].
+impl VideoFrameCache {
+    /// Creates an empty rendered timeline frame cache with `capacity` entries and default 256 MiB budget.
+    ///
+    /// # Arguments
+    /// - `usize` - Maximum cached rendered frame count (`>= 1`).
+    ///
+    /// # Returns
+    /// - `Self` - Empty revision-keyed LRU frame cache.
+    pub fn new(capacity: usize) -> Self {
+        Self::with_budget(capacity, DEFAULT_CACHE_MAX_BYTES)
+    }
+
+    /// Creates an empty rendered timeline frame cache bounded by both entry count and resident byte budget.
+    ///
+    /// # Arguments
+    /// - `usize` - Maximum cached rendered frame count (`>= 1`).
+    /// - `usize` - Maximum resident pixel buffer footprint in bytes (`>= 1`).
+    ///
+    /// # Returns
+    /// - `Self` - Empty bounded LRU frame cache.
+    pub fn with_budget(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            max_bytes: max_bytes.max(1),
+            used_bytes: 0,
+            cached_revision: 0,
+            hits: 0,
+            misses: 0,
+            order: VecDeque::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of rendered frames currently stored in the cache.
+    ///
+    /// # Returns
+    /// - `usize` - Resident frame count.
+    pub fn len(&self) -> usize {
+        self.get_entries().len()
+    }
+
+    /// Reports whether the cache holds zero rendered frames.
+    ///
+    /// # Returns
+    /// - `bool` - True when empty.
+    pub fn is_empty(&self) -> bool {
+        self.get_entries().is_empty()
+    }
+
+    /// Clears all cached rendered frames and resets resident memory tracking and telemetry counters.
+    pub fn clear(&mut self) {
+        self.get_mut_entries().clear();
+        self.get_mut_order().clear();
+        self.set_used_bytes(0);
+        self.set_hits(0);
+        self.set_misses(0);
+    }
+
+    /// Drops all cached rendered frames due to timeline mutation while preserving hit/miss telemetry.
+    pub fn invalidate(&mut self) {
+        self.get_mut_entries().clear();
+        self.get_mut_order().clear();
+        self.set_used_bytes(0);
+    }
+
+    /// Looks up a rendered timeline frame for `(revision, time_sec, width, height)`, auto-invalidating on revision change.
+    ///
+    /// # Arguments
+    /// - `u64` - Active timeline revision key.
+    /// - `f64` - Timeline timestamp in seconds.
+    /// - `u32` - Expected frame width in pixels.
+    /// - `u32` - Expected frame height in pixels.
+    ///
+    /// # Returns
+    /// - `Option<Arc<Rgba32FImage>>` - O(1) shared handle to the cached rendered frame on hit.
+    pub fn get(
+        &mut self,
+        revision: u64,
+        time_sec: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<Rgba32FImage>> {
+        let valid_t: bool = time_sec.is_finite() && (0.0..=1.0e11).contains(&time_sec);
+        if !valid_t {
+            let next_misses: u64 = self.get_misses().saturating_add(1);
+            self.set_misses(next_misses);
+            return None;
+        }
+        if revision != self.get_cached_revision() {
+            self.invalidate();
+            self.set_cached_revision(revision);
+            let next_misses: u64 = self.get_misses().saturating_add(1);
+            self.set_misses(next_misses);
+            return None;
+        }
+        let time_us: i64 = (time_sec * RENDER_CACHE_US_SCALE).round() as i64;
+        let key: (u64, i64, u32, u32) = (revision, time_us, width, height);
+        let found: Option<Arc<Rgba32FImage>> = self.get_entries().get(&key).cloned();
+        if found.is_some() {
+            let order: &mut VecDeque<(u64, i64, u32, u32)> = self.get_mut_order();
+            if order.back() != Some(&key) {
+                if let Some(pos) = order.iter().position(|k: &(u64, i64, u32, u32)| k == &key) {
+                    order.remove(pos);
+                }
+                order.push_back(key);
+            }
+            let next_hits: u64 = self.get_hits().saturating_add(1);
+            self.set_hits(next_hits);
+        } else {
+            let next_misses: u64 = self.get_misses().saturating_add(1);
+            self.set_misses(next_misses);
+        }
+        found
+    }
+
+    /// Inserts a rendered frame keyed by `(revision, time_sec, width, height)`, evicting LRU entries to honor capacity and byte budget.
+    ///
+    /// # Arguments
+    /// - `u64` - Timeline revision key associated with `frame`.
+    /// - `f64` - Timeline timestamp in seconds.
+    /// - `Arc<Rgba32FImage>` - Rendered linear RGBA32F frame to store.
+    pub fn insert(&mut self, revision: u64, time_sec: f64, frame: Arc<Rgba32FImage>) {
+        let valid_t: bool = time_sec.is_finite() && (0.0..=1.0e11).contains(&time_sec);
+        if !valid_t {
+            return;
+        }
+        if revision != self.get_cached_revision() {
+            self.invalidate();
+            self.set_cached_revision(revision);
+        }
+        let cap: usize = self.get_capacity().max(1);
+        let budget: usize = self.get_max_bytes().max(1);
+        let frame_bytes: usize = frame.as_raw().len() * size_of::<f32>();
+        if frame_bytes > budget {
+            return;
+        }
+        let (width, height): (u32, u32) = frame.dimensions();
+        let time_us: i64 = (time_sec * RENDER_CACHE_US_SCALE).round() as i64;
+        let key: (u64, i64, u32, u32) = (revision, time_us, width, height);
+        if let Some(old) = self.get_mut_entries().remove(&key) {
+            let old_bytes: usize = old.as_raw().len() * size_of::<f32>();
+            let next_used: usize = self.get_used_bytes().saturating_sub(old_bytes);
+            self.set_used_bytes(next_used);
+            let order: &mut VecDeque<(u64, i64, u32, u32)> = self.get_mut_order();
+            if let Some(pos) = order.iter().position(|k: &(u64, i64, u32, u32)| k == &key) {
+                order.remove(pos);
+            }
+        }
+        while !self.get_entries().is_empty()
+            && (self.get_entries().len() >= cap
+                || self.get_used_bytes().saturating_add(frame_bytes) > budget)
+        {
+            if let Some(oldest) = self.get_mut_order().pop_front() {
+                if let Some(evicted) = self.get_mut_entries().remove(&oldest) {
+                    let ev_bytes: usize = evicted.as_raw().len() * size_of::<f32>();
+                    let next_used: usize = self.get_used_bytes().saturating_sub(ev_bytes);
+                    self.set_used_bytes(next_used);
+                }
+            } else {
+                break;
+            }
+        }
+        let next_used: usize = self.get_used_bytes().saturating_add(frame_bytes);
+        self.set_used_bytes(next_used);
+        self.get_mut_order().push_back(key);
+        self.get_mut_entries().insert(key, frame);
+    }
+}
