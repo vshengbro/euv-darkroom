@@ -280,6 +280,44 @@ fn dng_14_linear_writer_roundtrips_pixels_exif_xmp_and_orientation() {
 }
 
 #[test]
+fn dng_encode_with_options_preserves_wide_gamut_color_spaces() {
+    let src: Rgba32FImage = Rgba32FImage::from_fn(64, 48, |x: u32, y: u32| {
+        let r: f32 = (x as f32 / 63.0) * 0.85 + 0.05;
+        let g: f32 = (y as f32 / 47.0) * 0.80 + 0.05;
+        let b: f32 = ((x + y) as f32 / 110.0) * 0.75 + 0.05;
+        Rgba([r, g, b, 1.0])
+    });
+    for space in [
+        WorkingColorSpace::LinearSrgb,
+        WorkingColorSpace::DisplayP3,
+        WorkingColorSpace::AdobeRgb,
+        WorkingColorSpace::AcesCg,
+        WorkingColorSpace::Rec2020,
+    ] {
+        let mut opts: ExportOptions = ExportOptions::default();
+        opts.set_color_space(space);
+        let dng: Vec<u8> = Formats::encode_with_options(&src, "dng", &opts).unwrap();
+        let decoded: Rgba32FImage = Formats::decode_raw(&dng).unwrap();
+        assert_eq!(decoded.dimensions(), (64, 48));
+        let mut max_err: f32 = 0.0;
+        for y in 0..48_u32 {
+            for x in 0..64_u32 {
+                let a: [f32; 4] = src.get_pixel(x, y).0;
+                let b: [f32; 4] = decoded.get_pixel(x, y).0;
+                for c in 0..3 {
+                    assert!(b[c].is_finite());
+                    max_err = max_err.max((a[c] - b[c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_err < 1.0e-3,
+            "DNG wide-gamut roundtrip failed for {space:?}: max_err={max_err}"
+        );
+    }
+}
+
+#[test]
 fn multipage_tiff_compressions_predictor_and_bigtiff_inspector() {
     let p0: Rgba32FImage = Rgba32FImage::from_fn(64, 48, |x: u32, y: u32| {
         Rgba([

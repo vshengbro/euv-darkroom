@@ -404,6 +404,8 @@ impl Formats {
             }
             EXT_DNG => {
                 let mut dng_opts: DngEncodeOptions = DngEncodeOptions::default();
+                dng_opts
+                    .set_color_matrix_1(d50_xyz_to_working_space_matrix(options.get_color_space()));
                 if !options.get_xmp_xml().is_empty() {
                     dng_opts.set_xmp_xml(options.get_xmp_xml().clone());
                 }

@@ -132,6 +132,33 @@ pub(crate) fn d50_xyz_to_linear_srgb_matrix() -> [[f32; 3]; 3] {
     })
 }
 
+/// Compute the DNG `ColorMatrix1` mapping CIE XYZ (D50) to the target linear [`WorkingColorSpace`].
+///
+/// # Arguments
+/// - `WorkingColorSpace` - Target linear RGB working space.
+///
+/// # Returns
+/// `[[f32; 3]; 3]` - Row-major 3x3 matrix mapping CIE XYZ D50 into `space`.
+pub(crate) fn d50_xyz_to_working_space_matrix(space: WorkingColorSpace) -> [[f32; 3]; 3] {
+    let d50_to_srgb: [[f32; 3]; 3] = d50_xyz_to_linear_srgb_matrix();
+    if space == WorkingColorSpace::LinearSrgb {
+        return d50_to_srgb;
+    }
+    let mut out: [[f32; 3]; 3] = [[0.0; 3]; 3];
+    for col in 0..3 {
+        let srgb_col: [f32; 3] = [
+            d50_to_srgb[0][col],
+            d50_to_srgb[1][col],
+            d50_to_srgb[2][col],
+        ];
+        let dst_col: [f32; 3] = space.from_linear_srgb(srgb_col);
+        out[0][col] = dst_col[0];
+        out[1][col] = dst_col[1];
+        out[2][col] = dst_col[2];
+    }
+    out
+}
+
 /// Convert inverse CIE Lab transfer scalar to normalized XYZ component.
 ///
 /// # Arguments
