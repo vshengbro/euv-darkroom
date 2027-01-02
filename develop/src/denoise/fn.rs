@@ -27,7 +27,69 @@ fn fast_cbrt(x: f32) -> f32 {
     y2.copysign(x)
 }
 
-/// Convert an RGBA32F image into three parallel OKLab planes `(L, a, b)` using SIMD-friendly fast `cbrt`.
+/// Convert one RGBA32F pixel into finite OKLab `(L, a, b)` coordinates using fast `cbrt`.
+///
+/// # Arguments
+///
+/// - `&[f32; 4]` - Source linear RGBA pixel.
+///
+/// # Returns
+///
+/// - `(f32, f32, f32)` - Finite `(L, a, b)` tuple.
+fn rgba_to_oklab_scalar(px: &[f32; 4]) -> (f32, f32, f32) {
+    let r: f32 = if px[0].is_finite() {
+        px[0].clamp(-1.0e12, 1.0e12)
+    } else {
+        0.0
+    };
+    let g: f32 = if px[1].is_finite() {
+        px[1].clamp(-1.0e12, 1.0e12)
+    } else {
+        0.0
+    };
+    let b: f32 = if px[2].is_finite() {
+        px[2].clamp(-1.0e12, 1.0e12)
+    } else {
+        0.0
+    };
+    let l_: f32 = fast_cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
+    let m_: f32 = fast_cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
+    let s_: f32 = fast_cbrt(0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b);
+    (
+        0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+        1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+        0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+    )
+}
+
+/// Convert one OKLab `(L, a, b)` triplet and alpha value into finite linear RGBA.
+///
+/// # Arguments
+///
+/// - `f32` - OKLab `L`.
+/// - `f32` - OKLab `a`.
+/// - `f32` - OKLab `b`.
+/// - `f32` - Preserved alpha channel.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Reconstructed linear RGBA pixel.
+fn oklab_to_rgba_scalar(lv: f32, av: f32, bv: f32, alpha: f32) -> [f32; 4] {
+    let l_: f32 = lv + 0.396_337_78 * av + 0.215_803_76 * bv;
+    let m_: f32 = lv - 0.105_561_346 * av - 0.063_854_17 * bv;
+    let s_: f32 = lv - 0.089_484_18 * av - 1.291_485_5 * bv;
+    let l: f32 = l_ * l_ * l_;
+    let m: f32 = m_ * m_ * m_;
+    let s: f32 = s_ * s_ * s_;
+    [
+        sanitize_finite(4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s),
+        sanitize_finite(-1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s),
+        sanitize_finite(-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s),
+        alpha,
+    ]
+}
+
+/// Convert an RGBA32F image into three OKLab planes `(L, a, b)` using SIMD-friendly fast `cbrt`.
 ///
 /// # Arguments
 ///
@@ -42,36 +104,30 @@ pub(crate) fn image_to_oklab_planes(image: &Rgba32FImage) -> (Vec<f32>, Vec<f32>
     let mut a_plane: Vec<f32> = vec![0.0; n];
     let mut b_plane: Vec<f32> = vec![0.0; n];
     let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..n];
-    l_plane
-        .par_iter_mut()
-        .zip(a_plane.par_iter_mut())
-        .zip(b_plane.par_iter_mut())
-        .zip(pixels.par_iter())
-        .for_each(
-            |(((lv, av), bv), px): (((&mut f32, &mut f32), &mut f32), &[f32; 4])| {
-                let r: f32 = if px[0].is_finite() {
-                    px[0].clamp(-1.0e12, 1.0e12)
-                } else {
-                    0.0
-                };
-                let g: f32 = if px[1].is_finite() {
-                    px[1].clamp(-1.0e12, 1.0e12)
-                } else {
-                    0.0
-                };
-                let b: f32 = if px[2].is_finite() {
-                    px[2].clamp(-1.0e12, 1.0e12)
-                } else {
-                    0.0
-                };
-                let l_: f32 = fast_cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
-                let m_: f32 = fast_cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
-                let s_: f32 = fast_cbrt(0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b);
-                *lv = 0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_;
-                *av = 1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_;
-                *bv = 0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_;
-            },
-        );
+    if n < 262_144 {
+        for i in 0..n {
+            let (lv, av, bv): (f32, f32, f32) = rgba_to_oklab_scalar(&pixels[i]);
+            l_plane[i] = lv;
+            a_plane[i] = av;
+            b_plane[i] = bv;
+        }
+    } else {
+        (
+            l_plane.par_chunks_mut(4096),
+            a_plane.par_chunks_mut(4096),
+            b_plane.par_chunks_mut(4096),
+            pixels.par_chunks(4096),
+        )
+            .into_par_iter()
+            .for_each(|(lc, ac, bc, pc): OklabChunkTuple<'_>| {
+                for i in 0..pc.len() {
+                    let (lv, av, bv): (f32, f32, f32) = rgba_to_oklab_scalar(&pc[i]);
+                    lc[i] = lv;
+                    ac[i] = av;
+                    bc[i] = bv;
+                }
+            });
+    }
     (l_plane, a_plane, b_plane)
 }
 
@@ -97,23 +153,23 @@ pub(crate) fn oklab_planes_to_image(
     let n: usize = w as usize * h as usize;
     let src_px: &[[f32; 4]] = &reference.as_raw().as_chunks::<4>().0[..n];
     let mut raw: Vec<f32> = vec![0.0; n * 4];
-    raw.par_chunks_exact_mut(4)
-        .enumerate()
-        .for_each(|(i, px): (usize, &mut [f32])| {
-            let lv: f32 = l_plane[i];
-            let av: f32 = a_plane[i];
-            let bv: f32 = b_plane[i];
-            let l_: f32 = lv + 0.396_337_78 * av + 0.215_803_76 * bv;
-            let m_: f32 = lv - 0.105_561_346 * av - 0.063_854_17 * bv;
-            let s_: f32 = lv - 0.089_484_18 * av - 1.291_485_5 * bv;
-            let l: f32 = l_ * l_ * l_;
-            let m: f32 = m_ * m_ * m_;
-            let s: f32 = s_ * s_ * s_;
-            px[0] = sanitize_finite(4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s);
-            px[1] = sanitize_finite(-1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s);
-            px[2] = sanitize_finite(-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s);
-            px[3] = src_px[i][3];
-        });
+    if n < 262_144 {
+        let dst_px: &mut [[f32; 4]] = raw.as_chunks_mut::<4>().0;
+        for i in 0..n {
+            dst_px[i] = oklab_to_rgba_scalar(l_plane[i], a_plane[i], b_plane[i], src_px[i][3]);
+        }
+    } else {
+        raw.par_chunks_mut(4096 * 4).enumerate().for_each(
+            |(chunk_idx, chunk): (usize, &mut [f32])| {
+                let start: usize = chunk_idx * 4096;
+                let dst_px: &mut [[f32; 4]] = chunk.as_chunks_mut::<4>().0;
+                for (k, slot) in dst_px.iter_mut().enumerate() {
+                    let i: usize = start + k;
+                    *slot = oklab_to_rgba_scalar(l_plane[i], a_plane[i], b_plane[i], src_px[i][3]);
+                }
+            },
+        );
+    }
     Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| reference.clone())
 }
 
@@ -673,10 +729,10 @@ pub(crate) fn gaussian_bilateral_plane(
     let inv_sr: f32 = 1.0 / s_r;
     let row_stride: usize = gw * gd;
     let mut grid: Vec<[f32; 2]> = vec![[0.0; 2]; gh * row_stride];
-    grid.par_chunks_exact_mut(row_stride).enumerate().for_each(
-        |(gy, g_row): (usize, &mut [[f32; 2]])| {
+    if plane.len() < 262_144 {
+        for (gy, g_row) in grid.chunks_exact_mut(row_stride).enumerate() {
             if gy < pad || gy >= pad + inner_h {
-                return;
+                continue;
             }
             let gy_rel: f32 = (gy - pad) as f32;
             let y_start: usize = if gy == pad {
@@ -716,8 +772,54 @@ pub(crate) fn gaussian_bilateral_plane(
                     }
                 }
             }
-        },
-    );
+        }
+    } else {
+        grid.par_chunks_exact_mut(row_stride).enumerate().for_each(
+            |(gy, g_row): (usize, &mut [[f32; 2]])| {
+                if gy < pad || gy >= pad + inner_h {
+                    return;
+                }
+                let gy_rel: f32 = (gy - pad) as f32;
+                let y_start: usize = if gy == pad {
+                    0
+                } else {
+                    (((gy_rel * s_s - off_y - 0.5).floor() - 1.0).max(0.0) as usize).min(hu)
+                };
+                let y_end: usize = if gy == pad + inner_h - 1 {
+                    hu
+                } else {
+                    (((gy_rel + 1.0) * s_s - off_y - 0.5).ceil() + 2.0).max(0.0) as usize
+                }
+                .min(hu);
+                for y in y_start..y_end {
+                    let fy: f32 = (y as f32 + 0.5 + off_y) * inv_ss;
+                    let gy_check: usize = (fy.floor().max(0.0) as usize).min(inner_h - 1) + pad;
+                    if gy_check != gy {
+                        continue;
+                    }
+                    let src_row: &[f32] = &plane[y * wu..(y + 1) * wu];
+                    for (x, &v) in src_row.iter().enumerate() {
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let fx: f32 = (x as f32 + 0.5 + off_x) * inv_ss;
+                        let gx: usize = (fx.floor().max(0.0) as usize).min(inner_w - 1) + pad;
+                        let fz: f32 = ((v - min_v) * inv_sr).clamp(0.0, (inner_d - 1) as f32);
+                        let gz0: usize = (fz.floor() as usize).min(inner_d - 1) + pad;
+                        let tz: f32 = fz - fz.floor();
+                        let w0: f32 = 1.0 - tz;
+                        let base: usize = gx * gd + gz0;
+                        g_row[base][0] += v * w0;
+                        g_row[base][1] += w0;
+                        if gz0 + 1 < gd {
+                            g_row[base + 1][0] += v * tz;
+                            g_row[base + 1][1] += tz;
+                        }
+                    }
+                }
+            },
+        );
+    }
     let mut blur_z: Vec<[f32; 2]> = vec![[0.0; 2]; grid.len()];
     let k0: f32 = GAUSS_5_TAP[0];
     let k1: f32 = GAUSS_5_TAP[1];
@@ -856,9 +958,8 @@ pub(crate) fn gaussian_bilateral_plane(
     let max_gx: f32 = (gw - 2) as f32;
     let max_gy: f32 = (gh - 2) as f32;
     let max_gz: f32 = (gd - 2) as f32;
-    out.par_chunks_exact_mut(wu)
-        .enumerate()
-        .for_each(|(y, dst_row): (usize, &mut [f32])| {
+    if plane.len() < 262_144 {
+        for (y, dst_row) in out.chunks_exact_mut(wu).enumerate() {
             let fy: f32 = ((y as f32 + 0.5 + off_y) * inv_ss - 0.5 + pad as f32).clamp(0.0, max_gy);
             let y0: usize = fy.floor() as usize;
             let ty: f32 = fy - y0 as f32;
@@ -898,7 +999,57 @@ pub(crate) fn gaussian_bilateral_plane(
                 let w_sum: f32 = s0[1] * wy0 + s1[1] * ty;
                 dst_row[x] = if w_sum > 1.0e-7 { val_sum / w_sum } else { v };
             }
-        });
+        }
+    } else {
+        out.par_chunks_exact_mut(wu)
+            .enumerate()
+            .for_each(|(y, dst_row): (usize, &mut [f32])| {
+                let fy: f32 =
+                    ((y as f32 + 0.5 + off_y) * inv_ss - 0.5 + pad as f32).clamp(0.0, max_gy);
+                let y0: usize = fy.floor() as usize;
+                let ty: f32 = fy - y0 as f32;
+                let row0: &[[f32; 2]] = &blur_z[y0 * row_stride..(y0 + 1) * row_stride];
+                let row1: &[[f32; 2]] = &blur_z[(y0 + 1) * row_stride..(y0 + 2) * row_stride];
+                let src_row: &[f32] = &plane[y * wu..(y + 1) * wu];
+                for x in 0..wu {
+                    let raw_v: f32 = src_row[x];
+                    let v: f32 = if raw_v.is_finite() { raw_v } else { min_v };
+                    let fx: f32 =
+                        ((x as f32 + 0.5 + off_x) * inv_ss - 0.5 + pad as f32).clamp(0.0, max_gx);
+                    let x0: usize = fx.floor() as usize;
+                    let tx: f32 = fx - x0 as f32;
+                    let fz: f32 = ((v - min_v) * inv_sr + pad as f32).clamp(0.0, max_gz);
+                    let z0: usize = fz.floor() as usize;
+                    let tz: f32 = fz - z0 as f32;
+                    let i00: usize = x0 * gd + z0;
+                    let i10: usize = (x0 + 1) * gd + z0;
+                    let c000: [f32; 2] = row0[i00];
+                    let c001: [f32; 2] = row0[i00 + 1];
+                    let c010: [f32; 2] = row0[i10];
+                    let c011: [f32; 2] = row0[i10 + 1];
+                    let c100: [f32; 2] = row1[i00];
+                    let c101: [f32; 2] = row1[i00 + 1];
+                    let c110: [f32; 2] = row1[i10];
+                    let c111: [f32; 2] = row1[i10 + 1];
+                    let wx0: f32 = 1.0 - tx;
+                    let wy0: f32 = 1.0 - ty;
+                    let wz0: f32 = 1.0 - tz;
+                    let s00: [f32; 2] =
+                        [c000[0] * wz0 + c001[0] * tz, c000[1] * wz0 + c001[1] * tz];
+                    let s01: [f32; 2] =
+                        [c010[0] * wz0 + c011[0] * tz, c010[1] * wz0 + c011[1] * tz];
+                    let s10: [f32; 2] =
+                        [c100[0] * wz0 + c101[0] * tz, c100[1] * wz0 + c101[1] * tz];
+                    let s11: [f32; 2] =
+                        [c110[0] * wz0 + c111[0] * tz, c110[1] * wz0 + c111[1] * tz];
+                    let s0: [f32; 2] = [s00[0] * wx0 + s01[0] * tx, s00[1] * wx0 + s01[1] * tx];
+                    let s1: [f32; 2] = [s10[0] * wx0 + s11[0] * tx, s10[1] * wx0 + s11[1] * tx];
+                    let val_sum: f32 = s0[0] * wy0 + s1[0] * ty;
+                    let w_sum: f32 = s0[1] * wy0 + s1[1] * ty;
+                    dst_row[x] = if w_sum > 1.0e-7 { val_sum / w_sum } else { v };
+                }
+            });
+    }
     out
 }
 

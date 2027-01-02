@@ -113,41 +113,45 @@ impl Develop {
             0.0
         };
         let method: DenoiseMethod = profile.get_method();
-        let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
-            || {
-                if luma_s > 1.0e-5 {
-                    denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14)
-                } else {
-                    Vec::new()
-                }
-            },
-            || {
+        let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) =
+            if luma_s > 1.0e-5 && chroma_s <= 1.0e-5 {
+                (
+                    denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14),
+                    (Vec::new(), Vec::new()),
+                )
+            } else if chroma_s > 1.0e-5 && luma_s <= 1.0e-5 {
+                (
+                    Vec::new(),
+                    join(
+                        || denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10),
+                        || denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10),
+                    ),
+                )
+            } else {
                 join(
+                    || denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14),
                     || {
-                        if chroma_s > 1.0e-5 {
-                            denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10)
-                        } else {
-                            Vec::new()
-                        }
-                    },
-                    || {
-                        if chroma_s > 1.0e-5 {
-                            denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10)
-                        } else {
-                            Vec::new()
-                        }
+                        join(
+                            || denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10),
+                            || denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10),
+                        )
                     },
                 )
-            },
-        );
+            };
         let l_slice: &[f32] = if luma_s > 1.0e-5 {
             if detail > 0.0 {
                 let keep: f32 = detail * 0.45;
-                new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
-                    |(dst, &src): (&mut f32, &f32)| {
+                if new_l.len() < 262_144 {
+                    for (dst, &src) in new_l.iter_mut().zip(orig_l.iter()) {
                         *dst = *dst + (src - *dst) * keep;
-                    },
-                );
+                    }
+                } else {
+                    new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
+                        |(dst, &src): (&mut f32, &f32)| {
+                            *dst = *dst + (src - *dst) * keep;
+                        },
+                    );
+                }
             }
             &new_l
         } else {
