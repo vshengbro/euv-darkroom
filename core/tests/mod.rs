@@ -24,8 +24,9 @@ use {
         sync::{
             Arc, Barrier, Mutex,
             atomic::{self, AtomicUsize},
+            mpsc,
         },
         thread::{self, JoinHandle},
-        time::Instant,
+        time::{Duration, Instant},
     },
 };

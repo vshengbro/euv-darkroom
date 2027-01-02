@@ -2043,7 +2043,7 @@ impl ParallelScheduler {
             peak_active_jobs: PaddedAtomicUsize::new(0),
             completed_jobs: PaddedAtomicU64::new(0),
             rejected_jobs: PaddedAtomicU64::new(0),
-            pool: build_thread_pool(workers),
+            pool: build_thread_pool(workers, scheduler_id),
         }
     }
 
@@ -2138,7 +2138,7 @@ impl ParallelScheduler {
         }
         let _guard: SchedulerPermitGuard<'_> = self.acquire_permit_blocking();
         let output: R = match self.try_get_pool() {
-            Some(pool) => pool.install(job),
+            Some(pool) => self.install_with_inherited(pool, job),
             None => job(),
         };
         self.get_completed_jobs()
@@ -2166,7 +2166,7 @@ impl ParallelScheduler {
         }
         let _guard: SchedulerPermitGuard<'_> = self.try_acquire_permit()?;
         let output: R = match self.try_get_pool() {
-            Some(pool) => pool.install(job),
+            Some(pool) => self.install_with_inherited(pool, job),
             None => job(),
         };
         self.get_completed_jobs()
@@ -2193,9 +2193,27 @@ impl ParallelScheduler {
     {
         let use_parallel: bool =
             items.len() > 1 && !cfg!(target_arch = "wasm32") && self.try_get_pool().is_some();
+        let reentrant: bool = self.is_reentrant();
+        let exclude: u64 = if reentrant {
+            0
+        } else {
+            self.get_scheduler_id()
+        };
+        let inherited: Vec<u64> = snapshot_active_schedulers_excluding(exclude);
         self.run_bounded(move || {
             if use_parallel {
-                items.into_par_iter().map(op).collect()
+                if inherited.is_empty() {
+                    items.into_par_iter().map(op).collect()
+                } else {
+                    items
+                        .into_par_iter()
+                        .map(|item: T| {
+                            let _tls: InheritedSchedulersGuard =
+                                InheritedSchedulersGuard::enter(&inherited);
+                            op(item)
+                        })
+                        .collect()
+                }
             } else {
                 items.into_iter().map(op).collect()
             }
@@ -2221,15 +2239,44 @@ impl ParallelScheduler {
         let use_parallel: bool =
             items.len() > 1 && !cfg!(target_arch = "wasm32") && self.try_get_pool().is_some();
         if self.is_reentrant() {
-            return if use_parallel {
+            if !use_parallel {
+                return items.iter().map(op).collect();
+            }
+            let inherited: Vec<u64> = snapshot_active_schedulers_excluding(0);
+            return if inherited.is_empty() {
                 items.par_iter().map(op).collect()
             } else {
-                items.iter().map(op).collect()
+                items
+                    .par_iter()
+                    .map(|item: &T| {
+                        let _tls: InheritedSchedulersGuard =
+                            InheritedSchedulersGuard::enter(&inherited);
+                        op(item)
+                    })
+                    .collect()
             };
         }
         let _guard: SchedulerPermitGuard<'_> = self.acquire_permit_blocking();
+        let inherited: Vec<u64> = snapshot_active_schedulers_excluding(self.get_scheduler_id());
         let output: Vec<R> = match (use_parallel, self.try_get_pool()) {
-            (true, Some(pool)) => pool.install(|| items.par_iter().map(op).collect()),
+            (true, Some(pool)) => {
+                if inherited.is_empty() {
+                    pool.install(|| items.par_iter().map(op).collect())
+                } else {
+                    pool.install(|| {
+                        let _outer: InheritedSchedulersGuard =
+                            InheritedSchedulersGuard::enter(&inherited);
+                        items
+                            .par_iter()
+                            .map(|item: &T| {
+                                let _tls: InheritedSchedulersGuard =
+                                    InheritedSchedulersGuard::enter(&inherited);
+                                op(item)
+                            })
+                            .collect()
+                    })
+                }
+            }
             _ => items.iter().map(op).collect(),
         };
         self.get_completed_jobs()
@@ -2264,6 +2311,32 @@ impl ParallelScheduler {
         let _reservation: MemoryReservation<'_> =
             budget.try_reserve_guard(owner_id, estimated_bytes)?;
         Some(self.run_bounded(job))
+    }
+
+    /// Runs `job` on `pool`, propagating any active outer scheduler IDs into the worker's TLS.
+    ///
+    /// # Arguments
+    ///
+    /// - `&ThreadPool` - Target bounded Rayon thread pool.
+    /// - `F` - Closure executing inside `pool`.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `job`.
+    pub(crate) fn install_with_inherited<F, R>(&self, pool: &ThreadPool, job: F) -> R
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        let inherited: Vec<u64> = snapshot_active_schedulers_excluding(self.get_scheduler_id());
+        if inherited.is_empty() {
+            pool.install(job)
+        } else {
+            pool.install(move || {
+                let _tls: InheritedSchedulersGuard = InheritedSchedulersGuard::enter(&inherited);
+                job()
+            })
+        }
     }
 
     /// Safely returns a reference to the optional internal Rayon thread pool without panicking.
@@ -2380,5 +2453,29 @@ impl Drop for SchedulerPermitGuard<'_> {
         if self.get_owns_permit() {
             self.get_scheduler().release_permit();
         }
+    }
+}
+
+impl InheritedSchedulersGuard {
+    /// Propagates any missing outer scheduler IDs onto the current thread's TLS stack.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u64]` - Active outer scheduler IDs inherited from the caller thread.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Panic-safe guard popping pushed IDs on drop.
+    pub(crate) fn enter(ids: &[u64]) -> Self {
+        Self {
+            pushed_ids: push_missing_active_schedulers(ids),
+        }
+    }
+}
+
+impl Drop for InheritedSchedulersGuard {
+    /// Pops all inherited outer scheduler IDs pushed by [`InheritedSchedulersGuard::enter`].
+    fn drop(&mut self) {
+        pop_active_schedulers(self.get_pushed_ids());
     }
 }

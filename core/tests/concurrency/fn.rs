@@ -726,3 +726,110 @@ fn sharded_owner_cache_reclaims_evicted_transient_owners_without_quadratic_slowd
     assert_eq!(cache.len(), 0);
     assert_eq!(cache.active_owner_count(), 0);
 }
+
+#[test]
+fn parallel_scheduler_nested_dual_schedulers_never_deadlock_or_leak_tls() {
+    let s1: Arc<ParallelScheduler> = Arc::new(ParallelScheduler::new(2, 1));
+    let s2: Arc<ParallelScheduler> = Arc::new(ParallelScheduler::new(2, 1));
+    let try_res: Option<usize> = s1.run_bounded(|| s2.run_bounded(|| s1.try_run_bounded(|| 42)));
+    assert_eq!(try_res, Some(42));
+    assert_eq!(s1.stats().get_rejected_jobs(), 0);
+    assert_eq!(s1.active_jobs(), 0);
+    assert_eq!(s2.active_jobs(), 0);
+    type DualOutcome = (usize, Vec<usize>, Vec<usize>);
+    let (tx, rx): (mpsc::Sender<DualOutcome>, mpsc::Receiver<DualOutcome>) = mpsc::channel();
+    let s1_bg: Arc<ParallelScheduler> = Arc::clone(&s1);
+    let s2_bg: Arc<ParallelScheduler> = Arc::clone(&s2);
+    let worker: JoinHandle<()> = thread::spawn(move || {
+        let nested_val: usize =
+            s1_bg.run_bounded(|| s2_bg.run_bounded(|| s1_bg.run_bounded(|| 42)));
+        let mapped_slice: Vec<usize> = s1_bg.run_bounded(|| {
+            s2_bg.map_slice_bounded(&[1_usize, 2, 3, 4], |x: &usize| {
+                let v: usize = *x;
+                s1_bg.run_bounded(move || v * 2)
+            })
+        });
+        let mapped_owned: Vec<usize> = s1_bg.run_bounded(|| {
+            s2_bg.map_bounded(vec![1_usize, 2, 3, 4], |x: usize| {
+                s1_bg.run_bounded(move || x * 3)
+            })
+        });
+        let _sent: Result<(), mpsc::SendError<DualOutcome>> =
+            tx.send((nested_val, mapped_slice, mapped_owned));
+    });
+    let outcome: DualOutcome = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("dual-scheduler nested execution deadlocked");
+    assert!(worker.join().is_ok());
+    assert_eq!(outcome.0, 42);
+    assert_eq!(outcome.1, vec![2, 4, 6, 8]);
+    assert_eq!(outcome.2, vec![3, 6, 9, 12]);
+    assert_eq!(s1.active_jobs(), 0);
+    assert_eq!(s2.active_jobs(), 0);
+    let entered: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let release: Arc<Barrier> = Arc::new(Barrier::new(2));
+    let s1_hold: Arc<ParallelScheduler> = Arc::clone(&s1);
+    let ent_c: Arc<Barrier> = Arc::clone(&entered);
+    let rel_c: Arc<Barrier> = Arc::clone(&release);
+    let holder: JoinHandle<()> = thread::spawn(move || {
+        s1_hold.run_bounded(move || {
+            ent_c.wait();
+            rel_c.wait();
+        });
+    });
+    entered.wait();
+    let stale_check: Option<usize> = s2.run_bounded(|| s1.try_run_bounded(|| 99));
+    assert_eq!(stale_check, None);
+    release.wait();
+    assert!(holder.join().is_ok());
+    assert_eq!(s1.active_jobs(), 0);
+    assert_eq!(s2.active_jobs(), 0);
+    let s1_panic: Arc<ParallelScheduler> = Arc::clone(&s1);
+    let s2_panic: Arc<ParallelScheduler> = Arc::clone(&s2);
+    let unwound: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(move || {
+        s1_panic.run_bounded(|| {
+            s2_panic.run_bounded(|| {
+                panic!("nested scheduler unwind");
+            });
+        });
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(s1.active_jobs(), 0);
+    assert_eq!(s2.active_jobs(), 0);
+    let stress_s1: Arc<ParallelScheduler> = Arc::new(ParallelScheduler::new(4, 2));
+    let stress_s2: Arc<ParallelScheduler> = Arc::new(ParallelScheduler::new(2, 1));
+    let (stx, srx): (mpsc::Sender<usize>, mpsc::Receiver<usize>) = mpsc::channel();
+    let mut stress_handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for tid in 0..8_usize {
+        let a: Arc<ParallelScheduler> = Arc::clone(&stress_s1);
+        let b: Arc<ParallelScheduler> = Arc::clone(&stress_s2);
+        let tx_c: mpsc::Sender<usize> = stx.clone();
+        let h: JoinHandle<()> = thread::spawn(move || {
+            let mut total: usize = 0;
+            for iter in 0..16_usize {
+                let slice: [usize; 4] =
+                    [tid + iter, tid + iter + 1, tid + iter + 2, tid + iter + 3];
+                let part: Vec<usize> = a.run_bounded(|| {
+                    b.run_bounded(|| {
+                        a.map_slice_bounded(&slice, |v: &usize| {
+                            let val: usize = *v;
+                            b.run_bounded(move || val * 2)
+                        })
+                    })
+                });
+                total = total.saturating_add(part.into_iter().sum::<usize>());
+            }
+            let _ok: Result<(), mpsc::SendError<usize>> = tx_c.send(total);
+        });
+        stress_handles.push(h);
+    }
+    drop(stx);
+    for _ in 0..8_usize {
+        assert!(srx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+    for h in stress_handles {
+        assert!(h.join().is_ok());
+    }
+    assert_eq!(stress_s1.active_jobs(), 0);
+    assert_eq!(stress_s2.active_jobs(), 0);
+}

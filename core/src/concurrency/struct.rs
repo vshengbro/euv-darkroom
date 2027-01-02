@@ -382,3 +382,11 @@ pub(crate) struct SchedulerPermitGuard<'a> {
     #[get(pub(crate), type(copy))]
     pub(crate) owns_permit: bool,
 }
+
+/// Panic-safe RAII guard propagating active outer scheduler IDs into a Rayon worker thread's TLS.
+#[derive(Getter)]
+pub(crate) struct InheritedSchedulersGuard {
+    /// Exact scheduler IDs pushed by this guard that must be popped on drop.
+    #[get(pub(crate))]
+    pub(crate) pushed_ids: Vec<u64>,
+}
