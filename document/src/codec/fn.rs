@@ -18,6 +18,15 @@ pub(crate) fn default_mask_linked() -> bool {
     true
 }
 
+/// Default serde layer style visibility (`true`) for legacy v4 payloads.
+///
+/// # Returns
+///
+/// - `bool` - Visible style flag `true`.
+pub(crate) fn default_style_visible() -> bool {
+    true
+}
+
 /// Appends a little-endian unsigned integer to project bytes.
 ///
 /// # Arguments
@@ -193,6 +202,7 @@ pub(crate) fn requires_v4(state: &State) -> bool {
         || state.get_grid() != GridConfig::default()
         || !state.get_artboards().is_empty()
         || !state.get_slices().is_empty()
+        || !state.get_layer_comps().is_empty()
     {
         return true;
     }
@@ -202,6 +212,8 @@ pub(crate) fn requires_v4(state: &State) -> bool {
             || (layer.get_mask_density() - 1.0).abs() > 1.0e-6
             || layer.get_mask_feather() > 0.0
             || !layer.get_mask_linked()
+            || !layer.get_style_visible()
+            || layer.get_position() != (0, 0)
             || layer.get_lock_alpha()
             || layer.get_lock_pixels()
             || layer.get_blend_if().is_some()

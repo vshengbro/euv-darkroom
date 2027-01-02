@@ -361,4 +361,26 @@ pub enum Edit {
     AddSlice(Slice),
     /// Removes an export slice by its unique positive identifier.
     RemoveSlice(u32),
+    /// Toggles non-destructive visibility of the active layer's [`LayerStyle`] without discarding it.
+    SetLayerStyleVisible(bool),
+    /// Captures current layer visibility, position, and appearance into a named [`LayerComp`].
+    SaveLayerComp(String, String, bool, bool, bool),
+    /// Restores captured layer states from a named [`LayerComp`].
+    ApplyLayerComp(String),
+    /// Deletes a named [`LayerComp`] from the document.
+    RemoveLayerComp(String),
+    /// Selects pixels by perceptual OKLab distance from `target_rgb` with `fuzziness` falloff.
+    SelectColorRange([f32; 3], f32, SelectionOp),
+    /// Builds a smooth trapezoidal shadow/midtone/highlight luminosity selection mask.
+    SelectLuminosityRange(f32, f32, f32, f32, SelectionOp),
+    /// Selects sharp in-focus image regions using multi-scale Laplacian/gradient energy.
+    SelectFocusArea(f32, f32, SelectionOp),
+    /// Applies frequency-separation High Pass filtering centered at `0.5` to the active layer.
+    HighPass(f32),
+    /// Applies oriented linear Motion Blur (`angle_deg`, `distance`) to the active layer.
+    MotionBlur(f32, f32),
+    /// Applies spin or zoom Radial Blur (`center`, `amount`, `zoom`) to the active layer.
+    RadialBlur((f32, f32), f32, bool),
+    /// Applies a 2-channel UV Displacement Map warp `(scale_x, scale_y, wrap, w, h, map_rg)` to the active layer.
+    DisplacementMap(f32, f32, bool, u32, u32, Vec<[f32; 2]>),
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Re-editable non-destructive filter operation inside a [`SmartObject`] filter stack.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmartFilterKind {
     /// Separable O(1) Gaussian blur with radius in `0..=256`.
@@ -63,5 +63,20 @@ pub enum SmartFilterKind {
         height: u32,
         /// Relief amplification factor (`0..=10`).
         amount: f32,
+    },
+    /// UV displacement warp driven by a 2-channel `[r, g]` map centered at `0.5`.
+    DisplacementMap {
+        /// Horizontal displacement scale in pixels (`-512..=512`).
+        scale_x: f32,
+        /// Vertical displacement scale in pixels (`-512..=512`).
+        scale_y: f32,
+        /// Wrap UV coordinates toroidally when `true`, or clamp to canvas edges when `false`.
+        wrap: bool,
+        /// Displacement map width in pixels.
+        map_width: u32,
+        /// Displacement map height in pixels.
+        map_height: u32,
+        /// Row-major `[r, g]` displacement channels in `0..=1` (`0.5` = zero displacement).
+        map_rg: Vec<[f32; 2]>,
     },
 }

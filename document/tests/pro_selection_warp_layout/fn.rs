@@ -424,7 +424,7 @@ fn wave2_edge_zero_one_by_one_and_non_finite_hardening() {
     for kind in all_kinds {
         let mut sdoc: Document = Document::new(hdr.clone()).unwrap();
         sdoc.edit(Edit::ConvertToSmartObject).unwrap();
-        sdoc.edit(Edit::AddSmartFilter(SmartFilter::enabled(kind)))
+        sdoc.edit(Edit::AddSmartFilter(SmartFilter::enabled(kind.clone())))
             .unwrap();
         let out: Rgba32FImage = sdoc.render();
         assert!(

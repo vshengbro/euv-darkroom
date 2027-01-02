@@ -837,7 +837,8 @@ fn max_render_halo_with_clip(
                         (vm.get_feather() * 2.0).ceil() as u32 + 2
                     });
                 let feather_pad: u32 = raster_feather.max(vector_feather);
-                let style_pad: u32 = if let Some(style) = layer.get_style()
+                let style_pad: u32 = if layer.get_style_visible()
+                    && let Some(style) = layer.get_style()
                     && style.is_active()
                 {
                     style.max_halo_radius().saturating_add(2)
@@ -923,6 +924,7 @@ pub(crate) fn tree_has_active_styles(nodes: &[RenderNode], state: &State) -> boo
                 let layer: &Layer = &state.get_layers()[*li];
                 if layer.get_visible()
                     && layer.get_opacity() > 0.0
+                    && layer.get_style_visible()
                     && layer
                         .get_style()
                         .is_some_and(|st: &LayerStyle| st.is_active())
@@ -991,21 +993,23 @@ pub(crate) fn tree_has_feathered_masks(nodes: &[RenderNode], state: &State) -> b
     false
 }
 
-/// Hoist per-layer tone curves, feathered masks, and Blend-If configs once for a working rect.
+/// Hoist per-layer tone curves, feathered masks, and Blend-If configs once for a working rect starting at `start_layer`.
 ///
 /// # Arguments
 ///
 /// - `&State` - Document state.
 /// - `RenderRect` - Working rectangle in global coordinates.
 /// - `(u32, u32)` - Full document dimensions.
+/// - `usize` - First layer index that will actually be rendered (`0` for full tree).
 ///
 /// # Returns
 ///
 /// - `Vec<PreparedLayer>` - Precomputed per-layer caches indexed by layer index.
-pub(crate) fn prepare_layers_for_rect(
+pub(crate) fn prepare_layers_for_rect_from(
     state: &State,
     work: RenderRect,
     doc_dims: (u32, u32),
+    start_layer: usize,
 ) -> Vec<PreparedLayer> {
     let doc_w: usize = doc_dims.0 as usize;
     let ww: usize = work.get_w() as usize;
@@ -1019,55 +1023,91 @@ pub(crate) fn prepare_layers_for_rect(
     state
         .get_layers()
         .iter()
-        .map(|layer: &Layer| {
+        .enumerate()
+        .map(|(idx, layer): (usize, &Layer)| {
+            if idx < start_layer {
+                return PreparedLayer {
+                    curves: None,
+                    feathered_mask_full: None,
+                    feathered_mask_local: None,
+                    vector_mask_full: None,
+                    vector_mask_local: None,
+                    blend_if: None,
+                    has_style: false,
+                };
+            }
             let curves: Option<[Tone; 4]> = layer.tone_table();
-            let feathered_mask: Option<Vec<f32>> = if layer.get_visible()
+            let (feathered_mask_full, feathered_mask_local): (
+                Option<Arc<[f32]>>,
+                Option<Vec<f32>>,
+            ) = if layer.get_visible()
                 && layer.get_mask_enabled()
                 && layer.get_mask_feather() > 0.0
-                && let Some(raw_mask) = layer.mask()
+                && let Some(raw_arc) = layer.mask.as_ref()
             {
-                let sub: Vec<f32> = if full_frame {
-                    raw_mask.to_vec()
+                let feather: f32 = layer.get_mask_feather();
+                if full_frame {
+                    (
+                        Some(cached_feathered_mask(raw_arc, doc_dims, feather)),
+                        None,
+                    )
+                } else if let Some(hit) = lookup_feathered_mask_cached(raw_arc, doc_dims, feather) {
+                    (Some(hit), None)
                 } else {
                     let mut cropped: Vec<f32> = vec![0.0; ww * wh];
                     for ly in 0..wh {
                         let src_off: usize = (wy + ly) * doc_w + wx;
                         cropped[ly * ww..(ly + 1) * ww]
-                            .copy_from_slice(&raw_mask[src_off..src_off + ww]);
+                            .copy_from_slice(&raw_arc[src_off..src_off + ww]);
                     }
-                    cropped
+                    (
+                        None,
+                        Some(fast_blur_plane(
+                            &cropped,
+                            (work.get_w(), work.get_h()),
+                            feather,
+                        )),
+                    )
+                }
+            } else {
+                (None, None)
+            };
+            let (vector_mask_full, vector_mask_local): (Option<Arc<[f32]>>, Option<Vec<f32>>) =
+                if layer.get_visible()
+                    && let Some(vm) = layer
+                        .get_vector_mask()
+                        .filter(|vm: &&VectorMask| vm.get_enabled())
+                {
+                    if full_frame {
+                        (Some(cached_vector_mask(vm, doc_dims)), None)
+                    } else if let Some(hit) = lookup_vector_mask_cached(vm, doc_dims) {
+                        (Some(hit), None)
+                    } else {
+                        (
+                            None,
+                            Some(rasterize_vector_mask_rect(
+                                vm,
+                                (work.get_x(), work.get_y()),
+                                (work.get_w(), work.get_h()),
+                            )),
+                        )
+                    }
+                } else {
+                    (None, None)
                 };
-                Some(fast_blur_plane(
-                    &sub,
-                    (work.get_w(), work.get_h()),
-                    layer.get_mask_feather(),
-                ))
-            } else {
-                None
-            };
-            let vector_mask: Option<Vec<f32>> = if layer.get_visible()
-                && let Some(vm) = layer
-                    .get_vector_mask()
-                    .filter(|vm: &&VectorMask| vm.get_enabled())
-            {
-                Some(rasterize_vector_mask_rect(
-                    vm,
-                    (work.get_x(), work.get_y()),
-                    (work.get_w(), work.get_h()),
-                ))
-            } else {
-                None
-            };
             let blend_if: Option<BlendIfConfig> = layer
                 .resolved_blend_if()
                 .filter(|cfg: &BlendIfConfig| !cfg.is_identity());
-            let has_style: bool = layer
-                .get_style()
-                .is_some_and(|st: &LayerStyle| st.is_active());
+            let has_style: bool = layer.get_style_visible()
+                && layer
+                    .get_style()
+                    .is_some_and(|st: &LayerStyle| st.is_active());
             PreparedLayer {
                 curves,
-                feathered_mask,
-                vector_mask,
+                feathered_mask_full,
+                feathered_mask_local,
+                vector_mask_full,
+                vector_mask_local,
                 blend_if,
                 has_style,
             }
@@ -1095,7 +1135,14 @@ fn effective_mask_sample(
 ) -> f32 {
     let raster_w: f32 = if !layer.get_mask_enabled() {
         1.0
-    } else if let Some(feathered) = prep.feathered_mask.as_ref() {
+    } else if let Some(feathered) = prep.feathered_mask_full.as_deref() {
+        let density: f32 = layer.get_mask_density();
+        if density == 1.0 {
+            feathered[doc_idx]
+        } else {
+            apply_mask_density(feathered[doc_idx], density)
+        }
+    } else if let Some(feathered) = prep.feathered_mask_local.as_ref() {
         let density: f32 = layer.get_mask_density();
         if density == 1.0 {
             feathered[local_idx]
@@ -1112,10 +1159,13 @@ fn effective_mask_sample(
     } else {
         1.0
     };
-    let vec_w: f32 = prep
-        .vector_mask
-        .as_ref()
-        .map_or(1.0, |vm: &Vec<f32>| vm[local_idx]);
+    let vec_w: f32 = if let Some(vm) = prep.vector_mask_full.as_deref() {
+        vm[doc_idx]
+    } else if let Some(vm) = prep.vector_mask_local.as_ref() {
+        vm[local_idx]
+    } else {
+        1.0
+    };
     raster_w * vec_w
 }
 
@@ -1187,6 +1237,124 @@ pub(crate) fn render_tree_for_rect(
     let mut prev_valid: bool = false;
     render_nodes_styled(nodes, &ctx, output.as_mut(), &mut clip, &mut prev_valid);
     output
+}
+
+/// Composites a suffix of top-level render nodes from a read-only full-frame prefix canvas into a new output image.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Suffix render nodes ordered bottom-to-top.
+/// - `&State` - Document snapshot.
+/// - `&[PreparedLayer]` - Precomputed per-layer caches.
+/// - `RenderRect` - Working rectangle in global coordinates.
+/// - `(u32, u32)` - Full document dimensions.
+/// - `&Rgba32FImage` - Full-frame cached prefix canvas.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Rendered pixels for `work`.
+pub(crate) fn render_tree_from_prefix(
+    nodes: &[RenderNode],
+    state: &State,
+    prepared: &[PreparedLayer],
+    work: RenderRect,
+    doc_dims: (u32, u32),
+    prefix: &Rgba32FImage,
+) -> Rgba32FImage {
+    let mut output: Rgba32FImage = if work.get_x() == 0
+        && work.get_y() == 0
+        && work.get_w() == doc_dims.0
+        && work.get_h() == doc_dims.1
+    {
+        prefix.clone()
+    } else {
+        crop_imm(
+            prefix,
+            work.get_x(),
+            work.get_y(),
+            work.get_w(),
+            work.get_h(),
+        )
+        .to_image()
+    };
+    render_tree_onto_canvas(nodes, state, prepared, work, doc_dims, &mut output);
+    output
+}
+
+/// Composites a suffix of top-level render nodes directly onto a pre-rendered prefix canvas.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Suffix render nodes ordered bottom-to-top.
+/// - `&State` - Document snapshot.
+/// - `&[PreparedLayer]` - Precomputed per-layer caches.
+/// - `RenderRect` - Working rectangle in global coordinates.
+/// - `(u32, u32)` - Full document dimensions.
+/// - `&mut Rgba32FImage` - Pre-rendered prefix canvas updated in place.
+pub(crate) fn render_tree_onto_canvas(
+    nodes: &[RenderNode],
+    state: &State,
+    prepared: &[PreparedLayer],
+    work: RenderRect,
+    doc_dims: (u32, u32),
+    output: &mut Rgba32FImage,
+) {
+    let ctx: RenderContext<'_> = RenderContext {
+        state,
+        prepared,
+        work,
+        doc_dims,
+    };
+    if !tree_has_active_styles(nodes, state) {
+        let ww: usize = ctx.work.get_w() as usize;
+        output
+            .as_mut()
+            .par_chunks_exact_mut(ww * 4)
+            .enumerate()
+            .with_min_len(COMPOSITOR_MIN_ROWS)
+            .for_each(|(ly, out_row): (usize, &mut [f32])| {
+                let mut sx: usize = 0;
+                while sx < ww {
+                    let len: usize = (ww - sx).min(COMPOSITOR_STRIP_LEN);
+                    let mut acc: [[f32; 4]; COMPOSITOR_STRIP_LEN] =
+                        [[0.0; 4]; COMPOSITOR_STRIP_LEN];
+                    let dst_slice: &mut [f32] = &mut out_row[sx * 4..(sx + len) * 4];
+                    for (k, px) in acc[..len].iter_mut().enumerate() {
+                        let off: usize = k * 4;
+                        *px = [
+                            dst_slice[off],
+                            dst_slice[off + 1],
+                            dst_slice[off + 2],
+                            dst_slice[off + 3],
+                        ];
+                    }
+                    let mut clip: [f32; COMPOSITOR_STRIP_LEN] = [1.0; COMPOSITOR_STRIP_LEN];
+                    let mut prev_valid: bool = false;
+                    eval_nodes_strip(
+                        nodes,
+                        &ctx,
+                        (ly, sx, len),
+                        &mut acc,
+                        &mut clip,
+                        &mut prev_valid,
+                    );
+                    for (k, px) in acc[..len].iter().enumerate() {
+                        let off: usize = k * 4;
+                        dst_slice[off] = px[0];
+                        dst_slice[off + 1] = px[1];
+                        dst_slice[off + 2] = px[2];
+                        dst_slice[off + 3] = px[3];
+                    }
+                    sx += len;
+                }
+            });
+        return;
+    }
+    let ww: usize = work.get_w() as usize;
+    let wh: usize = work.get_h() as usize;
+    let mut clip: Vec<f32> = vec![1.0; ww * wh];
+    let mut prev_valid: bool = false;
+    render_nodes_styled(nodes, &ctx, output.as_mut(), &mut clip, &mut prev_valid);
 }
 
 /// Ultra-fast single-pass row-strip parallel compositor keeping all intermediate state in L1 cache.
@@ -1300,8 +1468,9 @@ fn eval_nodes_strip(
                 let fill_opacity: f32 = layer.get_fill_opacity();
                 let blend: Blend = layer.get_blend();
                 let core_mode: BlendMode = blend.to_core_mode();
-                let has_mask: bool = (layer.get_mask_enabled() && layer.mask().is_some())
-                    || prep.vector_mask.is_some();
+                let has_vm: bool =
+                    prep.vector_mask_full.is_some() || prep.vector_mask_local.is_some();
+                let has_mask: bool = (layer.get_mask_enabled() && layer.mask().is_some()) || has_vm;
                 if let Some(adj) = adj_opt {
                     if !adj.is_fill_layer() {
                         for k in 0..len {
@@ -1619,38 +1788,108 @@ fn render_nodes_styled(
                     *prev_valid = clipped;
                     continue;
                 }
-                let style_opt: Option<&LayerStyle> =
-                    layer.get_style().filter(|_: &&LayerStyle| prep.has_style);
-                let eff_alpha: Vec<f32> = if style_opt.is_some() {
-                    let clip_slice: &[f32] = clip_buf;
-                    let raw: &[f32] = layer.get_image().as_raw();
-                    (0..region_pixels)
-                        .into_par_iter()
-                        .map(|loc: usize| {
-                            let ly: usize = loc / ww;
-                            let lx: usize = loc % ww;
-                            let doc_idx: usize = (wy + ly) * doc_w + (wx + lx);
-                            let src_a: f32 = if let Some(adj) = adj_opt {
-                                sample_fill_layer(adj, (wx + lx) as u32, (wy + ly) as u32, doc_dims)
-                                    [3]
-                            } else {
-                                raw[doc_idx * 4 + 3]
-                            };
-                            let m_w: f32 = effective_mask_sample(layer, prep, doc_idx, loc);
-                            let c_w: f32 = if clipped { clip_slice[loc] } else { 1.0 };
-                            src_a * m_w * opacity * c_w
+                let style_opt: Option<&LayerStyle> = layer
+                    .style
+                    .as_ref()
+                    .filter(|_: &&LayerStyle| prep.has_style);
+                let full_frame: bool = work.get_x() == 0
+                    && work.get_y() == 0
+                    && work.get_w() == doc_dims.0
+                    && work.get_h() == doc_dims.1;
+                let style_halos: Option<ResolvedStyleHalos> = if let Some(style) = style_opt {
+                    if !clipped {
+                        let halo_key: StyleHalosKey = build_style_halos_key(layer, style, doc_dims);
+                        if let Some(hit) = lookup_style_halos_full(&halo_key) {
+                            Some(ResolvedStyleHalos {
+                                halos: hit,
+                                halo_dims: doc_dims,
+                                halo_off: (work.get_x(), work.get_y()),
+                            })
+                        } else {
+                            let raw: &[f32] = layer.get_image().as_raw();
+                            let eff_alpha: Vec<f32> = (0..region_pixels)
+                                .into_par_iter()
+                                .map(|loc: usize| {
+                                    let ly: usize = loc / ww;
+                                    let lx: usize = loc % ww;
+                                    let doc_idx: usize = (wy + ly) * doc_w + (wx + lx);
+                                    let src_a: f32 = if let Some(adj) = adj_opt {
+                                        sample_fill_layer(
+                                            adj,
+                                            (wx + lx) as u32,
+                                            (wy + ly) as u32,
+                                            doc_dims,
+                                        )[3]
+                                    } else {
+                                        raw[doc_idx * 4 + 3]
+                                    };
+                                    let m_w: f32 = effective_mask_sample(layer, prep, doc_idx, loc);
+                                    src_a * m_w * opacity
+                                })
+                                .collect();
+                            let computed: Arc<CachedStyleHalos> =
+                                Arc::new(compute_layer_style_halos(
+                                    &eff_alpha,
+                                    (work.get_w(), work.get_h()),
+                                    style,
+                                ));
+                            if full_frame {
+                                store_style_halos_full(halo_key, Arc::clone(&computed));
+                            }
+                            Some(ResolvedStyleHalos {
+                                halos: computed,
+                                halo_dims: (work.get_w(), work.get_h()),
+                                halo_off: (0, 0),
+                            })
+                        }
+                    } else {
+                        let clip_slice: &[f32] = clip_buf;
+                        let raw: &[f32] = layer.get_image().as_raw();
+                        let eff_alpha: Vec<f32> = (0..region_pixels)
+                            .into_par_iter()
+                            .map(|loc: usize| {
+                                let ly: usize = loc / ww;
+                                let lx: usize = loc % ww;
+                                let doc_idx: usize = (wy + ly) * doc_w + (wx + lx);
+                                let src_a: f32 = if let Some(adj) = adj_opt {
+                                    sample_fill_layer(
+                                        adj,
+                                        (wx + lx) as u32,
+                                        (wy + ly) as u32,
+                                        doc_dims,
+                                    )[3]
+                                } else {
+                                    raw[doc_idx * 4 + 3]
+                                };
+                                let m_w: f32 = effective_mask_sample(layer, prep, doc_idx, loc);
+                                src_a * m_w * opacity * clip_slice[loc]
+                            })
+                            .collect();
+                        let computed: Arc<CachedStyleHalos> = Arc::new(compute_layer_style_halos(
+                            &eff_alpha,
+                            (work.get_w(), work.get_h()),
+                            style,
+                        ));
+                        Some(ResolvedStyleHalos {
+                            halos: computed,
+                            halo_dims: (work.get_w(), work.get_h()),
+                            halo_off: (0, 0),
                         })
-                        .collect()
+                    }
                 } else {
-                    Vec::new()
+                    None
                 };
-                if let Some(style) = style_opt
+                if let (Some(style), Some(resolved)) = (style_opt, style_halos.as_ref())
                     && style.has_behind_effects()
                 {
-                    render_layer_style_behind(
+                    render_layer_style_behind_halos(
                         canvas,
-                        &eff_alpha,
-                        (work.get_w(), work.get_h()),
+                        &resolved.halos,
+                        (
+                            resolved.halo_dims,
+                            (work.get_w(), work.get_h()),
+                            resolved.halo_off,
+                        ),
                         (work.get_x(), work.get_y()),
                         style,
                     );
@@ -1702,13 +1941,17 @@ fn render_nodes_styled(
                             }
                         }
                     });
-                if let Some(style) = style_opt
+                if let (Some(style), Some(resolved)) = (style_opt, style_halos.as_ref())
                     && style.has_interior_effects()
                 {
-                    render_layer_style_interior(
+                    render_layer_style_interior_halos(
                         canvas,
-                        &eff_alpha,
-                        (work.get_w(), work.get_h()),
+                        &resolved.halos,
+                        (
+                            resolved.halo_dims,
+                            (work.get_w(), work.get_h()),
+                            resolved.halo_off,
+                        ),
                         (work.get_x(), work.get_y()),
                         doc_dims,
                         style,
@@ -2124,6 +2367,17 @@ pub(crate) fn describe_edit(edit: &Edit) -> String {
         Edit::SetGridConfig(_) => HISTORY_GRID.to_owned(),
         Edit::AddArtboard(_) | Edit::RemoveArtboard(_) => HISTORY_ARTBOARD.to_owned(),
         Edit::AddSlice(_) | Edit::RemoveSlice(_) => HISTORY_SLICE.to_owned(),
+        Edit::SetLayerStyleVisible(_) => HISTORY_STYLE_VISIBLE.to_owned(),
+        Edit::SaveLayerComp(_, _, _, _, _) => HISTORY_LAYER_COMP_SAVE.to_owned(),
+        Edit::ApplyLayerComp(_) => HISTORY_LAYER_COMP_APPLY.to_owned(),
+        Edit::RemoveLayerComp(_) => HISTORY_LAYER_COMP_REMOVE.to_owned(),
+        Edit::SelectColorRange(_, _, _) => HISTORY_SELECT_COLOR_RANGE.to_owned(),
+        Edit::SelectLuminosityRange(_, _, _, _, _) => HISTORY_SELECT_LUMINOSITY_RANGE.to_owned(),
+        Edit::SelectFocusArea(_, _, _) => HISTORY_SELECT_FOCUS_AREA.to_owned(),
+        Edit::HighPass(_) => HISTORY_HIGH_PASS.to_owned(),
+        Edit::MotionBlur(_, _) => HISTORY_MOTION_BLUR.to_owned(),
+        Edit::RadialBlur(_, _, _) => HISTORY_RADIAL_BLUR.to_owned(),
+        Edit::DisplacementMap(_, _, _, _, _, _) => HISTORY_DISPLACEMENT_MAP.to_owned(),
     }
 }
 

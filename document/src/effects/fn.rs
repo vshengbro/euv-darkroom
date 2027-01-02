@@ -1241,7 +1241,12 @@ pub(crate) fn box_blur_rows_o1(src: &[f32], dst: &mut [f32], w: usize, h: usize,
                 acc += f64::from(srow[dx.min(w - 1)]);
             }
             for (x, slot) in out_row.iter_mut().enumerate() {
-                *slot = (acc * inv_win) as f32;
+                let avg: f64 = acc * inv_win;
+                *slot = if avg.is_nan() {
+                    0.0
+                } else {
+                    avg.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+                };
                 let leave: usize = (x as isize - r).clamp(0, w_i - 1) as usize;
                 let enter: usize = (x as isize + r + 1).clamp(0, w_i - 1) as usize;
                 acc += f64::from(srow[enter]) - f64::from(srow[leave]);
@@ -1372,40 +1377,170 @@ pub(crate) fn blur_alpha_plane(alpha: &[f32], dims: (u32, u32), radius: u32) -> 
     fast_blur_plane(alpha, dims, radius as f32)
 }
 
-/// Render layer style effects that sit behind the layer silhouette (Drop Shadow, Outer Glow, Outside Stroke).
+/// Precomputes all blur and morphology halo planes required by an active [`LayerStyle`].
 ///
 /// # Arguments
 ///
-/// - `&mut [f32]` - Destination straight-alpha RGBA canvas slice for the working region.
-/// - `&[f32]` - Effective alpha silhouette of the styled layer over the working region.
-/// - `(u32, u32)` - Working region `(width, height)`.
-/// - `(u32, u32)` - Working region global top-left `(origin_x, origin_y)`.
-/// - `&LayerStyle` - Style configuration to render.
-pub(crate) fn render_layer_style_behind(
-    canvas: &mut [f32],
+/// - `&[f32]` - Effective silhouette alpha plane over `dims`.
+/// - `(u32, u32)` - Halo plane `(width, height)`.
+/// - `&LayerStyle` - Active layer style parameters.
+///
+/// # Returns
+///
+/// - `CachedStyleHalos` - Precomputed scalar halo planes with tracked byte footprint.
+pub(crate) fn compute_layer_style_halos(
     alpha: &[f32],
     dims: (u32, u32),
+    style: &LayerStyle,
+) -> CachedStyleHalos {
+    let eff_alpha: Arc<[f32]> = Arc::from(alpha);
+    let mut bytes: usize = eff_alpha.len() * 4;
+    let drop_shadow: Option<Arc<[f32]>> = style.get_drop_shadow().map(|shadow: DropShadowStyle| {
+        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(alpha, dims, shadow.get_blur_radius()));
+        bytes = bytes.saturating_add(plane.len() * 4);
+        plane
+    });
+    let outer_glow: Option<Arc<[f32]>> = style.get_outer_glow().map(|glow: GlowStyle| {
+        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(alpha, dims, glow.get_blur_radius()));
+        bytes = bytes.saturating_add(plane.len() * 4);
+        plane
+    });
+    let stroke_outside_dilated: Option<Arc<[f32]>> = style
+        .get_stroke()
+        .filter(|stroke: &StrokeStyle| stroke.get_position() == StrokePosition::Outside)
+        .and_then(|stroke: StrokeStyle| {
+            let radius: u32 = stroke.get_width().clamp(1, MAX_STYLE_STROKE);
+            dilate_alpha_radius(alpha, dims, radius).map(|v: Vec<f32>| {
+                let plane: Arc<[f32]> = Arc::from(v);
+                bytes = bytes.saturating_add(plane.len() * 4);
+                plane
+            })
+        });
+    let stroke_interior_ring: Option<Arc<[f32]>> = style
+        .get_stroke()
+        .filter(|stroke: &StrokeStyle| stroke.get_position() != StrokePosition::Outside)
+        .map(|stroke: StrokeStyle| {
+            let w_px: u32 = stroke.get_width().clamp(1, MAX_STYLE_STROKE);
+            let ring: Vec<f32> = match stroke.get_position() {
+                StrokePosition::Inside => {
+                    let eroded: Vec<f32> = erode_alpha_radius(alpha, dims, w_px);
+                    alpha
+                        .par_iter()
+                        .zip(eroded.par_iter())
+                        .map(|(&a, &e): (&f32, &f32)| (a - e).clamp(0.0, 1.0))
+                        .collect()
+                }
+                StrokePosition::Center => {
+                    let half_out: u32 = w_px.div_ceil(2);
+                    let half_in: u32 = w_px / 2;
+                    let outer: Vec<f32> = dilate_alpha_radius(alpha, dims, half_out)
+                        .unwrap_or_else(|| alpha.to_vec());
+                    let inner: Vec<f32> = if half_in > 0 {
+                        erode_alpha_radius(alpha, dims, half_in)
+                    } else {
+                        alpha.to_vec()
+                    };
+                    outer
+                        .par_iter()
+                        .zip(inner.par_iter())
+                        .map(|(&o, &i): (&f32, &f32)| (o - i).clamp(0.0, 1.0))
+                        .collect()
+                }
+                StrokePosition::Outside => Vec::new(),
+            };
+            let plane: Arc<[f32]> = Arc::from(ring);
+            bytes = bytes.saturating_add(plane.len() * 4);
+            plane
+        });
+    let satin: Option<Arc<[f32]>> = style.get_satin().map(|st: SatinStyle| {
+        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(alpha, dims, st.get_blur_radius()));
+        bytes = bytes.saturating_add(plane.len() * 4);
+        plane
+    });
+    let inner_shadow: Option<Arc<[f32]>> = style.get_inner_shadow().map(|sh: InnerShadowStyle| {
+        let inv: Vec<f32> = alpha.par_iter().map(|&a: &f32| 1.0 - a).collect();
+        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(&inv, dims, sh.get_blur_radius()));
+        bytes = bytes.saturating_add(plane.len() * 4);
+        plane
+    });
+    let inner_glow: Option<Arc<[f32]>> = style.get_inner_glow().map(|glow: InnerGlowStyle| {
+        let source_plane: Vec<f32> = if glow.get_source_center() {
+            alpha.to_vec()
+        } else {
+            alpha.par_iter().map(|&a: &f32| 1.0 - a).collect()
+        };
+        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(
+            &source_plane,
+            dims,
+            glow.get_blur_radius(),
+        ));
+        bytes = bytes.saturating_add(plane.len() * 4);
+        plane
+    });
+    let bevel_height: Option<Arc<[f32]>> =
+        style.get_bevel_emboss().map(|bevel: BevelEmbossStyle| {
+            let h1: Vec<f32> = blur_alpha_plane(alpha, dims, bevel.get_size());
+            let height_map: Vec<f32> = if bevel.get_soften() > 0 {
+                blur_alpha_plane(&h1, dims, bevel.get_soften())
+            } else {
+                h1
+            };
+            let plane: Arc<[f32]> = Arc::from(height_map);
+            bytes = bytes.saturating_add(plane.len() * 4);
+            plane
+        });
+    CachedStyleHalos {
+        eff_alpha,
+        drop_shadow,
+        outer_glow,
+        stroke_outside_dilated,
+        stroke_interior_ring,
+        satin,
+        inner_shadow,
+        inner_glow,
+        bevel_height,
+        bytes,
+    }
+}
+
+/// Renders behind-layer style effects from precomputed [`CachedStyleHalos`] over a working region.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Destination straight-alpha RGBA canvas slice for `work_dims`.
+/// - `&CachedStyleHalos` - Precomputed halo planes covering `halo_dims`.
+/// - `((u32, u32), (u32, u32), (u32, u32))` - `(halo_dims, work_dims, halo_offset)`.
+/// - `(u32, u32)` - Working region global top-left `(origin_x, origin_y)`.
+/// - `&LayerStyle` - Style configuration to render.
+pub(crate) fn render_layer_style_behind_halos(
+    canvas: &mut [f32],
+    halos: &CachedStyleHalos,
+    layout: ((u32, u32), (u32, u32), (u32, u32)),
     origin: (u32, u32),
     style: &LayerStyle,
 ) {
-    let width: usize = dims.0 as usize;
-    let height: usize = dims.1 as usize;
-    if let Some(shadow) = style.get_drop_shadow() {
-        let blurred: Vec<f32> = blur_alpha_plane(alpha, dims, shadow.get_blur_radius());
+    let (halo_dims, work_dims, halo_off): ((u32, u32), (u32, u32), (u32, u32)) = layout;
+    let hw: usize = halo_dims.0 as usize;
+    let hh: usize = halo_dims.1 as usize;
+    let ww: usize = work_dims.0 as usize;
+    let hox: usize = halo_off.0 as usize;
+    let hoy: usize = halo_off.1 as usize;
+    let alpha: &[f32] = &halos.eff_alpha;
+    if let (Some(shadow), Some(blurred)) = (style.get_drop_shadow(), halos.drop_shadow.as_deref()) {
         let color: [f32; 4] = shadow.get_color();
         let ox: i32 = shadow.get_offset_x();
         let oy: i32 = shadow.get_offset_y();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let sy: i32 = y as i32 - oy;
-                if sy < 0 || sy >= height as i32 {
+                let sy: i32 = (hoy + y) as i32 - oy;
+                if sy < 0 || sy >= hh as i32 {
                     return;
                 }
-                let src_row: usize = sy as usize * width;
+                let src_row: usize = sy as usize * hw;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
-                    let sx: i32 = x as i32 - ox;
-                    if sx < 0 || sx >= width as i32 {
+                for x in 0..ww {
+                    let sx: i32 = (hox + x) as i32 - ox;
+                    if sx < 0 || sx >= hw as i32 {
                         continue;
                     }
                     let cov: f32 = blurred[src_row + sx as usize] * color[3];
@@ -1424,15 +1559,14 @@ pub(crate) fn render_layer_style_behind(
             },
         );
     }
-    if let Some(glow) = style.get_outer_glow() {
-        let blurred: Vec<f32> = blur_alpha_plane(alpha, dims, glow.get_blur_radius());
+    if let (Some(glow), Some(blurred)) = (style.get_outer_glow(), halos.outer_glow.as_deref()) {
         let color: [f32; 4] = glow.get_color();
         let spread: f32 = glow.get_spread();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let row_off: usize = (hoy + y) * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let i: usize = row_off + x;
                     let outer: f32 = (blurred[i] * spread * (1.0 - alpha[i])).clamp(0.0, 1.0);
                     let cov: f32 = outer * color[3];
@@ -1451,66 +1585,71 @@ pub(crate) fn render_layer_style_behind(
             },
         );
     }
-    if let Some(stroke) = style.get_stroke()
-        && stroke.get_position() == StrokePosition::Outside
-    {
-        let radius: u32 = stroke.get_width().clamp(1, MAX_STYLE_STROKE);
-        if let Some(dilated) = dilate_alpha_radius(alpha, dims, radius) {
-            let color: [f32; 4] = stroke.get_color();
-            canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
-                |(y, row): (usize, &mut [f32])| {
-                    let row_off: usize = y * width;
-                    let gy: u32 = origin.1 + y as u32;
-                    for x in 0..width {
-                        let i: usize = row_off + x;
-                        let ring: f32 = (dilated[i] - alpha[i]).clamp(0.0, 1.0);
-                        let cov: f32 = ring * color[3];
-                        if cov > 0.0 {
-                            let px: &mut [f32] = &mut row[x * 4..x * 4 + 4];
-                            let dst: [f32; 4] = [px[0], px[1], px[2], px[3]];
-                            let out: [f32; 4] = BlendMode::Normal.composite_pixel(
-                                dst,
-                                [color[0], color[1], color[2], cov],
-                                origin.0 + x as u32,
-                                gy,
-                            );
-                            px.copy_from_slice(&out);
-                        }
+    if let (Some(stroke), Some(dilated)) = (
+        style
+            .get_stroke()
+            .filter(|st: &StrokeStyle| st.get_position() == StrokePosition::Outside),
+        halos.stroke_outside_dilated.as_deref(),
+    ) {
+        let color: [f32; 4] = stroke.get_color();
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
+            |(y, row): (usize, &mut [f32])| {
+                let row_off: usize = (hoy + y) * hw + hox;
+                let gy: u32 = origin.1 + y as u32;
+                for x in 0..ww {
+                    let i: usize = row_off + x;
+                    let ring: f32 = (dilated[i] - alpha[i]).clamp(0.0, 1.0);
+                    let cov: f32 = ring * color[3];
+                    if cov > 0.0 {
+                        let px: &mut [f32] = &mut row[x * 4..x * 4 + 4];
+                        let dst: [f32; 4] = [px[0], px[1], px[2], px[3]];
+                        let out: [f32; 4] = BlendMode::Normal.composite_pixel(
+                            dst,
+                            [color[0], color[1], color[2], cov],
+                            origin.0 + x as u32,
+                            gy,
+                        );
+                        px.copy_from_slice(&out);
                     }
-                },
-            );
-        }
+                }
+            },
+        );
     }
 }
 
-/// Render layer style effects that sit inside or over the layer silhouette (overlays, satin, inner shadow/glow, bevel/emboss, inside/center stroke).
+/// Renders interior layer style effects from precomputed [`CachedStyleHalos`] over a working region.
 ///
 /// # Arguments
 ///
-/// - `&mut [f32]` - Destination straight-alpha RGBA canvas slice for the working region.
-/// - `&[f32]` - Effective alpha silhouette of the styled layer over the working region.
-/// - `(u32, u32)` - Working region `(width, height)`.
+/// - `&mut [f32]` - Destination straight-alpha RGBA canvas slice for `work_dims`.
+/// - `&CachedStyleHalos` - Precomputed halo planes covering `halo_dims`.
+/// - `((u32, u32), (u32, u32), (u32, u32))` - `(halo_dims, work_dims, halo_offset)`.
 /// - `(u32, u32)` - Working region global top-left `(origin_x, origin_y)`.
 /// - `(u32, u32)` - Full document `(width, height)`.
 /// - `&LayerStyle` - Style configuration to render.
-pub(crate) fn render_layer_style_interior(
+pub(crate) fn render_layer_style_interior_halos(
     canvas: &mut [f32],
-    alpha: &[f32],
-    dims: (u32, u32),
+    halos: &CachedStyleHalos,
+    layout: ((u32, u32), (u32, u32), (u32, u32)),
     origin: (u32, u32),
     doc_dims: (u32, u32),
     style: &LayerStyle,
 ) {
-    let width: usize = dims.0 as usize;
-    let height: usize = dims.1 as usize;
+    let (halo_dims, work_dims, halo_off): ((u32, u32), (u32, u32), (u32, u32)) = layout;
+    let hw: usize = halo_dims.0 as usize;
+    let hh: usize = halo_dims.1 as usize;
+    let ww: usize = work_dims.0 as usize;
+    let hox: usize = halo_off.0 as usize;
+    let hoy: usize = halo_off.1 as usize;
+    let alpha: &[f32] = &halos.eff_alpha;
     if let Some(ov) = style.get_color_overlay() {
         let color: [f32; 4] = ov.get_color();
         let mode: BlendMode = ov.get_blend().to_core_mode();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let row_off: usize = (hoy + y) * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let cov: f32 = alpha[row_off + x] * color[3];
                     if cov > 0.0 {
                         let px: &mut [f32] = &mut row[x * 4..x * 4 + 4];
@@ -1534,11 +1673,11 @@ pub(crate) fn render_layer_style_interior(
         let end: (f32, f32) = grad.get_end();
         let shape: GradientFillShape = grad.get_shape();
         let stops: &[(f32, [f32; 4])] = grad.get_stops();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let row_off: usize = (hoy + y) * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let a: f32 = alpha[row_off + x] * opacity;
                     if a > 0.0 {
                         let gx: u32 = origin.0 + x as u32;
@@ -1564,11 +1703,11 @@ pub(crate) fn render_layer_style_interior(
         let pixels: &[[f32; 4]] = pat.get_pixels();
         let scale: f32 = pat.get_scale();
         let offset: (f32, f32) = pat.get_offset();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let row_off: usize = (hoy + y) * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let a: f32 = alpha[row_off + x] * opacity;
                     if a > 0.0 {
                         let gx: u32 = origin.0 + x as u32;
@@ -1586,38 +1725,37 @@ pub(crate) fn render_layer_style_interior(
             },
         );
     }
-    if let Some(satin) = style.get_satin() {
-        let blurred: Vec<f32> = blur_alpha_plane(alpha, dims, satin.get_blur_radius());
+    if let (Some(satin), Some(blurred)) = (style.get_satin(), halos.satin.as_deref()) {
         let ox: i32 = satin.get_offset_x();
         let oy: i32 = satin.get_offset_y();
         let color: [f32; 4] = satin.get_color();
         let mode: BlendMode = satin.get_blend().to_core_mode();
         let invert: bool = satin.get_invert();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let hy: usize = hoy + y;
+                let row_off: usize = hy * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let a: f32 = alpha[row_off + x];
                     if a <= 0.0 {
                         continue;
                     }
-                    let y1: i32 = y as i32 - oy;
-                    let x1: i32 = x as i32 - ox;
-                    let y2: i32 = y as i32 + oy;
-                    let x2: i32 = x as i32 + ox;
-                    let b1: f32 =
-                        if (0..width as i32).contains(&x1) && (0..height as i32).contains(&y1) {
-                            blurred[y1 as usize * width + x1 as usize]
-                        } else {
-                            0.0
-                        };
-                    let b2: f32 =
-                        if (0..width as i32).contains(&x2) && (0..height as i32).contains(&y2) {
-                            blurred[y2 as usize * width + x2 as usize]
-                        } else {
-                            0.0
-                        };
+                    let hx: usize = hox + x;
+                    let y1: i32 = hy as i32 - oy;
+                    let x1: i32 = hx as i32 - ox;
+                    let y2: i32 = hy as i32 + oy;
+                    let x2: i32 = hx as i32 + ox;
+                    let b1: f32 = if (0..hw as i32).contains(&x1) && (0..hh as i32).contains(&y1) {
+                        blurred[y1 as usize * hw + x1 as usize]
+                    } else {
+                        0.0
+                    };
+                    let b2: f32 = if (0..hw as i32).contains(&x2) && (0..hh as i32).contains(&y2) {
+                        blurred[y2 as usize * hw + x2 as usize]
+                    } else {
+                        0.0
+                    };
                     let raw_val: f32 = (b1 - b2).abs().clamp(0.0, 1.0);
                     let intensity: f32 = if invert { 1.0 - raw_val } else { raw_val };
                     let cov: f32 = intensity * a * color[3];
@@ -1636,9 +1774,7 @@ pub(crate) fn render_layer_style_interior(
             },
         );
     }
-    if let Some(sh) = style.get_inner_shadow() {
-        let inv: Vec<f32> = alpha.par_iter().map(|&a: &f32| 1.0 - a).collect();
-        let blurred: Vec<f32> = blur_alpha_plane(&inv, dims, sh.get_blur_radius());
+    if let (Some(sh), Some(blurred)) = (style.get_inner_shadow(), halos.inner_shadow.as_deref()) {
         let (ox, oy): (i32, i32) = if sh.get_use_global_light() {
             let rad: f32 = style.get_global_light().get_angle_deg().to_radians();
             let dist: f32 = sh.get_distance();
@@ -1652,20 +1788,21 @@ pub(crate) fn render_layer_style_interior(
         let choke_scale: f32 = 1.0 / (1.0 - sh.get_choke() * 0.9).max(0.05);
         let color: [f32; 4] = sh.get_color();
         let mode: BlendMode = sh.get_blend().to_core_mode();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let hy: usize = hoy + y;
+                let row_off: usize = hy * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let a: f32 = alpha[row_off + x];
                     if a <= 0.0 {
                         continue;
                     }
-                    let sx: i32 = x as i32 - ox;
-                    let sy: i32 = y as i32 - oy;
+                    let sx: i32 = (hox + x) as i32 - ox;
+                    let sy: i32 = hy as i32 - oy;
                     let raw_sh: f32 =
-                        if (0..width as i32).contains(&sx) && (0..height as i32).contains(&sy) {
-                            blurred[sy as usize * width + sx as usize]
+                        if (0..hw as i32).contains(&sx) && (0..hh as i32).contains(&sy) {
+                            blurred[sy as usize * hw + sx as usize]
                         } else {
                             1.0
                         };
@@ -1686,21 +1823,15 @@ pub(crate) fn render_layer_style_interior(
             },
         );
     }
-    if let Some(glow) = style.get_inner_glow() {
-        let source_plane: Vec<f32> = if glow.get_source_center() {
-            alpha.to_vec()
-        } else {
-            alpha.par_iter().map(|&a: &f32| 1.0 - a).collect()
-        };
-        let blurred: Vec<f32> = blur_alpha_plane(&source_plane, dims, glow.get_blur_radius());
+    if let (Some(glow), Some(blurred)) = (style.get_inner_glow(), halos.inner_glow.as_deref()) {
         let choke_scale: f32 = 1.0 / (1.0 - glow.get_choke() * 0.9).max(0.05);
         let color: [f32; 4] = glow.get_color();
         let mode: BlendMode = glow.get_blend().to_core_mode();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let row_off: usize = (hoy + y) * hw + hox;
                 let gy: u32 = origin.1 + y as u32;
-                for x in 0..width {
+                for x in 0..ww {
                     let a: f32 = alpha[row_off + x];
                     if a <= 0.0 {
                         continue;
@@ -1722,13 +1853,9 @@ pub(crate) fn render_layer_style_interior(
             },
         );
     }
-    if let Some(bevel) = style.get_bevel_emboss() {
-        let h1: Vec<f32> = blur_alpha_plane(alpha, dims, bevel.get_size());
-        let height_map: Vec<f32> = if bevel.get_soften() > 0 {
-            blur_alpha_plane(&h1, dims, bevel.get_soften())
-        } else {
-            h1
-        };
+    if let (Some(bevel), Some(height_map)) =
+        (style.get_bevel_emboss(), halos.bevel_height.as_deref())
+    {
         let (ang, alt): (f32, f32) = if bevel.get_use_global_light() {
             let gl: GlobalLight = style.get_global_light();
             (
@@ -1750,30 +1877,30 @@ pub(crate) fn render_layer_style_interior(
         let hi_mode: BlendMode = bevel.get_highlight_blend().to_core_mode();
         let sh_mode: BlendMode = bevel.get_shadow_blend().to_core_mode();
         let inner: bool = bevel.get_inner();
-        canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+        canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
             |(y, row): (usize, &mut [f32])| {
-                let row_off: usize = y * width;
+                let hy: usize = hoy + y;
+                let row_off: usize = hy * hw;
                 let gy: u32 = origin.1 + y as u32;
-                let ym: usize = y.saturating_sub(1);
-                let yp: usize = (y + 1).min(height - 1);
-                for x in 0..width {
-                    let a: f32 = alpha[row_off + x];
+                let ym: usize = hy.saturating_sub(1);
+                let yp: usize = (hy + 1).min(hh - 1);
+                for x in 0..ww {
+                    let hx: usize = hox + x;
+                    let a: f32 = alpha[row_off + hx];
                     let mask_cov: f32 = if inner {
                         a
                     } else {
-                        (height_map[row_off + x] * (1.0 - a) + a).clamp(0.0, 1.0)
+                        (height_map[row_off + hx] * (1.0 - a) + a).clamp(0.0, 1.0)
                     };
                     if mask_cov <= 0.0 {
                         continue;
                     }
-                    let xm: usize = x.saturating_sub(1);
-                    let xp: usize = (x + 1).min(width - 1);
+                    let xm: usize = hx.saturating_sub(1);
+                    let xp: usize = (hx + 1).min(hw - 1);
                     let gx_val: f32 =
                         (height_map[row_off + xp] - height_map[row_off + xm]) * 0.5 * depth * 4.0;
-                    let gy_val: f32 = (height_map[yp * width + x] - height_map[ym * width + x])
-                        * 0.5
-                        * depth
-                        * 4.0;
+                    let gy_val: f32 =
+                        (height_map[yp * hw + hx] - height_map[ym * hw + hx]) * 0.5 * depth * 4.0;
                     let inv_len: f32 = 1.0 / (gx_val * gx_val + gy_val * gy_val + 1.0).sqrt();
                     let nx: f32 = -gx_val * inv_len;
                     let ny: f32 = -gy_val * inv_len;
@@ -1807,44 +1934,19 @@ pub(crate) fn render_layer_style_interior(
             },
         );
     }
-    if let Some(stroke) = style.get_stroke()
-        && stroke.get_position() != StrokePosition::Outside
-    {
-        let w_px: u32 = stroke.get_width().clamp(1, MAX_STYLE_STROKE);
+    if let (Some(stroke), Some(ring_plane)) = (
+        style
+            .get_stroke()
+            .filter(|st: &StrokeStyle| st.get_position() != StrokePosition::Outside),
+        halos.stroke_interior_ring.as_deref(),
+    ) {
         let color: [f32; 4] = stroke.get_color();
-        let ring_plane: Vec<f32> = match stroke.get_position() {
-            StrokePosition::Inside => {
-                let eroded: Vec<f32> = erode_alpha_radius(alpha, dims, w_px);
-                alpha
-                    .par_iter()
-                    .zip(eroded.par_iter())
-                    .map(|(&a, &e): (&f32, &f32)| (a - e).clamp(0.0, 1.0))
-                    .collect()
-            }
-            StrokePosition::Center => {
-                let half_out: u32 = w_px.div_ceil(2);
-                let half_in: u32 = w_px / 2;
-                let outer: Vec<f32> =
-                    dilate_alpha_radius(alpha, dims, half_out).unwrap_or_else(|| alpha.to_vec());
-                let inner: Vec<f32> = if half_in > 0 {
-                    erode_alpha_radius(alpha, dims, half_in)
-                } else {
-                    alpha.to_vec()
-                };
-                outer
-                    .par_iter()
-                    .zip(inner.par_iter())
-                    .map(|(&o, &i): (&f32, &f32)| (o - i).clamp(0.0, 1.0))
-                    .collect()
-            }
-            StrokePosition::Outside => Vec::new(),
-        };
         if !ring_plane.is_empty() {
-            canvas.par_chunks_exact_mut(width * 4).enumerate().for_each(
+            canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
                 |(y, row): (usize, &mut [f32])| {
-                    let row_off: usize = y * width;
+                    let row_off: usize = (hoy + y) * hw + hox;
                     let gy: u32 = origin.1 + y as u32;
-                    for x in 0..width {
+                    for x in 0..ww {
                         let cov: f32 = ring_plane[row_off + x] * color[3];
                         if cov > 0.0 {
                             let px: &mut [f32] = &mut row[x * 4..x * 4 + 4];

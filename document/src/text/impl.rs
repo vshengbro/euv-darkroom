@@ -113,6 +113,6 @@ impl TextLayerData {
     ///
     /// - `Rgba32FImage` - Rendered transparent-background text layer image.
     pub fn rasterize(&self, dims: (u32, u32)) -> Rgba32FImage {
-        rasterize_text_layer(self, dims)
+        cached_text_raster(self, dims)
     }
 }

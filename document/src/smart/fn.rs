@@ -41,6 +41,23 @@ fn is_identity_matrix(mat: [[f64; 3]; 3]) -> bool {
     true
 }
 
+/// Clamps a double-precision sample to the finite `f32` range, mapping `NaN` to `0.0`.
+///
+/// # Arguments
+///
+/// - `f64` - Intermediate channel value.
+///
+/// # Returns
+///
+/// - `f32` - Saturated finite `f32` sample.
+fn saturate_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
 /// Blurs a single unclamped HDR float plane using exact small Gaussian or O(1) 3-pass sliding box blur.
 ///
 /// # Arguments
@@ -84,12 +101,12 @@ fn blur_hdr_plane(src: &[f32], dims: (u32, u32), radius: f32) -> Vec<f32> {
                 let srow: &[f32] = &src[y * w..(y + 1) * w];
                 for (x, slot) in row.iter_mut().enumerate() {
                     let xi: isize = x as isize;
-                    let mut acc: f32 = 0.0;
+                    let mut acc: f64 = 0.0;
                     for (ki, &wt) in weights.iter().enumerate() {
                         let sx: usize = (xi + ki as isize - ext_i).clamp(0, max_x) as usize;
-                        acc += srow[sx] * wt;
+                        acc += f64::from(srow[sx]) * f64::from(wt);
                     }
-                    *slot = acc;
+                    *slot = saturate_f64_to_f32(acc);
                 }
             });
         let trans_in: Vec<f32> = transpose_plane(&horiz, w, h);
@@ -102,12 +119,12 @@ fn blur_hdr_plane(src: &[f32], dims: (u32, u32), radius: f32) -> Vec<f32> {
                 let scol: &[f32] = &trans_in[x * h..(x + 1) * h];
                 for (y, slot) in col.iter_mut().enumerate() {
                     let yi: isize = y as isize;
-                    let mut acc: f32 = 0.0;
+                    let mut acc: f64 = 0.0;
                     for (ki, &wt) in weights.iter().enumerate() {
                         let sy: usize = (yi + ki as isize - ext_i).clamp(0, max_y) as usize;
-                        acc += scol[sy] * wt;
+                        acc += f64::from(scol[sy]) * f64::from(wt);
                     }
-                    *slot = acc;
+                    *slot = saturate_f64_to_f32(acc);
                 }
             });
         return transpose_plane(&trans_out, h, w);
@@ -217,8 +234,13 @@ fn smart_gaussian_blur(img: &Rgba32FImage, radius: f32) -> Rgba32FImage {
         .for_each(|(i, dst): (usize, &mut [f32; 4])| {
             let a: f32 = ba[i].clamp(0.0, 1.0);
             if a > 1.0e-6 {
-                let inv_a: f32 = 1.0 / a;
-                *dst = [br[i] * inv_a, bg[i] * inv_a, bb[i] * inv_a, a];
+                let inv_a: f64 = 1.0 / f64::from(a);
+                *dst = [
+                    saturate_f64_to_f32(f64::from(br[i]) * inv_a),
+                    saturate_f64_to_f32(f64::from(bg[i]) * inv_a),
+                    saturate_f64_to_f32(f64::from(bb[i]) * inv_a),
+                    a,
+                ];
             } else {
                 *dst = [0.0; 4];
             }
@@ -238,8 +260,8 @@ fn smart_gaussian_blur(img: &Rgba32FImage, radius: f32) -> Rgba32FImage {
 ///
 /// # Returns
 ///
-/// - `[f32; 4]` - Premultiplied bilinear RGBA sample `[r*a, g*a, b*a, a]`.
-fn sample_bilinear_premul(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+/// - `[f64; 4]` - Premultiplied bilinear RGBA sample `[r*a, g*a, b*a, a]` in double precision.
+fn sample_bilinear_premul(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f64; 4] {
     if w == 0 || h == 0 {
         return [0.0; 4];
     }
@@ -249,24 +271,33 @@ fn sample_bilinear_premul(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) 
     let y0: usize = cy.floor() as usize;
     let x1: usize = (x0 + 1).min(w - 1);
     let y1: usize = (y0 + 1).min(h - 1);
-    let tx: f32 = cx - x0 as f32;
-    let ty: f32 = cy - y0 as f32;
-    let w00: f32 = (1.0 - tx) * (1.0 - ty);
-    let w10: f32 = tx * (1.0 - ty);
-    let w01: f32 = (1.0 - tx) * ty;
-    let w11: f32 = tx * ty;
+    let tx: f64 = f64::from(cx - x0 as f32);
+    let ty: f64 = f64::from(cy - y0 as f32);
+    let w00: f64 = (1.0 - tx) * (1.0 - ty);
+    let w10: f64 = tx * (1.0 - ty);
+    let w01: f64 = (1.0 - tx) * ty;
+    let w11: f64 = tx * ty;
     let p00: [f32; 4] = sanitize_smart_px(src[y0 * w + x0]);
     let p10: [f32; 4] = sanitize_smart_px(src[y0 * w + x1]);
     let p01: [f32; 4] = sanitize_smart_px(src[y1 * w + x0]);
     let p11: [f32; 4] = sanitize_smart_px(src[y1 * w + x1]);
-    let a00: f32 = p00[3] * w00;
-    let a10: f32 = p10[3] * w10;
-    let a01: f32 = p01[3] * w01;
-    let a11: f32 = p11[3] * w11;
+    let a00: f64 = f64::from(p00[3]) * w00;
+    let a10: f64 = f64::from(p10[3]) * w10;
+    let a01: f64 = f64::from(p01[3]) * w01;
+    let a11: f64 = f64::from(p11[3]) * w11;
     [
-        p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11,
-        p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11,
-        p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11,
+        f64::from(p00[0]) * a00
+            + f64::from(p10[0]) * a10
+            + f64::from(p01[0]) * a01
+            + f64::from(p11[0]) * a11,
+        f64::from(p00[1]) * a00
+            + f64::from(p10[1]) * a10
+            + f64::from(p01[1]) * a01
+            + f64::from(p11[1]) * a11,
+        f64::from(p00[2]) * a00
+            + f64::from(p10[2]) * a10
+            + f64::from(p01[2]) * a01
+            + f64::from(p11[2]) * a11,
         a00 + a10 + a01 + a11,
     ]
 }
@@ -305,7 +336,7 @@ fn smart_motion_blur(img: &Rgba32FImage, angle_deg: f32, distance: f32) -> Rgba3
     let dy: f32 = rad.sin();
     let half_steps: i32 = (distance * 0.5).ceil().clamp(1.0, 64.0) as i32;
     let step_scale: f32 = (distance * 0.5) / half_steps as f32;
-    let inv_cnt: f32 = 1.0 / (half_steps * 2 + 1) as f32;
+    let inv_cnt: f64 = 1.0 / (half_steps * 2 + 1) as f64;
     let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
     out.as_mut()
         .as_chunks_mut::<4>()
@@ -316,19 +347,24 @@ fn smart_motion_blur(img: &Rgba32FImage, angle_deg: f32, distance: f32) -> Rgba3
             let yf: f32 = y as f32;
             for (x, dst) in row.iter_mut().enumerate() {
                 let xf: f32 = x as f32;
-                let mut acc: [f32; 4] = [0.0; 4];
+                let mut acc: [f64; 4] = [0.0; 4];
                 for s in -half_steps..=half_steps {
                     let off: f32 = s as f32 * step_scale;
-                    let sample: [f32; 4] =
+                    let sample: [f64; 4] =
                         sample_bilinear_premul(src, w, h, xf + dx * off, yf + dy * off);
                     for c in 0..4 {
                         acc[c] += sample[c];
                     }
                 }
-                let a: f32 = (acc[3] * inv_cnt).clamp(0.0, 1.0);
+                let a: f64 = (acc[3] * inv_cnt).clamp(0.0, 1.0);
                 if a > 1.0e-6 {
-                    let inv_a: f32 = inv_cnt / a;
-                    *dst = [acc[0] * inv_a, acc[1] * inv_a, acc[2] * inv_a, a];
+                    let inv_a: f64 = inv_cnt / a;
+                    *dst = [
+                        saturate_f64_to_f32(acc[0] * inv_a),
+                        saturate_f64_to_f32(acc[1] * inv_a),
+                        saturate_f64_to_f32(acc[2] * inv_a),
+                        a as f32,
+                    ];
                 } else {
                     *dst = [0.0; 4];
                 }
@@ -375,7 +411,7 @@ fn smart_radial_blur(
     let cx: f32 = center.0 * w as f32;
     let cy: f32 = center.1 * h as f32;
     let taps: i32 = 16;
-    let inv_cnt: f32 = 1.0 / (taps * 2 + 1) as f32;
+    let inv_cnt: f64 = 1.0 / (taps * 2 + 1) as f64;
     let strength: f32 = amount * 0.01;
     let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
     out.as_mut()
@@ -387,7 +423,7 @@ fn smart_radial_blur(
             let dy: f32 = y as f32 - cy;
             for (x, dst) in row.iter_mut().enumerate() {
                 let dx: f32 = x as f32 - cx;
-                let mut acc: [f32; 4] = [0.0; 4];
+                let mut acc: [f64; 4] = [0.0; 4];
                 for s in -taps..=taps {
                     let frac: f32 = s as f32 / taps as f32;
                     let (sx, sy): (f32, f32) = if zoom {
@@ -399,15 +435,20 @@ fn smart_radial_blur(
                         let sa: f32 = ang.sin();
                         (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
                     };
-                    let sample: [f32; 4] = sample_bilinear_premul(src, w, h, sx, sy);
+                    let sample: [f64; 4] = sample_bilinear_premul(src, w, h, sx, sy);
                     for c in 0..4 {
                         acc[c] += sample[c];
                     }
                 }
-                let a: f32 = (acc[3] * inv_cnt).clamp(0.0, 1.0);
+                let a: f64 = (acc[3] * inv_cnt).clamp(0.0, 1.0);
                 if a > 1.0e-6 {
-                    let inv_a: f32 = inv_cnt / a;
-                    *dst = [acc[0] * inv_a, acc[1] * inv_a, acc[2] * inv_a, a];
+                    let inv_a: f64 = inv_cnt / a;
+                    *dst = [
+                        saturate_f64_to_f32(acc[0] * inv_a),
+                        saturate_f64_to_f32(acc[1] * inv_a),
+                        saturate_f64_to_f32(acc[2] * inv_a),
+                        a as f32,
+                    ];
                 } else {
                     *dst = [0.0; 4];
                 }
@@ -494,13 +535,23 @@ fn smart_add_noise(
             let p: [f32; 4] = sanitize_smart_px(src[i]);
             let base_key: u64 = seed ^ ((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
             if monochromatic {
-                let d: f32 = sample_one(base_key);
-                *dst = [p[0] + d, p[1] + d, p[2] + d, p[3]];
+                let d: f64 = f64::from(sample_one(base_key));
+                *dst = [
+                    saturate_f64_to_f32(f64::from(p[0]) + d),
+                    saturate_f64_to_f32(f64::from(p[1]) + d),
+                    saturate_f64_to_f32(f64::from(p[2]) + d),
+                    p[3],
+                ];
             } else {
-                let dr: f32 = sample_one(base_key);
-                let dg: f32 = sample_one(base_key ^ 1);
-                let db: f32 = sample_one(base_key ^ 2);
-                *dst = [p[0] + dr, p[1] + dg, p[2] + db, p[3]];
+                let dr: f64 = f64::from(sample_one(base_key));
+                let dg: f64 = f64::from(sample_one(base_key ^ 1));
+                let db: f64 = f64::from(sample_one(base_key ^ 2));
+                *dst = [
+                    saturate_f64_to_f32(f64::from(p[0]) + dr),
+                    saturate_f64_to_f32(f64::from(p[1]) + dg),
+                    saturate_f64_to_f32(f64::from(p[2]) + db),
+                    p[3],
+                ];
             }
         });
     out
@@ -600,44 +651,226 @@ fn smart_emboss(img: &Rgba32FImage, angle_deg: f32, height: u32, amount: f32) ->
             let yf: f32 = y as f32;
             for (x, dst) in row.iter_mut().enumerate() {
                 let xf: f32 = x as f32;
-                let p_plus: [f32; 4] = sample_bilinear_premul(src, w, h, xf + ox, yf + oy);
-                let p_minus: [f32; 4] = sample_bilinear_premul(src, w, h, xf - ox, yf - oy);
-                let r_p: f32 = if p_plus[3] > 1.0e-6 {
+                let p_plus: [f64; 4] = sample_bilinear_premul(src, w, h, xf + ox, yf + oy);
+                let p_minus: [f64; 4] = sample_bilinear_premul(src, w, h, xf - ox, yf - oy);
+                let r_p: f64 = if p_plus[3] > 1.0e-6 {
                     p_plus[0] / p_plus[3]
                 } else {
                     0.0
                 };
-                let g_p: f32 = if p_plus[3] > 1.0e-6 {
+                let g_p: f64 = if p_plus[3] > 1.0e-6 {
                     p_plus[1] / p_plus[3]
                 } else {
                     0.0
                 };
-                let b_p: f32 = if p_plus[3] > 1.0e-6 {
+                let b_p: f64 = if p_plus[3] > 1.0e-6 {
                     p_plus[2] / p_plus[3]
                 } else {
                     0.0
                 };
-                let r_m: f32 = if p_minus[3] > 1.0e-6 {
+                let r_m: f64 = if p_minus[3] > 1.0e-6 {
                     p_minus[0] / p_minus[3]
                 } else {
                     0.0
                 };
-                let g_m: f32 = if p_minus[3] > 1.0e-6 {
+                let g_m: f64 = if p_minus[3] > 1.0e-6 {
                     p_minus[1] / p_minus[3]
                 } else {
                     0.0
                 };
-                let b_m: f32 = if p_minus[3] > 1.0e-6 {
+                let b_m: f64 = if p_minus[3] > 1.0e-6 {
                     p_minus[2] / p_minus[3]
                 } else {
                     0.0
                 };
+                let amt: f64 = f64::from(amount);
                 *dst = [
-                    0.5 + (r_p - r_m) * amount,
-                    0.5 + (g_p - g_m) * amount,
-                    0.5 + (b_p - b_m) * amount,
+                    saturate_f64_to_f32(0.5 + (r_p - r_m) * amt),
+                    saturate_f64_to_f32(0.5 + (g_p - g_m) * amt),
+                    saturate_f64_to_f32(0.5 + (b_p - b_m) * amt),
                     sanitize_smart_px(src[y * w + x])[3],
                 ];
+            }
+        });
+    out
+}
+
+/// Bilinearly samples a wrapped-edge straight-alpha RGBA pixel at continuous `(x, y)`.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source row-major RGBA slice.
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `f32` - Continuous X coordinate.
+/// - `f32` - Continuous Y coordinate.
+///
+/// # Returns
+///
+/// - `[f64; 4]` - Premultiplied bilinear RGBA sample `[r*a, g*a, b*a, a]` in double precision.
+fn sample_bilinear_premul_wrap(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f64; 4] {
+    if w == 0 || h == 0 {
+        return [0.0; 4];
+    }
+    let wx: f32 = x.rem_euclid(w as f32);
+    let wy: f32 = y.rem_euclid(h as f32);
+    let x0: usize = (wx.floor() as usize) % w;
+    let y0: usize = (wy.floor() as usize) % h;
+    let x1: usize = (x0 + 1) % w;
+    let y1: usize = (y0 + 1) % h;
+    let tx: f64 = f64::from(wx - wx.floor());
+    let ty: f64 = f64::from(wy - wy.floor());
+    let w00: f64 = (1.0 - tx) * (1.0 - ty);
+    let w10: f64 = tx * (1.0 - ty);
+    let w01: f64 = (1.0 - tx) * ty;
+    let w11: f64 = tx * ty;
+    let p00: [f32; 4] = sanitize_smart_px(src[y0 * w + x0]);
+    let p10: [f32; 4] = sanitize_smart_px(src[y0 * w + x1]);
+    let p01: [f32; 4] = sanitize_smart_px(src[y1 * w + x0]);
+    let p11: [f32; 4] = sanitize_smart_px(src[y1 * w + x1]);
+    let a00: f64 = f64::from(p00[3]) * w00;
+    let a10: f64 = f64::from(p10[3]) * w10;
+    let a01: f64 = f64::from(p01[3]) * w01;
+    let a11: f64 = f64::from(p11[3]) * w11;
+    [
+        f64::from(p00[0]) * a00
+            + f64::from(p10[0]) * a10
+            + f64::from(p01[0]) * a01
+            + f64::from(p11[0]) * a11,
+        f64::from(p00[1]) * a00
+            + f64::from(p10[1]) * a10
+            + f64::from(p01[1]) * a01
+            + f64::from(p11[1]) * a11,
+        f64::from(p00[2]) * a00
+            + f64::from(p10[2]) * a10
+            + f64::from(p01[2]) * a01
+            + f64::from(p11[2]) * a11,
+        a00 + a10 + a01 + a11,
+    ]
+}
+
+/// Bilinearly samples a normalized `[r, g]` displacement map at UV `(u, v)` in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `&[[f32; 2]]` - Row-major `[r, g]` displacement samples.
+/// - `usize` - Map width.
+/// - `usize` - Map height.
+/// - `f32` - Normalized horizontal coordinate `u`.
+/// - `f32` - Normalized vertical coordinate `v`.
+///
+/// # Returns
+///
+/// - `[f32; 2]` - Interpolated `[r, g]` channels in `0..=1`.
+fn sample_displacement_rg(map: &[[f32; 2]], mw: usize, mh: usize, u: f32, v: f32) -> [f32; 2] {
+    let fx: f32 = (u * mw as f32 - 0.5).clamp(0.0, (mw.saturating_sub(1)) as f32);
+    let fy: f32 = (v * mh as f32 - 0.5).clamp(0.0, (mh.saturating_sub(1)) as f32);
+    let x0: usize = fx.floor() as usize;
+    let y0: usize = fy.floor() as usize;
+    let x1: usize = (x0 + 1).min(mw - 1);
+    let y1: usize = (y0 + 1).min(mh - 1);
+    let tx: f32 = fx - x0 as f32;
+    let ty: f32 = fy - y0 as f32;
+    let w00: f32 = (1.0 - tx) * (1.0 - ty);
+    let w10: f32 = tx * (1.0 - ty);
+    let w01: f32 = (1.0 - tx) * ty;
+    let w11: f32 = tx * ty;
+    let m00: [f32; 2] = map[y0 * mw + x0];
+    let m10: [f32; 2] = map[y0 * mw + x1];
+    let m01: [f32; 2] = map[y1 * mw + x0];
+    let m11: [f32; 2] = map[y1 * mw + x1];
+    let r: f32 = m00[0] * w00 + m10[0] * w10 + m01[0] * w01 + m11[0] * w11;
+    let g: f32 = m00[1] * w00 + m10[1] * w10 + m01[1] * w01 + m11[1] * w11;
+    [
+        if r.is_finite() {
+            r.clamp(0.0, 1.0)
+        } else {
+            0.5
+        },
+        if g.is_finite() {
+            g.clamp(0.0, 1.0)
+        } else {
+            0.5
+        },
+    ]
+}
+
+/// Applies a UV displacement warp driven by a 2-channel `[r, g]` displacement map in parallel.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source image.
+/// - `(f32, f32)` - `(scale_x, scale_y)` peak pixel displacement.
+/// - `bool` - Toroidal UV wrap when `true`, edge clamp when `false`.
+/// - `(u32, u32)` - Displacement map `(width, height)`.
+/// - `&[[f32; 2]]` - Row-major `[r, g]` displacement samples centered at `0.5`.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Displaced RGBA32F output image.
+fn smart_displacement_map(
+    img: &Rgba32FImage,
+    scale: (f32, f32),
+    wrap: bool,
+    map_dims: (u32, u32),
+    map_rg: &[[f32; 2]],
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = img.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let mw: usize = map_dims.0 as usize;
+    let mh: usize = map_dims.1 as usize;
+    let empty_img: bool = w == 0 || h == 0;
+    let empty_map: bool = mw == 0 || mh == 0;
+    let bad_dims: bool = empty_img || empty_map;
+    if bad_dims || map_rg.len() != mw * mh {
+        let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+        for (dst, &src_p) in out
+            .as_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(img.as_raw().as_chunks::<4>().0)
+        {
+            *dst = sanitize_smart_px(src_p);
+        }
+        return out;
+    }
+    let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
+    let inv_w: f32 = 1.0 / w as f32;
+    let inv_h: f32 = 1.0 / h as f32;
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    out.as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let yf: f32 = y as f32;
+            let v: f32 = (yf + 0.5) * inv_h;
+            for (x, dst) in row.iter_mut().enumerate() {
+                let xf: f32 = x as f32;
+                let u: f32 = (xf + 0.5) * inv_w;
+                let rg: [f32; 2] = sample_displacement_rg(map_rg, mw, mh, u, v);
+                let sx: f32 = xf + (rg[0] - 0.5) * 2.0 * scale.0;
+                let sy: f32 = yf + (rg[1] - 0.5) * 2.0 * scale.1;
+                let premul: [f64; 4] = if wrap {
+                    sample_bilinear_premul_wrap(src, w, h, sx, sy)
+                } else {
+                    sample_bilinear_premul(src, w, h, sx, sy)
+                };
+                let a: f64 = premul[3].clamp(0.0, 1.0);
+                if a > 1.0e-6 {
+                    let inv_a: f64 = 1.0 / a;
+                    *dst = [
+                        saturate_f64_to_f32(premul[0] * inv_a),
+                        saturate_f64_to_f32(premul[1] * inv_a),
+                        saturate_f64_to_f32(premul[2] * inv_a),
+                        a as f32,
+                    ];
+                } else {
+                    *dst = [0.0; 4];
+                }
             }
         });
     out
@@ -648,24 +881,26 @@ fn smart_emboss(img: &Rgba32FImage, angle_deg: f32, height: u32, amount: f32) ->
 /// # Arguments
 ///
 /// - `&Rgba32FImage` - Input image.
-/// - `SmartFilterKind` - Filter operation and parameters.
+/// - `&SmartFilterKind` - Filter operation and parameters.
 ///
 /// # Returns
 ///
 /// - `Rgba32FImage` - Filtered result image.
-fn run_smart_filter_kind(img: &Rgba32FImage, kind: SmartFilterKind) -> Rgba32FImage {
+pub(crate) fn run_smart_filter_kind(img: &Rgba32FImage, kind: &SmartFilterKind) -> Rgba32FImage {
     match kind {
-        SmartFilterKind::GaussianBlur { radius } => smart_gaussian_blur(img, radius),
+        SmartFilterKind::GaussianBlur { radius } => smart_gaussian_blur(img, *radius),
         SmartFilterKind::UnsharpMask {
             amount,
             radius,
             threshold,
         } => {
-            let blurred: Rgba32FImage = smart_gaussian_blur(img, radius);
+            let blurred: Rgba32FImage = smart_gaussian_blur(img, *radius);
             let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
             let blur: &[[f32; 4]] = blurred.as_raw().as_chunks::<4>().0;
             let (w, h): (u32, u32) = img.dimensions();
             let mut out: Rgba32FImage = Rgba32FImage::new(w, h);
+            let amt: f32 = *amount;
+            let thr: f32 = *threshold;
             out.as_mut()
                 .as_chunks_mut::<4>()
                 .0
@@ -676,9 +911,9 @@ fn run_smart_filter_kind(img: &Rgba32FImage, kind: SmartFilterKind) -> Rgba32FIm
                     let b: [f32; 4] = sanitize_smart_px(blur[i]);
                     let mut res: [f32; 4] = s;
                     for c in 0..3 {
-                        let diff: f32 = s[c] - b[c];
-                        if diff.abs() >= threshold {
-                            res[c] = s[c] + diff * amount;
+                        let diff: f64 = f64::from(s[c]) - f64::from(b[c]);
+                        if diff.abs() >= f64::from(thr) {
+                            res[c] = saturate_f64_to_f32(f64::from(s[c]) + diff * f64::from(amt));
                         }
                     }
                     *dst = res;
@@ -686,7 +921,7 @@ fn run_smart_filter_kind(img: &Rgba32FImage, kind: SmartFilterKind) -> Rgba32FIm
             out
         }
         SmartFilterKind::HighPass { radius } => {
-            let blurred: Rgba32FImage = smart_gaussian_blur(img, radius);
+            let blurred: Rgba32FImage = smart_gaussian_blur(img, *radius);
             let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
             let blur: &[[f32; 4]] = blurred.as_raw().as_chunks::<4>().0;
             let (w, h): (u32, u32) = img.dimensions();
@@ -700,9 +935,9 @@ fn run_smart_filter_kind(img: &Rgba32FImage, kind: SmartFilterKind) -> Rgba32FIm
                     let s: [f32; 4] = sanitize_smart_px(src[i]);
                     let b: [f32; 4] = sanitize_smart_px(blur[i]);
                     *dst = [
-                        0.5 + (s[0] - b[0]),
-                        0.5 + (s[1] - b[1]),
-                        0.5 + (s[2] - b[2]),
+                        saturate_f64_to_f32(0.5 + (f64::from(s[0]) - f64::from(b[0]))),
+                        saturate_f64_to_f32(0.5 + (f64::from(s[1]) - f64::from(b[1]))),
+                        saturate_f64_to_f32(0.5 + (f64::from(s[2]) - f64::from(b[2]))),
                         s[3],
                     ];
                 });
@@ -711,25 +946,96 @@ fn run_smart_filter_kind(img: &Rgba32FImage, kind: SmartFilterKind) -> Rgba32FIm
         SmartFilterKind::MotionBlur {
             angle_deg,
             distance,
-        } => smart_motion_blur(img, angle_deg, distance),
+        } => smart_motion_blur(img, *angle_deg, *distance),
         SmartFilterKind::RadialBlur {
             center,
             amount,
             zoom,
-        } => smart_radial_blur(img, center, amount, zoom),
+        } => smart_radial_blur(img, *center, *amount, *zoom),
         SmartFilterKind::AddNoise {
             amount,
             gaussian,
             monochromatic,
             seed,
-        } => smart_add_noise(img, amount, gaussian, monochromatic, seed),
-        SmartFilterKind::Median { radius } => smart_median(img, radius),
+        } => smart_add_noise(img, *amount, *gaussian, *monochromatic, *seed),
+        SmartFilterKind::Median { radius } => smart_median(img, *radius),
         SmartFilterKind::Emboss {
             angle_deg,
             height,
             amount,
-        } => smart_emboss(img, angle_deg, height, amount),
+        } => smart_emboss(img, *angle_deg, *height, *amount),
+        SmartFilterKind::DisplacementMap {
+            scale_x,
+            scale_y,
+            wrap,
+            map_width,
+            map_height,
+            map_rg,
+        } => smart_displacement_map(
+            img,
+            (*scale_x, *scale_y),
+            *wrap,
+            (*map_width, *map_height),
+            map_rg,
+        ),
     }
+}
+
+/// Applies a commercial pixel filter (`HighPass`, `MotionBlur`, `RadialBlur`, `DisplacementMap`) directly to the active layer respecting locks and selection.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&SmartFilterKind` - Validated filter specification.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation/lock error.
+pub(crate) fn apply_commercial_filter(
+    state: &mut State,
+    kind: &SmartFilterKind,
+) -> Result<(), String> {
+    kind.validate()?;
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let src_img: Rgba32FImage = state.get_layers()[active].source_image().clone();
+    let mut filtered: Rgba32FImage = run_smart_filter_kind(&src_img, kind);
+    let src_px: &[[f32; 4]] = src_img.as_raw().as_chunks::<4>().0;
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    filtered
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst): (usize, &mut [f32; 4])| {
+            let orig: [f32; 4] = src_px[i];
+            let sel: f32 = selection
+                .as_ref()
+                .map_or(1.0, |s: &Arc<[f32]>| s[i].clamp(0.0, 1.0));
+            if sel <= 0.0 {
+                *dst = orig;
+                return;
+            }
+            if sel < 1.0 {
+                let clean: [f32; 4] = sanitize_smart_px(orig);
+                let sf: f64 = f64::from(sel);
+                let inv_sf: f64 = 1.0 - sf;
+                for c in 0..3 {
+                    dst[c] =
+                        saturate_f64_to_f32(f64::from(clean[c]) * inv_sf + f64::from(dst[c]) * sf);
+                }
+                dst[3] = (clean[3] + (dst[3] - clean[3]) * sel).clamp(0.0, 1.0);
+            }
+            if lock_alpha {
+                dst[3] = sanitize_smart_px(orig)[3];
+            }
+        });
+    state.get_mut_layers()[active].set_image(Arc::new(filtered));
+    Ok(())
 }
 
 /// Evaluates a [`SmartObject`] from immutable source through cumulative homography and enabled filters.
@@ -781,21 +1087,32 @@ pub(crate) fn render_smart_object(
                 for (x, dst) in row.iter_mut().enumerate() {
                     let base: [f32; 4] = sanitize_smart_px(*dst);
                     let fpx: [f32; 4] = sanitize_smart_px(filt_px[row_off + x]);
+                    let op_f64: f64 = f64::from(op);
+                    let inv_op: f64 = 1.0 - op_f64;
                     if blend == Blend::Normal {
                         let a: f32 = base[3] + (fpx[3] - base[3]) * op;
                         *dst = [
-                            base[0] + (fpx[0] - base[0]) * op,
-                            base[1] + (fpx[1] - base[1]) * op,
-                            base[2] + (fpx[2] - base[2]) * op,
+                            saturate_f64_to_f32(
+                                f64::from(base[0]) * inv_op + f64::from(fpx[0]) * op_f64,
+                            ),
+                            saturate_f64_to_f32(
+                                f64::from(base[1]) * inv_op + f64::from(fpx[1]) * op_f64,
+                            ),
+                            saturate_f64_to_f32(
+                                f64::from(base[2]) * inv_op + f64::from(fpx[2]) * op_f64,
+                            ),
                             a.clamp(0.0, 1.0),
                         ];
                     } else {
                         let rgb: [f32; 3] =
                             mode.blend_rgb([base[0], base[1], base[2]], [fpx[0], fpx[1], fpx[2]]);
+                        let cr: f64 = f64::from(saturate_f64_to_f32(f64::from(rgb[0])));
+                        let cg: f64 = f64::from(saturate_f64_to_f32(f64::from(rgb[1])));
+                        let cb: f64 = f64::from(saturate_f64_to_f32(f64::from(rgb[2])));
                         *dst = [
-                            base[0] + (rgb[0] - base[0]) * op,
-                            base[1] + (rgb[1] - base[1]) * op,
-                            base[2] + (rgb[2] - base[2]) * op,
+                            saturate_f64_to_f32(f64::from(base[0]) * inv_op + cr * op_f64),
+                            saturate_f64_to_f32(f64::from(base[1]) * inv_op + cg * op_f64),
+                            saturate_f64_to_f32(f64::from(base[2]) * inv_op + cb * op_f64),
                             base[3],
                         ];
                     }

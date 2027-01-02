@@ -1,0 +1,9 @@
+pub(crate) const MAX_LAYER_COMPS: usize = 64;
+pub(crate) const MAX_COMP_COMMENT_BYTES: usize = 4096;
+pub(crate) const ERROR_LAYER_COMP_INVALID: &str = "invalid layer comp definition";
+pub(crate) const ERROR_LAYER_COMP_LIMIT: &str = "layer comp limit exceeded";
+pub(crate) const ERROR_LAYER_COMP_MISSING: &str = "layer comp not found";
+pub(crate) const HISTORY_LAYER_COMP_SAVE: &str = "Save Layer Comp";
+pub(crate) const HISTORY_LAYER_COMP_APPLY: &str = "Apply Layer Comp";
+pub(crate) const HISTORY_LAYER_COMP_REMOVE: &str = "Remove Layer Comp";
+pub(crate) const HISTORY_STYLE_VISIBLE: &str = "Toggle Layer Style Visibility";

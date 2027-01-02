@@ -268,7 +268,7 @@ impl ShapeLayer {
     ///
     /// - `Rgba32FImage` - Supersampled anti-aliased shape image.
     pub fn rasterize(&self, dims: (u32, u32)) -> Rgba32FImage {
-        rasterize_shape_layer(self, dims)
+        cached_shape_raster(self, dims)
     }
 }
 

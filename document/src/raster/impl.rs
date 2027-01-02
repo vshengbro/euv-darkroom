@@ -229,6 +229,7 @@ impl Document {
             grid: GridConfig::default(),
             artboards: Vec::new(),
             slices: Vec::new(),
+            layer_comps: Vec::new(),
         })
     }
 

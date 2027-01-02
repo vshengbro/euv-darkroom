@@ -350,6 +350,8 @@ impl Document {
                 group_id: None,
                 adjustment: None,
                 style: None,
+                style_visible: true,
+                position: (0, 0),
                 shape: None,
                 vector_mask: None,
                 text_layer: None,
@@ -363,6 +365,7 @@ impl Document {
             grid: GridConfig::default(),
             artboards: Vec::new(),
             slices: Vec::new(),
+            layer_comps: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -399,6 +402,7 @@ impl Document {
             grid: GridConfig::default(),
             artboards: Vec::new(),
             slices: Vec::new(),
+            layer_comps: Vec::new(),
         });
         let previous: State = State {
             layers: Vec::new(),
@@ -410,6 +414,7 @@ impl Document {
             grid: GridConfig::default(),
             artboards: Vec::new(),
             slices: Vec::new(),
+            layer_comps: Vec::new(),
         };
         for layer in state.get_layers() {
             validate_name(layer.get_name_ref())?;
@@ -528,6 +533,36 @@ impl Document {
     /// - `&[Slice]` - Slice of export slices.
     pub fn slices(&self) -> &[Slice] {
         self.get_state().get_slices()
+    }
+
+    /// Returns all named Photoshop Layer Comps stored in this document.
+    ///
+    /// # Returns
+    ///
+    /// - `&[LayerComp]` - Slice of saved Layer Comps.
+    pub fn layer_comps(&self) -> &[LayerComp] {
+        self.get_state().get_layer_comps()
+    }
+
+    /// Looks up a saved Layer Comp by its unique name.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Layer Comp name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&LayerComp>` - Matching Layer Comp when present.
+    pub fn layer_comp(&self, name: &str) -> Option<&LayerComp> {
+        self.get_state()
+            .get_layer_comps()
+            .iter()
+            .find(|comp: &&LayerComp| comp.get_name() == name)
+    }
+
+    /// Clears all process-wide cached vector, mask, style-halo, and composite render buffers.
+    pub fn clear_render_cache() {
+        clear_global_render_cache();
     }
 
     /// Sample the visible composite without allocating a canvas or changing history.
@@ -720,7 +755,8 @@ impl Document {
         let layout_eq: bool = next.guides == previous.guides
             && next.grid == previous.grid
             && next.artboards == previous.artboards
-            && next.slices == previous.slices;
+            && next.slices == previous.slices
+            && next.layer_comps == previous.layer_comps;
         if next.get_active() == previous.get_active()
             && coverage_eq(&next.selection, &previous.selection)
             && channels_eq
@@ -760,6 +796,8 @@ impl Document {
                         && a.group_id == b.group_id
                         && a.adjustment == b.adjustment
                         && a.style == b.style
+                        && a.style_visible == b.style_visible
+                        && a.position == b.position
                         && a.shape == b.shape
                         && a.vector_mask == b.vector_mask
                         && a.text_layer == b.text_layer
@@ -911,6 +949,8 @@ impl Layer {
             group_id: None,
             adjustment: None,
             style: None,
+            style_visible: true,
+            position: (0, 0),
             shape: None,
             vector_mask: None,
             text_layer: None,
@@ -1294,7 +1334,74 @@ impl State {
     /// - `Rgba32FImage` - Rendered straight-alpha linear HDR tile.
     pub(crate) fn render_region_inner(&self, rx: u32, ry: u32, rw: u32, rh: u32) -> Rgba32FImage {
         let dims: (u32, u32) = self.dimensions();
+        let full_frame: bool = rx == 0 && ry == 0 && rw == dims.0 && rh == dims.1;
+        let full_key: CompositeCacheKey = build_composite_key(self, dims);
+        if let Some(hit) = lookup_composite_cache(&full_key) {
+            if full_frame {
+                return hit.as_ref().clone();
+            }
+            return crop_imm(hit.as_ref(), rx, ry, rw, rh).to_image();
+        }
         let tree: Vec<RenderNode> = build_render_tree(self.get_layers(), self.get_groups());
+        if let Some((prefix_len, prefix_img)) = lookup_prefix_composite(&full_key) {
+            let suffix: &[RenderNode] = &tree[prefix_len..];
+            let pad: u32 = if full_frame {
+                0
+            } else {
+                max_render_halo(suffix, self)
+            };
+            let wx: u32 = rx.saturating_sub(pad);
+            let wy: u32 = ry.saturating_sub(pad);
+            let wx2: u32 = rx.saturating_add(rw).saturating_add(pad).min(dims.0);
+            let wy2: u32 = ry.saturating_add(rh).saturating_add(pad).min(dims.1);
+            let work: RenderRect = RenderRect {
+                x: wx,
+                y: wy,
+                w: wx2 - wx,
+                h: wy2 - wy,
+            };
+            let prepared: Vec<PreparedLayer> =
+                prepare_layers_for_rect_from(self, work, dims, prefix_len);
+            let rendered: Rgba32FImage =
+                render_tree_from_prefix(suffix, self, &prepared, work, dims, prefix_img.as_ref());
+            if full_frame {
+                store_composite_cache(full_key, Arc::new(rendered.clone()));
+                return rendered;
+            }
+            if wx == rx && wy == ry && work.get_w() == rw && work.get_h() == rh {
+                return rendered;
+            }
+            return crop_imm(&rendered, rx - wx, ry - wy, rw, rh).to_image();
+        }
+        if full_frame {
+            let work: RenderRect = RenderRect {
+                x: 0,
+                y: 0,
+                w: dims.0,
+                h: dims.1,
+            };
+            let prepared: Vec<PreparedLayer> = prepare_layers_for_rect_from(self, work, dims, 0);
+            let can_checkpoint: bool = self.get_groups().is_empty()
+                && tree.len() >= 2
+                && !self.get_layers()[self.get_layers().len() - 1].get_clipped();
+            if can_checkpoint {
+                let split: usize = tree.len() - 1;
+                let mut canvas: Rgba32FImage =
+                    render_tree_for_rect(&tree[..split], self, &prepared, work, dims);
+                let prefix_key: CompositeCacheKey = CompositeCacheKey {
+                    layers: full_key.layers[..split].to_vec(),
+                    groups: Vec::new(),
+                    doc_dims: dims,
+                };
+                store_composite_cache(prefix_key, Arc::new(canvas.clone()));
+                render_tree_onto_canvas(&tree[split..], self, &prepared, work, dims, &mut canvas);
+                store_composite_cache(full_key, Arc::new(canvas.clone()));
+                return canvas;
+            }
+            let rendered: Rgba32FImage = render_tree_for_rect(&tree, self, &prepared, work, dims);
+            store_composite_cache(full_key, Arc::new(rendered.clone()));
+            return rendered;
+        }
         let pad: u32 = max_render_halo(&tree, self);
         let wx: u32 = rx.saturating_sub(pad);
         let wy: u32 = ry.saturating_sub(pad);
@@ -1306,7 +1413,7 @@ impl State {
             w: wx2 - wx,
             h: wy2 - wy,
         };
-        let prepared: Vec<PreparedLayer> = prepare_layers_for_rect(self, work, dims);
+        let prepared: Vec<PreparedLayer> = prepare_layers_for_rect_from(self, work, dims, 0);
         let rendered: Rgba32FImage = render_tree_for_rect(&tree, self, &prepared, work, dims);
         if wx == rx && wy == ry && work.get_w() == rw && work.get_h() == rh {
             return rendered;
@@ -1650,6 +1757,8 @@ impl State {
                     group_id: None,
                     adjustment: Some(adjustment),
                     style: None,
+                    style_visible: true,
+                    position: (0, 0),
                     shape: None,
                     vector_mask: None,
                     text_layer: None,
@@ -2015,6 +2124,61 @@ impl State {
                 };
                 self.get_mut_slices().remove(pos);
             }
+            Edit::SetLayerStyleVisible(visible) => {
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_style_visible(visible);
+            }
+            Edit::SaveLayerComp(name, comment, vis, pos, app) => {
+                apply_save_layer_comp(self, name, comment, vis, pos, app)?;
+            }
+            Edit::ApplyLayerComp(name) => {
+                apply_restore_layer_comp(self, &name)?;
+            }
+            Edit::RemoveLayerComp(name) => {
+                apply_remove_layer_comp(self, &name)?;
+            }
+            Edit::SelectColorRange(target_rgb, fuzziness, op) => {
+                apply_select_color_range(self, target_rgb, fuzziness, op)?;
+            }
+            Edit::SelectLuminosityRange(low_in, low_out, high_in, high_out, op) => {
+                apply_select_luminosity_range(self, low_in, low_out, high_in, high_out, op)?;
+            }
+            Edit::SelectFocusArea(threshold, softness, op) => {
+                apply_select_focus_area(self, threshold, softness, op)?;
+            }
+            Edit::HighPass(radius) => {
+                apply_commercial_filter(self, &SmartFilterKind::HighPass { radius })?;
+            }
+            Edit::MotionBlur(angle_deg, distance) => {
+                apply_commercial_filter(
+                    self,
+                    &SmartFilterKind::MotionBlur {
+                        angle_deg,
+                        distance,
+                    },
+                )?;
+            }
+            Edit::RadialBlur(center, amount, zoom) => {
+                apply_commercial_filter(
+                    self,
+                    &SmartFilterKind::RadialBlur {
+                        center,
+                        amount,
+                        zoom,
+                    },
+                )?;
+            }
+            Edit::DisplacementMap(scale_x, scale_y, wrap, map_width, map_height, map_rg) => {
+                let kind: SmartFilterKind = SmartFilterKind::DisplacementMap {
+                    scale_x,
+                    scale_y,
+                    wrap,
+                    map_width,
+                    map_height,
+                    map_rg,
+                };
+                apply_commercial_filter(self, &kind)?;
+            }
         }
         Ok(())
     }
@@ -2059,6 +2223,8 @@ impl State {
             group_id: None,
             adjustment: None,
             style: None,
+            style_visible: true,
+            position: (0, 0),
             shape: None,
             vector_mask: None,
             text_layer: None,
@@ -2578,6 +2744,8 @@ impl State {
             group_id: None,
             adjustment: None,
             style: None,
+            style_visible: true,
+            position: (0, 0),
             shape: None,
             vector_mask: None,
             text_layer: None,
@@ -2615,6 +2783,7 @@ impl State {
                 grid: GridConfig::default(),
                 artboards: Vec::new(),
                 slices: Vec::new(),
+                layer_comps: Vec::new(),
             }),
             history: Arc::new(History::default()),
         };
@@ -2630,6 +2799,8 @@ impl State {
         below.set_blend_if_config(None);
         below.set_adjustment(None);
         below.set_style(None);
+        below.set_style_visible(true);
+        below.set_position((0, 0));
         below.set_shape(None);
         below.set_vector_mask(None);
         below.set_text_layer(None);
@@ -3409,6 +3580,9 @@ impl State {
             })?;
         }
         self.get_mut_layers()[active].set_image(Arc::new(output));
+        let pos: (i32, i32) = self.get_layers()[active].get_position();
+        self.get_mut_layers()[active]
+            .set_position((pos.0.saturating_add(dx), pos.1.saturating_add(dy)));
         Ok(())
     }
 }
@@ -3492,7 +3666,7 @@ impl Layer {
     /// # Returns
     ///
     /// - `Result<(), String>` - Whether the source plane has valid dimensions.
-    fn map_mask<F>(&mut self, op: F) -> Result<(), String>
+    pub(crate) fn map_mask<F>(&mut self, op: F) -> Result<(), String>
     where
         F: FnOnce(&ImageBuffer<Luma<f32>, &[f32]>) -> ImageBuffer<Luma<f32>, Vec<f32>>,
     {

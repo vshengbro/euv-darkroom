@@ -3,6 +3,7 @@ pub(crate) const PROJECT_VERSION_V2: u32 = 2;
 pub(crate) const V4_GROUPS_MAGIC: &[u8; 4] = b"GRPS";
 pub(crate) const V4_SMART_MAGIC: &[u8; 4] = b"SMRT";
 pub(crate) const V4_LAYOUT_MAGIC: &[u8; 4] = b"LYOT";
+pub(crate) const V4_COMPS_MAGIC: &[u8; 4] = b"COMP";
 pub(crate) const CURVE_CHANNELS: usize = 4;
 pub(crate) const CURVE_POINTS: usize = 5;
 pub(crate) const CURVE_SAMPLES: usize = CURVE_CHANNELS * CURVE_POINTS;

@@ -56,6 +56,12 @@ pub(crate) struct V4LayerMeta {
     /// Optional Smart Object transform and filter metadata (source pixels stored in `SMRT` block).
     #[serde(default)]
     pub(crate) smart_object: Option<V4SmartObjectMeta>,
+    /// Whether attached layer styles are visible.
+    #[serde(default = "default_style_visible")]
+    pub(crate) style_visible: bool,
+    /// Cumulative pixel translation offset tracked for Layer Comps.
+    #[serde(default)]
+    pub(crate) position: (i32, i32),
 }
 
 /// Serialized Smart Object transform and re-editable Smart Filter stack metadata in v4 projects.
