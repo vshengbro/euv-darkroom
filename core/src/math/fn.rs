@@ -4227,3 +4227,1875 @@ pub(crate) fn quantile_plane_fast_inner(plane: &[f32], quantiles: &[f32]) -> Vec
     }
     out
 }
+
+/// Sanitize one scalar value to finite `f32` (`NaN`/`±Inf` -> `0.0`).
+///
+/// # Arguments
+///
+/// - `f32` - Raw scalar input.
+///
+/// # Returns
+///
+/// - `f32` - Finite scalar sample.
+fn sanitize_finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Clamp an `f64` sum into the finite `f32` range (`[-f32::MAX, f32::MAX]`, non-finite -> `0.0`).
+///
+/// # Arguments
+///
+/// - `f64` - Intermediate `f64` value.
+///
+/// # Returns
+///
+/// - `f32` - Saturated finite `f32` result.
+fn saturate_f64_to_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        let lim: f64 = f64::from(f32::MAX);
+        v.clamp(-lim, lim) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Horizontally decimate one row with the overflow-safe 5-tap Burt-Adelson kernel `[1, 4, 6, 4, 1] / 16`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Source row of length `sw`.
+/// - `&mut [f32]` - Decimated row of length `dw = sw.div_ceil(2)`.
+fn pyr_down_row_5tap(src: &[f32], dst: &mut [f32]) {
+    let sw: usize = src.len();
+    let dw: usize = dst.len();
+    if sw == 1 {
+        dst[0] = src[0];
+        return;
+    }
+    let last: isize = (sw - 1) as isize;
+    let c0: f32 = src[0];
+    let c1: f32 = src[1.min(sw - 1)];
+    let c2: f32 = src[2.min(sw - 1)];
+    dst[0] = 0.0625 * c0 + 0.25 * c0 + 0.375 * c0 + 0.25 * c1 + 0.0625 * c2;
+    if dw > 2 {
+        for (dx, slot) in dst[1..dw - 1].iter_mut().enumerate() {
+            let sx: usize = (dx + 1) * 2;
+            *slot = 0.0625 * src[sx - 2]
+                + 0.25 * src[sx - 1]
+                + 0.375 * src[sx]
+                + 0.25 * src[sx + 1]
+                + 0.0625 * src[sx + 2];
+        }
+    }
+    if dw > 1 {
+        let sx: isize = ((dw - 1) * 2) as isize;
+        let p0: f32 = src[(sx - 2).clamp(0, last) as usize];
+        let p1: f32 = src[(sx - 1).clamp(0, last) as usize];
+        let p2: f32 = src[sx.clamp(0, last) as usize];
+        let p3: f32 = src[(sx + 1).clamp(0, last) as usize];
+        let p4: f32 = src[(sx + 2).clamp(0, last) as usize];
+        dst[dw - 1] = 0.0625 * p0 + 0.25 * p1 + 0.375 * p2 + 0.25 * p3 + 0.0625 * p4;
+    }
+}
+
+/// Fused L2-resident horizontal+vertical Burt-Adelson 2x downsample for one strip of output rows.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Full fine-level plane (`sw * sh`).
+/// - `&mut [f32]` - Destination coarse strip (`strip_rows * dw`).
+/// - `(usize, usize, usize, usize)` - Tuple `(sw, sh, dw, dy0)`.
+fn pyr_down_strip(src: &[f32], dst_strip: &mut [f32], meta: (usize, usize, usize, usize)) {
+    let (sw, sh, dw, dy0): (usize, usize, usize, usize) = meta;
+    let strip_rows: usize = dst_strip.len() / dw;
+    let sy0: usize = (dy0 * 2).saturating_sub(2);
+    let sy1: usize = ((dy0 + strip_rows - 1) * 2 + 2).min(sh - 1);
+    let src_rows: usize = sy1 - sy0 + 1;
+    let mut tmp: Vec<f32> = vec![0.0; src_rows * dw];
+    for local_sy in 0..src_rows {
+        let sy: usize = sy0 + local_sy;
+        pyr_down_row_5tap(
+            &src[sy * sw..(sy + 1) * sw],
+            &mut tmp[local_sy * dw..(local_sy + 1) * dw],
+        );
+    }
+    let sh_last: isize = (sh - 1) as isize;
+    for (local_dy, dst_row) in dst_strip.chunks_exact_mut(dw).enumerate() {
+        let cy: isize = ((dy0 + local_dy) * 2) as isize;
+        let r0_i: usize = (cy - 2).clamp(0, sh_last) as usize - sy0;
+        let r1_i: usize = (cy - 1).clamp(0, sh_last) as usize - sy0;
+        let r2_i: usize = cy.clamp(0, sh_last) as usize - sy0;
+        let r3_i: usize = (cy + 1).clamp(0, sh_last) as usize - sy0;
+        let r4_i: usize = (cy + 2).clamp(0, sh_last) as usize - sy0;
+        let r0: &[f32] = &tmp[r0_i * dw..(r0_i + 1) * dw];
+        let r1: &[f32] = &tmp[r1_i * dw..(r1_i + 1) * dw];
+        let r2: &[f32] = &tmp[r2_i * dw..(r2_i + 1) * dw];
+        let r3: &[f32] = &tmp[r3_i * dw..(r3_i + 1) * dw];
+        let r4: &[f32] = &tmp[r4_i * dw..(r4_i + 1) * dw];
+        let (d_chunks, d_rem): (&mut [[f32; 8]], &mut [f32]) = dst_row.as_chunks_mut::<8>();
+        for (ci, out8) in d_chunks.iter_mut().enumerate() {
+            let base: usize = ci * 8;
+            for (lane, slot) in out8.iter_mut().enumerate() {
+                let idx: usize = base + lane;
+                *slot = 0.0625 * r0[idx]
+                    + 0.25 * r1[idx]
+                    + 0.375 * r2[idx]
+                    + 0.25 * r3[idx]
+                    + 0.0625 * r4[idx];
+            }
+        }
+        let rem_base: usize = d_chunks.len() * 8;
+        for (off, slot) in d_rem.iter_mut().enumerate() {
+            let idx: usize = rem_base + off;
+            *slot = 0.0625 * r0[idx]
+                + 0.25 * r1[idx]
+                + 0.375 * r2[idx]
+                + 0.25 * r3[idx]
+                + 0.0625 * r4[idx];
+        }
+    }
+}
+
+/// Downsample a sanitized scalar plane by 2x using fused L2-strip 5-tap Burt-Adelson filtering.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input plane (`sw * sh`).
+/// - `usize` - Input width.
+/// - `usize` - Input height.
+///
+/// # Returns
+///
+/// - `(Vec<f32>, usize, usize)` - Downsampled plane and `(dw, dh)` dimensions.
+fn pyr_down_plane(src: &[f32], sw: usize, sh: usize) -> (Vec<f32>, usize, usize) {
+    let dw: usize = sw.div_ceil(2);
+    let dh: usize = sh.div_ceil(2);
+    let mut dst: Vec<f32> = vec![0.0; dw * dh];
+    let strip_elems: usize = PYR_STRIP_ROWS * dw;
+    if sw * sh >= MATH_PAR_THRESHOLD {
+        dst.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                pyr_down_strip(src, strip, (sw, sh, dw, si * PYR_STRIP_ROWS));
+            });
+    } else {
+        dst.chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                pyr_down_strip(src, strip, (sw, sh, dw, si * PYR_STRIP_ROWS));
+            });
+    }
+    (dst, dw, dh)
+}
+
+/// Horizontally expand one coarse row into `dw` samples with constant-preserving `[1/8, 6/8, 1/8]` / `[1/2, 1/2]` weights.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Coarse row of length `cw`.
+/// - `&mut [f32]` - Expanded row of length `dw`.
+fn pyr_up_row_5tap(src: &[f32], dst: &mut [f32]) {
+    let cw: usize = src.len();
+    if cw == 1 {
+        dst.fill(src[0]);
+        return;
+    }
+    let last_c: usize = cw - 1;
+    for (dx, slot) in dst.iter_mut().enumerate() {
+        let cx: usize = (dx / 2).min(last_c);
+        if dx.is_multiple_of(2) {
+            let lm: f32 = src[cx.saturating_sub(1)];
+            let c0: f32 = src[cx];
+            let rp: f32 = src[(cx + 1).min(last_c)];
+            *slot = 0.125 * lm + 0.75 * c0 + 0.125 * rp;
+        } else {
+            let c0: f32 = src[cx];
+            let rp: f32 = src[(cx + 1).min(last_c)];
+            *slot = 0.5 * c0 + 0.5 * rp;
+        }
+    }
+}
+
+/// Fused L2-resident horizontal+vertical 2x upsample for one strip of fine output rows.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Coarse plane (`cw * ch`).
+/// - `&mut [f32]` - Destination fine strip (`strip_rows * dw`).
+/// - `(usize, usize, usize, usize)` - Tuple `(cw, ch, dw, dy0)`.
+fn pyr_up_strip(coarse: &[f32], dst_strip: &mut [f32], meta: (usize, usize, usize, usize)) {
+    let (cw, ch, dw, dy0): (usize, usize, usize, usize) = meta;
+    let strip_rows: usize = dst_strip.len() / dw;
+    let cy0: usize = (dy0 / 2).saturating_sub(1);
+    let cy1: usize = ((dy0 + strip_rows - 1) / 2 + 1).min(ch - 1);
+    let c_rows: usize = cy1 - cy0 + 1;
+    let mut tmp: Vec<f32> = vec![0.0; c_rows * dw];
+    for local_cy in 0..c_rows {
+        let cy: usize = cy0 + local_cy;
+        pyr_up_row_5tap(
+            &coarse[cy * cw..(cy + 1) * cw],
+            &mut tmp[local_cy * dw..(local_cy + 1) * dw],
+        );
+    }
+    let last_c: usize = ch - 1;
+    for (local_dy, dst_row) in dst_strip.chunks_exact_mut(dw).enumerate() {
+        let dy: usize = dy0 + local_dy;
+        let cy: usize = (dy / 2).min(last_c);
+        if dy.is_multiple_of(2) {
+            let r0_i: usize = cy.saturating_sub(1) - cy0;
+            let r1_i: usize = cy - cy0;
+            let r2_i: usize = (cy + 1).min(last_c) - cy0;
+            let r0: &[f32] = &tmp[r0_i * dw..(r0_i + 1) * dw];
+            let r1: &[f32] = &tmp[r1_i * dw..(r1_i + 1) * dw];
+            let r2: &[f32] = &tmp[r2_i * dw..(r2_i + 1) * dw];
+            let (d_chunks, d_rem): (&mut [[f32; 8]], &mut [f32]) = dst_row.as_chunks_mut::<8>();
+            for (ci, out8) in d_chunks.iter_mut().enumerate() {
+                let base: usize = ci * 8;
+                for (lane, slot) in out8.iter_mut().enumerate() {
+                    let idx: usize = base + lane;
+                    *slot = 0.125 * r0[idx] + 0.75 * r1[idx] + 0.125 * r2[idx];
+                }
+            }
+            let rem_base: usize = d_chunks.len() * 8;
+            for (off, slot) in d_rem.iter_mut().enumerate() {
+                let idx: usize = rem_base + off;
+                *slot = 0.125 * r0[idx] + 0.75 * r1[idx] + 0.125 * r2[idx];
+            }
+        } else {
+            let r0_i: usize = cy - cy0;
+            let r1_i: usize = (cy + 1).min(last_c) - cy0;
+            let r0: &[f32] = &tmp[r0_i * dw..(r0_i + 1) * dw];
+            let r1: &[f32] = &tmp[r1_i * dw..(r1_i + 1) * dw];
+            let (d_chunks, d_rem): (&mut [[f32; 8]], &mut [f32]) = dst_row.as_chunks_mut::<8>();
+            for (ci, out8) in d_chunks.iter_mut().enumerate() {
+                let base: usize = ci * 8;
+                for (lane, slot) in out8.iter_mut().enumerate() {
+                    let idx: usize = base + lane;
+                    *slot = 0.5 * r0[idx] + 0.5 * r1[idx];
+                }
+            }
+            let rem_base: usize = d_chunks.len() * 8;
+            for (off, slot) in d_rem.iter_mut().enumerate() {
+                let idx: usize = rem_base + off;
+                *slot = 0.5 * r0[idx] + 0.5 * r1[idx];
+            }
+        }
+    }
+}
+
+/// Upsample a coarse pyramid level `(cw, ch)` to target fine dimensions `(dw, dh)`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Coarse plane (`cw * ch`).
+/// - `usize` - Coarse width.
+/// - `usize` - Coarse height.
+/// - `usize` - Destination fine width.
+/// - `usize` - Destination fine height.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Upsampled fine plane of length `dw * dh`.
+fn pyr_up_plane(coarse: &[f32], cw: usize, ch: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let mut dst: Vec<f32> = vec![0.0; dw * dh];
+    let strip_elems: usize = PYR_STRIP_ROWS * dw;
+    if dw * dh >= MATH_PAR_THRESHOLD {
+        dst.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                pyr_up_strip(coarse, strip, (cw, ch, dw, si * PYR_STRIP_ROWS));
+            });
+    } else {
+        dst.chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(si, strip): (usize, &mut [f32])| {
+                pyr_up_strip(coarse, strip, (cw, ch, dw, si * PYR_STRIP_ROWS));
+            });
+    }
+    dst
+}
+
+/// Build a multi-scale Gaussian pyramid of up to `levels` planes starting from sanitized level 0.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Maximum number of pyramid levels.
+///
+/// # Returns
+///
+/// - `Result<Vec<(Vec<f32>, usize, usize)>, String>` - Gaussian pyramid levels `(plane, w, h)` or error.
+pub(crate) fn build_gaussian_pyramid_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    levels: usize,
+) -> Result<Vec<(Vec<f32>, usize, usize)>, String> {
+    if width.checked_mul(height) != Some(plane.len()) {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 || levels == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pyr: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(levels);
+    let level0: Vec<f32> = if plane.len() >= MATH_PAR_THRESHOLD {
+        let mut out: Vec<f32> = vec![0.0; plane.len()];
+        out.par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .zip(plane.par_chunks(SWIZZLE_PAR_CHUNK))
+            .for_each(|(dst, src): (&mut [f32], &[f32])| {
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = sanitize_finite_f32(s);
+                }
+            });
+        out
+    } else {
+        plane
+            .iter()
+            .map(|&v: &f32| sanitize_finite_f32(v))
+            .collect()
+    };
+    pyr.push((level0, width, height));
+    while pyr.len() < levels {
+        let (prev_buf, prev_w, prev_h): &(Vec<f32>, usize, usize) = &pyr[pyr.len() - 1];
+        if *prev_w <= 1 && *prev_h <= 1 {
+            break;
+        }
+        let next: (Vec<f32>, usize, usize) = pyr_down_plane(prev_buf, *prev_w, *prev_h);
+        pyr.push(next);
+    }
+    Ok(pyr)
+}
+
+/// Build an exact-reconstruction Laplacian pyramid (`L_k = G_k - up(G_{k+1})`, `L_{last} = G_{last}`).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Maximum number of pyramid levels.
+///
+/// # Returns
+///
+/// - `Result<Vec<(Vec<f32>, usize, usize)>, String>` - Laplacian pyramid levels or error.
+pub(crate) fn build_laplacian_pyramid_inner(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    levels: usize,
+) -> Result<Vec<(Vec<f32>, usize, usize)>, String> {
+    let mut pyr: Vec<(Vec<f32>, usize, usize)> =
+        build_gaussian_pyramid_inner(plane, width, height, levels)?;
+    if pyr.len() <= 1 {
+        return Ok(pyr);
+    }
+    for k in 0..(pyr.len() - 1) {
+        let (cw, ch): (usize, usize) = (pyr[k + 1].1, pyr[k + 1].2);
+        let (fw, fh): (usize, usize) = (pyr[k].1, pyr[k].2);
+        let up: Vec<f32> = pyr_up_plane(&pyr[k + 1].0, cw, ch, fw, fh);
+        let fine: &mut [f32] = &mut pyr[k].0;
+        if fine.len() >= MATH_PAR_THRESHOLD {
+            fine.par_chunks_mut(SWIZZLE_PAR_CHUNK)
+                .zip(up.par_chunks(SWIZZLE_PAR_CHUNK))
+                .for_each(|(fc, uc): (&mut [f32], &[f32])| {
+                    for (f, &u) in fc.iter_mut().zip(uc.iter()) {
+                        *f = saturate_f64_to_f32(f64::from(*f) - f64::from(u));
+                    }
+                });
+        } else {
+            for (f, &u) in fine.iter_mut().zip(up.iter()) {
+                *f = saturate_f64_to_f32(f64::from(*f) - f64::from(u));
+            }
+        }
+    }
+    Ok(pyr)
+}
+
+/// Reconstruct a fine scalar plane from a Laplacian pyramid bottom-up.
+///
+/// # Arguments
+///
+/// - `&[(Vec<f32>, usize, usize)]` - Laplacian pyramid levels ordered fine-to-coarse.
+///
+/// # Returns
+///
+/// - `Result<(Vec<f32>, usize, usize), String>` - Reconstructed plane `(plane, width, height)` or validation error.
+pub(crate) fn reconstruct_laplacian_pyramid_inner(
+    pyramid: &[(Vec<f32>, usize, usize)],
+) -> Result<(Vec<f32>, usize, usize), String> {
+    if pyramid.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    for (idx, (buf, w, h)) in pyramid.iter().enumerate() {
+        if *w == 0 || *h == 0 || w.checked_mul(*h) != Some(buf.len()) {
+            return Err(ERROR_PYRAMID_INVALID.to_owned());
+        }
+        if idx > 0 {
+            let (_, pw, ph): &(Vec<f32>, usize, usize) = &pyramid[idx - 1];
+            if *w != pw.div_ceil(2) || *h != ph.div_ceil(2) {
+                return Err(ERROR_PYRAMID_INVALID.to_owned());
+            }
+        }
+    }
+    let last: &(Vec<f32>, usize, usize) = &pyramid[pyramid.len() - 1];
+    let mut cur: Vec<f32> = last
+        .0
+        .iter()
+        .map(|&v: &f32| sanitize_finite_f32(v))
+        .collect();
+    let mut cw: usize = last.1;
+    let mut ch: usize = last.2;
+    for k in (0..pyramid.len() - 1).rev() {
+        let (lap, fw, fh): &(Vec<f32>, usize, usize) = &pyramid[k];
+        let mut up: Vec<f32> = pyr_up_plane(&cur, cw, ch, *fw, *fh);
+        if up.len() >= MATH_PAR_THRESHOLD {
+            up.par_chunks_mut(SWIZZLE_PAR_CHUNK)
+                .zip(lap.par_chunks(SWIZZLE_PAR_CHUNK))
+                .for_each(|(uc, lc): (&mut [f32], &[f32])| {
+                    for (u, &l) in uc.iter_mut().zip(lc.iter()) {
+                        *u = saturate_f64_to_f32(f64::from(*u) + f64::from(sanitize_finite_f32(l)));
+                    }
+                });
+        } else {
+            for (u, &l) in up.iter_mut().zip(lap.iter()) {
+                *u = saturate_f64_to_f32(f64::from(*u) + f64::from(sanitize_finite_f32(l)));
+            }
+        }
+        cur = up;
+        cw = *fw;
+        ch = *fh;
+    }
+    Ok((cur, cw, ch))
+}
+
+/// Blend two same-size RGBA32F images seamlessly across `levels` Laplacian pyramid bands with HDR overshoot clamping.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Base image selected where `mask == 0.0`.
+/// - `&Rgba32FImage` - Blend image selected where `mask == 1.0`.
+/// - `&[f32]` - Row-major blend weight mask in `[0, 1]` (`len == width * height`).
+/// - `usize` - Number of pyramid bands (`0` clamped to `1`).
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Seamlessly blended RGBA32F image or dimension error.
+pub(crate) fn multiband_blend_rgba_inner(
+    img_a: &Rgba32FImage,
+    img_b: &Rgba32FImage,
+    mask: &[f32],
+    levels: usize,
+) -> Result<Rgba32FImage, String> {
+    let (w_u, h_u): (u32, u32) = img_a.dimensions();
+    if w_u == 0 || h_u == 0 || img_b.dimensions() != (w_u, h_u) {
+        return Err(ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let width: usize = w_u as usize;
+    let height: usize = h_u as usize;
+    let n: usize = width * height;
+    if mask.len() != n {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    let eff_levels: usize = levels.max(1);
+    let safe_mask: Vec<f32> = mask
+        .iter()
+        .map(|&m: &f32| {
+            if m.is_finite() {
+                m.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mask_pyr: Vec<(Vec<f32>, usize, usize)> =
+        build_gaussian_pyramid_inner(&safe_mask, width, height, eff_levels)?;
+    let raw_a: &[f32] = img_a.as_raw();
+    let raw_b: &[f32] = img_b.as_raw();
+    let mut out_raw: Vec<f32> = vec![0.0; n * 4];
+    for ch in 0..4 {
+        let mut plane_a: Vec<f32> = vec![0.0; n];
+        let mut plane_b: Vec<f32> = vec![0.0; n];
+        let mut lo_v: f32 = f32::INFINITY;
+        let mut hi_v: f32 = f32::NEG_INFINITY;
+        for i in 0..n {
+            let va: f32 = sanitize_finite_f32(raw_a[i * 4 + ch]);
+            let vb: f32 = sanitize_finite_f32(raw_b[i * 4 + ch]);
+            let sa: f32 = if ch == 3 { va.clamp(0.0, 1.0) } else { va };
+            let sb: f32 = if ch == 3 { vb.clamp(0.0, 1.0) } else { vb };
+            plane_a[i] = sa;
+            plane_b[i] = sb;
+            lo_v = lo_v.min(sa).min(sb);
+            hi_v = hi_v.max(sa).max(sb);
+        }
+        if !lo_v.is_finite() || !hi_v.is_finite() {
+            lo_v = 0.0;
+            hi_v = 0.0;
+        }
+        let mut lap_a: Vec<(Vec<f32>, usize, usize)> =
+            build_laplacian_pyramid_inner(&plane_a, width, height, eff_levels)?;
+        let lap_b: Vec<(Vec<f32>, usize, usize)> =
+            build_laplacian_pyramid_inner(&plane_b, width, height, eff_levels)?;
+        for ((la, lb), gm) in lap_a.iter_mut().zip(lap_b.iter()).zip(mask_pyr.iter()) {
+            for ((a_v, &b_v), &m_v) in la.0.iter_mut().zip(lb.0.iter()).zip(gm.0.iter()) {
+                let mw: f64 = f64::from(m_v).clamp(0.0, 1.0);
+                *a_v = saturate_f64_to_f32(f64::from(*a_v) * (1.0 - mw) + f64::from(b_v) * mw);
+            }
+        }
+        let (rec, _, _): (Vec<f32>, usize, usize) = reconstruct_laplacian_pyramid_inner(&lap_a)?;
+        for (i, &val) in rec.iter().enumerate() {
+            let clamped: f32 = if ch == 3 {
+                val.clamp(0.0, 1.0)
+            } else {
+                val.clamp(lo_v, hi_v)
+            };
+            out_raw[i * 4 + ch] = clamped;
+        }
+    }
+    Rgba32FImage::from_raw(w_u, h_u, out_raw).ok_or_else(|| ERROR_IMAGE_DIM_MISMATCH.to_owned())
+}
+
+/// Run one O(1) clamp-to-edge sliding horizontal mean box pass across a single 5-channel `f64` row.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]]` - Input 5-channel row.
+/// - `&mut [[f64; 5]]` - Output 5-channel row.
+/// - `usize` - Non-negative box half-width.
+fn box_row_5ch_f64(src: &[[f64; 5]], dst: &mut [[f64; 5]], radius: usize) {
+    let n: usize = src.len();
+    if radius == 0 || n <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let first: [f64; 5] = src[0];
+    let last: [f64; 5] = src[n - 1];
+    let r_f: f64 = radius as f64 + 1.0;
+    let mut acc: [f64; 5] = [
+        r_f * first[0],
+        r_f * first[1],
+        r_f * first[2],
+        r_f * first[3],
+        r_f * first[4],
+    ];
+    let direct_end: usize = radius.min(n - 1);
+    for v in &src[1..=direct_end] {
+        for c in 0..5 {
+            acc[c] += v[c];
+        }
+    }
+    if radius > n - 1 {
+        let extra: f64 = (radius - (n - 1)) as f64;
+        for c in 0..5 {
+            acc[c] += extra * last[c];
+        }
+    }
+    if radius < n / 2 && n > 2 * radius + 1 {
+        for (x, d) in dst[..radius].iter_mut().enumerate() {
+            let add_v: [f64; 5] = src[x + radius + 1];
+            for c in 0..5 {
+                d[c] = acc[c] * inv_w;
+                acc[c] += add_v[c] - first[c];
+            }
+        }
+        let mid_end: usize = n - 1 - radius;
+        for (off, d) in dst[radius..mid_end].iter_mut().enumerate() {
+            let x: usize = radius + off;
+            let add_v: [f64; 5] = src[x + radius + 1];
+            let sub_v: [f64; 5] = src[x - radius];
+            for c in 0..5 {
+                d[c] = acc[c] * inv_w;
+                acc[c] += add_v[c] - sub_v[c];
+            }
+        }
+        for (off, d) in dst[mid_end..n].iter_mut().enumerate() {
+            let x: usize = mid_end + off;
+            for c in 0..5 {
+                d[c] = acc[c] * inv_w;
+            }
+            if x + 1 < n {
+                let sub_v: [f64; 5] = src[x - radius];
+                for c in 0..5 {
+                    acc[c] += last[c] - sub_v[c];
+                }
+            }
+        }
+    } else {
+        for (x, d) in dst.iter_mut().enumerate().take(n) {
+            for c in 0..5 {
+                d[c] = acc[c] * inv_w;
+            }
+            if x + 1 < n {
+                let drop_v: [f64; 5] = src[x.saturating_sub(radius)];
+                let add_v: [f64; 5] = src[x.saturating_add(radius).saturating_add(1).min(n - 1)];
+                for c in 0..5 {
+                    acc[c] += add_v[c] - drop_v[c];
+                }
+            }
+        }
+    }
+}
+
+/// Stream vertical O(1) sliding mean box pass for one 5-channel `f64` plane over one row band.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]]` - Horizontally smoothed 5-channel plane.
+/// - `&mut [[f64; 5]]` - Output 5-channel band slice.
+/// - `(usize, usize, usize, usize)` - Tuple `(width, height, y0, radius)`.
+fn box_vertical_5ch_f64_band(
+    horiz: &[[f64; 5]],
+    out_band: &mut [[f64; 5]],
+    meta: (usize, usize, usize, usize),
+) {
+    let (width, height, y0, radius): (usize, usize, usize, usize) = meta;
+    let band_rows: usize = out_band.len() / width;
+    if band_rows == 0 {
+        return;
+    }
+    let inv_w: f64 = 1.0 / (2.0 * radius as f64 + 1.0);
+    let mut acc: Vec<[f64; 5]> = vec![[0.0; 5]; width];
+    let y0_i: isize = y0 as isize;
+    let r_i: isize = radius as isize;
+    let h_last: isize = (height - 1) as isize;
+    let left_pad: f64 = (r_i - y0_i).max(0) as f64;
+    let right_pad: f64 = (y0_i + r_i - h_last).max(0) as f64;
+    let lo: usize = (y0_i - r_i).clamp(0, h_last) as usize;
+    let hi: usize = (y0_i + r_i).clamp(0, h_last) as usize;
+    if left_pad > 0.0 {
+        for (a, top) in acc.iter_mut().zip(horiz[..width].iter()) {
+            for c in 0..5 {
+                a[c] += left_pad * top[c];
+            }
+        }
+    }
+    for ry in lo..=hi {
+        let off: usize = ry * width;
+        for (a, val) in acc.iter_mut().zip(horiz[off..off + width].iter()) {
+            for c in 0..5 {
+                a[c] += val[c];
+            }
+        }
+    }
+    if right_pad > 0.0 {
+        let bot_off: usize = (height - 1) * width;
+        for (a, bot) in acc.iter_mut().zip(horiz[bot_off..bot_off + width].iter()) {
+            for c in 0..5 {
+                a[c] += right_pad * bot[c];
+            }
+        }
+    }
+    for (local_y, dst_row) in out_band.chunks_exact_mut(width).enumerate() {
+        let y: usize = y0 + local_y;
+        if local_y + 1 < band_rows {
+            let sub_off: usize = y.saturating_sub(radius) * width;
+            let add_off: usize = y.saturating_add(radius).saturating_add(1).min(height - 1) * width;
+            let sub_r: &[[f64; 5]] = &horiz[sub_off..sub_off + width];
+            let add_r: &[[f64; 5]] = &horiz[add_off..add_off + width];
+            for (((dst, a), s), ad) in dst_row
+                .iter_mut()
+                .zip(acc.iter_mut())
+                .zip(sub_r.iter())
+                .zip(add_r.iter())
+            {
+                for c in 0..5 {
+                    dst[c] = a[c] * inv_w;
+                    a[c] += ad[c] - s[c];
+                }
+            }
+        } else {
+            for (dst, a) in dst_row.iter_mut().zip(acc.iter()) {
+                for c in 0..5 {
+                    dst[c] = a[c] * inv_w;
+                }
+            }
+        }
+    }
+}
+
+/// Apply a fused 5-channel O(1) separable 2D clamp-to-edge box mean filter to `[f64; 5]` data.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]]` - Input 5-channel plane (`width * height`).
+/// - `&mut [[f64; 5]]` - Scratch buffer (`width * height`).
+/// - `&mut [[f64; 5]]` - Output 5-channel plane (`width * height`).
+/// - `(usize, usize, usize)` - Tuple `(width, height, radius)`.
+fn box_smooth_5ch_f64(
+    src: &[[f64; 5]],
+    horiz: &mut [[f64; 5]],
+    out: &mut [[f64; 5]],
+    meta: (usize, usize, usize),
+) {
+    let (width, height, radius): (usize, usize, usize) = meta;
+    if radius == 0 || width == 0 || height == 0 {
+        out.copy_from_slice(src);
+        return;
+    }
+    let n: usize = width * height;
+    if n >= MATH_PAR_THRESHOLD {
+        horiz
+            .par_chunks_mut(width)
+            .zip(src.par_chunks(width))
+            .for_each(|(d, s): (&mut [[f64; 5]], &[[f64; 5]])| {
+                box_row_5ch_f64(s, d, radius);
+            });
+    } else {
+        for (d, s) in horiz.chunks_mut(width).zip(src.chunks(width)) {
+            box_row_5ch_f64(s, d, radius);
+        }
+    }
+    if height == 1 {
+        out.copy_from_slice(horiz);
+        return;
+    }
+    let band_rows: usize = height
+        .div_ceil(16)
+        .max(radius.saturating_mul(2))
+        .max(1)
+        .min(height);
+    let band_elems: usize = band_rows * width;
+    if n >= MATH_PAR_THRESHOLD && band_rows < height {
+        out.par_chunks_mut(band_elems).enumerate().for_each(
+            |(bi, ob): (usize, &mut [[f64; 5]])| {
+                box_vertical_5ch_f64_band(horiz, ob, (width, height, bi * band_rows, radius));
+            },
+        );
+    } else {
+        box_vertical_5ch_f64_band(horiz, out, (width, height, 0, radius));
+    }
+}
+
+/// Sample a scalar `f32` plane and exact analytical gradient `(val, gx, gy)` via clamp-to-edge Catmull-Rom bicubic interpolation.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `f64` - Continuous X coordinate.
+/// - `f64` - Continuous Y coordinate.
+///
+/// # Returns
+///
+/// - `(f64, f64, f64)` - Tuple `(value, d_dx, d_dy)`.
+fn sample_plane_bicubic_val_grad_f64(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    x: f64,
+    y: f64,
+) -> (f64, f64, f64) {
+    let w_last: isize = (width - 1) as isize;
+    let h_last: isize = (height - 1) as isize;
+    let max_x: f64 = w_last as f64;
+    let max_y: f64 = h_last as f64;
+    let in_x: bool = (0.0..=max_x).contains(&x);
+    let in_y: bool = (0.0..=max_y).contains(&y);
+    let cx: f64 = x.clamp(0.0, max_x);
+    let cy: f64 = y.clamp(0.0, max_y);
+    let ix: isize = cx.floor() as isize;
+    let iy: isize = cy.floor() as isize;
+    let (wx, dwx): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cx - ix as f64);
+    let (wy, dwy): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cy - iy as f64);
+    let c0: usize = (ix - 1).clamp(0, w_last) as usize;
+    let c1: usize = ix.clamp(0, w_last) as usize;
+    let c2: usize = (ix + 1).clamp(0, w_last) as usize;
+    let c3: usize = (ix + 2).clamp(0, w_last) as usize;
+    let rows: [usize; 4] = [
+        (iy - 1).clamp(0, h_last) as usize * width,
+        iy.clamp(0, h_last) as usize * width,
+        (iy + 1).clamp(0, h_last) as usize * width,
+        (iy + 2).clamp(0, h_last) as usize * width,
+    ];
+    let mut val: f64 = 0.0;
+    let mut gx: f64 = 0.0;
+    let mut gy: f64 = 0.0;
+    for ((rb, &wy_v), &dwy_v) in rows.iter().zip(wy.iter()).zip(dwy.iter()) {
+        let p0: f64 = f64::from(plane[*rb + c0]);
+        let p1: f64 = f64::from(plane[*rb + c1]);
+        let p2: f64 = f64::from(plane[*rb + c2]);
+        let p3: f64 = f64::from(plane[*rb + c3]);
+        let row_v: f64 = p0 * wx[0] + p1 * wx[1] + p2 * wx[2] + p3 * wx[3];
+        let row_dx: f64 = p0 * dwx[0] + p1 * dwx[1] + p2 * dwx[2] + p3 * dwx[3];
+        val += row_v * wy_v;
+        gx += row_dx * wy_v;
+        gy += row_v * dwy_v;
+    }
+    (
+        val,
+        if in_x { gx } else { 0.0 },
+        if in_y { gy } else { 0.0 },
+    )
+}
+
+/// Bilinearly upsample one flow component plane `(cw, ch) -> (fw, fh)` and scale displacements by 2.0.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Coarse flow component plane (`cw * ch`).
+/// - `usize` - Coarse width.
+/// - `usize` - Coarse height.
+/// - `usize` - Fine width.
+/// - `usize` - Fine height.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Upsampled and 2x-scaled fine flow component plane.
+fn upsample_flow_component(coarse: &[f32], cw: usize, ch: usize, fw: usize, fh: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = vec![0.0; fw * fh];
+    let max_cx: f64 = (cw - 1) as f64;
+    let max_cy: f64 = (ch - 1) as f64;
+    for (y, dst_row) in out.chunks_exact_mut(fw).enumerate() {
+        let cy_f: f64 = (y as f64 * 0.5).clamp(0.0, max_cy);
+        let y0: usize = cy_f.floor() as usize;
+        let y1: usize = (y0 + 1).min(ch - 1);
+        let fy: f64 = cy_f - y0 as f64;
+        let row0: &[f32] = &coarse[y0 * cw..(y0 + 1) * cw];
+        let row1: &[f32] = &coarse[y1 * cw..(y1 + 1) * cw];
+        for (x, slot) in dst_row.iter_mut().enumerate() {
+            let cx_f: f64 = (x as f64 * 0.5).clamp(0.0, max_cx);
+            let x0: usize = cx_f.floor() as usize;
+            let x1: usize = (x0 + 1).min(cw - 1);
+            let fx: f64 = cx_f - x0 as f64;
+            let top: f64 = f64::from(row0[x0]) * (1.0 - fx) + f64::from(row0[x1]) * fx;
+            let bot: f64 = f64::from(row1[x0]) * (1.0 - fx) + f64::from(row1[x1]) * fx;
+            *slot = ((top * (1.0 - fy) + bot * fy) * 2.0) as f32;
+        }
+    }
+    out
+}
+
+/// Compute central-difference gradients `(Ix, Iy)` and global mean gradient squared energy for one pyramid level.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Reference level plane (`w * h`).
+/// - `usize` - Level width.
+/// - `usize` - Level height.
+///
+/// # Returns
+///
+/// - `(Vec<f64>, Vec<f64>, f64)` - Tuple `(ix, iy, mean_grad2)`.
+fn compute_level_gradients(plane: &[f32], w: usize, h: usize) -> (Vec<f64>, Vec<f64>, f64) {
+    let n: usize = w * h;
+    let mut ix: Vec<f64> = vec![0.0; n];
+    let mut iy: Vec<f64> = vec![0.0; n];
+    let mut sum_g2: f64 = 0.0;
+    for y in 0..h {
+        let ym: usize = y.saturating_sub(1) * w;
+        let y0: usize = y * w;
+        let yp: usize = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let xm: usize = x.saturating_sub(1);
+            let xp: usize = (x + 1).min(w - 1);
+            let gx: f64 = 0.5 * (f64::from(plane[y0 + xp]) - f64::from(plane[y0 + xm]));
+            let gy: f64 = 0.5 * (f64::from(plane[yp + x]) - f64::from(plane[ym + x]));
+            ix[y0 + x] = gx;
+            iy[y0 + x] = gy;
+            sum_g2 += gx * gx + gy * gy;
+        }
+    }
+    (ix, iy, sum_g2 / n.max(1) as f64)
+}
+
+/// Estimate dense coarse-to-fine pyramidal Lucas-Kanade optical flow from `reference` to `target`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Reference scalar plane (`width * height`).
+/// - `&[f32]` - Target scalar plane (`width * height`).
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Number of pyramid levels (`>= 1`).
+/// - `usize` - Structure-tensor box half-width (clamped to `1..=32`).
+///
+/// # Returns
+///
+/// - `Result<FlowField, String>` - Dense optical flow field or dimension mismatch error.
+pub(crate) fn optical_flow_pyramidal_inner(
+    reference: &[f32],
+    target: &[f32],
+    width: usize,
+    height: usize,
+    levels: usize,
+    window_radius: usize,
+) -> Result<FlowField, String> {
+    let mismatch: bool =
+        width.checked_mul(height) != Some(reference.len()) || reference.len() != target.len();
+    if mismatch {
+        return Err(ERROR_PLANE_MISMATCH.to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Ok(FlowField {
+            width,
+            height,
+            dx: Vec::new(),
+            dy: Vec::new(),
+        });
+    }
+    if width < 2 || height < 2 {
+        let n: usize = width * height;
+        return Ok(FlowField {
+            width,
+            height,
+            dx: vec![0.0; n],
+            dy: vec![0.0; n],
+        });
+    }
+    let eff_levels: usize = levels.max(1);
+    let win_r: usize = window_radius.clamp(1, 32);
+    let pyr_ref: Vec<(Vec<f32>, usize, usize)> =
+        build_gaussian_pyramid_inner(reference, width, height, eff_levels)?;
+    let pyr_tgt: Vec<(Vec<f32>, usize, usize)> =
+        build_gaussian_pyramid_inner(target, width, height, eff_levels)?;
+    let top: usize = pyr_ref.len() - 1;
+    let mut u: Vec<f32> = vec![0.0; pyr_ref[top].1 * pyr_ref[top].2];
+    let mut v: Vec<f32> = vec![0.0; pyr_ref[top].1 * pyr_ref[top].2];
+    let mut prev_w: usize = pyr_ref[top].1;
+    let mut prev_h: usize = pyr_ref[top].2;
+    for lvl in (0..=top).rev() {
+        let (ref_l, lw, lh): &(Vec<f32>, usize, usize) = &pyr_ref[lvl];
+        let tgt_l: &[f32] = &pyr_tgt[lvl].0;
+        let w: usize = *lw;
+        let h: usize = *lh;
+        if lvl < top {
+            u = upsample_flow_component(&u, prev_w, prev_h, w, h);
+            v = upsample_flow_component(&v, prev_w, prev_h, w, h);
+        }
+        prev_w = w;
+        prev_h = h;
+        if w < 2 || h < 2 {
+            continue;
+        }
+        let (ix, iy, mean_g2): (Vec<f64>, Vec<f64>, f64) = compute_level_gradients(ref_l, w, h);
+        if !mean_g2.is_finite() || mean_g2 <= 1.0e-60 {
+            continue;
+        }
+        let n: usize = w * h;
+        let reg: f64 = 1.0e-4 * mean_g2;
+        let det_eps: f64 = 1.0e-30 * mean_g2 * mean_g2;
+        let iters: usize = if n >= 65_536 { 3 } else { 5 };
+        let max_u: f64 = w as f64;
+        let max_v: f64 = h as f64;
+        let mut sys_raw: Vec<[f64; 5]> = vec![[0.0; 5]; n];
+        let mut sys_tmp: Vec<[f64; 5]> = vec![[0.0; 5]; n];
+        let mut sys_sum: Vec<[f64; 5]> = vec![[0.0; 5]; n];
+        for _ in 0..iters {
+            if n >= MATH_PAR_THRESHOLD {
+                sys_raw.par_chunks_mut(w).enumerate().for_each(
+                    |(y, sys_row): (usize, &mut [[f64; 5]])| {
+                        let off: usize = y * w;
+                        for (x, slot) in sys_row.iter_mut().enumerate() {
+                            let idx: usize = off + x;
+                            let uc: f64 = f64::from(u[idx]);
+                            let vc: f64 = f64::from(v[idx]);
+                            let (wt, tx, ty): (f64, f64, f64) = sample_plane_bicubic_val_grad_f64(
+                                tgt_l,
+                                w,
+                                h,
+                                x as f64 + uc,
+                                y as f64 + vc,
+                            );
+                            let gx: f64 = 0.5 * (ix[idx] + tx);
+                            let gy: f64 = 0.5 * (iy[idx] + ty);
+                            let r_val: f64 = (f64::from(ref_l[idx]) - wt) + gx * uc + gy * vc;
+                            *slot = [gx * gx, gx * gy, gy * gy, gx * r_val, gy * r_val];
+                        }
+                    },
+                );
+            } else {
+                for y in 0..h {
+                    let off: usize = y * w;
+                    for x in 0..w {
+                        let idx: usize = off + x;
+                        let uc: f64 = f64::from(u[idx]);
+                        let vc: f64 = f64::from(v[idx]);
+                        let (wt, tx, ty): (f64, f64, f64) = sample_plane_bicubic_val_grad_f64(
+                            tgt_l,
+                            w,
+                            h,
+                            x as f64 + uc,
+                            y as f64 + vc,
+                        );
+                        let gx: f64 = 0.5 * (ix[idx] + tx);
+                        let gy: f64 = 0.5 * (iy[idx] + ty);
+                        let r_val: f64 = (f64::from(ref_l[idx]) - wt) + gx * uc + gy * vc;
+                        sys_raw[idx] = [gx * gx, gx * gy, gy * gy, gx * r_val, gy * r_val];
+                    }
+                }
+            }
+            box_smooth_5ch_f64(&sys_raw, &mut sys_tmp, &mut sys_sum, (w, h, win_r));
+            for i in 0..n {
+                let s: [f64; 5] = sys_sum[i];
+                let uc: f64 = f64::from(u[i]);
+                let vc: f64 = f64::from(v[i]);
+                let a00: f64 = s[0] + reg;
+                let a01: f64 = s[1];
+                let a11: f64 = s[2] + reg;
+                let det: f64 = a00 * a11 - a01 * a01;
+                if det.is_finite() && det.abs() > det_eps {
+                    let inv_d: f64 = 1.0 / det;
+                    let rhs0: f64 = s[3] + reg * uc;
+                    let rhs1: f64 = s[4] + reg * vc;
+                    let u_sol: f64 = (a11 * rhs0 - a01 * rhs1) * inv_d;
+                    let v_sol: f64 = (a00 * rhs1 - a01 * rhs0) * inv_d;
+                    let du: f64 = (u_sol - uc).clamp(-1.5, 1.5);
+                    let dv: f64 = (v_sol - vc).clamp(-1.5, 1.5);
+                    if du.is_finite() && dv.is_finite() {
+                        u[i] = (uc + du).clamp(-max_u, max_u) as f32;
+                        v[i] = (vc + dv).clamp(-max_v, max_v) as f32;
+                    }
+                }
+            }
+        }
+    }
+    Ok(FlowField {
+        width,
+        height,
+        dx: u,
+        dy: v,
+    })
+}
+
+/// Sample one premultiplied RGBA32F pixel at continuous `(sx, sy)` via clamp-to-edge Catmull-Rom bicubic interpolation.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Flattened source RGBA buffer (`w * h * 4`).
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `f64` - Continuous X coordinate.
+/// - `f64` - Continuous Y coordinate.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Finite straight-alpha RGBA pixel with alpha in `[0, 1]`.
+fn sample_rgba_bicubic_flow(
+    raw: &[f32],
+    width: usize,
+    height: usize,
+    sx: f64,
+    sy: f64,
+) -> [f32; 4] {
+    let w_last: isize = (width - 1) as isize;
+    let h_last: isize = (height - 1) as isize;
+    let cx: f64 = sx.clamp(0.0, w_last as f64);
+    let cy: f64 = sy.clamp(0.0, h_last as f64);
+    let ix: isize = cx.floor() as isize;
+    let iy: isize = cy.floor() as isize;
+    let (wx, _): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cx - ix as f64);
+    let (wy, _): ([f64; 4], [f64; 4]) = catmull_rom_val_deriv(cy - iy as f64);
+    let cols: [usize; 4] = [
+        (ix - 1).clamp(0, w_last) as usize,
+        ix.clamp(0, w_last) as usize,
+        (ix + 1).clamp(0, w_last) as usize,
+        (ix + 2).clamp(0, w_last) as usize,
+    ];
+    let rows: [usize; 4] = [
+        (iy - 1).clamp(0, h_last) as usize * width,
+        iy.clamp(0, h_last) as usize * width,
+        (iy + 1).clamp(0, h_last) as usize * width,
+        (iy + 2).clamp(0, h_last) as usize * width,
+    ];
+    let mut pr: f64 = 0.0;
+    let mut pg: f64 = 0.0;
+    let mut pb: f64 = 0.0;
+    let mut pa: f64 = 0.0;
+    for (&rb, &wy_v) in rows.iter().zip(wy.iter()) {
+        let mut rr: f64 = 0.0;
+        let mut rg: f64 = 0.0;
+        let mut rb_c: f64 = 0.0;
+        let mut ra: f64 = 0.0;
+        for (&col, &wx_v) in cols.iter().zip(wx.iter()) {
+            let base: usize = (rb + col) * 4;
+            let a_s: f64 = f64::from(sanitize_finite_f32(raw[base + 3]).clamp(0.0, 1.0));
+            rr += f64::from(sanitize_finite_f32(raw[base])) * a_s * wx_v;
+            rg += f64::from(sanitize_finite_f32(raw[base + 1])) * a_s * wx_v;
+            rb_c += f64::from(sanitize_finite_f32(raw[base + 2])) * a_s * wx_v;
+            ra += a_s * wx_v;
+        }
+        pr += rr * wy_v;
+        pg += rg * wy_v;
+        pb += rb_c * wy_v;
+        pa += ra * wy_v;
+    }
+    let alpha: f64 = pa.clamp(0.0, 1.0);
+    if alpha <= 1.0e-6 {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        let inv_a: f64 = 1.0 / alpha;
+        [
+            saturate_f64_to_f32(pr * inv_a),
+            saturate_f64_to_f32(pg * inv_a),
+            saturate_f64_to_f32(pb * inv_a),
+            alpha as f32,
+        ]
+    }
+}
+
+/// Backward-warp an RGBA32F image by a dense [`FlowField`] (`out(x, y) = image(x + dx, y + dy)`).
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source image to warp.
+/// - `&FlowField` - Matching dense displacement field.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Warped RGBA32F image or dimension mismatch error.
+pub(crate) fn warp_rgba_by_flow_inner(
+    image: &Rgba32FImage,
+    flow: &FlowField,
+) -> Result<Rgba32FImage, String> {
+    let (w_u, h_u): (u32, u32) = image.dimensions();
+    if w_u == 0 || h_u == 0 {
+        return Err(ERROR_EMPTY_IMAGE.to_owned());
+    }
+    let width: usize = w_u as usize;
+    let height: usize = h_u as usize;
+    let n: usize = width * height;
+    let bad_dims: bool = flow.get_width() != width || flow.get_height() != height;
+    let bad_lens: bool = flow.get_dx().len() != n || flow.get_dy().len() != n;
+    if bad_dims || bad_lens {
+        return Err(ERROR_FLOW_MISMATCH.to_owned());
+    }
+    let raw: &[f32] = image.as_raw();
+    let dx_s: &[f32] = flow.get_dx();
+    let dy_s: &[f32] = flow.get_dy();
+    let mut out_raw: Vec<f32> = vec![0.0; n * 4];
+    let row_floats: usize = width * 4;
+    if n >= MATH_PAR_THRESHOLD {
+        out_raw.par_chunks_mut(row_floats).enumerate().for_each(
+            |(y, dst_row): (usize, &mut [f32])| {
+                let row_off: usize = y * width;
+                for (x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let fx: f64 = f64::from(sanitize_finite_f32(dx_s[row_off + x]));
+                    let fy: f64 = f64::from(sanitize_finite_f32(dy_s[row_off + x]));
+                    *dst_px =
+                        sample_rgba_bicubic_flow(raw, width, height, x as f64 + fx, y as f64 + fy);
+                }
+            },
+        );
+    } else {
+        for (y, dst_row) in out_raw.chunks_exact_mut(row_floats).enumerate() {
+            let row_off: usize = y * width;
+            for (x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let fx: f64 = f64::from(sanitize_finite_f32(dx_s[row_off + x]));
+                let fy: f64 = f64::from(sanitize_finite_f32(dy_s[row_off + x]));
+                *dst_px =
+                    sample_rgba_bicubic_flow(raw, width, height, x as f64 + fx, y as f64 + fy);
+            }
+        }
+    }
+    Rgba32FImage::from_raw(w_u, h_u, out_raw).ok_or_else(|| ERROR_FLOW_MISMATCH.to_owned())
+}
+
+/// Compute sanitized bounded Rec. 709 linear luminance `Y` in `f32` for branchless SIMD SSIM accumulation.
+///
+/// # Arguments
+///
+/// - `&[f32; 4]` - RGBA pixel `[r, g, b, a]`.
+///
+/// # Returns
+///
+/// - `f32` - Finite non-negative luminance bounded to `[0, 1e15]`.
+fn ssim_pixel_luma_f32(px: &[f32; 4]) -> f32 {
+    let r: f32 = if px[0] > 0.0 && px[0] <= f32::MAX {
+        px[0].min(1.0e15)
+    } else {
+        0.0
+    };
+    let g: f32 = if px[1] > 0.0 && px[1] <= f32::MAX {
+        px[1].min(1.0e15)
+    } else {
+        0.0
+    };
+    let b: f32 = if px[2] > 0.0 && px[2] <= f32::MAX {
+        px[2].min(1.0e15)
+    } else {
+        0.0
+    };
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Evaluate exact Wang et al. SSIM over one 9x9 window's 5 accumulated `f64` moments using sqrt-free AM-GM clamping.
+///
+/// # Arguments
+///
+/// - `[f64; 5]` - Window moments `[sa, sb, saa, sbb, sab]` over 81 samples.
+///
+/// # Returns
+///
+/// - `f64` - Window SSIM score in `[-1, 1]`.
+fn eval_ssim_window_81(m: [f64; 5]) -> f64 {
+    let inv_n: f64 = 1.0 / 81.0;
+    let ma: f64 = m[0] * inv_n;
+    let mb: f64 = m[1] * inv_n;
+    let ma2: f64 = ma * ma;
+    let mb2: f64 = mb * mb;
+    let mab: f64 = ma * mb;
+    let va: f64 = (m[2] * inv_n - ma2).max(0.0);
+    let vb: f64 = (m[3] * inv_n - mb2).max(0.0);
+    let v_sum: f64 = va + vb;
+    let cov_lim: f64 = if va > 0.0 && vb > 0.0 {
+        0.5 * v_sum
+    } else {
+        0.0
+    };
+    let cov: f64 = (m[4] * inv_n - mab).clamp(-cov_lim, cov_lim);
+    let num: f64 = (2.0 * mab + SSIM_C1) * (2.0 * cov + SSIM_C2);
+    let den: f64 = (ma2 + mb2 + SSIM_C1) * (v_sum + SSIM_C2);
+    (num / den).clamp(-1.0, 1.0)
+}
+
+/// Evaluate 4 independent 9x9 SSIM windows in registers for auto-vectorized `FDIV.2D` throughput.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]; 4]` - Four adjacent 9x9 window moment tuples.
+///
+/// # Returns
+///
+/// - `f64` - Sum of the four window SSIM scores.
+fn eval_ssim_window_81_quad(q: &[[f64; 5]; 4]) -> f64 {
+    let s0: f64 = eval_ssim_window_81(q[0]);
+    let s1: f64 = eval_ssim_window_81(q[1]);
+    let s2: f64 = eval_ssim_window_81(q[2]);
+    let s3: f64 = eval_ssim_window_81(q[3]);
+    (s0 + s1) + (s2 + s3)
+}
+
+/// Slide a 9-column horizontal SSIM window across one packed `[f64; 5]` vertical-sum row with 4-wide register blocking.
+///
+/// # Arguments
+///
+/// - `&[[f64; 5]]` - Packed vertical 9-row moment sums `[va, vb, vaa, vbb, vab]` of length `width`.
+///
+/// # Returns
+///
+/// - `f64` - Sum of SSIM scores across all `width` pixels in this row.
+fn ssim_horizontal_row_sum(vert: &[[f64; 5]]) -> f64 {
+    let w: usize = vert.len();
+    let r: usize = SSIM_RADIUS;
+    let first: [f64; 5] = vert[0];
+    let last: [f64; 5] = vert[w - 1];
+    let r_f: f64 = (r + 1) as f64;
+    let mut acc: [f64; 5] = [
+        r_f * first[0],
+        r_f * first[1],
+        r_f * first[2],
+        r_f * first[3],
+        r_f * first[4],
+    ];
+    let direct_end: usize = r.min(w - 1);
+    for v in &vert[1..=direct_end] {
+        for c in 0..5 {
+            acc[c] += v[c];
+        }
+    }
+    if r > w - 1 {
+        let extra: f64 = (r - (w - 1)) as f64;
+        for c in 0..5 {
+            acc[c] += extra * last[c];
+        }
+    }
+    let mut row_ssim: f64 = 0.0;
+    if w > 2 * r + 1 {
+        for x in 0..r {
+            row_ssim += eval_ssim_window_81(acc);
+            let add_v: [f64; 5] = vert[x + r + 1];
+            for c in 0..5 {
+                acc[c] += add_v[c] - first[c];
+            }
+        }
+        let mid_end: usize = w - 1 - r;
+        let mut x: usize = r;
+        while x + 4 <= mid_end {
+            let mut blk: [[f64; 5]; 4] = [[0.0; 5]; 4];
+            for (k, slot) in blk.iter_mut().enumerate() {
+                *slot = acc;
+                let add_v: [f64; 5] = vert[x + k + r + 1];
+                let sub_v: [f64; 5] = vert[x + k - r];
+                for c in 0..5 {
+                    acc[c] += add_v[c] - sub_v[c];
+                }
+            }
+            row_ssim += eval_ssim_window_81_quad(&blk);
+            x += 4;
+        }
+        while x < mid_end {
+            row_ssim += eval_ssim_window_81(acc);
+            let add_v: [f64; 5] = vert[x + r + 1];
+            let sub_v: [f64; 5] = vert[x - r];
+            for c in 0..5 {
+                acc[c] += add_v[c] - sub_v[c];
+            }
+            x += 1;
+        }
+        for x_tail in mid_end..w {
+            row_ssim += eval_ssim_window_81(acc);
+            if x_tail + 1 < w {
+                let sub_v: [f64; 5] = vert[x_tail - r];
+                for c in 0..5 {
+                    acc[c] += last[c] - sub_v[c];
+                }
+            }
+        }
+    } else {
+        for x in 0..w {
+            row_ssim += eval_ssim_window_81(acc);
+            if x + 1 < w {
+                let add_v: [f64; 5] = vert[(x + r + 1).min(w - 1)];
+                let sub_v: [f64; 5] = vert[x.saturating_sub(r)];
+                for c in 0..5 {
+                    acc[c] += add_v[c] - sub_v[c];
+                }
+            }
+        }
+    }
+    row_ssim
+}
+
+/// Evaluate the summed sliding 9x9 SSIM over output rows `[y0, y1)` using a packed L2-resident ring buffer.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Flattened raw RGBA buffer for image A.
+/// - `&[f32]` - Flattened raw RGBA buffer for image B.
+/// - `(usize, usize, usize, usize)` - Tuple `(width, height, y0, y1)`.
+///
+/// # Returns
+///
+/// - `f64` - Sum of SSIM scores across all pixels in rows `[y0, y1)`.
+fn ssim_strip_sum(raw_a: &[f32], raw_b: &[f32], meta: (usize, usize, usize, usize)) -> f64 {
+    let (width, height, y0, y1): (usize, usize, usize, usize) = meta;
+    let r_i: isize = SSIM_RADIUS as isize;
+    let win_h: usize = SSIM_RADIUS * 2 + 1;
+    let h_last: isize = (height - 1) as isize;
+    let mut vert: Vec<[f64; 5]> = vec![[0.0; 5]; width];
+    if height == 1 {
+        let pa: &[[f32; 4]] = raw_a[..width * 4].as_chunks::<4>().0;
+        let pb: &[[f32; 4]] = raw_b[..width * 4].as_chunks::<4>().0;
+        let scale: f64 = win_h as f64;
+        for ((dst, a), b) in vert.iter_mut().zip(pa.iter()).zip(pb.iter()) {
+            let la: f64 = f64::from(ssim_pixel_luma_f32(a));
+            let lb: f64 = f64::from(ssim_pixel_luma_f32(b));
+            *dst = [
+                scale * la,
+                scale * lb,
+                scale * (la * la),
+                scale * (lb * lb),
+                scale * (la * lb),
+            ];
+        }
+        return ssim_horizontal_row_sum(&vert);
+    }
+    let mut ring: Vec<[f32; 2]> = vec![[0.0; 2]; win_h * width];
+    for (slot_i, dy) in (-r_i..=r_i).enumerate() {
+        let sy: usize = (y0 as isize + dy).clamp(0, h_last) as usize;
+        let off: usize = sy * width * 4;
+        let pa: &[[f32; 4]] = raw_a[off..off + width * 4].as_chunks::<4>().0;
+        let pb: &[[f32; 4]] = raw_b[off..off + width * 4].as_chunks::<4>().0;
+        let r_off: usize = slot_i * width;
+        let ring_row: &mut [[f32; 2]] = &mut ring[r_off..r_off + width];
+        for (((v, r_slot), a), b) in vert
+            .iter_mut()
+            .zip(ring_row.iter_mut())
+            .zip(pa.iter())
+            .zip(pb.iter())
+        {
+            let la_f: f32 = ssim_pixel_luma_f32(a);
+            let lb_f: f32 = ssim_pixel_luma_f32(b);
+            *r_slot = [la_f, lb_f];
+            let la: f64 = f64::from(la_f);
+            let lb: f64 = f64::from(lb_f);
+            v[0] += la;
+            v[1] += lb;
+            v[2] += la * la;
+            v[3] += lb * lb;
+            v[4] += la * lb;
+        }
+    }
+    let mut strip_sum: f64 = 0.0;
+    let mut ring_head: usize = 0;
+    for y in y0..y1 {
+        strip_sum += ssim_horizontal_row_sum(&vert);
+        if y + 1 < y1 {
+            let add_y: usize = (y + SSIM_RADIUS + 1).min(height - 1);
+            let a_off: usize = add_y * width * 4;
+            let pa: &[[f32; 4]] = raw_a[a_off..a_off + width * 4].as_chunks::<4>().0;
+            let pb: &[[f32; 4]] = raw_b[a_off..a_off + width * 4].as_chunks::<4>().0;
+            let r_off: usize = ring_head * width;
+            let drop_row: &mut [[f32; 2]] = &mut ring[r_off..r_off + width];
+            for (((v, r_slot), a), b) in vert
+                .iter_mut()
+                .zip(drop_row.iter_mut())
+                .zip(pa.iter())
+                .zip(pb.iter())
+            {
+                let dla: f64 = f64::from(r_slot[0]);
+                let dlb: f64 = f64::from(r_slot[1]);
+                let ala_f: f32 = ssim_pixel_luma_f32(a);
+                let alb_f: f32 = ssim_pixel_luma_f32(b);
+                *r_slot = [ala_f, alb_f];
+                let ala: f64 = f64::from(ala_f);
+                let alb: f64 = f64::from(alb_f);
+                v[0] += ala - dla;
+                v[1] += alb - dlb;
+                v[2] += ala * ala - dla * dla;
+                v[3] += alb * alb - dlb * dlb;
+                v[4] += ala * alb - dla * dlb;
+            }
+            ring_head = if ring_head + 1 == win_h {
+                0
+            } else {
+                ring_head + 1
+            };
+        }
+    }
+    strip_sum
+}
+
+/// Compute O(N) sliding 9x9 luminance SSIM between two matching RGBA32F images with zero full-frame allocations.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - First image.
+/// - `&Rgba32FImage` - Second image of identical dimensions.
+///
+/// # Returns
+///
+/// - `Result<f32, String>` - Mean SSIM score in `[-1, 1]` (`1.0` for identical images) or dimension error.
+pub(crate) fn ssim_rgba_inner(img_a: &Rgba32FImage, img_b: &Rgba32FImage) -> Result<f32, String> {
+    let (w_u, h_u): (u32, u32) = img_a.dimensions();
+    if w_u == 0 || h_u == 0 || img_b.dimensions() != (w_u, h_u) {
+        return Err(ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let width: usize = w_u as usize;
+    let height: usize = h_u as usize;
+    let raw_a: &[f32] = img_a.as_raw();
+    let raw_b: &[f32] = img_b.as_raw();
+    let total_sum: f64 = if width * height >= MATH_PAR_THRESHOLD && height > SSIM_STRIP_ROWS {
+        let strips: usize = height.div_ceil(SSIM_STRIP_ROWS);
+        let strip_ids: Vec<usize> = (0..strips).collect();
+        strip_ids
+            .par_chunks(1)
+            .map(|id_slice: &[usize]| {
+                let y0: usize = id_slice[0] * SSIM_STRIP_ROWS;
+                let y1: usize = (y0 + SSIM_STRIP_ROWS).min(height);
+                ssim_strip_sum(raw_a, raw_b, (width, height, y0, y1))
+            })
+            .sum()
+    } else {
+        ssim_strip_sum(raw_a, raw_b, (width, height, 0, height))
+    };
+    Ok((total_sum / (width * height) as f64).clamp(-1.0, 1.0) as f32)
+}
+
+/// Accumulate squared RGB channel error over one chunk of flattened RGBA floats in `f64` precision.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Flattened RGBA chunk from image A.
+/// - `&[f32]` - Flattened RGBA chunk from image B.
+///
+/// # Returns
+///
+/// - `f64` - Sum of squared RGB channel differences.
+fn psnr_sq_err_chunk(chunk_a: &[f32], chunk_b: &[f32]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for (pa, pb) in chunk_a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(chunk_b.as_chunks::<4>().0.iter())
+    {
+        for c in 0..3 {
+            let va: f64 = sanitize_mean_var_val(pa[c]);
+            let vb: f64 = sanitize_mean_var_val(pb[c]);
+            let d: f64 = va - vb;
+            sum += d * d;
+        }
+    }
+    sum
+}
+
+/// Compute single-pass parallel RGB PSNR in dB (`999.0` dB for identical images) with NaN/Inf sanitization.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - First image.
+/// - `&Rgba32FImage` - Second image of identical dimensions.
+///
+/// # Returns
+///
+/// - `Result<f32, String>` - Finite PSNR in dB or dimension error.
+pub(crate) fn psnr_rgba_inner(img_a: &Rgba32FImage, img_b: &Rgba32FImage) -> Result<f32, String> {
+    let (w_u, h_u): (u32, u32) = img_a.dimensions();
+    if w_u == 0 || h_u == 0 || img_b.dimensions() != (w_u, h_u) {
+        return Err(ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let n: usize = w_u as usize * h_u as usize;
+    let raw_a: &[f32] = img_a.as_raw();
+    let raw_b: &[f32] = img_b.as_raw();
+    let sum_sq: f64 = if n >= MATH_PAR_THRESHOLD {
+        let chunk_floats: usize = SWIZZLE_PAR_CHUNK * 4;
+        raw_a
+            .par_chunks(chunk_floats)
+            .zip(raw_b.par_chunks(chunk_floats))
+            .map(|(ca, cb): (&[f32], &[f32])| psnr_sq_err_chunk(ca, cb))
+            .sum()
+    } else {
+        psnr_sq_err_chunk(raw_a, raw_b)
+    };
+    let mse: f64 = sum_sq / (3.0 * n as f64);
+    if !mse.is_finite() || mse <= 1.0e-100 {
+        return Ok(PSNR_IDENTICAL_DB);
+    }
+    let db: f64 = (-10.0 * mse.log10()).min(f64::from(PSNR_IDENTICAL_DB));
+    Ok(db as f32)
+}
+
+/// Compute `(mean, p95, max)` CIEDE2000 color difference statistics between two matching RGBA32F images.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - First linear RGBA32F image.
+/// - `&Rgba32FImage` - Second linear RGBA32F image of identical dimensions.
+///
+/// # Returns
+///
+/// - `Result<(f32, f32, f32), String>` - Tuple `(mean_de, p95_de, max_de)` or dimension error.
+pub(crate) fn delta_e_2000_stats_inner(
+    img_a: &Rgba32FImage,
+    img_b: &Rgba32FImage,
+) -> Result<(f32, f32, f32), String> {
+    let (w_u, h_u): (u32, u32) = img_a.dimensions();
+    if w_u == 0 || h_u == 0 || img_b.dimensions() != (w_u, h_u) {
+        return Err(ERROR_IMAGE_DIM_MISMATCH.to_owned());
+    }
+    let n: usize = w_u as usize * h_u as usize;
+    let px_a: &[[f32; 4]] = img_a.as_raw().as_chunks::<4>().0;
+    let px_b: &[[f32; 4]] = img_b.as_raw().as_chunks::<4>().0;
+    let mut de_plane: Vec<f32> = vec![0.0; n];
+    let (sum_de, max_de): (f64, f32) = if n >= MATH_PAR_THRESHOLD {
+        de_plane
+            .par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .enumerate()
+            .map(|(ci, out_c): (usize, &mut [f32])| {
+                let start: usize = ci * SWIZZLE_PAR_CHUNK;
+                let end: usize = start + out_c.len();
+                ColorMath::delta_e_2000_rgba_chunk(&px_a[start..end], &px_b[start..end], out_c)
+            })
+            .reduce(
+                || (0.0_f64, 0.0_f32),
+                |a: (f64, f32), b: (f64, f32)| (a.0 + b.0, a.1.max(b.1)),
+            )
+    } else {
+        ColorMath::delta_e_2000_rgba_chunk(px_a, px_b, &mut de_plane)
+    };
+    let mean_de: f32 = (sum_de / n as f64) as f32;
+    let p95_de: f32 = if max_de == 0.0 {
+        0.0
+    } else {
+        quantile_plane_fast_inner(&de_plane, &[0.95])[0]
+    };
+    Ok((mean_de, p95_de, max_de))
+}
+
+/// De-interleave one RGBA chunk into three contiguous planar R, G, B chunks in 32-pixel cache-line tiles.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source interleaved RGBA chunk.
+/// - `&mut [f32]` - Output planar R chunk.
+/// - `&mut [f32]` - Output planar G chunk.
+/// - `&mut [f32]` - Output planar B chunk.
+fn rgba_to_planar_rgb_chunk(rgba: &[[f32; 4]], r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    let (q_in, rem_in): (&[[[f32; 4]; 32]], &[[f32; 4]]) = rgba.as_chunks::<32>();
+    let (q_r, rem_r): (&mut [[f32; 32]], &mut [f32]) = r.as_chunks_mut::<32>();
+    let (q_g, rem_g): (&mut [[f32; 32]], &mut [f32]) = g.as_chunks_mut::<32>();
+    let (q_b, rem_b): (&mut [[f32; 32]], &mut [f32]) = b.as_chunks_mut::<32>();
+    for (((src, dr), dg), db) in q_in
+        .iter()
+        .zip(q_r.iter_mut())
+        .zip(q_g.iter_mut())
+        .zip(q_b.iter_mut())
+    {
+        let mut tr: [f32; 32] = [0.0; 32];
+        let mut tg: [f32; 32] = [0.0; 32];
+        let mut tb: [f32; 32] = [0.0; 32];
+        for i in 0..32 {
+            tr[i] = src[i][0];
+            tg[i] = src[i][1];
+            tb[i] = src[i][2];
+        }
+        *dr = tr;
+        *dg = tg;
+        *db = tb;
+    }
+    for (((src, dr), dg), db) in rem_in
+        .iter()
+        .zip(rem_r.iter_mut())
+        .zip(rem_g.iter_mut())
+        .zip(rem_b.iter_mut())
+    {
+        *dr = src[0];
+        *dg = src[1];
+        *db = src[2];
+    }
+}
+
+/// De-interleave RGBA pixels into planar R, G, B slices in parallel.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source RGBA pixel slice.
+/// - `&mut [f32]` - Output planar R slice.
+/// - `&mut [f32]` - Output planar G slice.
+/// - `&mut [f32]` - Output planar B slice.
+pub(crate) fn rgba_to_planar_rgb_inner(
+    rgba: &[[f32; 4]],
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+) {
+    let len: usize = rgba.len().min(r.len()).min(g.len()).min(b.len());
+    if len == 0 {
+        return;
+    }
+    if len >= MATH_PAR_THRESHOLD {
+        (
+            rgba[..len].par_chunks(SWIZZLE_PAR_CHUNK),
+            r[..len].par_chunks_mut(SWIZZLE_PAR_CHUNK),
+            g[..len].par_chunks_mut(SWIZZLE_PAR_CHUNK),
+            b[..len].par_chunks_mut(SWIZZLE_PAR_CHUNK),
+        )
+            .into_par_iter()
+            .for_each(|(sc, rc, gc, bc): PlanarRgbSwizzleChunk<'_>| {
+                rgba_to_planar_rgb_chunk(sc, rc, gc, bc);
+            });
+    } else {
+        rgba_to_planar_rgb_chunk(&rgba[..len], &mut r[..len], &mut g[..len], &mut b[..len]);
+    }
+}
+
+/// Interleave planar R, G, B (and optional alpha) chunks into RGBA 32-pixel cache-line tiles.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input planar R chunk.
+/// - `&[f32]` - Input planar G chunk.
+/// - `&[f32]` - Input planar B chunk.
+/// - `Option<&[f32]>` - Optional planar alpha chunk (`1.0` when `None`).
+/// - `&mut [[f32; 4]]` - Output interleaved RGBA chunk.
+fn planar_rgb_to_rgba_chunk(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    alpha: Option<&[f32]>,
+    out: &mut [[f32; 4]],
+) {
+    let (q_r, rem_r): (&[[f32; 32]], &[f32]) = r.as_chunks::<32>();
+    let (q_g, rem_g): (&[[f32; 32]], &[f32]) = g.as_chunks::<32>();
+    let (q_b, rem_b): (&[[f32; 32]], &[f32]) = b.as_chunks::<32>();
+    let (q_o, rem_o): (&mut [[[f32; 4]; 32]], &mut [[f32; 4]]) = out.as_chunks_mut::<32>();
+    if let Some(a_slice) = alpha {
+        let (q_a, rem_a): (&[[f32; 32]], &[f32]) = a_slice.as_chunks::<32>();
+        for ((((sr, sg), sb), sa), dst) in q_r
+            .iter()
+            .zip(q_g.iter())
+            .zip(q_b.iter())
+            .zip(q_a.iter())
+            .zip(q_o.iter_mut())
+        {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = [sr[i], sg[i], sb[i], sa[i]];
+            }
+        }
+        for ((((sr, sg), sb), sa), dst) in rem_r
+            .iter()
+            .zip(rem_g.iter())
+            .zip(rem_b.iter())
+            .zip(rem_a.iter())
+            .zip(rem_o.iter_mut())
+        {
+            *dst = [*sr, *sg, *sb, *sa];
+        }
+    } else {
+        for (((sr, sg), sb), dst) in q_r
+            .iter()
+            .zip(q_g.iter())
+            .zip(q_b.iter())
+            .zip(q_o.iter_mut())
+        {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = [sr[i], sg[i], sb[i], 1.0];
+            }
+        }
+        for (((sr, sg), sb), dst) in rem_r
+            .iter()
+            .zip(rem_g.iter())
+            .zip(rem_b.iter())
+            .zip(rem_o.iter_mut())
+        {
+            *dst = [*sr, *sg, *sb, 1.0];
+        }
+    }
+}
+
+/// Interleave planar R, G, B (and optional alpha) slices into RGBA pixels in parallel.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input planar R slice.
+/// - `&[f32]` - Input planar G slice.
+/// - `&[f32]` - Input planar B slice.
+/// - `Option<&[f32]>` - Optional planar alpha slice (`1.0` when `None`).
+/// - `&mut [[f32; 4]]` - Output interleaved RGBA slice.
+pub(crate) fn planar_rgb_to_rgba_inner(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    alpha: Option<&[f32]>,
+    out: &mut [[f32; 4]],
+) {
+    let mut len: usize = r.len().min(g.len()).min(b.len()).min(out.len());
+    if let Some(a_s) = alpha {
+        len = len.min(a_s.len());
+    }
+    if len == 0 {
+        return;
+    }
+    if len >= MATH_PAR_THRESHOLD {
+        out[..len]
+            .par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .enumerate()
+            .for_each(|(ci, dst_c): (usize, &mut [[f32; 4]])| {
+                let start: usize = ci * SWIZZLE_PAR_CHUNK;
+                let end: usize = start + dst_c.len();
+                let a_c: Option<&[f32]> = alpha.map(|a: &[f32]| &a[start..end]);
+                planar_rgb_to_rgba_chunk(
+                    &r[start..end],
+                    &g[start..end],
+                    &b[start..end],
+                    a_c,
+                    dst_c,
+                );
+            });
+    } else {
+        let a_c: Option<&[f32]> = alpha.map(|a: &[f32]| &a[..len]);
+        planar_rgb_to_rgba_chunk(&r[..len], &g[..len], &b[..len], a_c, &mut out[..len]);
+    }
+}
+
+/// Premultiply one RGBA chunk in place using branchless NaN/Inf-safe arithmetic in 4-pixel quads.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+fn premultiply_rgba_chunk(pixels: &mut [[f32; 4]]) {
+    let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+    for q in quads.iter_mut() {
+        for px in q.iter_mut() {
+            let a: f32 = if px[3] > 0.0 { px[3].min(1.0) } else { 0.0 };
+            let r: f32 = if px[0].abs() <= f32::MAX { px[0] } else { 0.0 };
+            let g: f32 = if px[1].abs() <= f32::MAX { px[1] } else { 0.0 };
+            let b: f32 = if px[2].abs() <= f32::MAX { px[2] } else { 0.0 };
+            px[0] = r * a;
+            px[1] = g * a;
+            px[2] = b * a;
+            px[3] = a;
+        }
+    }
+    for px in rem.iter_mut() {
+        let a: f32 = if px[3] > 0.0 { px[3].min(1.0) } else { 0.0 };
+        let r: f32 = if px[0].abs() <= f32::MAX { px[0] } else { 0.0 };
+        let g: f32 = if px[1].abs() <= f32::MAX { px[1] } else { 0.0 };
+        let b: f32 = if px[2].abs() <= f32::MAX { px[2] } else { 0.0 };
+        px[0] = r * a;
+        px[1] = g * a;
+        px[2] = b * a;
+        px[3] = a;
+    }
+}
+
+/// Premultiply an RGBA pixel slice in place in parallel with NaN/Inf/alpha-range safety.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice.
+pub(crate) fn premultiply_rgba_in_place_inner(pixels: &mut [[f32; 4]]) {
+    if pixels.len() >= MATH_PAR_THRESHOLD {
+        pixels
+            .par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .for_each(|chunk: &mut [[f32; 4]]| {
+                premultiply_rgba_chunk(chunk);
+            });
+    } else {
+        premultiply_rgba_chunk(pixels);
+    }
+}
+
+/// Unpremultiply one RGBA chunk in place using branchless zero-alpha and HDR saturation safety in 4-pixel quads.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+fn unpremultiply_rgba_chunk(pixels: &mut [[f32; 4]]) {
+    let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+    for q in quads.iter_mut() {
+        let a: [f32; 4] = [
+            if q[0][3] > 0.0 { q[0][3].min(1.0) } else { 0.0 },
+            if q[1][3] > 0.0 { q[1][3].min(1.0) } else { 0.0 },
+            if q[2][3] > 0.0 { q[2][3].min(1.0) } else { 0.0 },
+            if q[3][3] > 0.0 { q[3][3].min(1.0) } else { 0.0 },
+        ];
+        let inv: [f32; 4] = [
+            if a[0] > 1.0e-6 { 1.0 / a[0] } else { 0.0 },
+            if a[1] > 1.0e-6 { 1.0 / a[1] } else { 0.0 },
+            if a[2] > 1.0e-6 { 1.0 / a[2] } else { 0.0 },
+            if a[3] > 1.0e-6 { 1.0 / a[3] } else { 0.0 },
+        ];
+        for (px, (&av, &iv)) in q.iter_mut().zip(a.iter().zip(inv.iter())) {
+            let r: f32 = if px[0].abs() <= f32::MAX { px[0] } else { 0.0 };
+            let g: f32 = if px[1].abs() <= f32::MAX { px[1] } else { 0.0 };
+            let b: f32 = if px[2].abs() <= f32::MAX { px[2] } else { 0.0 };
+            px[0] = (r * iv).clamp(-f32::MAX, f32::MAX);
+            px[1] = (g * iv).clamp(-f32::MAX, f32::MAX);
+            px[2] = (b * iv).clamp(-f32::MAX, f32::MAX);
+            px[3] = av;
+        }
+    }
+    for px in rem.iter_mut() {
+        let a: f32 = if px[3] > 0.0 { px[3].min(1.0) } else { 0.0 };
+        let inv_a: f32 = if a > 1.0e-6 { 1.0 / a } else { 0.0 };
+        let r: f32 = if px[0].abs() <= f32::MAX { px[0] } else { 0.0 };
+        let g: f32 = if px[1].abs() <= f32::MAX { px[1] } else { 0.0 };
+        let b: f32 = if px[2].abs() <= f32::MAX { px[2] } else { 0.0 };
+        px[0] = (r * inv_a).clamp(-f32::MAX, f32::MAX);
+        px[1] = (g * inv_a).clamp(-f32::MAX, f32::MAX);
+        px[2] = (b * inv_a).clamp(-f32::MAX, f32::MAX);
+        px[3] = a;
+    }
+}
+
+/// Unpremultiply an RGBA pixel slice in place in parallel with zero-alpha and HDR saturation safety.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice.
+pub(crate) fn unpremultiply_rgba_in_place_inner(pixels: &mut [[f32; 4]]) {
+    if pixels.len() >= MATH_PAR_THRESHOLD {
+        pixels
+            .par_chunks_mut(SWIZZLE_PAR_CHUNK)
+            .for_each(|chunk: &mut [[f32; 4]]| {
+                unpremultiply_rgba_chunk(chunk);
+            });
+    } else {
+        unpremultiply_rgba_chunk(pixels);
+    }
+}

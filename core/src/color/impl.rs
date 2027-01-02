@@ -1315,6 +1315,25 @@ impl ColorMath {
             apply_tone_lut_1d_rgba_chunk(pixels, lut_r, lut_g, lut_b, domain);
         }
     }
+
+    /// Evaluate per-pixel CIEDE2000 distances across two linear RGBA slice chunks and return `(sum_de, max_de)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 4]]` - First linear RGBA slice chunk.
+    /// - `&[[f32; 4]]` - Second linear RGBA slice chunk.
+    /// - `&mut [f32]` - Output per-pixel CIEDE2000 slice chunk.
+    ///
+    /// # Returns
+    ///
+    /// - `(f64, f32)` - Chunk `(sum_de, max_de)` accumulators.
+    pub(crate) fn delta_e_2000_rgba_chunk(
+        px_a: &[[f32; 4]],
+        px_b: &[[f32; 4]],
+        out: &mut [f32],
+    ) -> (f64, f32) {
+        linear_rgba_delta_e_2000_chunk(px_a, px_b, out)
+    }
 }
 
 /// Inherent implementation of [`ColorSample`].

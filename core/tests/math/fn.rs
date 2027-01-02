@@ -1477,3 +1477,595 @@ fn math_wave4_perf_benchmark() {
         q_ms,
     );
 }
+
+fn oracle_ssim_box9(img_a: &Rgba32FImage, img_b: &Rgba32FImage) -> f32 {
+    let w: usize = img_a.width() as usize;
+    let h: usize = img_a.height() as usize;
+    let mut la: Vec<f64> = vec![0.0; w * h];
+    let mut lb: Vec<f64> = vec![0.0; w * h];
+    let raw_a: &[f32] = img_a.as_raw();
+    let raw_b: &[f32] = img_b.as_raw();
+    for i in 0..(w * h) {
+        let base: usize = i * 4;
+        let ra: f64 = if raw_a[base].is_finite() {
+            f64::from(raw_a[base]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        let ga: f64 = if raw_a[base + 1].is_finite() {
+            f64::from(raw_a[base + 1]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        let ba: f64 = if raw_a[base + 2].is_finite() {
+            f64::from(raw_a[base + 2]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        let rb: f64 = if raw_b[base].is_finite() {
+            f64::from(raw_b[base]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        let gb: f64 = if raw_b[base + 1].is_finite() {
+            f64::from(raw_b[base + 1]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        let bb: f64 = if raw_b[base + 2].is_finite() {
+            f64::from(raw_b[base + 2]).clamp(0.0, 1.0e15)
+        } else {
+            0.0
+        };
+        la[i] = 0.2126 * ra + 0.7152 * ga + 0.0722 * ba;
+        lb[i] = 0.2126 * rb + 0.7152 * gb + 0.0722 * bb;
+    }
+    let c1: f64 = 1.0e-4;
+    let c2: f64 = 9.0e-4;
+    let mut sum: f64 = 0.0;
+    let r: isize = 4;
+    let wi: isize = w as isize;
+    let hi: isize = h as isize;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sa: f64 = 0.0;
+            let mut sb: f64 = 0.0;
+            let mut saa: f64 = 0.0;
+            let mut sbb: f64 = 0.0;
+            let mut sab: f64 = 0.0;
+            for dy in -r..=r {
+                let sy: usize = (y as isize + dy).clamp(0, hi - 1) as usize;
+                for dx in -r..=r {
+                    let sx: usize = (x as isize + dx).clamp(0, wi - 1) as usize;
+                    let a: f64 = la[sy * w + sx];
+                    let b: f64 = lb[sy * w + sx];
+                    sa += a;
+                    sb += b;
+                    saa += a * a;
+                    sbb += b * b;
+                    sab += a * b;
+                }
+            }
+            let inv_n: f64 = 1.0 / 81.0;
+            let ma: f64 = sa * inv_n;
+            let mb: f64 = sb * inv_n;
+            let va: f64 = (saa * inv_n - ma * ma).max(0.0);
+            let vb: f64 = (sbb * inv_n - mb * mb).max(0.0);
+            let max_cov: f64 = (va * vb).sqrt();
+            let cov: f64 = (sab * inv_n - ma * mb).clamp(-max_cov, max_cov);
+            let num: f64 = (2.0 * ma * mb + c1) * (2.0 * cov + c2);
+            let den: f64 = (ma * ma + mb * mb + c1) * (va + vb + c2);
+            sum += (num / den).clamp(-1.0, 1.0);
+        }
+    }
+    (sum / (w * h) as f64) as f32
+}
+
+#[test]
+fn pyramids_reconstruct_below_1e5_and_multiband_blend_eliminates_seams() {
+    for (w, h, levels) in [
+        (1usize, 1usize, 4usize),
+        (1, 13, 5),
+        (13, 1, 5),
+        (53, 37, 6),
+        (64, 64, 6),
+        (257, 193, 6),
+    ] {
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i: usize| (i as f32 * 0.17).sin() * 2.5 + (i % 19) as f32 * 0.1)
+            .collect();
+        let g_pyr: Vec<(Vec<f32>, usize, usize)> =
+            ImageMath::build_gaussian_pyramid(&plane, w, h, levels).unwrap();
+        assert!(!g_pyr.is_empty() && g_pyr.len() <= levels);
+        assert_eq!((g_pyr[0].1, g_pyr[0].2), (w, h));
+        let l_pyr: Vec<(Vec<f32>, usize, usize)> =
+            ImageMath::build_laplacian_pyramid(&plane, w, h, levels).unwrap();
+        assert_eq!(l_pyr.len(), g_pyr.len());
+        let (rec, rw, rh): (Vec<f32>, usize, usize) =
+            ImageMath::reconstruct_laplacian_pyramid(&l_pyr).unwrap();
+        assert_eq!((rw, rh), (w, h));
+        for (idx, (&g, &e)) in rec.iter().zip(plane.iter()).enumerate() {
+            assert!(
+                (g - e).abs() < 1.0e-5,
+                "pyramid recon ({w}x{h}) mismatch at {idx}: got={g} exp={e}"
+            );
+        }
+    }
+    let flat: Vec<f32> = vec![7.25; 53 * 37];
+    let flat_pyr: Vec<(Vec<f32>, usize, usize)> =
+        ImageMath::build_gaussian_pyramid(&flat, 53, 37, 6).unwrap();
+    for (lvl, (buf, _, _)) in flat_pyr.iter().enumerate() {
+        assert!(
+            buf.iter().all(|&v: &f32| (v - 7.25).abs() < 1.0e-5),
+            "constant drift at level {lvl}"
+        );
+    }
+    assert!(
+        ImageMath::build_gaussian_pyramid(&flat, 53, 37, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ImageMath::build_gaussian_pyramid(&[], 0, 0, 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        ImageMath::reconstruct_laplacian_pyramid(&[]).unwrap(),
+        (Vec::new(), 0, 0)
+    );
+    assert!(ImageMath::build_gaussian_pyramid(&flat[..5], 53, 37, 4).is_err());
+    let bw: u32 = 64;
+    let bh: u32 = 48;
+    let img_a: Rgba32FImage = Rgba32FImage::from_pixel(bw, bh, Rgba([0.1, 0.2, 0.3, 1.0]));
+    let img_b: Rgba32FImage = Rgba32FImage::from_pixel(bw, bh, Rgba([0.9, 0.8, 0.7, 1.0]));
+    let mask_zero: Vec<f32> = vec![0.0; (bw * bh) as usize];
+    let mask_one: Vec<f32> = vec![1.0; (bw * bh) as usize];
+    let blend_a: Rgba32FImage =
+        ImageMath::multiband_blend_rgba(&img_a, &img_b, &mask_zero, 5).unwrap();
+    let blend_b: Rgba32FImage =
+        ImageMath::multiband_blend_rgba(&img_a, &img_b, &mask_one, 5).unwrap();
+    for (pa, pb) in blend_a.as_raw().iter().zip(img_a.as_raw().iter()) {
+        assert!((pa - pb).abs() < 1.0e-4);
+    }
+    for (pa, pb) in blend_b.as_raw().iter().zip(img_b.as_raw().iter()) {
+        assert!((pa - pb).abs() < 1.0e-4);
+    }
+    let mut step_mask: Vec<f32> = vec![0.0; (bw * bh) as usize];
+    for y in 0..(bh as usize) {
+        for x in 32..(bw as usize) {
+            step_mask[y * bw as usize + x] = 1.0;
+        }
+    }
+    let blended: Rgba32FImage =
+        ImageMath::multiband_blend_rgba(&img_a, &img_b, &step_mask, 5).unwrap();
+    let left_r: f32 = blended.get_pixel(2, 24).0[0];
+    let seam_l: f32 = blended.get_pixel(31, 24).0[0];
+    let seam_r: f32 = blended.get_pixel(32, 24).0[0];
+    let right_r: f32 = blended.get_pixel(61, 24).0[0];
+    assert!(left_r < 0.2 && right_r > 0.8);
+    assert!(
+        (seam_r - seam_l).abs() < 0.35,
+        "multiband seam too harsh: left={seam_l} right={seam_r}"
+    );
+    let hdr_a: Rgba32FImage = Rgba32FImage::from_pixel(bw, bh, Rgba([50.0, 1.0, 0.5, 1.0]));
+    let hdr_b: Rgba32FImage = Rgba32FImage::from_pixel(bw, bh, Rgba([1.0, 1.0, 0.5, 1.0]));
+    let hdr_blend: Rgba32FImage =
+        ImageMath::multiband_blend_rgba(&hdr_a, &hdr_b, &step_mask, 5).unwrap();
+    assert!(
+        hdr_blend
+            .as_raw()
+            .iter()
+            .all(|v: &f32| v.is_finite() && (0.0..=50.5).contains(v))
+    );
+    let wrong_img: Rgba32FImage = Rgba32FImage::from_pixel(16, 16, Rgba([0.0; 4]));
+    assert!(ImageMath::multiband_blend_rgba(&img_a, &wrong_img, &step_mask, 4).is_err());
+    assert!(ImageMath::multiband_blend_rgba(&img_a, &img_b, &step_mask[..10], 4).is_err());
+}
+
+#[test]
+fn optical_flow_pyramidal_and_warp_recover_shifts_and_rotations_below_015_px() {
+    let w: usize = 128;
+    let h: usize = 128;
+    let reference: Vec<f32> = (0..w * h)
+        .map(|i: usize| eval_synthetic_scene((i % w) as f64, (i / w) as f64, w as f64, h as f64))
+        .collect();
+    for (true_dx, true_dy) in [(3.4_f64, -2.6_f64), (-4.2, 1.8)] {
+        let target: Vec<f32> = (0..w * h)
+            .map(|i: usize| {
+                eval_synthetic_scene(
+                    (i % w) as f64 - true_dx,
+                    (i / w) as f64 - true_dy,
+                    w as f64,
+                    h as f64,
+                )
+            })
+            .collect();
+        let flow: FlowField =
+            ImageMath::optical_flow_pyramidal(&reference, &target, w, h, 4, 4).unwrap();
+        assert_eq!((flow.get_width(), flow.get_height()), (w, h));
+        let mut err_x: f64 = 0.0;
+        let mut err_y: f64 = 0.0;
+        let mut count: f64 = 0.0;
+        for y in 24..(h - 24) {
+            for x in 24..(w - 24) {
+                let idx: usize = y * w + x;
+                err_x += (f64::from(flow.get_dx()[idx]) - true_dx).abs();
+                err_y += (f64::from(flow.get_dy()[idx]) - true_dy).abs();
+                count += 1.0;
+            }
+        }
+        let mae_x: f64 = err_x / count;
+        let mae_y: f64 = err_y / count;
+        assert!(
+            mae_x < 0.15 && mae_y < 0.15,
+            "shift ({true_dx},{true_dy}) flow MAE too high: ({mae_x}, {mae_y})"
+        );
+        let ref_img: Rgba32FImage = Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
+            let v: f32 = reference[y as usize * w + x as usize];
+            Rgba([v, v * 0.5, 0.25, 1.0])
+        });
+        let tgt_img: Rgba32FImage = Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
+            let v: f32 = target[y as usize * w + x as usize];
+            Rgba([v, v * 0.5, 0.25, 1.0])
+        });
+        let warped: Rgba32FImage = ImageMath::warp_rgba_by_flow(&tgt_img, &flow).unwrap();
+        let mut before_err2: f64 = 0.0;
+        let mut after_err2: f64 = 0.0;
+        for y in 24..(h - 24) {
+            for x in 24..(w - 24) {
+                let r_v: f64 = f64::from(ref_img.get_pixel(x as u32, y as u32).0[0]);
+                let t_v: f64 = f64::from(tgt_img.get_pixel(x as u32, y as u32).0[0]);
+                let w_v: f64 = f64::from(warped.get_pixel(x as u32, y as u32).0[0]);
+                before_err2 += (t_v - r_v) * (t_v - r_v);
+                after_err2 += (w_v - r_v) * (w_v - r_v);
+            }
+        }
+        assert!(
+            after_err2 * 25.0 < before_err2,
+            "flow warp failed to align: before={before_err2} after={after_err2}"
+        );
+    }
+    let angle: f64 = 3.0_f64.to_radians();
+    let cos_a: f64 = angle.cos();
+    let sin_a: f64 = angle.sin();
+    let cx: f64 = 64.0;
+    let cy: f64 = 64.0;
+    let rot_target: Vec<f32> = (0..w * h)
+        .map(|i: usize| {
+            let rx: f64 = (i % w) as f64 - cx;
+            let ry: f64 = (i / w) as f64 - cy;
+            let sx: f64 = cos_a * rx + sin_a * ry + cx;
+            let sy: f64 = -sin_a * rx + cos_a * ry + cy;
+            eval_synthetic_scene(sx, sy, w as f64, h as f64)
+        })
+        .collect();
+    let rot_flow: FlowField =
+        ImageMath::optical_flow_pyramidal(&reference, &rot_target, w, h, 4, 4).unwrap();
+    let mut r_err_x: f64 = 0.0;
+    let mut r_err_y: f64 = 0.0;
+    let mut r_cnt: f64 = 0.0;
+    for y in 28..(h - 28) {
+        for x in 28..(w - 28) {
+            let rx: f64 = x as f64 - cx;
+            let ry: f64 = y as f64 - cy;
+            let tx: f64 = cos_a * rx - sin_a * ry + cx;
+            let ty: f64 = sin_a * rx + cos_a * ry + cy;
+            let exp_dx: f64 = tx - x as f64;
+            let exp_dy: f64 = ty - y as f64;
+            let idx: usize = y * w + x;
+            r_err_x += (f64::from(rot_flow.get_dx()[idx]) - exp_dx).abs();
+            r_err_y += (f64::from(rot_flow.get_dy()[idx]) - exp_dy).abs();
+            r_cnt += 1.0;
+        }
+    }
+    assert!(
+        r_err_x / r_cnt < 0.15 && r_err_y / r_cnt < 0.15,
+        "rotation flow MAE too high: ({}, {})",
+        r_err_x / r_cnt,
+        r_err_y / r_cnt
+    );
+    let dim_ref: Vec<f32> = reference.iter().map(|&v: &f32| v * 1.0e-5).collect();
+    let dim_tgt: Vec<f32> = (0..w * h)
+        .map(|i: usize| {
+            eval_synthetic_scene(
+                (i % w) as f64 - 2.3,
+                (i / w) as f64 + 1.7,
+                w as f64,
+                h as f64,
+            ) * 1.0e-5
+        })
+        .collect();
+    let dim_flow: FlowField =
+        ImageMath::optical_flow_pyramidal(&dim_ref, &dim_tgt, w, h, 4, 4).unwrap();
+    let mid_idx: usize = 64 * w + 64;
+    assert!((dim_flow.get_dx()[mid_idx] - 2.3).abs() < 0.15);
+    assert!((dim_flow.get_dy()[mid_idx] + 1.7).abs() < 0.15);
+    let flat: Vec<f32> = vec![0.5; 32 * 32];
+    let zero_flow: FlowField =
+        ImageMath::optical_flow_pyramidal(&flat, &flat, 32, 32, 3, 3).unwrap();
+    assert!(zero_flow.get_dx().iter().all(|&v: &f32| v == 0.0));
+    assert!(ImageMath::optical_flow_pyramidal(&flat[..5], &flat, 32, 32, 3, 3).is_err());
+}
+
+#[test]
+fn perceptual_qa_ssim_psnr_and_delta_e_2000_stats_match_oracles() {
+    let w: u32 = 64;
+    let h: u32 = 48;
+    let img_a: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        Rgba([
+            x as f32 / w as f32 * 0.8 + 0.1,
+            y as f32 / h as f32 * 0.8 + 0.1,
+            ((x + y) % 32) as f32 / 32.0 * 0.6 + 0.2,
+            1.0,
+        ])
+    });
+    let img_b: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let p: [f32; 4] = img_a.get_pixel(x, y).0;
+        Rgba([
+            p[0] + 0.08 * ((x % 5) as f32 * 0.25),
+            (p[1] - 0.04).max(0.0),
+            p[2] + 0.03,
+            1.0,
+        ])
+    });
+    assert!((ImageMath::ssim_rgba(&img_a, &img_a).unwrap() - 1.0).abs() < 1.0e-6);
+    assert_eq!(ImageMath::psnr_rgba(&img_a, &img_a).unwrap(), 999.0);
+    assert_eq!(
+        ImageMath::delta_e_2000_stats(&img_a, &img_a).unwrap(),
+        (0.0, 0.0, 0.0)
+    );
+    let got_ssim: f32 = ImageMath::ssim_rgba(&img_a, &img_b).unwrap();
+    let exp_ssim: f32 = oracle_ssim_box9(&img_a, &img_b);
+    assert!(
+        (got_ssim - exp_ssim).abs() < 1.0e-5,
+        "SSIM mismatch: got={got_ssim} exp={exp_ssim}"
+    );
+    let got_psnr: f32 = ImageMath::psnr_rgba(&img_a, &img_b).unwrap();
+    let mut mse_sum: f64 = 0.0;
+    for (pa, pb) in img_a.pixels().zip(img_b.pixels()) {
+        for c in 0..3 {
+            let d: f64 = f64::from(pa.0[c]) - f64::from(pb.0[c]);
+            mse_sum += d * d;
+        }
+    }
+    let exp_psnr: f32 = (-10.0 * (mse_sum / (3.0 * (w * h) as f64)).log10()) as f32;
+    assert!(
+        (got_psnr - exp_psnr).abs() < 1.0e-4,
+        "PSNR mismatch: got={got_psnr} exp={exp_psnr}"
+    );
+    let (got_mean, got_p95, got_max): (f32, f32, f32) =
+        ImageMath::delta_e_2000_stats(&img_a, &img_b).unwrap();
+    let mut exp_des: Vec<f32> = Vec::with_capacity((w * h) as usize);
+    for (pa, pb) in img_a.pixels().zip(img_b.pixels()) {
+        let la: [f32; 3] = ColorMath::linear_to_lab([pa.0[0], pa.0[1], pa.0[2]]);
+        let lb: [f32; 3] = ColorMath::linear_to_lab([pb.0[0], pb.0[1], pb.0[2]]);
+        exp_des.push(ColorMath::delta_e_2000(la, lb));
+    }
+    let exp_mean: f32 =
+        (exp_des.iter().map(|&v: &f32| f64::from(v)).sum::<f64>() / exp_des.len() as f64) as f32;
+    exp_des.sort_by(|a: &f32, b: &f32| a.total_cmp(b));
+    let rank: f64 = 0.95 * (exp_des.len() - 1) as f64;
+    let r_lo: usize = rank.floor() as usize;
+    let r_hi: usize = rank.ceil() as usize;
+    let frac: f64 = rank - r_lo as f64;
+    let exp_p95: f32 =
+        (f64::from(exp_des[r_lo]) * (1.0 - frac) + f64::from(exp_des[r_hi]) * frac) as f32;
+    let exp_max: f32 = *exp_des.last().unwrap();
+    assert!((got_mean - exp_mean).abs() < 1.0e-2);
+    assert!((got_p95 - exp_p95).abs() < 1.0e-2);
+    assert!((got_max - exp_max).abs() < 1.0e-2);
+    let thin_black: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let thin_white: Rgba32FImage = Rgba32FImage::from_pixel(70_000, 1, Rgba([1.0, 1.0, 1.0, 1.0]));
+    assert!(ImageMath::ssim_rgba(&thin_black, &thin_white).unwrap() < 0.01);
+    assert!(ImageMath::psnr_rgba(&thin_black, &thin_white).unwrap() < 1.0);
+    let (thin_de, _, _): (f32, f32, f32) =
+        ImageMath::delta_e_2000_stats(&thin_black, &thin_white).unwrap();
+    assert!(thin_de > 90.0);
+    let nan_img: Rgba32FImage = Rgba32FImage::from_pixel(264, 264, Rgba([f32::NAN, 0.5, 0.5, 1.0]));
+    let ref_264: Rgba32FImage = Rgba32FImage::from_pixel(264, 264, Rgba([0.85, 0.5, 0.5, 1.0]));
+    assert!(ImageMath::ssim_rgba(&nan_img, &ref_264).unwrap() < 0.99);
+    assert!(ImageMath::psnr_rgba(&nan_img, &ref_264).unwrap() < 20.0);
+    let (nan_de, _, _): (f32, f32, f32) =
+        ImageMath::delta_e_2000_stats(&nan_img, &ref_264).unwrap();
+    assert!(nan_de > 30.0);
+    let bad: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([0.0; 4]));
+    assert!(ImageMath::ssim_rgba(&img_a, &bad).is_err());
+    assert!(ImageMath::psnr_rgba(&img_a, &bad).is_err());
+    assert!(ImageMath::delta_e_2000_stats(&img_a, &bad).is_err());
+}
+
+#[test]
+fn rgba_planar_swizzles_and_premul_unpremul_match_oracles() {
+    let n: usize = 20_003;
+    let orig: Vec<[f32; 4]> = (0..n)
+        .map(|i: usize| {
+            [
+                ((i * 37) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 73) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 109) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 17) % 255 + 1) as f32 / 255.0,
+            ]
+        })
+        .collect();
+    let mut r: Vec<f32> = vec![0.0; n];
+    let mut g: Vec<f32> = vec![0.0; n];
+    let mut b: Vec<f32> = vec![0.0; n];
+    let alpha: Vec<f32> = orig.iter().map(|p: &[f32; 4]| p[3]).collect();
+    ImageMath::rgba_to_planar_rgb(&orig, &mut r, &mut g, &mut b);
+    for i in 0..n {
+        assert_eq!(r[i].to_bits(), orig[i][0].to_bits());
+        assert_eq!(g[i].to_bits(), orig[i][1].to_bits());
+        assert_eq!(b[i].to_bits(), orig[i][2].to_bits());
+    }
+    let mut roundtrip: Vec<[f32; 4]> = vec![[0.0; 4]; n];
+    ImageMath::planar_rgb_to_rgba(&r, &g, &b, Some(&alpha), &mut roundtrip);
+    for i in 0..n {
+        for c in 0..4 {
+            assert_eq!(roundtrip[i][c].to_bits(), orig[i][c].to_bits());
+        }
+    }
+    let mut opaque: Vec<[f32; 4]> = vec![[0.0; 4]; n];
+    ImageMath::planar_rgb_to_rgba(&r, &g, &b, None, &mut opaque);
+    assert!(opaque.iter().all(|p: &[f32; 4]| p[3] == 1.0));
+    let mut work: Vec<[f32; 4]> = orig.clone();
+    ImageMath::premultiply_rgba_in_place(&mut work);
+    for i in 0..n {
+        let a: f32 = orig[i][3];
+        assert!((work[i][0] - orig[i][0] * a).abs() < 1.0e-6);
+        assert!((work[i][1] - orig[i][1] * a).abs() < 1.0e-6);
+        assert!((work[i][2] - orig[i][2] * a).abs() < 1.0e-6);
+        assert_eq!(work[i][3], a);
+    }
+    ImageMath::unpremultiply_rgba_in_place(&mut work);
+    for i in 0..n {
+        assert!((work[i][0] - orig[i][0]).abs() < 1.0e-4);
+        assert!((work[i][1] - orig[i][1]).abs() < 1.0e-4);
+        assert!((work[i][2] - orig[i][2]).abs() < 1.0e-4);
+        assert_eq!(work[i][3], orig[i][3]);
+    }
+    let mut edge: Vec<[f32; 4]> = vec![
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0],
+        [0.5, 0.6, 0.7, f32::NAN],
+        [1.0e38, -1.0e38, 1.0e38, 0.01],
+        [0.8, 0.4, 0.2, 1.0e-8],
+        [0.8, 0.4, 0.2, -0.5],
+        [0.8, 0.4, 0.2, 2.5],
+    ];
+    let mut edge_u: Vec<[f32; 4]> = edge.clone();
+    ImageMath::premultiply_rgba_in_place(&mut edge);
+    assert!(
+        edge.iter().all(
+            |p: &[f32; 4]| p.iter().all(|c: &f32| c.is_finite()) && (0.0..=1.0).contains(&p[3])
+        )
+    );
+    ImageMath::unpremultiply_rgba_in_place(&mut edge_u);
+    assert!(
+        edge_u.iter().all(
+            |p: &[f32; 4]| p.iter().all(|c: &f32| c.is_finite()) && (0.0..=1.0).contains(&p[3])
+        )
+    );
+}
+
+#[test]
+fn math_wave5_perf_benchmark() {
+    let (w4, h4): (usize, usize) = if cfg!(debug_assertions) {
+        (128, 72)
+    } else {
+        (3840, 2160)
+    };
+    let flow_n: usize = if cfg!(debug_assertions) { 64 } else { 512 };
+    let n4: usize = w4 * h4;
+    let plane4: Vec<f32> = (0..n4)
+        .map(|i: usize| ((i * 37) % 1024) as f32 / 1024.0)
+        .collect();
+    let t0: Instant = Instant::now();
+    let g_pyr: Vec<(Vec<f32>, usize, usize)> =
+        ImageMath::build_gaussian_pyramid(black_box(&plane4), w4, h4, 6).unwrap();
+    let gpyr_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1: Instant = Instant::now();
+    let l_pyr: Vec<(Vec<f32>, usize, usize)> =
+        ImageMath::build_laplacian_pyramid(black_box(&plane4), w4, h4, 6).unwrap();
+    let lpyr_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    let flow_ref: Vec<f32> = (0..flow_n * flow_n)
+        .map(|i: usize| {
+            eval_synthetic_scene(
+                (i % flow_n) as f64,
+                (i / flow_n) as f64,
+                flow_n as f64,
+                flow_n as f64,
+            )
+        })
+        .collect();
+    let flow_tgt: Vec<f32> = (0..flow_n * flow_n)
+        .map(|i: usize| {
+            eval_synthetic_scene(
+                (i % flow_n) as f64 - 2.5,
+                (i / flow_n) as f64 + 1.5,
+                flow_n as f64,
+                flow_n as f64,
+            )
+        })
+        .collect();
+    let t2: Instant = Instant::now();
+    let flow: FlowField = ImageMath::optical_flow_pyramidal(
+        black_box(&flow_ref),
+        black_box(&flow_tgt),
+        flow_n,
+        flow_n,
+        4,
+        4,
+    )
+    .unwrap();
+    let flow_ms: f64 = t2.elapsed().as_secs_f64() * 1000.0;
+    let raw_a: Vec<f32> = (0..n4 * 4)
+        .map(|i: usize| {
+            if i % 4 == 3 {
+                0.85
+            } else {
+                ((i * 29) % 256) as f32 / 255.0
+            }
+        })
+        .collect();
+    let raw_b: Vec<f32> = raw_a
+        .iter()
+        .enumerate()
+        .map(|(i, &v): (usize, &f32)| if i % 4 == 3 { v } else { (v + 0.02).min(1.0) })
+        .collect();
+    let img_a: Rgba32FImage = Rgba32FImage::from_raw(w4 as u32, h4 as u32, raw_a).unwrap();
+    let img_b: Rgba32FImage = Rgba32FImage::from_raw(w4 as u32, h4 as u32, raw_b).unwrap();
+    let t3: Instant = Instant::now();
+    let ssim: f32 = ImageMath::ssim_rgba(black_box(&img_a), black_box(&img_b)).unwrap();
+    let ssim_ms: f64 = t3.elapsed().as_secs_f64() * 1000.0;
+    let t4: Instant = Instant::now();
+    let psnr: f32 = ImageMath::psnr_rgba(black_box(&img_a), black_box(&img_b)).unwrap();
+    let psnr_ms: f64 = t4.elapsed().as_secs_f64() * 1000.0;
+    let t5: Instant = Instant::now();
+    let de: (f32, f32, f32) =
+        ImageMath::delta_e_2000_stats(black_box(&img_a), black_box(&img_b)).unwrap();
+    let de_ms: f64 = t5.elapsed().as_secs_f64() * 1000.0;
+    let mut rgba_buf: Vec<[f32; 4]> = vec![[0.5, 0.3, 0.8, 0.75]; n4];
+    let mut pr: Vec<f32> = vec![0.0; n4];
+    let mut pg: Vec<f32> = vec![0.0; n4];
+    let mut pb: Vec<f32> = vec![0.0; n4];
+    ImageMath::rgba_to_planar_rgb(&rgba_buf, &mut pr, &mut pg, &mut pb);
+    ImageMath::planar_rgb_to_rgba(&pr, &pg, &pb, None, &mut rgba_buf);
+    let t6: Instant = Instant::now();
+    ImageMath::rgba_to_planar_rgb(black_box(&rgba_buf), &mut pr, &mut pg, &mut pb);
+    let to_pl_ms: f64 = t6.elapsed().as_secs_f64() * 1000.0;
+    let t7: Instant = Instant::now();
+    ImageMath::planar_rgb_to_rgba(
+        black_box(&pr),
+        black_box(&pg),
+        black_box(&pb),
+        None,
+        &mut rgba_buf,
+    );
+    let to_rg_ms: f64 = t7.elapsed().as_secs_f64() * 1000.0;
+    let t8: Instant = Instant::now();
+    ImageMath::premultiply_rgba_in_place(black_box(&mut rgba_buf));
+    let pre_ms: f64 = t8.elapsed().as_secs_f64() * 1000.0;
+    let t9: Instant = Instant::now();
+    ImageMath::unpremultiply_rgba_in_place(black_box(&mut rgba_buf));
+    let unpre_ms: f64 = t9.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(g_pyr.len(), l_pyr.len());
+    assert!(
+        flow.get_dx()[0].is_finite() && ssim.is_finite() && psnr.is_finite() && de.0.is_finite()
+    );
+    println!(
+        "[bench:math-w5] {}x{} gpyr6: {:.2}ms | lpyr6: {:.2}ms | flow({}^2): {:.2}ms | ssim: {:.2}ms | psnr: {:.2}ms | de2000: {:.2}ms | to_planar: {:.2}ms | to_rgba: {:.2}ms | premul: {:.2}ms | unpremul: {:.2}ms",
+        w4,
+        h4,
+        gpyr_ms,
+        lpyr_ms,
+        flow_n,
+        flow_ms,
+        ssim_ms,
+        psnr_ms,
+        de_ms,
+        to_pl_ms,
+        to_rg_ms,
+        pre_ms,
+        unpre_ms,
+    );
+}

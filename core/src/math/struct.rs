@@ -70,3 +70,18 @@ pub(crate) struct RadixSubBin {
     /// Maximum ordered `u32` key seen in this sub-bin.
     pub(crate) max_key: u32,
 }
+
+/// Dense 2D optical flow field storing per-pixel horizontal and vertical displacements `(dx, dy)`.
+#[derive(Clone, Debug, Deserialize, Getter, PartialEq, Serialize)]
+pub struct FlowField {
+    /// Flow field width in pixels.
+    #[get(type(copy))]
+    pub(crate) width: usize,
+    /// Flow field height in pixels.
+    #[get(type(copy))]
+    pub(crate) height: usize,
+    /// Row-major horizontal displacement (`target(x + dx, y + dy) ~= reference(x, y)`).
+    pub(crate) dx: Vec<f32>,
+    /// Row-major vertical displacement (`target(x + dx, y + dy) ~= reference(x, y)`).
+    pub(crate) dy: Vec<f32>,
+}

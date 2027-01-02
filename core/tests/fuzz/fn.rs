@@ -120,6 +120,25 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
     let q_edge: Vec<f32> =
         ImageMath::quantile_plane_fast(&vals, &[-0.5, 0.0, 0.5, 1.0, 2.0, f32::NAN]);
     assert!(q_edge.iter().all(|v: &f32| v.is_finite()));
+    let mut pr_e: Vec<f32> = vec![0.0; vals.len()];
+    let mut pg_e: Vec<f32> = vec![0.0; vals.len()];
+    let mut pb_e: Vec<f32> = vec![0.0; vals.len()];
+    ImageMath::rgba_to_planar_rgb(&rgba_slice, &mut pr_e, &mut pg_e, &mut pb_e);
+    let mut rgba_re: Vec<[f32; 4]> = vec![[0.0; 4]; vals.len()];
+    ImageMath::planar_rgb_to_rgba(&pr_e, &pg_e, &pb_e, Some(&vals), &mut rgba_re);
+    let mut rgba_pre: Vec<[f32; 4]> = rgba_re.clone();
+    ImageMath::premultiply_rgba_in_place(&mut rgba_pre);
+    assert!(
+        rgba_pre
+            .iter()
+            .all(|p: &[f32; 4]| p.iter().all(|c: &f32| c.is_finite()))
+    );
+    ImageMath::unpremultiply_rgba_in_place(&mut rgba_pre);
+    assert!(
+        rgba_pre
+            .iter()
+            .all(|p: &[f32; 4]| p.iter().all(|c: &f32| c.is_finite()))
+    );
     let src_row: Vec<[f32; 4]> = vals.iter().map(|&v: &f32| [v, 0.5, -v, v]).collect();
     let mask_row: Vec<f32> = vals.to_vec();
     for &mode in BlendMode::all_group_modes() {
@@ -199,6 +218,20 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
         assert_eq!(ccl.get_labels().len(), n);
         let ff: Vec<bool> = ImageMath::flood_fill_mask(&mask, w, h, 0, 0, true).unwrap();
         assert_eq!(ff.len(), n);
+        let gpyr: Vec<(Vec<f32>, usize, usize)> =
+            ImageMath::build_gaussian_pyramid(&plane, w, h, 4).unwrap();
+        for (buf, _, _) in gpyr.iter() {
+            assert!(buf.iter().all(|v: &f32| v.is_finite()));
+        }
+        let lpyr: Vec<(Vec<f32>, usize, usize)> =
+            ImageMath::build_laplacian_pyramid(&plane, w, h, 4).unwrap();
+        let (rec, _, _): (Vec<f32>, usize, usize) =
+            ImageMath::reconstruct_laplacian_pyramid(&lpyr).unwrap();
+        assert!(rec.iter().all(|v: &f32| v.is_finite()));
+        let flow: FlowField =
+            ImageMath::optical_flow_pyramidal(&plane, &plane, w, h, 3, 2).unwrap();
+        assert!(flow.get_dx().iter().all(|v: &f32| v.is_finite()));
+        assert!(flow.get_dy().iter().all(|v: &f32| v.is_finite()));
         let img: Rgba32FImage = Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
             Rgba([
                 (x as f32 + 1.0) * subnormal,
@@ -209,6 +242,11 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
         });
         if w == 0 || h == 0 {
             assert!(ImageMath::validate_rgba(&img).is_err());
+            assert!(ImageMath::multiband_blend_rgba(&img, &img, &plane, 3).is_err());
+            assert!(ImageMath::warp_rgba_by_flow(&img, &flow).is_err());
+            assert!(ImageMath::ssim_rgba(&img, &img).is_err());
+            assert!(ImageMath::psnr_rgba(&img, &img).is_err());
+            assert!(ImageMath::delta_e_2000_stats(&img, &img).is_err());
             assert!(Resampler::resize(&img, 4, 4, ResampleFilter::Bilinear).is_err());
             assert!(Resampler::downscale_half_rgba(&img).is_err());
             assert!(
@@ -217,6 +255,30 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
             );
         } else {
             assert!(ImageMath::validate_rgba(&img).is_ok());
+            let mb: Rgba32FImage = ImageMath::multiband_blend_rgba(&img, &img, &plane, 3).unwrap();
+            assert!(mb.as_raw().iter().all(|v: &f32| v.is_finite()));
+            let wf: Rgba32FImage = ImageMath::warp_rgba_by_flow(&img, &flow).unwrap();
+            assert!(wf.as_raw().iter().all(|v: &f32| v.is_finite()));
+            let poison_img: Rgba32FImage =
+                Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
+                    let idx: usize = y as usize * w + x as usize;
+                    Rgba([
+                        vals[idx % vals.len()],
+                        1.0e38,
+                        -1.0e38,
+                        vals[(idx + 3) % vals.len()],
+                    ])
+                });
+            let ssim_p: f32 = ImageMath::ssim_rgba(&img, &poison_img).unwrap();
+            let psnr_p: f32 = ImageMath::psnr_rgba(&img, &poison_img).unwrap();
+            let de_p: (f32, f32, f32) = ImageMath::delta_e_2000_stats(&img, &poison_img).unwrap();
+            assert!(ssim_p.is_finite() && psnr_p.is_finite());
+            assert!(de_p.0.is_finite() && de_p.1.is_finite() && de_p.2.is_finite());
+            let mb_p: Rgba32FImage =
+                ImageMath::multiband_blend_rgba(&img, &poison_img, &plane, 3).unwrap();
+            assert!(mb_p.as_raw().iter().all(|v: &f32| v.is_finite()));
+            let wf_p: Rgba32FImage = ImageMath::warp_rgba_by_flow(&poison_img, &flow).unwrap();
+            assert!(wf_p.as_raw().iter().all(|v: &f32| v.is_finite()));
             for filter in [
                 ResampleFilter::Nearest,
                 ResampleFilter::Bilinear,
@@ -242,4 +304,36 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
                 Resampler::warp_homography(&img, aff, 5, 3, ResampleFilter::Bicubic).unwrap();
         }
     }
+    let solid_max: Vec<f32> = vec![f32::MAX; 16 * 16];
+    let solid_neg: Vec<f32> = vec![-f32::MAX; 16 * 16];
+    let gp_max: Vec<(Vec<f32>, usize, usize)> =
+        ImageMath::build_gaussian_pyramid(&solid_max, 16, 16, 5).unwrap();
+    assert!(
+        gp_max
+            .iter()
+            .all(|(b, _, _): &(Vec<f32>, usize, usize)| b.iter().all(|v: &f32| v.is_finite()))
+    );
+    let lp_max: Vec<(Vec<f32>, usize, usize)> =
+        ImageMath::build_laplacian_pyramid(&solid_max, 16, 16, 5).unwrap();
+    let (rec_max, _, _): (Vec<f32>, usize, usize) =
+        ImageMath::reconstruct_laplacian_pyramid(&lp_max).unwrap();
+    assert!(rec_max.iter().all(|v: &f32| v.is_finite()));
+    let flow_max: FlowField =
+        ImageMath::optical_flow_pyramidal(&solid_max, &solid_neg, 16, 16, 4, 3).unwrap();
+    assert!(flow_max.get_dx().iter().all(|v: &f32| v.is_finite()));
+    assert!(flow_max.get_dy().iter().all(|v: &f32| v.is_finite()));
+    let max_img: Rgba32FImage = Rgba32FImage::from_pixel(16, 16, Rgba([f32::MAX, 0.0, 0.0, 1.0]));
+    let blk_img: Rgba32FImage = Rgba32FImage::from_pixel(16, 16, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let (de_m, de_p95, de_mx): (f32, f32, f32) =
+        ImageMath::delta_e_2000_stats(&max_img, &blk_img).unwrap();
+    assert!(de_m.is_finite() && de_p95.is_finite() && de_mx.is_finite() && de_m > 100.0);
+    let ssim_max: f32 = ImageMath::ssim_rgba(&max_img, &max_img).unwrap();
+    assert!((ssim_max - 1.0).abs() < 1.0e-5);
+    assert!(
+        ImageMath::reconstruct_laplacian_pyramid(&[(vec![0.0; 16], 4, 4), (vec![0.0; 9], 3, 3)])
+            .is_err()
+    );
+    assert!(ImageMath::reconstruct_laplacian_pyramid(&[(vec![], 0, 4)]).is_err());
+    let small_img: Rgba32FImage = Rgba32FImage::from_pixel(4, 4, Rgba([0.5; 4]));
+    assert!(ImageMath::warp_rgba_by_flow(&small_img, &flow_max).is_err());
 }
