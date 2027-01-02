@@ -178,6 +178,8 @@ pub(crate) struct IdleDecoderEntry {
 pub(crate) struct DecoderPoolState {
     /// Idle warm decoders grouped by `(canonical_path, width, height)`.
     pub(crate) idle: HashMap<(String, u32, u32), Vec<IdleDecoderEntry>>,
+    /// Cached probed native `(width, height)` keyed by canonical path so `(0, 0)` requests reuse exact keys.
+    pub(crate) native_dims: HashMap<String, (u32, u32)>,
     /// Active lease count per thread to guarantee re-entrant same-thread leases never deadlock.
     pub(crate) owner_counts: HashMap<ThreadId, usize>,
     /// Monotonic sequence number assigned whenever a decoder returns to idle.

@@ -1092,6 +1092,29 @@ pub(crate) fn streaming_pool_lease_impl(
 ) -> Result<StreamingDecoder, String> {
     let inner: &Arc<DecoderPoolInner> = &pool.inner;
     let canon: String = canonicalize_media_path(path);
+    let (resolved_w, resolved_h): (u32, u32) = if width > 0 && height > 0 {
+        (width, height)
+    } else {
+        let cached_dims: Option<(u32, u32)> = {
+            let guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+            guard.native_dims.get(&canon).copied()
+        };
+        if let Some(dims) = cached_dims {
+            dims
+        } else {
+            if !Path::new(&canon).is_file() {
+                return Err(ERR_FFMPEG_PROBE.to_string());
+            }
+            let probe: MediaProbe = probe_file_impl(&canon)?;
+            let dims: (u32, u32) = (probe.get_width(), probe.get_height());
+            if dims.0 == 0 || dims.1 == 0 {
+                return Err(ERR_FFMPEG_PROBE.to_string());
+            }
+            let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
+            guard.native_dims.insert(canon.clone(), dims);
+            dims
+        }
+    };
     let safe_fps: f64 = if fps.is_finite() && fps > 0.0 {
         fps
     } else {
@@ -1103,7 +1126,7 @@ pub(crate) fn streaming_pool_lease_impl(
         0.0
     };
     let target_idx: i64 = (safe_start * safe_fps).round() as i64;
-    let key: (String, u32, u32) = (canon.clone(), width, height);
+    let key: (String, u32, u32) = (canon.clone(), resolved_w, resolved_h);
     let caller: ThreadId = thread::current().id();
     let mut evicted_outside: Vec<StreamingDecoder> = Vec::new();
     let (reused_opt, generation): (Option<StreamingDecoder>, u64) = {
@@ -1161,7 +1184,7 @@ pub(crate) fn streaming_pool_lease_impl(
         }));
         return Ok(decoder);
     }
-    match StreamingDecoder::open(&canon, safe_start, safe_fps, Some((width, height))) {
+    match StreamingDecoder::open(&canon, safe_start, safe_fps, Some((resolved_w, resolved_h))) {
         Ok(mut decoder) => {
             sync_decoder_spawns(inner, &mut decoder);
             decoder.set_pool_lease(Some(DecoderLeaseToken {
@@ -1215,8 +1238,19 @@ pub(crate) fn streaming_pool_release_impl(
     mut decoder: StreamingDecoder,
 ) {
     let inner: &Arc<DecoderPoolInner> = &pool.inner;
-    sync_decoder_spawns(inner, &mut decoder);
     let lease_opt: Option<DecoderLeaseToken> = decoder.get_mut_pool_lease().take();
+    let same_pool_token: Option<DecoderLeaseToken> = match lease_opt {
+        Some(token) if Arc::ptr_eq(&token.inner, inner) => {
+            sync_decoder_spawns(inner, &mut decoder);
+            Some(token)
+        }
+        Some(foreign_token) => {
+            sync_decoder_spawns(&foreign_token.inner, &mut decoder);
+            release_pool_permit(&foreign_token.inner, foreign_token.owner);
+            None
+        }
+        None => None,
+    };
     let key: (String, u32, u32) = (
         canonicalize_media_path(decoder.get_path()),
         decoder.get_width(),
@@ -1226,25 +1260,34 @@ pub(crate) fn streaming_pool_release_impl(
     {
         let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
         let mut stale_gen: bool = false;
-        if let Some(token) = lease_opt {
-            if Arc::ptr_eq(&token.inner, inner) {
-                let _: usize = inner.active_leases.fetch_sub(1, Ordering::AcqRel);
-                if let Some(cnt) = guard.owner_counts.get_mut(&token.owner) {
-                    if *cnt <= 1 {
-                        guard.owner_counts.remove(&token.owner);
-                    } else {
-                        *cnt -= 1;
-                    }
+        if let Some(token) = same_pool_token {
+            let _: usize = inner.active_leases.fetch_sub(1, Ordering::AcqRel);
+            if let Some(cnt) = guard.owner_counts.get_mut(&token.owner) {
+                if *cnt <= 1 {
+                    guard.owner_counts.remove(&token.owner);
+                } else {
+                    *cnt -= 1;
                 }
-                stale_gen = token.generation != guard.generation;
-            } else {
-                release_pool_permit(&token.inner, token.owner);
             }
+            stale_gen = token.generation != guard.generation;
         }
-        if stale_gen || decoder.get_eof() {
+        let current_active: usize = inner.active_leases.load(Ordering::Acquire);
+        if stale_gen || decoder.get_eof() || current_active >= inner.max_decoders {
             dropped_outside.push(decoder);
+            while inner.idle_count.load(Ordering::Acquire) > 0
+                && current_active + inner.idle_count.load(Ordering::Acquire) > inner.max_decoders
+            {
+                if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
+                    let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
+                    let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
+                    dropped_outside.push(old);
+                } else {
+                    break;
+                }
+            }
         } else {
-            while inner.idle_count.load(Ordering::Acquire) >= inner.max_decoders {
+            let max_idle_before_push: usize = inner.max_decoders.saturating_sub(current_active + 1);
+            while inner.idle_count.load(Ordering::Acquire) > max_idle_before_push {
                 if let Some(old) = pop_oldest_idle_decoder(&mut guard) {
                     let _: usize = inner.idle_count.fetch_sub(1, Ordering::AcqRel);
                     let _: u64 = inner.evictions.fetch_add(1, Ordering::Relaxed);
@@ -1440,6 +1483,7 @@ pub(crate) fn streaming_pool_close_all_impl(pool: &StreamingDecoderPool) -> usiz
     {
         let mut guard: MutexGuard<'_, DecoderPoolState> = lock_decoder_pool(&inner.state);
         guard.generation = guard.generation.wrapping_add(1);
+        guard.native_dims.clear();
         for (_, mut bucket) in guard.idle.drain() {
             for entry in bucket.drain(..) {
                 closed.push(entry.decoder);

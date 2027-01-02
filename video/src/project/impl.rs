@@ -1445,6 +1445,14 @@ impl Clone for VideoSession {
     }
 }
 
+/// Evicts this session's cached frames from any attached shared [`VideoWorkspaceCache`] when dropped.
+impl Drop for VideoSession {
+    /// Reclaims resident shared-cache bytes owned by this session on drop.
+    fn drop(&mut self) {
+        let _: usize = self.evict_shared_cache();
+    }
+}
+
 /// Inherent implementation of [`VideoSession`].
 impl VideoSession {
     /// Creates a new video editing session around a timeline project.
@@ -1496,6 +1504,11 @@ impl VideoSession {
     /// # Arguments
     /// - `Arc<VideoWorkspaceCache>` - Shared multi-project workspace frame cache.
     pub fn attach_shared_cache(&mut self, cache: Arc<VideoWorkspaceCache>) {
+        if let Some(prev) = self.try_get_shared_cache()
+            && !Arc::ptr_eq(&prev, &cache)
+        {
+            let _: usize = prev.evict_project(self.get_project_id());
+        }
         self.set_shared_cache(Some(cache));
     }
 

@@ -629,3 +629,241 @@ fn benchmark_wave7_multiproj_4_projects_1080p_ride_mp4_pool_reuse_and_parallel_r
     );
     let _: usize = shared_pool.close_all();
 }
+
+#[test]
+fn video_session_drop_and_attach_swap_evict_shared_cache_without_orphan_poisoning() {
+    let frame_bytes: usize = 32 * 24 * 4 * 4;
+    let cap: usize = frame_bytes * 20;
+    let shared: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(cap, cap));
+
+    for i in 0..10u32 {
+        let mut s: VideoSession =
+            VideoSession::new(TimelineProject::new(format!("TempDrop{i}"), 32, 24, 30.0));
+        let tid: u64 = s.get_project().get_video_tracks()[0].get_id();
+        let _: u64 = s
+            .add_video_clip(
+                tid,
+                VideoClip::with_kind(
+                    0,
+                    "C".to_string(),
+                    ClipKind::SolidColor {
+                        rgba: [0.1 * (i as f32 + 1.0), 0.3, 0.5, 1.0],
+                    },
+                    0.0,
+                    0.0,
+                    2.0,
+                ),
+            )
+            .unwrap();
+        s.attach_shared_cache(Arc::clone(&shared));
+        let _: Arc<Rgba32FImage> = s.render_frame_cached_at(0.1).unwrap();
+    }
+
+    assert_eq!(shared.used_bytes(), 0);
+    assert_eq!(shared.entry_count(), 0);
+
+    let mut live: VideoSession =
+        VideoSession::new(TimelineProject::new("Live".to_string(), 32, 24, 30.0));
+    let tid: u64 = live.get_project().get_video_tracks()[0].get_id();
+    let _: u64 = live
+        .add_video_clip(
+            tid,
+            VideoClip::with_kind(
+                0,
+                "LiveClip".to_string(),
+                ClipKind::SolidColor {
+                    rgba: [0.4, 0.6, 0.8, 1.0],
+                },
+                0.0,
+                0.0,
+                5.0,
+            ),
+        )
+        .unwrap();
+    live.attach_shared_cache(Arc::clone(&shared));
+    for step in 0..40u32 {
+        let t: f64 = f64::from(step) * 0.05;
+        let _: Arc<Rgba32FImage> = live.render_frame_cached_at(t).unwrap();
+    }
+    assert_eq!(shared.entry_count(), 20);
+    assert_eq!(shared.project_bytes(live.get_project_id()), cap);
+
+    let c1: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(cap, cap));
+    let c2: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(cap, cap));
+    live.attach_shared_cache(Arc::clone(&c1));
+    assert_eq!(shared.used_bytes(), 0);
+    let _: Arc<Rgba32FImage> = live.render_frame_cached_at(0.1).unwrap();
+    let _: Arc<Rgba32FImage> = live.render_frame_cached_at(0.2).unwrap();
+    assert_eq!(c1.entry_count(), 2);
+    live.attach_shared_cache(Arc::clone(&c2));
+    assert_eq!(c1.used_bytes(), 0);
+    assert_eq!(c1.entry_count(), 0);
+    let _: Arc<Rgba32FImage> = live.render_frame_cached_at(0.3).unwrap();
+    assert_eq!(c2.entry_count(), 1);
+    drop(live);
+    assert_eq!(c2.used_bytes(), 0);
+    assert_eq!(c2.entry_count(), 0);
+}
+
+#[test]
+fn workspace_cache_concurrent_insert_clear_evict_never_underflows_entry_count() {
+    let frame_bytes: usize = 8 * 8 * 4 * 4;
+    let max_entries_budget: usize = 32;
+    let max_bytes: usize = frame_bytes * max_entries_budget;
+    let cache: Arc<VideoWorkspaceCache> = Arc::new(VideoWorkspaceCache::new(max_bytes, max_bytes));
+    let done: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let bad_observations: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    for tid in 0..8u64 {
+        let c: Arc<VideoWorkspaceCache> = Arc::clone(&cache);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let pid: u64 = (tid % 4) + 1;
+            let frame: Arc<Rgba32FImage> = solid_rgba_frame(8, 8, [0.5, 0.2, 0.8, 1.0]);
+            for step in 0..4_000u64 {
+                let ts: u64 = ((tid * 13 + step) % 16) * 33;
+                let _: bool = c.insert(pid, 0, ts, Arc::clone(&frame));
+            }
+            let _: usize = d.fetch_add(1, Ordering::Release);
+        }));
+    }
+    for tid in 0..4u64 {
+        let c: Arc<VideoWorkspaceCache> = Arc::clone(&cache);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let mut iter: u64 = 0;
+            while d.load(Ordering::Acquire) < 8 {
+                if (tid + iter).is_multiple_of(2) {
+                    c.clear();
+                } else {
+                    let _: usize = c.evict_project(((tid + iter) % 4) + 1);
+                }
+                iter += 1;
+            }
+        }));
+    }
+    for _ in 0..4usize {
+        let c: Arc<VideoWorkspaceCache> = Arc::clone(&cache);
+        let d: Arc<AtomicUsize> = Arc::clone(&done);
+        let bad: Arc<AtomicUsize> = Arc::clone(&bad_observations);
+        handles.push(thread::spawn(move || {
+            while d.load(Ordering::Acquire) < 8 {
+                let count: usize = c.entry_count();
+                if count > max_entries_budget + 16 {
+                    let _: usize = bad.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(bad_observations.load(Ordering::Relaxed), 0);
+    cache.clear();
+    assert_eq!(cache.entry_count(), 0);
+    assert_eq!(cache.used_bytes(), 0);
+}
+
+#[test]
+fn workspace_cache_evicts_over_256_small_frames_to_admit_valid_large_frame() {
+    let cap: usize = 557_056;
+    let cache: VideoWorkspaceCache = VideoWorkspaceCache::new(cap, cap);
+    for idx in 0..400u64 {
+        let small: Arc<Rgba32FImage> = solid_rgba_frame(8, 8, [0.1, 0.2, 0.3, 1.0]);
+        assert!(cache.insert(1, 0, idx * 10, small));
+    }
+    assert_eq!(cache.entry_count(), 400);
+    assert_eq!(cache.used_bytes(), 400 * 1024);
+
+    let large: Arc<Rgba32FImage> = solid_rgba_frame(256, 128, [0.9, 0.5, 0.1, 1.0]);
+    assert!(cache.insert(1, 0, 99_999, Arc::clone(&large)));
+    assert!(cache.used_bytes() <= cap);
+    let fetched: Arc<Rgba32FImage> = cache.get(1, 0, 99_999).unwrap();
+    assert!(Arc::ptr_eq(&fetched, &large));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[test]
+fn streaming_decoder_pool_cross_pool_release_no_deadlock_and_preserves_origin_spawns() {
+    let media: &str = "/Users/vshengbro/Movies/euv-gta-ride-20261226/ride.mp4";
+    if !PathBuf::from(media).exists() {
+        return;
+    }
+    let pa: Arc<StreamingDecoderPool> = Arc::new(StreamingDecoderPool::new(4));
+    let pb: Arc<StreamingDecoderPool> = Arc::new(StreamingDecoderPool::new(4));
+
+    let mut dec_a: StreamingDecoder = pa.lease(media, 160, 90, 30.0, 0.0).unwrap();
+    let _: Rgba32FImage = dec_a.decode_at(2.0).unwrap();
+    assert_eq!(dec_a.get_spawn_count(), 2);
+    pb.release(dec_a);
+    assert_eq!(pa.total_spawns(), 2);
+    assert_eq!(pb.total_spawns(), 0);
+    assert_eq!(pa.active_leases(), 0);
+    assert_eq!(pb.active_leases(), 0);
+    let _: usize = pa.close_all();
+    let _: usize = pb.close_all();
+
+    let warm_a: StreamingDecoder = pa.lease(media, 160, 90, 30.0, 0.0).unwrap();
+    pa.release(warm_a);
+    let warm_b: StreamingDecoder = pb.lease(media, 160, 90, 30.0, 0.0).unwrap();
+    pb.release(warm_b);
+
+    let pa_1: Arc<StreamingDecoderPool> = Arc::clone(&pa);
+    let pb_1: Arc<StreamingDecoderPool> = Arc::clone(&pb);
+    let h1: JoinHandle<()> = thread::spawn(move || {
+        for _ in 0..250usize {
+            let d: StreamingDecoder = pa_1.lease(media, 160, 90, 30.0, 0.0).unwrap();
+            pb_1.release(d);
+        }
+    });
+    let pa_2: Arc<StreamingDecoderPool> = Arc::clone(&pa);
+    let pb_2: Arc<StreamingDecoderPool> = Arc::clone(&pb);
+    let h2: JoinHandle<()> = thread::spawn(move || {
+        for _ in 0..250usize {
+            let d: StreamingDecoder = pb_2.lease(media, 160, 90, 30.0, 0.0).unwrap();
+            pa_2.release(d);
+        }
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+    assert_eq!(pa.active_leases(), 0);
+    assert_eq!(pb.active_leases(), 0);
+    let _: usize = pa.close_all();
+    let _: usize = pb.close_all();
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[test]
+fn streaming_decoder_pool_bounds_active_plus_idle_and_reuses_native_zero_dims() {
+    let media: &str = "/Users/vshengbro/Movies/euv-gta-ride-20261226/ride.mp4";
+    if !PathBuf::from(media).exists() {
+        return;
+    }
+    let pool_one: StreamingDecoderPool = StreamingDecoderPool::new(1);
+    let d1: StreamingDecoder = pool_one.lease(media, 160, 90, 30.0, 0.0).unwrap();
+    let d2: StreamingDecoder = pool_one.lease(media, 160, 90, 30.0, 1.0).unwrap();
+    assert_eq!(pool_one.active_leases(), 2);
+    pool_one.release(d1);
+    assert_eq!(pool_one.active_leases(), 1);
+    assert_eq!(pool_one.idle_count(), 0);
+    assert!(pool_one.active_leases() + pool_one.idle_count() <= 1);
+    pool_one.release(d2);
+    assert_eq!(pool_one.active_leases(), 0);
+    assert_eq!(pool_one.idle_count(), 1);
+    let _: usize = pool_one.close_all();
+
+    let native_pool: StreamingDecoderPool = StreamingDecoderPool::new(2);
+    let f0: Arc<Rgba32FImage> = native_pool.decode_frame(media, 0.0, 30.0, 0, 0).unwrap();
+    assert_eq!(f0.dimensions(), (1920, 1080));
+    let f1: Arc<Rgba32FImage> = native_pool
+        .decode_frame(media, 1.0 / 30.0, 30.0, 0, 0)
+        .unwrap();
+    assert_eq!(f1.dimensions(), (1920, 1080));
+    assert_eq!(native_pool.total_spawns(), 1);
+    assert!(native_pool.total_reuses() >= 1);
+    assert_eq!(native_pool.idle_count(), 1);
+    let _: usize = native_pool.close_all();
+}

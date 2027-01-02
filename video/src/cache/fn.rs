@@ -341,26 +341,26 @@ fn try_reserve_atomic(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
     }
 }
 
-/// Decrements global and per-project accounting counters after removing an entry of `bytes` belonging to `project_id`.
+/// Prunes zeroed, unreferenced per-project counters from `cache.project_usage` without holding any shard lock.
 ///
 /// # Arguments
 /// - `&VideoWorkspaceCache` - Parent workspace cache.
-/// - `u64` - Owning project identifier.
-/// - `usize` - Exact removed byte count.
-/// - `bool` - True to record this removal in the eviction telemetry counter.
-fn account_removed_entry(
-    cache: &VideoWorkspaceCache,
-    project_id: u64,
-    bytes: usize,
-    count_as_eviction: bool,
-) {
-    let _: usize = cache.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
-    let _: usize = cache.entry_count.fetch_sub(1, Ordering::Relaxed);
-    if let Some(counter) = find_project_counter(cache, project_id) {
-        let _: usize = counter.fetch_sub(bytes, Ordering::AcqRel);
-    }
-    if count_as_eviction {
-        let _: u64 = cache.evictions.fetch_add(1, Ordering::Relaxed);
+/// - `Option<u64>` - Specific `project_id` to prune, or `None` to prune all idle zeroed projects.
+fn prune_unused_project_counters(cache: &VideoWorkspaceCache, specific_pid: Option<u64>) {
+    let mut writer: RwLockWriteGuard<'_, HashMap<u64, Arc<AtomicUsize>>> =
+        cache.project_usage.write().unwrap_or_else(
+            |e: PoisonError<RwLockWriteGuard<'_, HashMap<u64, Arc<AtomicUsize>>>>| e.into_inner(),
+        );
+    if let Some(pid) = specific_pid {
+        if writer.get(&pid).is_some_and(|c: &Arc<AtomicUsize>| {
+            c.load(Ordering::Acquire) == 0 && Arc::strong_count(c) == 1
+        }) {
+            writer.remove(&pid);
+        }
+    } else {
+        writer.retain(|_: &u64, c: &mut Arc<AtomicUsize>| {
+            c.load(Ordering::Acquire) > 0 || Arc::strong_count(c) > 1
+        });
     }
 }
 
@@ -390,12 +390,22 @@ where
         }
     }
     let (victim_shard, victim_key, _): (usize, WorkspaceCacheKey, u64) = best?;
+    let proj_counter_opt: Option<Arc<AtomicUsize>> =
+        find_project_counter(cache, victim_key.project_id);
     let removed: Option<usize> = {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[victim_shard]);
-        shard_remove(&mut guard, victim_key)
+        let rem: Option<usize> = shard_remove(&mut guard, victim_key);
+        if let Some(bytes) = rem {
+            let _: usize = cache.entry_count.fetch_sub(1, Ordering::AcqRel);
+            let _: usize = cache.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            if let Some(counter) = proj_counter_opt.as_ref() {
+                let _: usize = counter.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            let _: u64 = cache.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        rem
     };
-    if let Some(bytes) = removed {
-        account_removed_entry(cache, victim_key.project_id, bytes, true);
+    if removed.is_some() {
         Some(true)
     } else {
         Some(false)
@@ -410,12 +420,12 @@ where
 /// - `usize` - Incoming frame footprint in bytes.
 ///
 /// # Returns
-/// - `bool` - True when eviction progress was made; false when callers should yield briefly.
+/// - `Option<bool>` - `Some(true)` if evicted, `Some(false)` if raced, or `None` when callers should yield briefly.
 fn evict_one_global_fair(
     cache: &VideoWorkspaceCache,
     incoming_pid: u64,
     frame_bytes: usize,
-) -> bool {
+) -> Option<bool> {
     let usage: HashMap<u64, usize> = snapshot_project_usage(cache);
     let mut active_projects: usize = usage.len();
     if !usage.contains_key(&incoming_pid) {
@@ -439,11 +449,11 @@ fn evict_one_global_fair(
         };
         effective > fair_share
     }) {
-        Some(_) => return true,
-        None if has_over_share => return false,
+        Some(made_eviction) => return Some(made_eviction),
+        None if has_over_share => return None,
         None => {}
     }
-    evict_oldest_matching(cache, |_: u64| true).is_some()
+    evict_oldest_matching(cache, |_: u64| true)
 }
 
 /// Constructs an initialized [`VideoWorkspaceCache`] with 16 shards and normalized byte caps.
@@ -544,55 +554,65 @@ pub(crate) fn workspace_cache_insert(
     };
     let target_shard: usize = workspace_shard_index(key);
     let proj_counter: Arc<AtomicUsize> = get_or_create_project_counter(cache, project_id);
-    let removed_existing: Option<usize> = {
+    {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[target_shard]);
-        shard_remove(&mut guard, key)
-    };
-    if let Some(old_bytes) = removed_existing {
-        account_removed_entry(cache, project_id, old_bytes, false);
+        if let Some(old_bytes) = shard_remove(&mut guard, key) {
+            let _: usize = cache.entry_count.fetch_sub(1, Ordering::AcqRel);
+            let _: usize = cache.used_bytes.fetch_sub(old_bytes, Ordering::AcqRel);
+            let _: usize = proj_counter.fetch_sub(old_bytes, Ordering::AcqRel);
+        }
     }
     let mut reserved: bool = false;
-    let mut transient_yields: usize = 0;
-    for _ in 0..MAX_EVICT_RETRIES {
+    let mut stalls: usize = 0;
+    while stalls < MAX_EVICT_STALLS {
         if !try_reserve_atomic(&proj_counter, frame_bytes, cache.max_project_bytes) {
-            if evict_oldest_matching(cache, |pid: u64| pid == project_id).is_some() {
-                continue;
+            match evict_oldest_matching(cache, |pid: u64| pid == project_id) {
+                Some(true) => {
+                    stalls = 0;
+                    continue;
+                }
+                Some(false) => {
+                    stalls += 1;
+                    continue;
+                }
+                None => {
+                    stalls += 1;
+                    thread::yield_now();
+                    continue;
+                }
             }
-            if transient_yields < MAX_TRANSIENT_YIELDS {
-                transient_yields += 1;
-                thread::yield_now();
-                continue;
-            }
-            break;
         }
         if try_reserve_atomic(&cache.used_bytes, frame_bytes, cache.max_bytes) {
             reserved = true;
             break;
         }
         let _: usize = proj_counter.fetch_sub(frame_bytes, Ordering::AcqRel);
-        if evict_one_global_fair(cache, project_id, frame_bytes) {
-            continue;
+        match evict_one_global_fair(cache, project_id, frame_bytes) {
+            Some(true) => {
+                stalls = 0;
+            }
+            Some(false) => {
+                stalls += 1;
+            }
+            None => {
+                stalls += 1;
+                thread::yield_now();
+            }
         }
-        if transient_yields < MAX_TRANSIENT_YIELDS {
-            transient_yields += 1;
-            thread::yield_now();
-            continue;
-        }
-        break;
     }
     if !reserved {
         return false;
     }
     let seq: u64 = cache.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
-    let replaced: Option<usize> = {
+    {
         let mut guard: MutexGuard<'_, CacheShard> = lock_shard(&cache.shards[target_shard]);
-        shard_insert(&mut guard, key, frame, frame_bytes, seq)
-    };
-    if let Some(replaced_bytes) = replaced {
-        let _: usize = cache.used_bytes.fetch_sub(replaced_bytes, Ordering::AcqRel);
-        let _: usize = proj_counter.fetch_sub(replaced_bytes, Ordering::AcqRel);
-    } else {
-        let _: usize = cache.entry_count.fetch_add(1, Ordering::Relaxed);
+        let replaced: Option<usize> = shard_insert(&mut guard, key, frame, frame_bytes, seq);
+        if let Some(replaced_bytes) = replaced {
+            let _: usize = cache.used_bytes.fetch_sub(replaced_bytes, Ordering::AcqRel);
+            let _: usize = proj_counter.fetch_sub(replaced_bytes, Ordering::AcqRel);
+        } else {
+            let _: usize = cache.entry_count.fetch_add(1, Ordering::AcqRel);
+        }
     }
     true
 }
@@ -611,25 +631,27 @@ pub(crate) fn workspace_cache_evict_project(
     project_id: u64,
     min_epoch: Option<u64>,
 ) -> usize {
+    let proj_counter_opt: Option<Arc<AtomicUsize>> = find_project_counter(cache, project_id);
     let mut total_count: usize = 0;
-    let mut total_bytes: usize = 0;
     for shard_mutex in &cache.shards {
-        let (cnt, bytes): (usize, usize) = {
+        let cnt: usize = {
             let mut guard: MutexGuard<'_, CacheShard> = lock_shard(shard_mutex);
-            shard_remove_project(&mut guard, project_id, min_epoch)
+            let (c, b): (usize, usize) = shard_remove_project(&mut guard, project_id, min_epoch);
+            if c > 0 {
+                let _: usize = cache.entry_count.fetch_sub(c, Ordering::AcqRel);
+                let _: usize = cache.used_bytes.fetch_sub(b, Ordering::AcqRel);
+                if let Some(counter) = proj_counter_opt.as_ref() {
+                    let _: usize = counter.fetch_sub(b, Ordering::AcqRel);
+                }
+                let _: u64 = cache.evictions.fetch_add(c as u64, Ordering::Relaxed);
+            }
+            c
         };
         total_count += cnt;
-        total_bytes += bytes;
     }
-    if total_count > 0 {
-        let _: usize = cache.used_bytes.fetch_sub(total_bytes, Ordering::AcqRel);
-        let _: usize = cache.entry_count.fetch_sub(total_count, Ordering::Relaxed);
-        let _: u64 = cache
-            .evictions
-            .fetch_add(total_count as u64, Ordering::Relaxed);
-        if let Some(counter) = find_project_counter(cache, project_id) {
-            let _: usize = counter.fetch_sub(total_bytes, Ordering::AcqRel);
-        }
+    drop(proj_counter_opt);
+    if min_epoch.is_none() {
+        prune_unused_project_counters(cache, Some(project_id));
     }
     total_count
 }
@@ -639,24 +661,17 @@ pub(crate) fn workspace_cache_evict_project(
 /// # Arguments
 /// - `&VideoWorkspaceCache` - Shared workspace cache to clear.
 pub(crate) fn workspace_cache_clear(cache: &VideoWorkspaceCache) {
-    let mut total_count: usize = 0;
-    let mut total_bytes: usize = 0;
-    let mut per_proj: HashMap<u64, usize> = HashMap::new();
     for shard_mutex in &cache.shards {
-        let (cnt, bytes, shard_proj): (usize, usize, HashMap<u64, usize>) = {
+        let shard_proj: HashMap<u64, usize> = {
             let mut guard: MutexGuard<'_, CacheShard> = lock_shard(shard_mutex);
-            shard_drain_all(&mut guard)
+            let (c, b, per_proj): (usize, usize, HashMap<u64, usize>) = shard_drain_all(&mut guard);
+            if c > 0 {
+                let _: usize = cache.entry_count.fetch_sub(c, Ordering::AcqRel);
+                let _: usize = cache.used_bytes.fetch_sub(b, Ordering::AcqRel);
+            }
+            per_proj
         };
-        total_count += cnt;
-        total_bytes += bytes;
         for (pid, b) in shard_proj {
-            *per_proj.entry(pid).or_insert(0) += b;
-        }
-    }
-    if total_count > 0 {
-        let _: usize = cache.used_bytes.fetch_sub(total_bytes, Ordering::AcqRel);
-        let _: usize = cache.entry_count.fetch_sub(total_count, Ordering::Relaxed);
-        for (pid, b) in per_proj {
             if let Some(counter) = find_project_counter(cache, pid) {
                 let _: usize = counter.fetch_sub(b, Ordering::AcqRel);
             }
@@ -665,6 +680,7 @@ pub(crate) fn workspace_cache_clear(cache: &VideoWorkspaceCache) {
     cache.hits.store(0, Ordering::Relaxed);
     cache.misses.store(0, Ordering::Relaxed);
     cache.evictions.store(0, Ordering::Relaxed);
+    prune_unused_project_counters(cache, None);
 }
 
 /// Reads current atomic resident bytes for `project_id`.
