@@ -221,11 +221,12 @@ fn sample_liquify_px(
             let a10: f64 = p10[3] * w10;
             let a01: f64 = p01[3] * w01;
             let a11: f64 = p11[3] * w11;
-            let a: f64 = (a00 + a10 + a01 + a11).clamp(0.0, 1.0);
-            if a <= 1.0e-6 {
+            let a_sum: f64 = a00 + a10 + a01 + a11;
+            if a_sum <= 1.0e-6 {
                 return [0.0; 4];
             }
-            let inv_a: f64 = 1.0 / a;
+            let inv_a: f64 = 1.0 / a_sum;
+            let a: f64 = a_sum.clamp(0.0, 1.0);
             [
                 saturate_f64_to_f32(
                     (p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a,
@@ -264,11 +265,11 @@ fn sample_liquify_px(
                     acc[c] += row_acc[c] * wj;
                 }
             }
-            let a: f64 = acc[3].clamp(0.0, 1.0);
-            if a <= 1.0e-6 {
+            if acc[3] <= 1.0e-6 {
                 return [0.0; 4];
             }
-            let inv_a: f64 = 1.0 / a;
+            let inv_a: f64 = 1.0 / acc[3];
+            let a: f64 = acc[3].clamp(0.0, 1.0);
             [
                 saturate_f64_to_f32(acc[0] * inv_a),
                 saturate_f64_to_f32(acc[1] * inv_a),

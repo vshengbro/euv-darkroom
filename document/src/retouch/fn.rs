@@ -2263,19 +2263,60 @@ pub(crate) fn apply_clone_stamp_stroke(
                     continue;
                 }
                 let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(x, y).0;
-                let cur: [f64; 4] = sanitize_retouch_px(*dst);
-                let blend_w: f64 = (eff * s_px[3]).clamp(0.0, 1.0);
-                let inv_w: f64 = 1.0 - blend_w;
-                for c in 0..3 {
-                    dst[c] = saturate_f64_to_f32(cur[c] * inv_w + s_px[c] * blend_w);
-                }
-                if !lock_alpha && cur[3] < s_px[3] {
-                    dst[3] = (cur[3] + (s_px[3] - cur[3]) * eff).clamp(0.0, 1.0) as f32;
-                }
+                blend_retouch_straight_over(
+                    dst,
+                    [s_px[0], s_px[1], s_px[2]],
+                    s_px[3],
+                    eff,
+                    lock_alpha,
+                );
             }
         }
     }
     Ok(())
+}
+
+/// Composites straight-alpha retouch RGB onto a destination pixel using Porter-Duff source-over.
+///
+/// # Arguments
+///
+/// - `&mut [f32; 4]` - Destination pixel modified in place.
+/// - `[f64; 3]` - Source straight RGB values in `f64`.
+/// - `f64` - Source pixel alpha in `0..=1`.
+/// - `f64` - Effective brush coverage in `0..=1`.
+/// - `bool` - Whether destination alpha is locked against modification.
+fn blend_retouch_straight_over(
+    dst: &mut [f32; 4],
+    src_rgb: [f64; 3],
+    src_alpha: f64,
+    eff: f64,
+    lock_alpha: bool,
+) {
+    let sa: f64 = (eff * src_alpha).clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let cur: [f64; 4] = sanitize_retouch_px(*dst);
+    if lock_alpha {
+        if cur[3] <= 1.0e-6 {
+            return;
+        }
+        let inv_sa: f64 = 1.0 - sa;
+        for c in 0..3 {
+            dst[c] = saturate_f64_to_f32(cur[c] * inv_sa + src_rgb[c] * sa);
+        }
+        return;
+    }
+    let da_inv: f64 = cur[3] * (1.0 - sa);
+    let out_a: f64 = (sa + da_inv).clamp(0.0, 1.0);
+    if out_a <= 1.0e-6 {
+        return;
+    }
+    let inv_out: f64 = 1.0 / out_a;
+    for c in 0..3 {
+        dst[c] = saturate_f64_to_f32((src_rgb[c] * sa + cur[c] * da_inv) * inv_out);
+    }
+    dst[3] = out_a as f32;
 }
 
 /// Applies multi-dab aligned or non-aligned Poisson seamless Healing Brush strokes onto the active layer.
@@ -2380,11 +2421,22 @@ pub(crate) fn apply_healing_brush_stroke(
                 });
                 let d_px: [f64; 4] =
                     sanitize_retouch_px(target_img.get_pixel(x as u32, y as u32).0);
+                let ref_px: [f64; 4] = if d_px[3] > 0.0 {
+                    d_px
+                } else if cfg.get_sample_all() {
+                    sanitize_retouch_px(sample_img.get_pixel(x as u32, y as u32).0)
+                } else {
+                    d_px
+                };
                 if let Some(s_px) = s_opt {
                     if weight_map[idx] > 0.0 && sel > 0.0 && s_px[3] > 0.0 {
                         interior[idx] = true;
-                    } else if s_px[3] > 0.0 && d_px[3] > 0.0 {
-                        boundary[idx] = [d_px[0] - s_px[0], d_px[1] - s_px[1], d_px[2] - s_px[2]];
+                    } else if s_px[3] > 0.0 && ref_px[3] > 0.0 {
+                        boundary[idx] = [
+                            ref_px[0] - s_px[0],
+                            ref_px[1] - s_px[1],
+                            ref_px[2] - s_px[2],
+                        ];
                     }
                 } else {
                     let clamped_sx: f32 = sx.clamp(0.0, (w - 1) as f32);
@@ -2392,10 +2444,13 @@ pub(crate) fn apply_healing_brush_stroke(
                     if let Some(cs_px) =
                         sample_retouch_bilinear_f64(&sample_img, clamped_sx, clamped_sy)
                         && cs_px[3] > 0.0
-                        && d_px[3] > 0.0
+                        && ref_px[3] > 0.0
                     {
-                        boundary[idx] =
-                            [d_px[0] - cs_px[0], d_px[1] - cs_px[1], d_px[2] - cs_px[2]];
+                        boundary[idx] = [
+                            ref_px[0] - cs_px[0],
+                            ref_px[1] - cs_px[1],
+                            ref_px[2] - cs_px[2],
+                        ];
                     }
                 }
             }
@@ -2424,17 +2479,9 @@ pub(crate) fn apply_healing_brush_stroke(
                     continue;
                 }
                 let u: [f64; 3] = offset_field[idx];
+                let healed: [f64; 3] = [s_px[0] + u[0], s_px[1] + u[1], s_px[2] + u[2]];
                 let dst: &mut [f32; 4] = &mut target_img.get_pixel_mut(x, y).0;
-                let cur: [f64; 4] = sanitize_retouch_px(*dst);
-                let blend_w: f64 = (eff * s_px[3]).clamp(0.0, 1.0);
-                let inv_w: f64 = 1.0 - blend_w;
-                for c in 0..3 {
-                    let healed: f64 = s_px[c] + u[c];
-                    dst[c] = saturate_f64_to_f32(cur[c] * inv_w + healed * blend_w);
-                }
-                if !lock_alpha && cur[3] < s_px[3] {
-                    dst[3] = (cur[3] + (s_px[3] - cur[3]) * eff).clamp(0.0, 1.0) as f32;
-                }
+                blend_retouch_straight_over(dst, healed, s_px[3], eff, lock_alpha);
             }
         }
     }

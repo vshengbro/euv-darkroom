@@ -747,3 +747,149 @@ fn perf_benchmark_wave4_liquify_freq_sep_healing_and_opaque_bounds() {
         "[ps-engine w4 bench] liquify_1k({fw}x{fh})={liq_1k_ms:.2}ms liquify_2k({w}x{h})={liq_ms:.2}ms opaque_bounds({w}x{h})={bbox_ms:.3}ms freq_sep({fw}x{fh},r8)={fs_ms:.2}ms heal_stroke={heal_ms:.2}ms"
     );
 }
+
+#[test]
+fn clone_and_heal_strokes_on_transparent_layer_preserve_straight_alpha_without_dark_fringe() {
+    let bg_color: [f32; 4] = [1.0, 0.2, 0.1, 1.0];
+    let bg: Rgba32FImage = Rgba32FImage::from_pixel(48, 48, Rgba(bg_color));
+    let blank: Rgba32FImage = Rgba32FImage::from_pixel(48, 48, Rgba([0.0; 4]));
+    let hidden_rgb: Rgba32FImage = Rgba32FImage::from_pixel(48, 48, Rgba([0.0, 0.0, 1.0, 0.0]));
+    let cases: [(f32, f32, bool); 4] = [
+        (1.0, 0.5, false),
+        (0.0, 1.0, false),
+        (1.0, 0.5, true),
+        (0.0, 1.0, true),
+    ];
+    for (hardness, opacity, is_heal) in cases {
+        for retouch_seed in [&blank, &hidden_rgb] {
+            let mut doc: Document = Document::new(bg.clone()).unwrap();
+            doc.edit(Edit::Add("Retouch".into(), retouch_seed.clone()))
+                .unwrap();
+            let cfg: StampStrokeConfig =
+                StampStrokeConfig::new((12.0, 24.0), 8.0, hardness, opacity, 0.2, true, true);
+            let edit: Edit = if is_heal {
+                Edit::HealingBrushStroke(vec![vec![(28.0, 24.0), (34.0, 24.0)]], cfg)
+            } else {
+                Edit::CloneStampStroke(vec![vec![(28.0, 24.0), (34.0, 24.0)]], cfg)
+            };
+            doc.edit(edit).unwrap();
+            let retouch_px: [f32; 4] = doc.active_image().get_pixel(28, 24).0;
+            assert!(retouch_px[3] > 0.45, "retouch alpha missing");
+            for c in 0..3 {
+                assert!(
+                    (retouch_px[c] - bg_color[c]).abs() < 1.0e-4,
+                    "straight RGB darkened: got={} expected={}",
+                    retouch_px[c],
+                    bg_color[c]
+                );
+            }
+            let rendered: Rgba32FImage = doc.render();
+            let max_err: f32 = max_img_diff(&rendered, &bg);
+            assert!(max_err < 1.0e-4, "composite dark fringe max_err={max_err}");
+        }
+    }
+    let semi_dst_color: [f32; 4] = [0.0, 0.8, 0.4, 0.5];
+    let mut semi_doc: Document = Document::new(bg.clone()).unwrap();
+    semi_doc
+        .edit(Edit::Add(
+            "Semi".into(),
+            Rgba32FImage::from_pixel(48, 48, Rgba(semi_dst_color)),
+        ))
+        .unwrap();
+    semi_doc
+        .edit(Edit::CloneStampStroke(
+            vec![vec![(28.0, 24.0)]],
+            StampStrokeConfig::new((12.0, 24.0), 6.0, 1.0, 0.5, 0.25, true, true),
+        ))
+        .unwrap();
+    let expected_src: [f32; 4] = [0.5, 0.5, 0.25, 1.0];
+    let sa: f32 = 0.5;
+    let da_inv: f32 = 0.5 * (1.0 - sa);
+    let out_a: f32 = sa + da_inv;
+    let semi_px: [f32; 4] = semi_doc.active_image().get_pixel(28, 24).0;
+    assert!((semi_px[3] - out_a).abs() < 1.0e-4);
+    for c in 0..3 {
+        let exp_c: f32 = (expected_src[c] * sa + semi_dst_color[c] * da_inv) / out_a;
+        assert!(
+            (semi_px[c] - exp_c).abs() < 1.0e-4,
+            "source-over mismatch c={c}: got={} exp={exp_c}",
+            semi_px[c]
+        );
+    }
+    let mut lock_doc: Document = Document::new(bg).unwrap();
+    lock_doc
+        .edit(Edit::Add("Locked".into(), blank.clone()))
+        .unwrap();
+    lock_doc.edit(Edit::SetLockAlpha(true)).unwrap();
+    lock_doc
+        .edit(Edit::CloneStampStroke(
+            vec![vec![(28.0, 24.0)]],
+            StampStrokeConfig::new((12.0, 24.0), 6.0, 1.0, 0.5, 0.25, true, true),
+        ))
+        .unwrap();
+    assert_eq!(lock_doc.active_image().get_pixel(28, 24).0, [0.0; 4]);
+    let split_bg: Rgba32FImage = Rgba32FImage::from_fn(48, 48, |x: u32, _y: u32| {
+        if x < 24 {
+            Rgba([0.2, 0.2, 0.2, 1.0])
+        } else {
+            Rgba([0.8, 0.8, 0.8, 1.0])
+        }
+    });
+    let mut heal_doc: Document = Document::new(split_bg.clone()).unwrap();
+    heal_doc.edit(Edit::Add("Retouch".into(), blank)).unwrap();
+    heal_doc
+        .edit(Edit::HealingBrushStroke(
+            vec![vec![(36.0, 24.0)]],
+            StampStrokeConfig::new((12.0, 24.0), 6.0, 0.5, 0.8, 0.25, true, true),
+        ))
+        .unwrap();
+    let healed_px: [f32; 4] = heal_doc.active_image().get_pixel(36, 24).0;
+    assert!(healed_px[3] > 0.75);
+    for ch in healed_px.iter().take(3) {
+        assert!((*ch - 0.8).abs() < 1.0e-3);
+    }
+    assert!(max_img_diff(&heal_doc.render(), &split_bg) < 1.0e-3);
+}
+
+#[test]
+fn liquify_bicubic_unpremultiplies_by_unclamped_alpha_without_edge_halo() {
+    let solid: [f32; 4] = [0.8, 0.4, 0.2, 1.0];
+    let img: Rgba32FImage = Rgba32FImage::from_fn(48, 48, |x: u32, y: u32| {
+        if (12..36).contains(&x) && (12..36).contains(&y) {
+            Rgba(solid)
+        } else {
+            Rgba([0.0; 4])
+        }
+    });
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+        ResampleFilter::Lanczos3,
+    ] {
+        let mut doc: Document = Document::new(img.clone()).unwrap();
+        doc.edit(Edit::ApplyLiquify(
+            vec![LiquifyStroke::new(
+                vec![(24.0, 24.0), (30.0, 24.0)],
+                LiquifyMode::ForwardWarp,
+                14.0,
+                0.7,
+                0.85,
+            )],
+            filter,
+        ))
+        .unwrap();
+        let mut max_rgb_dev: f32 = 0.0;
+        for px in doc.active_image().pixels() {
+            assert!((0.0..=1.0).contains(&px.0[3]));
+            if px.0[3] > 1.0e-3 {
+                for c in 0..3 {
+                    max_rgb_dev = max_rgb_dev.max((px.0[c] - solid[c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_rgb_dev < 1.0e-4,
+            "edge halo filter={filter:?} max_rgb_dev={max_rgb_dev}"
+        );
+    }
+}
