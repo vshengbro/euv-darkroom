@@ -140,6 +140,43 @@ pub(crate) fn blend_from_id(id: u8) -> Result<Blend, String> {
     }
 }
 
+/// Maps a [`ResampleFilter`] to a stable v4 codec identifier.
+///
+/// # Arguments
+///
+/// - `ResampleFilter` - Filter variant.
+///
+/// # Returns
+///
+/// - `u8` - Stable filter identifier.
+pub(crate) fn resample_filter_id(filter: ResampleFilter) -> u8 {
+    match filter {
+        ResampleFilter::Nearest => 0,
+        ResampleFilter::Bilinear => 1,
+        ResampleFilter::Bicubic => 2,
+        ResampleFilter::Lanczos3 => 3,
+    }
+}
+
+/// Maps a v4 codec identifier back to [`ResampleFilter`].
+///
+/// # Arguments
+///
+/// - `u8` - Encoded filter identifier.
+///
+/// # Returns
+///
+/// - `Result<ResampleFilter, String>` - Decoded filter or metadata error.
+pub(crate) fn resample_filter_from_id(id: u8) -> Result<ResampleFilter, String> {
+    match id {
+        0 => Ok(ResampleFilter::Nearest),
+        1 => Ok(ResampleFilter::Bilinear),
+        2 => Ok(ResampleFilter::Bicubic),
+        3 => Ok(ResampleFilter::Lanczos3),
+        _ => Err(ERROR_V4_METADATA.to_owned()),
+    }
+}
+
 /// Check whether a document snapshot requires the v4 extended project format.
 ///
 /// # Arguments
@@ -148,9 +185,15 @@ pub(crate) fn blend_from_id(id: u8) -> Result<Blend, String> {
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when any layer or channel uses v4-only features.
+/// - `bool` - `true` when any layer, channel, group, or layout metadata uses v4-only features.
 pub(crate) fn requires_v4(state: &State) -> bool {
-    if !state.get_channels().is_empty() || !state.get_groups().is_empty() {
+    if !state.get_channels().is_empty()
+        || !state.get_groups().is_empty()
+        || !state.get_guides().is_empty()
+        || state.get_grid() != GridConfig::default()
+        || !state.get_artboards().is_empty()
+        || !state.get_slices().is_empty()
+    {
         return true;
     }
     state.get_layers().iter().any(|layer: &Layer| {
@@ -166,6 +209,10 @@ pub(crate) fn requires_v4(state: &State) -> bool {
             || layer.get_group_id().is_some()
             || layer.get_adjustment().is_some()
             || layer.get_style().is_some()
+            || layer.get_shape().is_some()
+            || layer.get_vector_mask().is_some()
+            || layer.get_text_layer().is_some()
+            || layer.get_smart_object().is_some()
     })
 }
 

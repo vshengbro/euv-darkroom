@@ -494,3 +494,663 @@ pub(crate) fn apply_edge_refine_selection(
     state.set_selection(Some(Arc::from(refined)));
     Ok(())
 }
+
+/// Removes background color fringe along semi-transparent or masked edges of the active layer.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `f32` - Decontamination strength in `0..=1`.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_edge_decontaminate(state: &mut State, amount: f32) -> Result<(), String> {
+    if !amount.is_finite() || !(0.0..=1.0).contains(&amount) {
+        return Err(ERROR_DECONTAMINATE_AMOUNT.to_owned());
+    }
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    if amount == 0.0 {
+        return Ok(());
+    }
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let n: usize = w * h;
+    let src_raw: Vec<f32> = state.get_layers()[active].source_image().as_raw().to_vec();
+    let src_px: &[[f32; 4]] = src_raw.as_chunks::<4>().0;
+    let mask_opt: Option<Vec<f32>> =
+        state.get_layers()[active].effective_mask_plane((w_u32, h_u32));
+    let sel_opt: Option<Arc<[f32]>> = state.get_selection_arc();
+    let mut eff: Vec<f32> = vec![0.0; n];
+    for i in 0..n {
+        let raw_a: f32 = if src_px[i][3].is_finite() {
+            src_px[i][3]
+        } else {
+            0.0
+        };
+        let mut a: f32 = raw_a.clamp(0.0, 1.0);
+        if let Some(mask) = mask_opt.as_ref() {
+            let m: f32 = if mask[i].is_finite() { mask[i] } else { 0.0 };
+            a *= m.clamp(0.0, 1.0);
+        } else if let Some(sel) = sel_opt.as_ref() {
+            let s: f32 = if sel[i].is_finite() { sel[i] } else { 0.0 };
+            a *= s.clamp(0.0, 1.0);
+        }
+        eff[i] = a;
+    }
+    let mut fg_r: Vec<f32> = vec![0.0; n];
+    let mut fg_g: Vec<f32> = vec![0.0; n];
+    let mut fg_b: Vec<f32> = vec![0.0; n];
+    let mut fg_w: Vec<f32> = vec![0.0; n];
+    for i in 0..n {
+        if eff[i] >= 0.85 {
+            let wt: f32 = eff[i];
+            let r: f32 = if src_px[i][0].is_finite() {
+                src_px[i][0]
+            } else {
+                0.0
+            };
+            let g: f32 = if src_px[i][1].is_finite() {
+                src_px[i][1]
+            } else {
+                0.0
+            };
+            let b: f32 = if src_px[i][2].is_finite() {
+                src_px[i][2]
+            } else {
+                0.0
+            };
+            fg_r[i] = r * wt;
+            fg_g[i] = g * wt;
+            fg_b[i] = b * wt;
+            fg_w[i] = wt;
+        }
+    }
+    let r_local: usize = 8.min(w.max(h));
+    let blur_r: Vec<f32> = box_mean_plane(&fg_r, w, h, r_local);
+    let blur_g: Vec<f32> = box_mean_plane(&fg_g, w, h, r_local);
+    let blur_b: Vec<f32> = box_mean_plane(&fg_b, w, h, r_local);
+    let blur_w: Vec<f32> = box_mean_plane(&fg_w, w, h, r_local);
+    let img: &mut Rgba32FImage = Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    img.as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, px): (usize, &mut [f32; 4])| {
+            let e: f32 = eff[i];
+            if e <= 0.01 || e >= 0.98 {
+                return;
+            }
+            let wt: f32 = blur_w[i];
+            if wt <= 1.0e-5 {
+                return;
+            }
+            let inv_w: f32 = 1.0 / wt;
+            let pure: [f32; 3] = [blur_r[i] * inv_w, blur_g[i] * inv_w, blur_b[i] * inv_w];
+            let mix_w: f32 = (((0.98 - e) / 0.97).clamp(0.0, 1.0) * amount).clamp(0.0, 1.0);
+            for c in 0..3 {
+                let cur: f32 = if px[c].is_finite() { px[c] } else { pure[c] };
+                px[c] = cur + (pure[c] - cur) * mix_w;
+            }
+        });
+    Ok(())
+}
+
+/// Runs stroke-seeded OKLab edge-aware region growing (Photoshop Quick Select).
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&[(f32, f32)]` - Brush stroke polyline vertices.
+/// - `f32` - Brush seed radius in pixels (`0.5..=256`).
+/// - `SelectionOp` - Combination mode against existing selection.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_quick_select(
+    state: &mut State,
+    points: &[(f32, f32)],
+    radius: f32,
+    op: SelectionOp,
+) -> Result<(), String> {
+    if points.is_empty()
+        || points.len() > MAX_STROKE_POINTS
+        || !radius.is_finite()
+        || !(0.5..=MAX_RETOUCH_RADIUS).contains(&radius)
+        || points
+            .iter()
+            .any(|p: &(f32, f32)| !p.0.is_finite() || !p.1.is_finite())
+    {
+        return Err(ERROR_QUICK_SELECT_PARAMS.to_owned());
+    }
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let n: usize = w * h;
+    let rendered: Rgba32FImage = state.render_all();
+    let px_slice: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
+    let lab: Vec<[f32; 3]> = px_slice
+        .par_iter()
+        .map(|p: &[f32; 4]| {
+            let r: f32 = if p[0].is_finite() {
+                p[0].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let g: f32 = if p[1].is_finite() {
+                p[1].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let b: f32 = if p[2].is_finite() {
+                p[2].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            ColorMath::linear_to_oklab([r, g, b])
+        })
+        .collect();
+    let mut visited: Vec<u8> = vec![0; n];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let r_sq: f32 = radius * radius;
+    let mut sum_lab: [f64; 3] = [0.0; 3];
+    let mut sum_sq: [f64; 3] = [0.0; 3];
+    let mut seed_cnt: f64 = 0.0;
+    for y in 0..h {
+        let py: f32 = y as f32 + 0.5;
+        for x in 0..w {
+            let px: f32 = x as f32 + 0.5;
+            let mut hit: bool = false;
+            if points.len() == 1 {
+                let dx: f32 = px - points[0].0;
+                let dy: f32 = py - points[0].1;
+                hit = dx * dx + dy * dy <= r_sq;
+            } else {
+                for seg in points.windows(2) {
+                    if point_segment_dist_sq(px, py, seg[0], seg[1]) <= r_sq {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if hit {
+                let idx: usize = y * w + x;
+                visited[idx] = 1;
+                queue.push_back((x, y));
+                let l: [f32; 3] = lab[idx];
+                for c in 0..3 {
+                    let v: f64 = f64::from(l[c]);
+                    sum_lab[c] += v;
+                    sum_sq[c] += v * v;
+                }
+                seed_cnt += 1.0;
+            }
+        }
+    }
+    if seed_cnt == 0.0 {
+        return Err(ERROR_QUICK_SELECT_PARAMS.to_owned());
+    }
+    let mut mean: [f32; 3] = [0.0; 3];
+    let mut std_inv: [f32; 3] = [0.0; 3];
+    for c in 0..3 {
+        let m: f64 = sum_lab[c] / seed_cnt;
+        let var: f64 = (sum_sq[c] / seed_cnt - m * m).max(0.0);
+        let sd: f32 = (var.sqrt() as f32).max(0.045);
+        mean[c] = m as f32;
+        std_inv[c] = 1.0 / sd;
+    }
+    let edge_thresh_sq: f32 = 0.13 * 0.13;
+    let model_thresh_sq: f32 = 2.6 * 2.6;
+    while let Some((x, y)) = queue.pop_front() {
+        let cur_lab: [f32; 3] = lab[y * w + x];
+        let neighbors: [(usize, usize); 4] = [
+            (x.saturating_sub(1), y),
+            ((x + 1).min(w - 1), y),
+            (x, y.saturating_sub(1)),
+            (x, (y + 1).min(h - 1)),
+        ];
+        for (nx, ny) in neighbors {
+            let ni: usize = ny * w + nx;
+            if visited[ni] != 0 {
+                continue;
+            }
+            let nb_lab: [f32; 3] = lab[ni];
+            let edge_sq: f32 = (nb_lab[0] - cur_lab[0]).powi(2)
+                + (nb_lab[1] - cur_lab[1]).powi(2)
+                + (nb_lab[2] - cur_lab[2]).powi(2);
+            if edge_sq > edge_thresh_sq {
+                continue;
+            }
+            let model_sq: f32 = ((nb_lab[0] - mean[0]) * std_inv[0]).powi(2)
+                + ((nb_lab[1] - mean[1]) * std_inv[1]).powi(2)
+                + ((nb_lab[2] - mean[2]) * std_inv[2]).powi(2);
+            if model_sq <= model_thresh_sq {
+                visited[ni] = 1;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+    let raw_sel: Vec<f32> = visited
+        .par_iter()
+        .map(|&v: &u8| if v != 0 { 1.0 } else { 0.0 })
+        .collect();
+    let guide: Vec<f32> = px_slice
+        .par_iter()
+        .map(|p: &[f32; 4]| {
+            let r: f32 = if p[0].is_finite() {
+                p[0].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let g: f32 = if p[1].is_finite() {
+                p[1].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let b: f32 = if p[2].is_finite() {
+                p[2].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            ColorMath::luminance([r, g, b]).clamp(0.0, 4.0)
+        })
+        .collect();
+    let refined: Vec<f32> = guided_filter_pass(&guide, &raw_sel, w, h, 2, 0.01);
+    let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), refined, op)?;
+    state.set_selection(Some(Arc::from(merged)));
+    Ok(())
+}
+
+/// Fits a 3-component diagonal-covariance OKLab GMM over weighted samples via deterministic k-means.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - OKLab pixel array.
+/// - `&[f32]` - Per-pixel membership weights in `0..=1`.
+/// - `bool` - `true` for foreground (`w`), `false` for background (`1 - w`).
+///
+/// # Returns
+///
+/// - `[([f32; 3], [f32; 3], f32); 3]` - Three `(mean, inv_var, log_weight)` Gaussian components.
+fn fit_oklab_gmm3(
+    lab: &[[f32; 3]],
+    weights: &[f32],
+    foreground: bool,
+) -> [([f32; 3], [f32; 3], f32); 3] {
+    let mut indices: Vec<usize> = Vec::new();
+    for (i, &w) in weights.iter().enumerate() {
+        let p: f32 = if foreground { w } else { 1.0 - w };
+        if p > 0.35 {
+            indices.push(i);
+        }
+    }
+    if indices.is_empty() {
+        return [([0.5, 0.0, 0.0], [10.0; 3], 0.0); 3];
+    }
+    let mut centers: [[f32; 3]; 3] = [
+        lab[indices[0]],
+        lab[indices[indices.len() / 2]],
+        lab[indices[indices.len() - 1]],
+    ];
+    let mut assign: Vec<usize> = vec![0; indices.len()];
+    for _ in 0..6 {
+        let mut sums: [[f64; 3]; 3] = [[0.0; 3]; 3];
+        let mut cnts: [f64; 3] = [0.0; 3];
+        for (pos, &idx) in indices.iter().enumerate() {
+            let v: [f32; 3] = lab[idx];
+            let mut best_k: usize = 0;
+            let mut best_d: f32 = f32::MAX;
+            for (k, ctr) in centers.iter().enumerate() {
+                let d: f32 =
+                    (v[0] - ctr[0]).powi(2) + (v[1] - ctr[1]).powi(2) + (v[2] - ctr[2]).powi(2);
+                if d < best_d {
+                    best_d = d;
+                    best_k = k;
+                }
+            }
+            assign[pos] = best_k;
+            let wt: f64 = f64::from(if foreground {
+                weights[idx]
+            } else {
+                1.0 - weights[idx]
+            });
+            for c in 0..3 {
+                sums[best_k][c] += f64::from(v[c]) * wt;
+            }
+            cnts[best_k] += wt;
+        }
+        for k in 0..3 {
+            if cnts[k] > 1.0e-5 {
+                for c in 0..3 {
+                    centers[k][c] = (sums[k][c] / cnts[k]) as f32;
+                }
+            }
+        }
+    }
+    let mut vars: [[f64; 3]; 3] = [[0.0; 3]; 3];
+    let mut cnts: [f64; 3] = [0.0; 3];
+    let mut total_w: f64 = 0.0;
+    for (pos, &idx) in indices.iter().enumerate() {
+        let k: usize = assign[pos];
+        let v: [f32; 3] = lab[idx];
+        let wt: f64 = f64::from(if foreground {
+            weights[idx]
+        } else {
+            1.0 - weights[idx]
+        });
+        for c in 0..3 {
+            let diff: f64 = f64::from(v[c] - centers[k][c]);
+            vars[k][c] += diff * diff * wt;
+        }
+        cnts[k] += wt;
+        total_w += wt;
+    }
+    let mut out: [([f32; 3], [f32; 3], f32); 3] = [([0.0; 3], [1.0; 3], -10.0); 3];
+    for k in 0..3 {
+        if cnts[k] > 1.0e-5 {
+            let mut inv_v: [f32; 3] = [0.0; 3];
+            let mut log_det: f32 = 0.0;
+            for c in 0..3 {
+                let var: f32 = ((vars[k][c] / cnts[k]) as f32).max(0.0025);
+                inv_v[c] = 1.0 / var;
+                log_det += var.ln();
+            }
+            let log_pi: f32 = ((cnts[k] / total_w.max(1.0e-5)) as f32).max(1.0e-4).ln();
+            out[k] = (centers[k], inv_v, log_pi - 0.5 * log_det);
+        }
+    }
+    out
+}
+
+/// Evaluates the maximum-component log-likelihood of an OKLab pixel under a 3-component GMM.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - Pixel OKLab color.
+/// - `&[([f32; 3], [f32; 3], f32); 3]` - Fitted GMM components.
+///
+/// # Returns
+///
+/// - `f32` - Component log-likelihood score.
+fn eval_oklab_gmm3(v: [f32; 3], gmm: &[([f32; 3], [f32; 3], f32); 3]) -> f32 {
+    let mut best: f32 = -1.0e9;
+    for &(mean, inv_v, log_norm) in gmm {
+        let quad: f32 = (v[0] - mean[0]).powi(2) * inv_v[0]
+            + (v[1] - mean[1]).powi(2) * inv_v[1]
+            + (v[2] - mean[2]).powi(2) * inv_v[2];
+        let ll: f32 = log_norm - 0.5 * quad;
+        if ll > best {
+            best = ll;
+        }
+    }
+    best
+}
+
+/// Segments the foreground subject automatically via border-prior saliency and iterative GrabCut/GMM.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_select_subject(state: &mut State) -> Result<(), String> {
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let rendered: Rgba32FImage = state.render_all();
+    let px_full: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
+    let max_dim: usize = w.max(h);
+    let (sw, sh): (usize, usize) = if max_dim > SUBJECT_WORK_MAX_EDGE {
+        let scale: f32 = SUBJECT_WORK_MAX_EDGE as f32 / max_dim as f32;
+        (
+            ((w as f32 * scale).round() as usize).max(8),
+            ((h as f32 * scale).round() as usize).max(8),
+        )
+    } else {
+        (w, h)
+    };
+    let sn: usize = sw * sh;
+    let mut lab: Vec<[f32; 3]> = vec![[0.0; 3]; sn];
+    for sy in 0..sh {
+        let fy: usize = (sy * h / sh).min(h - 1);
+        for sx in 0..sw {
+            let fx: usize = (sx * w / sw).min(w - 1);
+            let p: [f32; 4] = px_full[fy * w + fx];
+            let r: f32 = if p[0].is_finite() {
+                p[0].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let g: f32 = if p[1].is_finite() {
+                p[1].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let b: f32 = if p[2].is_finite() {
+                p[2].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            lab[sy * sw + sx] = ColorMath::linear_to_oklab([r, g, b]);
+        }
+    }
+    let border_m: usize = (sw.min(sh) / 14).max(1);
+    let mut border_labs: Vec<[f32; 3]> = Vec::new();
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let on_border_x: bool = sx < border_m || sx + border_m >= sw;
+            let on_border_y: bool = sy < border_m || sy + border_m >= sh;
+            if on_border_x || on_border_y {
+                border_labs.push(lab[sy * sw + sx]);
+            }
+        }
+    }
+    let mut bg_proto: [[f32; 3]; 4] = [[0.0; 3]; 4];
+    if !border_labs.is_empty() {
+        let len: usize = border_labs.len();
+        for (k, slot) in bg_proto.iter_mut().enumerate() {
+            *slot = border_labs[(k * len) / 4];
+        }
+        for _ in 0..8 {
+            let mut sums: [[f64; 3]; 4] = [[0.0; 3]; 4];
+            let mut cnts: [f64; 4] = [0.0; 4];
+            for &v in &border_labs {
+                let mut best_k: usize = 0;
+                let mut best_d: f32 = f32::MAX;
+                for (k, ctr) in bg_proto.iter().enumerate() {
+                    let d: f32 =
+                        (v[0] - ctr[0]).powi(2) + (v[1] - ctr[1]).powi(2) + (v[2] - ctr[2]).powi(2);
+                    if d < best_d {
+                        best_d = d;
+                        best_k = k;
+                    }
+                }
+                for c in 0..3 {
+                    sums[best_k][c] += f64::from(v[c]);
+                }
+                cnts[best_k] += 1.0;
+            }
+            for k in 0..4 {
+                if cnts[k] > 0.0 {
+                    for c in 0..3 {
+                        bg_proto[k][c] = (sums[k][c] / cnts[k]) as f32;
+                    }
+                }
+            }
+        }
+    }
+    let mut sal: Vec<f32> = vec![0.0; sn];
+    let mut max_sal: f32 = 1.0e-5;
+    for sy in 0..sh {
+        let ny: f32 = (sy as f32 + 0.5) / sh as f32 * 2.0 - 1.0;
+        for sx in 0..sw {
+            let nx: f32 = (sx as f32 + 0.5) / sw as f32 * 2.0 - 1.0;
+            let v: [f32; 3] = lab[sy * sw + sx];
+            let mut min_d: f32 = f32::MAX;
+            for ctr in &bg_proto {
+                let d: f32 =
+                    ((v[0] - ctr[0]).powi(2) + (v[1] - ctr[1]).powi(2) + (v[2] - ctr[2]).powi(2))
+                        .sqrt();
+                min_d = min_d.min(d);
+            }
+            let center_prior: f32 = 0.55 + 0.45 * (-(nx * nx + ny * ny) / 0.9).exp();
+            let s: f32 = min_d * center_prior;
+            sal[sy * sw + sx] = s;
+            max_sal = max_sal.max(s);
+        }
+    }
+    let mut sal_mean: f64 = 0.0;
+    for s in &mut sal {
+        *s /= max_sal;
+        sal_mean += f64::from(*s);
+    }
+    let thresh: f32 = ((sal_mean / sn as f64) as f32 * 1.15).clamp(0.18, 0.55);
+    let mut prob: Vec<f32> = vec![0.0; sn];
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let idx: usize = sy * sw + sx;
+            let is_outer: bool = sx == 0 || sy == 0 || sx + 1 == sw || sy + 1 == sh;
+            prob[idx] = if is_outer {
+                0.0
+            } else if sal[idx] >= thresh {
+                1.0
+            } else {
+                0.0
+            };
+        }
+    }
+    let mut edge_sum: f64 = 0.0;
+    let mut edge_cnt: f64 = 0.0;
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let v: [f32; 3] = lab[sy * sw + sx];
+            if sx + 1 < sw {
+                let r: [f32; 3] = lab[sy * sw + sx + 1];
+                edge_sum += f64::from(
+                    (v[0] - r[0]).powi(2) + (v[1] - r[1]).powi(2) + (v[2] - r[2]).powi(2),
+                );
+                edge_cnt += 1.0;
+            }
+            if sy + 1 < sh {
+                let d: [f32; 3] = lab[(sy + 1) * sw + sx];
+                edge_sum += f64::from(
+                    (v[0] - d[0]).powi(2) + (v[1] - d[1]).powi(2) + (v[2] - d[2]).powi(2),
+                );
+                edge_cnt += 1.0;
+            }
+        }
+    }
+    let inv_two_beta: f32 = 1.0 / (2.0 * ((edge_sum / edge_cnt.max(1.0)) as f32).max(1.0e-4));
+    let mut next_prob: Vec<f32> = vec![0.0; sn];
+    for _ in 0..5 {
+        let fg_gmm: [([f32; 3], [f32; 3], f32); 3] = fit_oklab_gmm3(&lab, &prob, true);
+        let bg_gmm: [([f32; 3], [f32; 3], f32); 3] = fit_oklab_gmm3(&lab, &prob, false);
+        let mut unary: Vec<f32> = vec![0.0; sn];
+        for sy in 0..sh {
+            for sx in 0..sw {
+                let idx: usize = sy * sw + sx;
+                if sx == 0 || sy == 0 || sx + 1 == sw || sy + 1 == sh {
+                    unary[idx] = 0.0;
+                    continue;
+                }
+                let v: [f32; 3] = lab[idx];
+                let llr: f32 = (eval_oklab_gmm3(v, &fg_gmm) - eval_oklab_gmm3(v, &bg_gmm)) * 0.45
+                    + (sal[idx] - thresh) * 2.5;
+                unary[idx] = 1.0 / (1.0 + (-llr.clamp(-12.0, 12.0)).exp());
+            }
+        }
+        prob.copy_from_slice(&unary);
+        for _ in 0..6 {
+            for sy in 0..sh {
+                for sx in 0..sw {
+                    let idx: usize = sy * sw + sx;
+                    if sx == 0 || sy == 0 || sx + 1 == sw || sy + 1 == sh {
+                        next_prob[idx] = 0.0;
+                        continue;
+                    }
+                    let v: [f32; 3] = lab[idx];
+                    let mut p_acc: f32 = 0.0;
+                    let mut w_acc: f32 = 0.0;
+                    for ni in [idx - 1, idx + 1, idx - sw, idx + sw] {
+                        let nb: [f32; 3] = lab[ni];
+                        let d2: f32 = (v[0] - nb[0]).powi(2)
+                            + (v[1] - nb[1]).powi(2)
+                            + (v[2] - nb[2]).powi(2);
+                        let wt: f32 = (-d2 * inv_two_beta).exp();
+                        p_acc += prob[ni] * wt;
+                        w_acc += wt;
+                    }
+                    let smooth_p: f32 = if w_acc > 1.0e-5 {
+                        p_acc / w_acc
+                    } else {
+                        unary[idx]
+                    };
+                    next_prob[idx] = (0.45 * unary[idx] + 0.55 * smooth_p).clamp(0.0, 1.0);
+                }
+            }
+            swap(&mut prob, &mut next_prob);
+        }
+    }
+    let mut full_sel: Vec<f32> = vec![0.0; w * h];
+    full_sel
+        .par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let fy: f32 = (y as f32 + 0.5) * (sh as f32 / h as f32) - 0.5;
+            let sy0: usize = fy.floor().clamp(0.0, (sh - 1) as f32) as usize;
+            let sy1: usize = (sy0 + 1).min(sh - 1);
+            let ty: f32 = (fy - sy0 as f32).clamp(0.0, 1.0);
+            for (x, slot) in row.iter_mut().enumerate() {
+                let fx: f32 = (x as f32 + 0.5) * (sw as f32 / w as f32) - 0.5;
+                let sx0: usize = fx.floor().clamp(0.0, (sw - 1) as f32) as usize;
+                let sx1: usize = (sx0 + 1).min(sw - 1);
+                let tx: f32 = (fx - sx0 as f32).clamp(0.0, 1.0);
+                let p00: f32 = prob[sy0 * sw + sx0];
+                let p10: f32 = prob[sy0 * sw + sx1];
+                let p01: f32 = prob[sy1 * sw + sx0];
+                let p11: f32 = prob[sy1 * sw + sx1];
+                let top: f32 = p00 + (p10 - p00) * tx;
+                let bot: f32 = p01 + (p11 - p01) * tx;
+                *slot = (top + (bot - top) * ty).clamp(0.0, 1.0);
+            }
+        });
+    let guide: Vec<f32> = px_full
+        .par_iter()
+        .map(|p: &[f32; 4]| {
+            let r: f32 = if p[0].is_finite() {
+                p[0].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let g: f32 = if p[1].is_finite() {
+                p[1].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            let b: f32 = if p[2].is_finite() {
+                p[2].clamp(0.0, 1.0e6)
+            } else {
+                0.0
+            };
+            ColorMath::luminance([r, g, b]).clamp(0.0, 4.0)
+        })
+        .collect();
+    let refined: Vec<f32> = guided_filter_pass(&guide, &full_sel, w, h, 3, 0.01);
+    let final_sel: Vec<f32> = refined
+        .par_iter()
+        .map(|&v: &f32| {
+            let t: f32 = ((v - 0.25) / 0.5).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
+        .collect();
+    state.set_selection(Some(Arc::from(final_sel)));
+    Ok(())
+}

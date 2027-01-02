@@ -62,13 +62,21 @@ pub(crate) fn apply_homography(
         return Err(ERROR_PIXELS_LOCKED.to_owned());
     }
     let (w, h): (u32, u32) = state.dimensions();
-    let warped: Rgba32FImage = Resampler::warp_homography(
-        state.get_layers()[active].source_image(),
-        forward,
-        w,
-        h,
-        filter,
-    )?;
+    let warped: Rgba32FImage =
+        if let Some(smart) = state.get_mut_layers()[active].smart_object.as_mut() {
+            let combined: [[f64; 3]; 3] = mat3_mul(forward, smart.get_transform());
+            smart.set_transform(combined);
+            smart.set_resample_filter(filter);
+            smart.render_to_canvas((w, h))?
+        } else {
+            Resampler::warp_homography(
+                state.get_layers()[active].source_image(),
+                forward,
+                w,
+                h,
+                filter,
+            )?
+        };
     if state.get_layers()[active].get_mask_linked()
         && let Some(mask) = state.get_layers()[active].mask()
     {
@@ -339,8 +347,18 @@ pub(crate) fn apply_resize_filtered(
         return Err(ERROR_CANVAS_SIZE.to_owned());
     }
     let (old_w, old_h): (u32, u32) = state.dimensions();
+    let sx: f64 = f64::from(width) / f64::from(old_w);
+    let sy: f64 = f64::from(height) / f64::from(old_h);
+    let scale_mat: [[f64; 3]; 3] = [[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]];
     for layer in state.get_mut_layers() {
-        let resized: Rgba32FImage = Resampler::resize(layer.source_image(), width, height, filter)?;
+        let resized: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+            let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
+            smart.set_transform(combined);
+            smart.set_resample_filter(filter);
+            smart.render_to_canvas((width, height))?
+        } else {
+            Resampler::resize(layer.source_image(), width, height, filter)?
+        };
         layer.set_image(Arc::new(resized));
         if let Some(mask) = layer.mask() {
             let mut m_rgba: Vec<f32> = vec![0.0; old_w as usize * old_h as usize * 4];
@@ -384,5 +402,544 @@ pub(crate) fn apply_resize_filtered(
         }
     }
     state.set_selection(None);
+    Ok(())
+}
+
+/// Evaluates 1D Catmull-Rom spline basis weights for parameter `t` in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Segment parameter `t`.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Basis weights for `[p-1, p0, p1, p2]`.
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2: f32 = t * t;
+    let t3: f32 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Evaluates the bicubic Catmull-Rom control mesh surface `F(u, v) -> (x, y)` for `u, v` in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Normalized horizontal parameter `u`.
+/// - `f32` - Normalized vertical parameter `v`.
+/// - `usize` - Grid column count (`>= 2`).
+/// - `usize` - Grid row count (`>= 2`).
+/// - `&[(f32, f32)]` - Row-major control point coordinates.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Interpolated destination coordinate `(x, y)`.
+fn eval_mesh_surface(u: f32, v: f32, cols: usize, rows: usize, pts: &[(f32, f32)]) -> (f32, f32) {
+    let su: f32 = u.clamp(0.0, 1.0) * (cols - 1) as f32;
+    let sv: f32 = v.clamp(0.0, 1.0) * (rows - 1) as f32;
+    let iu: isize = (su.floor() as isize).min((cols - 2) as isize);
+    let iv: isize = (sv.floor() as isize).min((rows - 2) as isize);
+    let tu: f32 = (su - iu as f32).clamp(0.0, 1.0);
+    let tv: f32 = (sv - iv as f32).clamp(0.0, 1.0);
+    let wu: [f32; 4] = catmull_rom_weights(tu);
+    let wv: [f32; 4] = catmull_rom_weights(tv);
+    let mut ox: f32 = 0.0;
+    let mut oy: f32 = 0.0;
+    for (dy, &wy) in wv.iter().enumerate() {
+        let r: usize = (iv + dy as isize - 1).clamp(0, (rows - 1) as isize) as usize;
+        for (dx, &wx) in wu.iter().enumerate() {
+            let c: usize = (iu + dx as isize - 1).clamp(0, (cols - 1) as isize) as usize;
+            let wt: f32 = wy * wx;
+            let p: (f32, f32) = pts[r * cols + c];
+            ox += p.0 * wt;
+            oy += p.1 * wt;
+        }
+    }
+    (ox, oy)
+}
+
+/// Evaluates the 1D Mitchell-Netravali bicubic kernel weight at distance `x`.
+///
+/// # Arguments
+///
+/// - `f32` - Absolute distance in pixels.
+///
+/// # Returns
+///
+/// - `f32` - Kernel weight.
+fn bicubic_kernel(x: f32) -> f32 {
+    let ax: f32 = x.abs();
+    if ax < 1.0 {
+        1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0
+    } else if ax < 2.0 {
+        -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Samples a straight-alpha RGBA image at continuous `(sx, sy)` using the requested [`ResampleFilter`].
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source row-major RGBA slice.
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `f32` - Continuous source X coordinate.
+/// - `f32` - Continuous source Y coordinate.
+/// - `ResampleFilter` - Reconstruction kernel.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Sampled straight-alpha RGBA pixel (`[0; 4]` when outside image bounds).
+fn sample_warped_rgba(
+    src: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    sx: f32,
+    sy: f32,
+    filter: ResampleFilter,
+) -> [f32; 4] {
+    if w == 0
+        || h == 0
+        || !sx.is_finite()
+        || !sy.is_finite()
+        || sx < -0.5
+        || sy < -0.5
+        || sx > w as f32 - 0.5
+        || sy > h as f32 - 0.5
+    {
+        return [0.0; 4];
+    }
+    let clean: &dyn Fn([f32; 4]) -> [f32; 4] = &|p: [f32; 4]| -> [f32; 4] {
+        [
+            if p[0].is_finite() { p[0] } else { 0.0 },
+            if p[1].is_finite() { p[1] } else { 0.0 },
+            if p[2].is_finite() { p[2] } else { 0.0 },
+            if p[3].is_finite() {
+                p[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ]
+    };
+    let cx: f32 = sx.clamp(0.0, (w - 1) as f32);
+    let cy: f32 = sy.clamp(0.0, (h - 1) as f32);
+    match filter {
+        ResampleFilter::Nearest => {
+            let ix: usize = (cx.round() as usize).min(w - 1);
+            let iy: usize = (cy.round() as usize).min(h - 1);
+            clean(src[iy * w + ix])
+        }
+        ResampleFilter::Bilinear => {
+            let x0: usize = cx.floor() as usize;
+            let y0: usize = cy.floor() as usize;
+            let x1: usize = (x0 + 1).min(w - 1);
+            let y1: usize = (y0 + 1).min(h - 1);
+            let tx: f32 = cx - x0 as f32;
+            let ty: f32 = cy - y0 as f32;
+            let weights: [f32; 4] = [
+                (1.0 - tx) * (1.0 - ty),
+                tx * (1.0 - ty),
+                (1.0 - tx) * ty,
+                tx * ty,
+            ];
+            let pts: [[f32; 4]; 4] = [
+                clean(src[y0 * w + x0]),
+                clean(src[y0 * w + x1]),
+                clean(src[y1 * w + x0]),
+                clean(src[y1 * w + x1]),
+            ];
+            let mut acc: [f32; 4] = [0.0; 4];
+            for (p, wt) in pts.iter().zip(weights.iter()) {
+                let pa: f32 = p[3] * *wt;
+                acc[0] += p[0] * pa;
+                acc[1] += p[1] * pa;
+                acc[2] += p[2] * pa;
+                acc[3] += pa;
+            }
+            if acc[3] > 1.0e-6 {
+                let inv_a: f32 = 1.0 / acc[3];
+                [
+                    acc[0] * inv_a,
+                    acc[1] * inv_a,
+                    acc[2] * inv_a,
+                    acc[3].clamp(0.0, 1.0),
+                ]
+            } else {
+                [0.0; 4]
+            }
+        }
+        ResampleFilter::Bicubic | ResampleFilter::Lanczos3 => {
+            let ix: isize = cx.floor() as isize;
+            let iy: isize = cy.floor() as isize;
+            let mut acc: [f32; 4] = [0.0; 4];
+            let mut w_tot: f32 = 0.0;
+            for dy in -1..=2 {
+                let py: usize = (iy + dy).clamp(0, (h - 1) as isize) as usize;
+                let wy: f32 = bicubic_kernel(cy - (iy + dy) as f32);
+                for dx in -1..=2 {
+                    let px: usize = (ix + dx).clamp(0, (w - 1) as isize) as usize;
+                    let wt: f32 = wy * bicubic_kernel(cx - (ix + dx) as f32);
+                    let p: [f32; 4] = clean(src[py * w + px]);
+                    let pa: f32 = p[3] * wt;
+                    acc[0] += p[0] * pa;
+                    acc[1] += p[1] * pa;
+                    acc[2] += p[2] * pa;
+                    acc[3] += pa;
+                    w_tot += wt;
+                }
+            }
+            if w_tot.abs() > 1.0e-6 {
+                let a: f32 = (acc[3] / w_tot).clamp(0.0, 1.0);
+                if a > 1.0e-6 {
+                    let inv: f32 = 1.0 / (a * w_tot);
+                    [acc[0] * inv, acc[1] * inv, acc[2] * inv, a]
+                } else {
+                    [0.0; 4]
+                }
+            } else {
+                [0.0; 4]
+            }
+        }
+    }
+}
+
+/// Bilinearly samples a scalar mask plane at continuous `(sx, sy)` (`0` outside bounds).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major mask plane.
+/// - `usize` - Width.
+/// - `usize` - Height.
+/// - `f32` - Continuous X coordinate.
+/// - `f32` - Continuous Y coordinate.
+///
+/// # Returns
+///
+/// - `f32` - Sampled coverage in `0..=1`.
+fn sample_warped_mask(mask: &[f32], w: usize, h: usize, sx: f32, sy: f32) -> f32 {
+    if w == 0
+        || h == 0
+        || !sx.is_finite()
+        || !sy.is_finite()
+        || sx < -0.5
+        || sy < -0.5
+        || sx > w as f32 - 0.5
+        || sy > h as f32 - 0.5
+    {
+        return 0.0;
+    }
+    let cx: f32 = sx.clamp(0.0, (w - 1) as f32);
+    let cy: f32 = sy.clamp(0.0, (h - 1) as f32);
+    let x0: usize = cx.floor() as usize;
+    let y0: usize = cy.floor() as usize;
+    let x1: usize = (x0 + 1).min(w - 1);
+    let y1: usize = (y0 + 1).min(h - 1);
+    let tx: f32 = cx - x0 as f32;
+    let ty: f32 = cy - y0 as f32;
+    let top: f32 = mask[y0 * w + x0] + (mask[y0 * w + x1] - mask[y0 * w + x0]) * tx;
+    let bot: f32 = mask[y1 * w + x0] + (mask[y1 * w + x1] - mask[y1 * w + x0]) * tx;
+    (top + (bot - top) * ty).clamp(0.0, 1.0)
+}
+
+/// Applies a smooth bicubic control-grid Mesh Warp to the active layer and its linked mask.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `u32` - Control grid column count (`2..=32`).
+/// - `u32` - Control grid row count (`2..=32`).
+/// - `&[(f32, f32)]` - Row-major destination control positions `(x, y)` in pixel coordinates.
+/// - `ResampleFilter` - Reconstruction kernel.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_mesh_warp(
+    state: &mut State,
+    cols: u32,
+    rows: u32,
+    control_points: &[(f32, f32)],
+    filter: ResampleFilter,
+) -> Result<(), String> {
+    if !(2..=MAX_MESH_GRID_DIM).contains(&cols)
+        || !(2..=MAX_MESH_GRID_DIM).contains(&rows)
+        || control_points.len() != cols as usize * rows as usize
+        || !control_points
+            .iter()
+            .all(|p: &(f32, f32)| p.0.is_finite() && p.1.is_finite())
+    {
+        return Err(ERROR_MESH_WARP_PARAM.to_owned());
+    }
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let c_usize: usize = cols as usize;
+    let r_usize: usize = rows as usize;
+    let lut_n: usize = 32;
+    let mut seed_uv: Vec<(f32, f32)> = Vec::with_capacity(lut_n * lut_n);
+    let mut seed_xy: Vec<(f32, f32)> = Vec::with_capacity(lut_n * lut_n);
+    for iv in 0..lut_n {
+        let v: f32 = iv as f32 / (lut_n - 1) as f32;
+        for iu in 0..lut_n {
+            let u: f32 = iu as f32 / (lut_n - 1) as f32;
+            seed_uv.push((u, v));
+            seed_xy.push(eval_mesh_surface(u, v, c_usize, r_usize, control_points));
+        }
+    }
+    let src_img: Rgba32FImage = state.get_layers()[active].source_image().clone();
+    let src_px: &[[f32; 4]] = src_img.as_raw().as_chunks::<4>().0;
+    let linked_mask: Option<Arc<[f32]>> = state.get_layers()[active]
+        .mask
+        .as_ref()
+        .filter(|_: &&Arc<[f32]>| state.get_layers()[active].get_mask_linked())
+        .cloned();
+    let mut out_img: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let mut out_mask: Option<Vec<f32>> =
+        linked_mask.as_ref().map(|_: &Arc<[f32]>| vec![0.0; w * h]);
+    let max_x: f32 = (w.saturating_sub(1)) as f32;
+    let max_y: f32 = (h.saturating_sub(1)) as f32;
+    let invert_pixel: &(dyn Fn(f32, f32) -> Option<(f32, f32)> + Sync) = &|dx: f32, dy: f32| {
+        let mut best_idx: usize = 0;
+        let mut best_d2: f32 = f32::MAX;
+        for (i, &(sx, sy)) in seed_xy.iter().enumerate() {
+            let d2: f32 = (sx - dx).powi(2) + (sy - dy).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = i;
+            }
+        }
+        let mut u: f32 = seed_uv[best_idx].0;
+        let mut v: f32 = seed_uv[best_idx].1;
+        let eps: f32 = 1.0e-3;
+        for _ in 0..10 {
+            let cur: (f32, f32) = eval_mesh_surface(u, v, c_usize, r_usize, control_points);
+            let ex: f32 = dx - cur.0;
+            let ey: f32 = dy - cur.1;
+            if ex * ex + ey * ey < 1.0e-5 {
+                break;
+            }
+            let pu: (f32, f32) =
+                eval_mesh_surface((u + eps).min(1.0), v, c_usize, r_usize, control_points);
+            let mu: (f32, f32) =
+                eval_mesh_surface((u - eps).max(0.0), v, c_usize, r_usize, control_points);
+            let du_step: f32 = ((u + eps).min(1.0) - (u - eps).max(0.0)).max(1.0e-5);
+            let pv: (f32, f32) =
+                eval_mesh_surface(u, (v + eps).min(1.0), c_usize, r_usize, control_points);
+            let mv: (f32, f32) =
+                eval_mesh_surface(u, (v - eps).max(0.0), c_usize, r_usize, control_points);
+            let dv_step: f32 = ((v + eps).min(1.0) - (v - eps).max(0.0)).max(1.0e-5);
+            let j00: f32 = (pu.0 - mu.0) / du_step;
+            let j10: f32 = (pu.1 - mu.1) / du_step;
+            let j01: f32 = (pv.0 - mv.0) / dv_step;
+            let j11: f32 = (pv.1 - mv.1) / dv_step;
+            let det: f32 = j00 * j11 - j01 * j10;
+            if det.abs() < 1.0e-8 {
+                break;
+            }
+            let inv_det: f32 = 1.0 / det;
+            let step_u: f32 = (j11 * ex - j01 * ey) * inv_det;
+            let step_v: f32 = (-j10 * ex + j00 * ey) * inv_det;
+            u = (u + step_u.clamp(-0.25, 0.25)).clamp(0.0, 1.0);
+            v = (v + step_v.clamp(-0.25, 0.25)).clamp(0.0, 1.0);
+        }
+        let check: (f32, f32) = eval_mesh_surface(u, v, c_usize, r_usize, control_points);
+        let resid: f32 = (check.0 - dx).powi(2) + (check.1 - dy).powi(2);
+        if resid <= 1.5 {
+            Some((u * max_x, v * max_y))
+        } else {
+            None
+        }
+    };
+    out_img
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let dy: f32 = y as f32;
+            for (x, slot) in row.iter_mut().enumerate() {
+                if let Some((sx, sy)) = invert_pixel(x as f32, dy) {
+                    *slot = sample_warped_rgba(src_px, w, h, sx, sy, filter);
+                } else {
+                    *slot = [0.0; 4];
+                }
+            }
+        });
+    if let (Some(src_m), Some(dst_m)) = (linked_mask.as_ref(), out_mask.as_mut()) {
+        dst_m
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row): (usize, &mut [f32])| {
+                let dy: f32 = y as f32;
+                for (x, slot) in row.iter_mut().enumerate() {
+                    *slot = invert_pixel(x as f32, dy).map_or(0.0, |(sx, sy): (f32, f32)| {
+                        sample_warped_mask(src_m, w, h, sx, sy)
+                    });
+                }
+            });
+    }
+    if let Some(new_mask) = out_mask {
+        state.get_mut_layers()[active].set_mask(Some(Arc::from(new_mask)));
+    }
+    state.get_mut_layers()[active].set_image(Arc::new(out_img));
+    Ok(())
+}
+
+/// Evaluates inverse Schaefer Rigid Moving Least Squares (MLS) deformation from `dst_pins -> src_pins`.
+///
+/// # Arguments
+///
+/// - `(f32, f32)` - Destination query pixel `(vx, vy)`.
+/// - `&[WarpPin]` - Control pins `(src, dst)`.
+/// - `f32` - Falloff stiffness exponent `alpha` in `0.5..=4.0`.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Mapped source coordinate `(sx, sy)`.
+fn eval_rigid_mls_inverse(v: (f32, f32), pins: &[WarpPin], stiffness: f32) -> (f32, f32) {
+    if pins.len() == 1 {
+        let (src, dst): ((f32, f32), (f32, f32)) = pins[0];
+        return (v.0 + (src.0 - dst.0), v.1 + (src.1 - dst.1));
+    }
+    let mut weights: [f64; MAX_PUPPET_PINS] = [0.0; MAX_PUPPET_PINS];
+    let mut w_sum: f64 = 0.0;
+    let mut px_sum: f64 = 0.0;
+    let mut py_sum: f64 = 0.0;
+    let mut qx_sum: f64 = 0.0;
+    let mut qy_sum: f64 = 0.0;
+    let exp: f64 = f64::from(stiffness);
+    for (i, &(src, dst)) in pins.iter().enumerate() {
+        let dx: f64 = f64::from(v.0 - dst.0);
+        let dy: f64 = f64::from(v.1 - dst.1);
+        let d2: f64 = dx * dx + dy * dy;
+        if d2 < 1.0e-6 {
+            return src;
+        }
+        let wt: f64 = 1.0 / d2.powf(exp);
+        weights[i] = wt;
+        w_sum += wt;
+        px_sum += wt * f64::from(dst.0);
+        py_sum += wt * f64::from(dst.1);
+        qx_sum += wt * f64::from(src.0);
+        qy_sum += wt * f64::from(src.1);
+    }
+    if w_sum <= 1.0e-18 {
+        return v;
+    }
+    let inv_w: f64 = 1.0 / w_sum;
+    let p_star_x: f64 = px_sum * inv_w;
+    let p_star_y: f64 = py_sum * inv_w;
+    let q_star_x: f64 = qx_sum * inv_w;
+    let q_star_y: f64 = qy_sum * inv_w;
+    let mut a: f64 = 0.0;
+    let mut b: f64 = 0.0;
+    for (i, &(src, dst)) in pins.iter().enumerate() {
+        let wt: f64 = weights[i];
+        let phx: f64 = f64::from(dst.0) - p_star_x;
+        let phy: f64 = f64::from(dst.1) - p_star_y;
+        let qhx: f64 = f64::from(src.0) - q_star_x;
+        let qhy: f64 = f64::from(src.1) - q_star_y;
+        a += wt * (phx * qhx + phy * qhy);
+        b += wt * (phx * qhy - phy * qhx);
+    }
+    let mu: f64 = (a * a + b * b).sqrt();
+    if mu <= 1.0e-12 {
+        return (
+            (q_star_x + (f64::from(v.0) - p_star_x)) as f32,
+            (q_star_y + (f64::from(v.1) - p_star_y)) as f32,
+        );
+    }
+    let cos_t: f64 = a / mu;
+    let sin_t: f64 = b / mu;
+    let dvx: f64 = f64::from(v.0) - p_star_x;
+    let dvy: f64 = f64::from(v.1) - p_star_y;
+    (
+        (q_star_x + cos_t * dvx - sin_t * dvy) as f32,
+        (q_star_y + sin_t * dvx + cos_t * dvy) as f32,
+    )
+}
+
+/// Applies pin-driven Rigid Moving Least Squares Puppet Warp to the active layer and linked mask.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&[WarpPin]` - Control pins `(source_pos, target_pos)` (`1..=64`).
+/// - `f32` - Deformation stiffness exponent in `0.5..=4.0`.
+/// - `ResampleFilter` - Reconstruction kernel.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_puppet_warp(
+    state: &mut State,
+    pins: &[WarpPin],
+    stiffness: f32,
+    filter: ResampleFilter,
+) -> Result<(), String> {
+    let bad_pins: bool = pins.is_empty() || pins.len() > MAX_PUPPET_PINS;
+    let bad_stiffness: bool = !stiffness.is_finite() || !(0.5..=4.0).contains(&stiffness);
+    let bad_header: bool = bad_pins || bad_stiffness;
+    let pins_finite: bool = pins.iter().all(|&(s, d): &WarpPin| {
+        s.0.is_finite() && s.1.is_finite() && d.0.is_finite() && d.1.is_finite()
+    });
+    if bad_header || !pins_finite {
+        return Err(ERROR_PUPPET_WARP_PARAM.to_owned());
+    }
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let src_img: Rgba32FImage = state.get_layers()[active].source_image().clone();
+    let src_px: &[[f32; 4]] = src_img.as_raw().as_chunks::<4>().0;
+    let linked_mask: Option<Arc<[f32]>> = state.get_layers()[active]
+        .mask
+        .as_ref()
+        .filter(|_: &&Arc<[f32]>| state.get_layers()[active].get_mask_linked())
+        .cloned();
+    let mut out_img: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    out_img
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let vy: f32 = y as f32;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let (sx, sy): (f32, f32) = eval_rigid_mls_inverse((x as f32, vy), pins, stiffness);
+                *slot = sample_warped_rgba(src_px, w, h, sx, sy, filter);
+            }
+        });
+    if let Some(src_m) = linked_mask {
+        let mut new_mask: Vec<f32> = vec![0.0; w * h];
+        new_mask
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row): (usize, &mut [f32])| {
+                let vy: f32 = y as f32;
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let (sx, sy): (f32, f32) =
+                        eval_rigid_mls_inverse((x as f32, vy), pins, stiffness);
+                    *slot = sample_warped_mask(&src_m, w, h, sx, sy);
+                }
+            });
+        state.get_mut_layers()[active].set_mask(Some(Arc::from(new_mask)));
+    }
+    state.get_mut_layers()[active].set_image(Arc::new(out_img));
     Ok(())
 }

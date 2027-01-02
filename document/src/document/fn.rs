@@ -822,7 +822,7 @@ fn max_render_halo_with_clip(
                     }
                     continue;
                 }
-                let feather_pad: u32 = if layer.mask().is_some()
+                let raster_feather: u32 = if layer.mask().is_some()
                     && layer.get_mask_enabled()
                     && layer.get_mask_feather() > 0.0
                 {
@@ -830,6 +830,13 @@ fn max_render_halo_with_clip(
                 } else {
                     0
                 };
+                let vector_feather: u32 = layer
+                    .get_vector_mask()
+                    .filter(|vm: &&VectorMask| vm.get_enabled() && vm.get_feather() > 0.0)
+                    .map_or(0, |vm: &VectorMask| {
+                        (vm.get_feather() * 2.0).ceil() as u32 + 2
+                    });
+                let feather_pad: u32 = raster_feather.max(vector_feather);
                 let style_pad: u32 = if let Some(style) = layer.get_style()
                     && style.is_active()
                 {
@@ -957,9 +964,12 @@ pub(crate) fn tree_has_feathered_masks(nodes: &[RenderNode], state: &State) -> b
                 let layer: &Layer = &state.get_layers()[*li];
                 if layer.get_visible()
                     && layer.get_opacity() > 0.0
-                    && layer.mask().is_some()
-                    && layer.get_mask_enabled()
-                    && layer.get_mask_feather() > 0.0
+                    && ((layer.mask().is_some()
+                        && layer.get_mask_enabled()
+                        && layer.get_mask_feather() > 0.0)
+                        || layer
+                            .get_vector_mask()
+                            .is_some_and(|vm: &VectorMask| vm.get_enabled()))
                 {
                     return true;
                 }
@@ -1035,6 +1045,19 @@ pub(crate) fn prepare_layers_for_rect(
             } else {
                 None
             };
+            let vector_mask: Option<Vec<f32>> = if layer.get_visible()
+                && let Some(vm) = layer
+                    .get_vector_mask()
+                    .filter(|vm: &&VectorMask| vm.get_enabled())
+            {
+                Some(rasterize_vector_mask_rect(
+                    vm,
+                    (work.get_x(), work.get_y()),
+                    (work.get_w(), work.get_h()),
+                ))
+            } else {
+                None
+            };
             let blend_if: Option<BlendIfConfig> = layer
                 .resolved_blend_if()
                 .filter(|cfg: &BlendIfConfig| !cfg.is_identity());
@@ -1044,6 +1067,7 @@ pub(crate) fn prepare_layers_for_rect(
             PreparedLayer {
                 curves,
                 feathered_mask,
+                vector_mask,
                 blend_if,
                 has_style,
             }
@@ -1069,22 +1093,30 @@ fn effective_mask_sample(
     doc_idx: usize,
     local_idx: usize,
 ) -> f32 {
-    if !layer.get_mask_enabled() {
-        return 1.0;
-    }
-    let raw: f32 = if let Some(feathered) = prep.feathered_mask.as_ref() {
-        feathered[local_idx]
+    let raster_w: f32 = if !layer.get_mask_enabled() {
+        1.0
+    } else if let Some(feathered) = prep.feathered_mask.as_ref() {
+        let density: f32 = layer.get_mask_density();
+        if density == 1.0 {
+            feathered[local_idx]
+        } else {
+            apply_mask_density(feathered[local_idx], density)
+        }
     } else if let Some(mask) = layer.mask() {
-        mask[doc_idx]
+        let density: f32 = layer.get_mask_density();
+        if density == 1.0 {
+            mask[doc_idx]
+        } else {
+            apply_mask_density(mask[doc_idx], density)
+        }
     } else {
-        return 1.0;
+        1.0
     };
-    let density: f32 = layer.get_mask_density();
-    if density == 1.0 {
-        raw
-    } else {
-        apply_mask_density(raw, density)
-    }
+    let vec_w: f32 = prep
+        .vector_mask
+        .as_ref()
+        .map_or(1.0, |vm: &Vec<f32>| vm[local_idx]);
+    raster_w * vec_w
 }
 
 /// Cross-fade two straight-alpha RGBA pixels in premultiplied space by weight `eff` in `0..=1`.
@@ -1268,7 +1300,8 @@ fn eval_nodes_strip(
                 let fill_opacity: f32 = layer.get_fill_opacity();
                 let blend: Blend = layer.get_blend();
                 let core_mode: BlendMode = blend.to_core_mode();
-                let has_mask: bool = layer.get_mask_enabled() && layer.mask().is_some();
+                let has_mask: bool = (layer.get_mask_enabled() && layer.mask().is_some())
+                    || prep.vector_mask.is_some();
                 if let Some(adj) = adj_opt {
                     if !adj.is_fill_layer() {
                         for k in 0..len {
@@ -2066,6 +2099,31 @@ pub(crate) fn describe_edit(edit: &Edit) -> String {
         Edit::SetMaskLinked(_) => HISTORY_MASK_LINKED.to_owned(),
         Edit::SetBlendIfConfig(_) => HISTORY_BLEND_IF.to_owned(),
         Edit::ContentAwareFill => HISTORY_CONTENT_AWARE_FILL.to_owned(),
+        Edit::AddShapeLayer(name, _) => format!("Shape Layer: {name}"),
+        Edit::SetVectorMask(_) => HISTORY_VECTOR_MASK.to_owned(),
+        Edit::StrokePath(_, _, _) => HISTORY_STROKE_PATH.to_owned(),
+        Edit::PathToSelection(_, _) => HISTORY_PATH_SEL.to_owned(),
+        Edit::AddTextLayer(name, _) => format!("Text Layer: {name}"),
+        Edit::UpdateTextLayer(_) => HISTORY_TEXT_UPDATE.to_owned(),
+        Edit::RasterizeTextLayer => HISTORY_TEXT_RASTERIZE.to_owned(),
+        Edit::ConvertToSmartObject => HISTORY_SMART_CONVERT.to_owned(),
+        Edit::AddSmartFilter(_) => HISTORY_SMART_FILTER_ADD.to_owned(),
+        Edit::UpdateSmartFilter(_, _) => HISTORY_SMART_FILTER_UPDATE.to_owned(),
+        Edit::RemoveSmartFilter(_) => HISTORY_SMART_FILTER_REMOVE.to_owned(),
+        Edit::RasterizeSmartObject => HISTORY_SMART_RASTERIZE.to_owned(),
+        Edit::BrushStroke(_, _, _, _) => HISTORY_BRUSH_PRESET.to_owned(),
+        Edit::FloodFill(_, _, _, _, _, _) => HISTORY_FLOOD_FILL.to_owned(),
+        Edit::MixerBrush(_, _) => HISTORY_MIXER_BRUSH.to_owned(),
+        Edit::PatternStamp(_, _, _, _, _, _, _) => HISTORY_PATTERN_STAMP.to_owned(),
+        Edit::EdgeDecontaminate(_) => HISTORY_DECONTAMINATE.to_owned(),
+        Edit::QuickSelect(_, _, _) => HISTORY_QUICK_SELECT.to_owned(),
+        Edit::SelectSubject => HISTORY_SELECT_SUBJECT.to_owned(),
+        Edit::MeshWarp(_, _, _, _) => HISTORY_MESH_WARP.to_owned(),
+        Edit::PuppetWarp(_, _, _) => HISTORY_PUPPET_WARP.to_owned(),
+        Edit::AddGuide(_) | Edit::RemoveGuide(_) | Edit::ClearGuides => HISTORY_GUIDE.to_owned(),
+        Edit::SetGridConfig(_) => HISTORY_GRID.to_owned(),
+        Edit::AddArtboard(_) | Edit::RemoveArtboard(_) => HISTORY_ARTBOARD.to_owned(),
+        Edit::AddSlice(_) | Edit::RemoveSlice(_) => HISTORY_SLICE.to_owned(),
     }
 }
 

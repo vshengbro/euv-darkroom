@@ -15,3 +15,11 @@ pub(crate) const ERROR_SELECTION_REQUIRED: &str =
 /// Error reported when edge-aware selection refinement parameters are invalid.
 pub(crate) const ERROR_EDGE_REFINE_PARAMS: &str =
     "edge refine radius must be in 1..=32 and eps in (0, 1]";
+/// Error reported when edge color decontamination strength is outside `0..=1`.
+pub(crate) const ERROR_DECONTAMINATE_AMOUNT: &str =
+    "edge decontamination amount must be finite in 0..=1";
+/// Error reported when Quick Select brush parameters are invalid.
+pub(crate) const ERROR_QUICK_SELECT_PARAMS: &str =
+    "quick select requires valid finite stroke points and radius";
+/// Maximum working resolution edge used during GrabCut subject segmentation.
+pub(crate) const SUBJECT_WORK_MAX_EDGE: usize = 192;

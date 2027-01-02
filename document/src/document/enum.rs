@@ -33,6 +33,16 @@ pub enum Blend {
     PassThrough,
 }
 
+/// Orientation axis for a document layout [`Guide`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideOrientation {
+    /// Horizontal guide positioned at row `position`.
+    Horizontal,
+    /// Vertical guide positioned at column `position`.
+    Vertical,
+}
+
 /// Mask operation applied to a hierarchical [`LayerGroup`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GroupMaskOp {
@@ -285,4 +295,70 @@ pub enum Edit {
     SetBlendIfConfig(Option<BlendIfConfig>),
     /// Fills the current selection on the active layer using randomized PatchMatch synthesis and Poisson blending.
     ContentAwareFill,
+    /// Appends a non-destructive vector shape layer `(name, shape)` rasterized at document dimensions.
+    AddShapeLayer(String, ShapeLayer),
+    /// Sets or clears the non-destructive resolution-independent vector mask on the active layer.
+    SetVectorMask(Option<VectorMask>),
+    /// Strokes a cubic Bezier vector path onto the active layer `(path, width, rgba_color)`.
+    StrokePath(VectorPath, f32, [f32; 4]),
+    /// Converts a closed cubic Bezier vector path into a supersampled soft selection.
+    PathToSelection(VectorPath, SelectionOp),
+    /// Appends a non-destructive editable text layer `(name, text_data)`.
+    AddTextLayer(String, TextLayerData),
+    /// Re-renders the active editable text layer with updated typography and copy.
+    UpdateTextLayer(TextLayerData),
+    /// Permanently rasterizes the active text layer, detaching editable text metadata.
+    RasterizeTextLayer,
+    /// Wraps the active layer into a non-destructive Smart Object preserving immutable source pixels.
+    ConvertToSmartObject,
+    /// Appends a re-editable Smart Filter to the active Smart Object layer.
+    AddSmartFilter(SmartFilter),
+    /// Updates an existing Smart Filter at `index` on the active Smart Object layer.
+    UpdateSmartFilter(usize, SmartFilter),
+    /// Removes an existing Smart Filter at `index` on the active Smart Object layer.
+    RemoveSmartFilter(usize),
+    /// Permanently bakes the active Smart Object and its Smart Filters into a standard raster layer.
+    RasterizeSmartObject,
+    /// Paints a stroke using a commercial [`BrushPreset`] with parallel tiled dab rasterization.
+    BrushStroke(Vec<(f32, f32)>, [f32; 4], BrushPreset, RetouchBrush),
+    /// Fills pixels matching a seed pixel within tolerance `(seed, color, tolerance, contiguous, opacity, blend)`.
+    FloodFill((u32, u32), [f32; 4], f32, bool, f32, Blend),
+    /// Paints with a wet paint-reservoir Mixer Brush carrying and blending canvas color.
+    MixerBrush(Vec<(f32, f32)>, MixerBrushConfig),
+    /// Stamps a repeating tile pattern through a preset brush stroke `(points, preset, w, h, pixels, scale, offset)`.
+    PatternStamp(
+        Vec<(f32, f32)>,
+        BrushPreset,
+        u32,
+        u32,
+        Vec<[f32; 4]>,
+        f32,
+        (f32, f32),
+    ),
+    /// Removes background color fringe along semi-transparent or masked edges (`amount` in `0..=1`).
+    EdgeDecontaminate(f32),
+    /// Runs stroke-seeded OKLab edge-aware region growing selection (`points, radius, op`).
+    QuickSelect(Vec<(f32, f32)>, f32, SelectionOp),
+    /// Automatically isolates the foreground subject via border-prior saliency and GrabCut/GMM segmentation.
+    SelectSubject,
+    /// Warps the active layer via a bicubic Catmull-Rom control grid `(cols, rows, control_points, filter)`.
+    MeshWarp(u32, u32, Vec<(f32, f32)>, ResampleFilter),
+    /// Deforms the active layer via Rigid Moving Least Squares pins `(pins, stiffness, filter)`.
+    PuppetWarp(Vec<((f32, f32), (f32, f32))>, f32, ResampleFilter),
+    /// Appends a layout alignment guide to the document.
+    AddGuide(Guide),
+    /// Removes a layout guide at the specified zero-based index.
+    RemoveGuide(usize),
+    /// Removes all layout guides from the document.
+    ClearGuides,
+    /// Updates the document grid overlay configuration.
+    SetGridConfig(GridConfig),
+    /// Appends a named artboard frame to the document.
+    AddArtboard(Artboard),
+    /// Removes an artboard by its unique positive identifier.
+    RemoveArtboard(u32),
+    /// Appends an export slice rectangle to the document.
+    AddSlice(Slice),
+    /// Removes an export slice by its unique positive identifier.
+    RemoveSlice(u32),
 }

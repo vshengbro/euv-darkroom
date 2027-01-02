@@ -44,6 +44,46 @@ pub(crate) struct V4LayerMeta {
     /// Optional full source + underlying Gray/R/G/B Blend-If configuration.
     #[serde(default)]
     pub(crate) blend_if_config: Option<BlendIfConfig>,
+    /// Optional non-destructive vector shape layer metadata.
+    #[serde(default)]
+    pub(crate) shape: Option<ShapeLayer>,
+    /// Optional non-destructive vector mask.
+    #[serde(default)]
+    pub(crate) vector_mask: Option<VectorMask>,
+    /// Optional editable typography specification.
+    #[serde(default)]
+    pub(crate) text_layer: Option<TextLayerData>,
+    /// Optional Smart Object transform and filter metadata (source pixels stored in `SMRT` block).
+    #[serde(default)]
+    pub(crate) smart_object: Option<V4SmartObjectMeta>,
+}
+
+/// Serialized Smart Object transform and re-editable Smart Filter stack metadata in v4 projects.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct V4SmartObjectMeta {
+    /// Cumulative 3x3 forward homography transform.
+    pub(crate) transform: [[f64; 3]; 3],
+    /// Resampling filter kernel id (`0=Nearest, 1=Bilinear, 2=Bicubic, 3=Lanczos3`).
+    pub(crate) resample_filter: u8,
+    /// Ordered re-editable Smart Filter stack.
+    pub(crate) filters: Vec<SmartFilter>,
+}
+
+/// Serialized layout metadata block (`LYOT`) for guides, grid, artboards, and slices.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct V4LayoutMeta {
+    /// Layout alignment guides.
+    #[serde(default)]
+    pub(crate) guides: Vec<Guide>,
+    /// Grid overlay configuration.
+    #[serde(default)]
+    pub(crate) grid: GridConfig,
+    /// Multi-artboard frames.
+    #[serde(default)]
+    pub(crate) artboards: Vec<Artboard>,
+    /// Asset export slices.
+    #[serde(default)]
+    pub(crate) slices: Vec<Slice>,
 }
 
 /// Serialized metadata for one hierarchical [`LayerGroup`] in v4 `.darkroom` projects.

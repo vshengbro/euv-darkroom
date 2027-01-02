@@ -1,0 +1,10 @@
+pub(crate) const BRUSH_TILE_SIZE: usize = 64;
+pub(crate) const MAX_BRUSH_DABS: usize = 32_768;
+pub(crate) const MIN_BRUSH_ROUNDNESS: f32 = 0.05;
+pub(crate) const MIN_BRUSH_SPACING: f32 = 0.05;
+pub(crate) const MAX_BRUSH_SPACING: f32 = 5.0;
+pub(crate) const MAX_BRUSH_SCATTER: f32 = 5.0;
+pub(crate) const ERROR_BRUSH_PRESET_INVALID: &str = "invalid brush preset parameters";
+pub(crate) const ERROR_MIXER_BRUSH_INVALID: &str = "invalid mixer brush parameters";
+pub(crate) const ERROR_FLOOD_FILL_PARAMS: &str = "invalid flood fill parameters";
+pub(crate) const ERROR_PATTERN_STAMP_PARAMS: &str = "invalid pattern stamp parameters";

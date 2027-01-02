@@ -2,6 +2,7 @@
 //!
 //! Linear-light HDR layer documents, selections, painting, retouching, transforms, and lossless projects.
 
+mod brush;
 mod clone_stamp;
 mod codec;
 mod document;
@@ -11,14 +12,19 @@ mod morphology;
 mod paint;
 mod raster;
 mod retouch;
+mod smart;
+mod text;
 mod transform;
+mod vector;
 
 pub use {
+    brush::{BrushPreset, MixerBrushConfig, TonalRange},
     darkroom_core::{BlendMode, ResampleFilter},
     document::{
-        Blend, BlendIfChannel, BlendIfConfig, ColorScope, CoverageChannel, CoverageStats, Document,
-        Edit, GradientShape, GroupMaskOp, GroupProps, Layer, LayerGroup, LightMeter, LightStats,
-        PaintTool, SelectionOp, SelectionSource,
+        Artboard, Blend, BlendIfChannel, BlendIfConfig, ColorScope, CoverageChannel, CoverageStats,
+        Document, Edit, GradientShape, GridConfig, GroupMaskOp, GroupProps, Guide,
+        GuideOrientation, Layer, LayerGroup, LightMeter, LightStats, PaintTool, SelectionOp,
+        SelectionSource, Slice,
     },
     effects::{
         BevelEmbossStyle, ColorOverlayStyle, DropShadowStyle, GlobalLight, GlowStyle,
@@ -27,17 +33,21 @@ pub use {
     },
     lasso::GradientFillShape,
     retouch::RetouchBrush,
+    smart::{SmartFilter, SmartFilterKind, SmartObject},
+    text::{TextAlign, TextLayerData},
     transform::{CanvasAnchor, LiquifyMode},
+    vector::{BezierNode, PathBoolOp, ShapeLayer, VectorMask, VectorPath},
 };
 
 pub(crate) use {
+    brush::*,
     clone_stamp::*,
     document::{
         ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_MASK_DENSITY, ERROR_PROJECT_SIZE,
         ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, HISTORY_INITIAL, History, IDENTITY_CURVES,
-        MAX_LAYERS, MAX_NAME_BYTES, MAX_PIXELS, MAX_PROJECT_BYTES, MAX_STROKE_POINTS,
-        PROJECT_MAGIC, PROJECT_VERSION, PROJECT_VERSION_V4, State, Tone, validate_color,
-        validate_group_hierarchy, validate_image, validate_name,
+        MAX_ARTBOARDS, MAX_GUIDES, MAX_LAYERS, MAX_NAME_BYTES, MAX_PIXELS, MAX_PROJECT_BYTES,
+        MAX_SLICES, MAX_STROKE_POINTS, PROJECT_MAGIC, PROJECT_VERSION, PROJECT_VERSION_V4, State,
+        Tone, validate_color, validate_group_hierarchy, validate_image, validate_name,
     },
     effects::*,
     lasso::*,
@@ -45,7 +55,10 @@ pub(crate) use {
     paint::*,
     raster::*,
     retouch::*,
+    smart::*,
+    text::*,
     transform::*,
+    vector::*,
 };
 
 pub(crate) use lombok_macros::{Data, Getter, New};

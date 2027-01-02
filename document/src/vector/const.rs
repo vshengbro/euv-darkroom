@@ -1,0 +1,11 @@
+pub(crate) const BEZIER_CIRCLE_KAPPA: f32 = 0.552_284_8;
+pub(crate) const MAX_VECTOR_NODES: usize = 65_536;
+pub(crate) const MAX_VECTOR_SUBPATHS: usize = 256;
+pub(crate) const MAX_SHAPE_STROKE_WIDTH: f32 = 256.0;
+pub(crate) const MAX_VECTOR_MASK_FEATHER: f32 = 512.0;
+pub(crate) const BEZIER_FLATTEN_TOL: f32 = 0.25;
+pub(crate) const BEZIER_MAX_SUBDIV_DEPTH: u32 = 10;
+pub(crate) const ERROR_VECTOR_PATH_INVALID: &str = "invalid vector path";
+pub(crate) const ERROR_SHAPE_LAYER_INVALID: &str = "invalid shape layer";
+pub(crate) const ERROR_VECTOR_MASK_INVALID: &str = "invalid vector mask";
+pub(crate) const ERROR_STROKE_PATH_PARAMS: &str = "invalid path stroke parameters";
