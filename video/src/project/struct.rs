@@ -1,6 +1,6 @@
 use super::*;
 
-/// Styling properties for an animated text overlay clip.
+/// Styling properties for an animated text overlay clip or subtitle track.
 #[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TextStyle {
     /// UTF-8 title string rendered on the frame.
@@ -26,6 +26,38 @@ pub struct TextStyle {
     /// Horizontal text alignment.
     #[get(type(copy))]
     pub(crate) align: TextAlign,
+    /// Linear RGBA color for the anti-aliased outline stroke.
+    #[get(type(copy))]
+    #[serde(default = "default_stroke_color")]
+    pub(crate) stroke_color: [f32; 4],
+    /// Linear RGBA color for the soft drop shadow (`alpha == 0` disables shadow).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) shadow_color: [f32; 4],
+    /// Horizontal drop shadow offset in pixels.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) shadow_offset_x: f32,
+    /// Vertical drop shadow offset in pixels.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) shadow_offset_y: f32,
+    /// Soft drop shadow Gaussian/box blur radius in pixels.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) shadow_blur_px: f32,
+    /// Additional horizontal spacing between glyphs in pixels.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) letter_spacing: f32,
+    /// Multi-line vertical line-height multiplier (default `1.25`).
+    #[get(type(copy))]
+    #[serde(default = "default_line_height")]
+    pub(crate) line_height: f32,
+    /// Maximum line width fraction of canvas width for automatic wrapping (`<= 0` disables wrap).
+    #[get(type(copy))]
+    #[serde(default = "default_max_width_frac")]
+    pub(crate) max_width_frac: f32,
 }
 
 /// 2D affine placement of a clip inside the timeline frame.
@@ -77,6 +109,45 @@ pub struct ClipTransition {
     /// Duration of the transition in seconds.
     #[get(type(copy))]
     pub(crate) duration_sec: f64,
+}
+
+/// One scalar animation knot on a [`KeyframeTrack`].
+#[derive(Clone, Copy, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ScalarKeyframe {
+    /// Timeline timestamp in seconds.
+    #[get(type(copy))]
+    pub(crate) time_sec: f64,
+    /// Parameter scalar value at `time_sec`.
+    #[get(type(copy))]
+    pub(crate) value: f32,
+    /// Easing curve from this keyframe to the next keyframe.
+    #[get(type(copy))]
+    pub(crate) interp: KeyframeInterp,
+}
+
+/// Time-sorted scalar keyframe curve supporting Hold, Linear, Smooth and Cubic Bezier handles.
+#[derive(Clone, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct KeyframeTrack {
+    /// Ordered animation knots sorted by ascending `time_sec`.
+    pub(crate) keyframes: Vec<ScalarKeyframe>,
+}
+
+/// One playback speed control point on a [`SpeedRamp`] curve.
+#[derive(Clone, Copy, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SpeedKeyframe {
+    /// Local clip elapsed timeline timestamp in seconds (`>= 0.0`).
+    #[get(type(copy))]
+    pub(crate) time_sec: f64,
+    /// Instantaneous playback rate multiplier (`0.05..=16.0`).
+    #[get(type(copy))]
+    pub(crate) speed: f64,
+}
+
+/// Piecewise-linear variable speed ramp with exact analytical source-time integration and inversion.
+#[derive(Clone, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SpeedRamp {
+    /// Ordered speed knots sorted by ascending `time_sec`.
+    pub(crate) keyframes: Vec<SpeedKeyframe>,
 }
 
 /// Complete non-destructive Photoshop & color grading pipeline attached to a video clip or adjustment track.
@@ -174,6 +245,16 @@ pub struct VideoClip {
     /// Audio fade-out duration in seconds.
     #[get(type(copy))]
     pub(crate) fade_out_sec: f64,
+    /// Animated scalar keyframe tracks keyed by [`AnimParam`].
+    #[serde(default)]
+    pub(crate) keyframes: BTreeMap<AnimParam, KeyframeTrack>,
+    /// Optional variable piecewise-linear speed ramp overriding constant `speed`.
+    #[serde(default)]
+    pub(crate) speed_ramp: SpeedRamp,
+    /// Temporal frame retiming interpolation mode (`Nearest`, `FrameBlend`, `OpticalFlow`).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) retiming: RetimingMode,
 }
 
 /// One video or adjustment track in bottom-to-top compositing order.
@@ -237,6 +318,13 @@ pub struct AudioClip {
     /// Mute switch for this clip.
     #[get(type(copy))]
     pub(crate) muted: bool,
+    /// Animated scalar keyframe tracks (e.g. `Volume`, `Pan`).
+    #[serde(default)]
+    pub(crate) keyframes: BTreeMap<AnimParam, KeyframeTrack>,
+    /// Clip-level audio DSP effects rack (EQ, gate, compressor, limiter).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) effects: AudioEffects,
 }
 
 /// One dedicated audio track in the timeline mixer.
@@ -261,6 +349,10 @@ pub struct AudioTrack {
     pub(crate) pan: f32,
     /// Audio clips on this track.
     pub(crate) clips: Vec<AudioClip>,
+    /// Track-level audio DSP effects rack including sidechain ducking.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) effects: AudioEffects,
 }
 
 /// Complete serializable multi-track video editing project (`.dvid`).
@@ -290,9 +382,12 @@ pub struct TimelineProject {
     pub(crate) video_tracks: Vec<VideoTrack>,
     /// Ordered audio tracks.
     pub(crate) audio_tracks: Vec<AudioTrack>,
+    /// Ordered subtitle tracks burned onto rendered timeline frames.
+    #[serde(default)]
+    pub(crate) subtitle_tracks: Vec<SubtitleTrack>,
 }
 
-/// Stateful editing session wrapping a [`TimelineProject`] with Undo/Redo history, media bank and LRU frame cache.
+/// Stateful editing session wrapping a [`TimelineProject`] with Undo/Redo history, media bank, streaming pipes and LRU frame cache.
 #[derive(Clone, Data, Debug)]
 pub struct VideoSession {
     /// Active mutable timeline project.
@@ -313,4 +408,9 @@ pub struct VideoSession {
     pub(crate) frame_cache: FrameCache,
     /// Bounded cache of parsed 3D `.cube` LUT tables keyed by inline LUT text.
     pub(crate) lut_cache: BTreeMap<String, Arc<CubeLut>>,
+    /// Shared pool of persistent FFmpeg streaming pipe decoders for high-speed sequential playback and export.
+    #[get(pub(crate))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) stream_pool: Arc<Mutex<StreamingDecoderPool>>,
 }

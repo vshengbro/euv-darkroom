@@ -118,6 +118,12 @@ impl Develop {
         if image.width() == 0 || image.height() == 0 {
             return output;
         }
+        if settings.get_texture() != 0.0 {
+            output = apply_texture(
+                &output,
+                bounded(settings.get_texture(), MIN_SIGNED, MAX_SIGNED),
+            );
+        }
         if settings.get_clarity() != 0.0 {
             output = apply_clarity(
                 &output,
@@ -125,7 +131,10 @@ impl Develop {
             );
         }
         if settings.get_dehaze() != 0.0 {
-            output = apply_dehaze(&output, bounded(settings.get_dehaze(), 0.0, UNIT_MAX));
+            output = apply_dehaze(
+                &output,
+                bounded(settings.get_dehaze(), MIN_SIGNED, MAX_SIGNED),
+            );
         }
         if settings.get_denoise() != 0.0 {
             output = apply_denoise(&output, bounded(settings.get_denoise(), 0.0, UNIT_MAX));

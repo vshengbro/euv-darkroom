@@ -12,6 +12,12 @@ pub(crate) struct Field {
     pub(crate) global: Offset,
     pub(crate) grid: Vec<GridPoint>,
     pub(crate) size: usize,
+    pub(crate) sin_rot: f32,
+    pub(crate) cos_rot: f32,
+    pub(crate) has_rot: bool,
+    pub(crate) is_identity: bool,
+    pub(crate) half_w: f32,
+    pub(crate) half_h: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -33,4 +39,34 @@ pub(crate) struct Star {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) brightness: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StarTriangle {
+    pub(crate) i0: usize,
+    pub(crate) i1: usize,
+    pub(crate) i2: usize,
+    pub(crate) d_max: f32,
+    pub(crate) r1: f32,
+    pub(crate) r2: f32,
+    pub(crate) winding: bool,
+}
+
+pub(crate) struct StarGrid {
+    pub(crate) min_x: f32,
+    pub(crate) min_y: f32,
+    pub(crate) inv_cell: f32,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) starts: Vec<usize>,
+    pub(crate) indices: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StarPair {
+    pub(crate) dist: f32,
+    pub(crate) ratio: f32,
+    pub(crate) a: usize,
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
 }

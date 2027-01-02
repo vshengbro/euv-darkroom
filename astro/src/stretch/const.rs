@@ -1,0 +1,15 @@
+pub(crate) const EMPTY_IMAGE_ERROR: &str = "image must be non-empty";
+pub(crate) const AMOUNT_ERROR: &str = "amount must be finite and in 0.0..=1.0";
+pub(crate) const MTF_SHADOWS_ERROR: &str = "shadows must be finite and in 0.0..1.0";
+pub(crate) const MTF_HIGHLIGHTS_ERROR: &str = "highlights must be finite and in (shadows, 1.0]";
+pub(crate) const MTF_MIDTONES_ERROR: &str = "midtones must be finite and in (0.0, 1.0)";
+pub(crate) const STF_TARGET_ERROR: &str = "target_background must be finite and in 0.01..=0.5";
+pub(crate) const STF_CLIP_ERROR: &str = "shadows_clip must be finite and in -10.0..=0.0";
+pub(crate) const ARCSINH_STRETCH_ERROR: &str = "stretch_factor must be finite and in 0.0..=1000.0";
+pub(crate) const ARCSINH_BLACK_ERROR: &str = "black_point must be finite and in 0.0..1.0";
+pub(crate) const GHS_STRETCH_ERROR: &str = "stretch_factor must be finite and in 0.0..=20.0";
+pub(crate) const GHS_INTENSITY_ERROR: &str = "local_intensity must be finite and in -5.0..=15.0";
+pub(crate) const GHS_POINTS_ERROR: &str = "GHS points must satisfy 0.0 <= LP <= SP <= HP <= 1.0";
+pub(crate) const SAMPLE_CAP: usize = 65_536;
+pub(crate) const MAD_TO_SIGMA: f64 = 1.4826;
+pub(crate) const EPSILON: f64 = 1.0e-7;

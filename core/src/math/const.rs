@@ -10,3 +10,7 @@ pub(crate) const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 pub(crate) const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9;
 /// SplitMix64 multiplier 2.
 pub(crate) const SPLITMIX_M2: u64 = 0x94d0_49bb_1331_11eb;
+/// Minimum pixel count before parallelizing image validation.
+pub(crate) const VALIDATE_PAR_THRESHOLD: usize = 16_384;
+/// Pixels validated per Rayon chunk.
+pub(crate) const VALIDATE_PAR_CHUNK: usize = 16_384;

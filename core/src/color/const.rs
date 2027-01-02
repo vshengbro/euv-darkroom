@@ -178,3 +178,61 @@ pub(crate) const LOGC4_C: f64 = 0.092_864_125_122_189_64;
 pub(crate) const LOGC4_S: f64 = 0.113_597_208_610_589_1;
 /// ARRI LogC4 parameter t.
 pub(crate) const LOGC4_T: f64 = -0.018_056_996_119_911_31;
+/// Minimum element count before switching slice operations to Rayon parallelism.
+pub(crate) const COLOR_PAR_THRESHOLD: usize = 16_384;
+/// Number of pixels processed per Rayon parallel chunk.
+pub(crate) const COLOR_PAR_CHUNK: usize = 16_384;
+/// Number of uniform buckets for the exact 0-ULP linear-to-sRGB8 LUT.
+pub(crate) const SRGB_U8_LUT_BUCKETS: usize = 4096;
+/// Total entry count (including `1.0`) for the exact 0-ULP linear-to-sRGB8 LUT.
+pub(crate) const SRGB_U8_LUT_LEN: usize = 4097;
+/// IEEE-754 bit pattern of `2^-9` (`0.001953125`), lower anchor of the sRGB encode LUT.
+pub(crate) const SRGB_F32_LUT_MIN_BITS: u32 = 0x3b00_0000;
+/// Bit shift extracting top 9 mantissa bits per exponent for the sRGB encode LUT.
+pub(crate) const SRGB_F32_LUT_SHIFT: u32 = 14;
+/// Bit mask extracting the 14-bit linear interpolation fraction for the sRGB encode LUT.
+pub(crate) const SRGB_F32_LUT_MASK: u32 = 0x3fff;
+/// Reciprocal of `2^14` scaling the sRGB encode LUT fraction into `[0, 1)`.
+pub(crate) const SRGB_F32_LUT_FRAC_SCALE: f32 = 1.0 / 16_384.0;
+/// Entry count (`9 * 512 + 1`) for the IEEE-754 float-bit linear-to-sRGB LUT.
+pub(crate) const SRGB_F32_LUT_LEN: usize = 4609;
+/// Number of uniform intervals for the sRGB-to-linear decode LUT.
+pub(crate) const SRGB_DEC_LUT_BUCKETS: usize = 4096;
+/// Entry count (`4096 + 1`) for the sRGB-to-linear decode LUT.
+pub(crate) const SRGB_DEC_LUT_LEN: usize = 4097;
+/// D65 CIE 1931 chromaticity coordinates `(x, y)`.
+pub(crate) const D65_XY: [f32; 2] = [0.312_726_6, 0.329_023_1];
+/// Identity 3x3 row-major matrix.
+pub(crate) const IDENTITY_MAT3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// Stephen Hill ACES RRT+ODT AP1 input matrix (linear sRGB D65 to AP1 working space).
+pub(crate) const ACES_INPUT_MAT: [[f32; 3]; 3] = [
+    [0.597_19, 0.354_58, 0.048_23],
+    [0.076_00, 0.908_34, 0.015_66],
+    [0.028_40, 0.133_83, 0.837_77],
+];
+/// Stephen Hill ACES RRT+ODT AP1 output matrix (AP1 display space to linear sRGB D65).
+pub(crate) const ACES_OUTPUT_MAT: [[f32; 3]; 3] = [
+    [1.604_75, -0.531_08, -0.073_67],
+    [-0.102_08, 1.108_13, -0.006_05],
+    [-0.003_27, -0.072_76, 1.076_02],
+];
+/// Troy Sobotka AgX inset primary rotation matrix (linear sRGB to AgX working primaries).
+pub(crate) const AGX_INSET_MAT: [[f32; 3]; 3] = [
+    [0.842_479_06, 0.078_433_6, 0.079_223_75],
+    [0.042_328_24, 0.878_468_64, 0.079_166_13],
+    [0.042_375_65, 0.078_433_6, 0.879_143],
+];
+/// Troy Sobotka AgX outset inverse matrix (AgX display primaries back to sRGB primaries).
+pub(crate) const AGX_OUTSET_MAT: [[f32; 3]; 3] = [
+    [1.196_879, -0.098_020_88, -0.099_029_74],
+    [-0.052_896_85, 1.151_903_1, -0.098_961_18],
+    [-0.052_971_635, -0.098_043_45, 1.151_073_7],
+];
+/// Lower log2 exposure anchor for AgX dynamic range encoding.
+pub(crate) const AGX_MIN_EV: f32 = -12.473_93;
+/// Upper log2 exposure anchor for AgX dynamic range encoding.
+pub(crate) const AGX_MAX_EV: f32 = 4.026_069;
+/// Reciprocal of the AgX log2 exposure span.
+pub(crate) const AGX_INV_EV_SPAN: f32 = 1.0 / (AGX_MAX_EV - AGX_MIN_EV);
+/// Precomputed `25^7` constant used in CIEDE2000 weighting.
+pub(crate) const CIEDE2000_POW25_7: f64 = 6_103_515_625.0;

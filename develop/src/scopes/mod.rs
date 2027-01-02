@@ -1,10 +1,11 @@
 mod r#const;
 mod r#fn;
 mod r#impl;
+mod r#static;
 mod r#struct;
 
 pub use r#struct::ImageScopes;
 
-pub(crate) use {r#const::*, r#fn::*, r#struct::ScopeAccum};
+pub(crate) use {r#const::*, r#fn::*, r#static::*, r#struct::ScopeAccum};
 
 use super::*;

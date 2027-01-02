@@ -33,3 +33,32 @@ pub struct UnsharpMask {
     #[get(type(copy))]
     pub(crate) threshold: f32,
 }
+
+/// Immutable image and patch parameters passed to one Darbon NLM tile pass.
+#[derive(Clone, Copy)]
+pub(crate) struct NlmTileSpec {
+    /// Full image width.
+    pub(crate) w: usize,
+    /// Full image height.
+    pub(crate) h: usize,
+    /// Search window half-width.
+    pub(crate) sr: usize,
+    /// Patch half-width.
+    pub(crate) pr: usize,
+    /// Precomputed inverse decay `1 / (h^2 * patch_area)`.
+    pub(crate) inv_h2: f32,
+}
+
+/// Thread-local reusable buffers for L1-tiled Darbon Integral-Image NLM.
+pub(crate) struct NlmTileScratch {
+    /// Clamped padded tile samples.
+    pub(crate) src_pad: Vec<f32>,
+    /// Per-shift 2D summed-area table in capped `f32`.
+    pub(crate) sat: Vec<f32>,
+    /// Weighted pixel value accumulator for the active tile.
+    pub(crate) sum: Vec<f32>,
+    /// Total neighbor weight accumulator for the active tile.
+    pub(crate) w_sum: Vec<f32>,
+    /// Maximum neighbor weight seen per pixel for self-weight assignment.
+    pub(crate) max_w: Vec<f32>,
+}

@@ -97,8 +97,8 @@ impl Develop {
         let tone_map: ToneMapOperator = grade.get_tone_map();
         let grain: FilmGrain = grade.get_grain();
         let grain_amt: f32 = grain.get_amount().clamp(0.0, 1.0);
-        let grain_cell: u32 = grain.get_size().round().clamp(1.0, 8.0) as u32;
-        let grain_rough: f32 = 0.5 + grain.get_roughness().clamp(0.0, 1.0);
+        let grain_size: f32 = grain.get_size().clamp(1.0, 8.0);
+        let grain_rough: f32 = grain.get_roughness().clamp(0.0, 1.0);
         let grain_seed: u64 = grain.get_seed();
         let mixer_active: bool = mixer.get_monochrome()
             || mixer.get_red() != [1.0, 0.0, 0.0]
@@ -108,7 +108,7 @@ impl Develop {
             .par_chunks_exact_mut(w * 4)
             .enumerate()
             .for_each(|(y, row): (usize, &mut [f32])| {
-                let gy: u64 = (y as u32 / grain_cell) as u64;
+                let fy: f32 = y as f32;
                 for x in 0..w {
                     let base: usize = x * 4;
                     let mut rgb: [f32; 3] = [row[base], row[base + 1], row[base + 2]];
@@ -131,18 +131,13 @@ impl Develop {
                     rgb = apply_wheels_pixel(rgb, &wheels);
                     rgb = apply_tone_map_pixel(rgb, tone_map);
                     if grain_amt > 0.0 {
-                        let gx: u64 = (x as u32 / grain_cell) as u64;
-                        let h1: u64 =
-                            ImageMath::mix64((gx << 32) ^ gy ^ grain_seed ^ 0x517c_c1b7_2722_0a95);
-                        let h2: u64 = ImageMath::mix64(h1 ^ 0x9e37_79b9_7f4a_7c15);
-                        let u1: f32 = ((h1 >> 40) as f32) / 16_777_216.0 - 0.5;
-                        let u2: f32 = ((h2 >> 40) as f32) / 16_777_216.0 - 0.5;
-                        let noise: f32 = (u1 + u2) * grain_amt * 0.12 * grain_rough;
-                        let mid_weight: f32 = (1.0
-                            - (ColorMath::linear_to_srgb(ColorMath::luminance(rgb)) - 0.5).abs()
-                                * 1.4)
-                            .clamp(0.15, 1.0);
-                        let delta: f32 = noise * mid_weight;
+                        let sample: f32 =
+                            organic_film_grain(x as f32, fy, grain_size, grain_rough, grain_seed);
+                        let luma: f32 = ColorMath::luminance(rgb).max(0.0);
+                        let s_luma: f32 = ColorMath::linear_to_srgb(luma.clamp(0.0, 1.0));
+                        let bell: f32 = (4.0 * s_luma * (1.0 - s_luma)).clamp(0.0, 1.0);
+                        let luma_weight: f32 = bell.powf(0.85);
+                        let delta: f32 = sample * grain_amt * 0.08 * luma_weight;
                         for channel in &mut rgb {
                             *channel = (*channel + delta).max(0.0);
                         }

@@ -1,5 +1,206 @@
 use super::*;
 
+/// Returns the cached 256-entry exact sRGB `u8` to linear `f32` lookup table.
+///
+/// # Returns
+/// - `&'static [f32; 256]` - Precomputed sRGB-to-linear table.
+pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    SRGB_U8_TO_LINEAR_LUT.get_or_init(|| {
+        let mut table: [f32; 256] = [0.0; 256];
+        for (idx, slot) in table.iter_mut().enumerate() {
+            *slot = ColorMath::srgb_to_linear(idx as f32 / 255.0);
+        }
+        table
+    })
+}
+
+/// Returns the cached 65536-entry linear `[0, 1]` to sRGB `u8` lookup table.
+///
+/// # Returns
+/// - `&'static [u8]` - Precomputed linear-to-sRGB 8-bit table.
+pub(crate) fn linear_to_srgb_u8_lut() -> &'static [u8] {
+    LINEAR_TO_SRGB_U8_LUT
+        .get_or_init(|| {
+            let mut table: Vec<u8> = Vec::with_capacity(LINEAR_U8_LUT_MAX + 1);
+            for idx in 0..=LINEAR_U8_LUT_MAX {
+                let lin: f32 = idx as f32 / LINEAR_U8_LUT_MAX as f32;
+                table.push(ColorMath::linear_to_srgb_u8(lin));
+            }
+            table
+        })
+        .as_slice()
+}
+
+/// Returns the cached 4097-entry linear `[0, 1]` to sRGB `f32` interpolation table.
+///
+/// # Returns
+/// - `&'static [f32]` - Precomputed sRGB float lookup table.
+fn linear_to_srgb_f32_lut() -> &'static [f32] {
+    LINEAR_TO_SRGB_F32_LUT
+        .get_or_init(|| {
+            let mut table: Vec<f32> = Vec::with_capacity(LINEAR_F32_LUT_STEPS + 1);
+            for idx in 0..=LINEAR_F32_LUT_STEPS {
+                let lin: f32 = idx as f32 / LINEAR_F32_LUT_STEPS as f32;
+                table.push(ColorMath::linear_to_srgb(lin));
+            }
+            table
+        })
+        .as_slice()
+}
+
+/// Converts a linear light sample to 16-bit sRGB using exact linear toe + interpolated `OnceLock` LUT.
+///
+/// # Arguments
+/// - `f32` - Linear channel value.
+///
+/// # Returns
+/// - `u16` - Quantized 16-bit sRGB sample.
+pub(crate) fn linear_to_srgb_u16_fast_impl(value: f32) -> u16 {
+    let clamped: f32 = value.clamp(0.0, 1.0);
+    if clamped <= 0.003_130_8 {
+        return (clamped * 12.92 * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+    }
+    let table: &[f32] = linear_to_srgb_f32_lut();
+    let scaled: f32 = clamped * LINEAR_F32_LUT_STEPS as f32;
+    let idx: usize = (scaled.floor() as usize).min(LINEAR_F32_LUT_STEPS - 1);
+    let frac: f32 = scaled - idx as f32;
+    let srgb: f32 = table[idx] + (table[idx + 1] - table[idx]) * frac;
+    (srgb * 65_535.0).round().clamp(0.0, 65_535.0) as u16
+}
+
+/// Converts packed 8-bit sRGB RGBA bytes into a linear [`Rgba32FImage`] in parallel via `OnceLock` LUT.
+///
+/// # Arguments
+/// - `&[u8]` - Packed RGBA byte slice of length `width * height * 4`.
+/// - `u32` - Frame width in pixels.
+/// - `u32` - Frame height in pixels.
+///
+/// # Returns
+/// - `Result<Rgba32FImage, String>` - Linear RGBA32F image or length mismatch error.
+pub(crate) fn rgba_u8_to_linear_image_impl(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Rgba32FImage, String> {
+    let expected: usize = width as usize * height as usize * 4;
+    if raw.len() != expected {
+        return Err(ERR_FFMPEG_DECODE.to_string());
+    }
+    let lut: &[f32; 256] = srgb_u8_to_linear_lut();
+    let row_len: usize = (width as usize * 4).max(4);
+    let mut linear: Vec<f32> = vec![0.0; expected];
+    linear
+        .par_chunks_exact_mut(row_len)
+        .zip(raw.par_chunks_exact(row_len))
+        .for_each(|(dst_row, src_row): (&mut [f32], &[u8])| {
+            let inv255: f32 = 1.0 / 255.0;
+            for (d, s) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0.iter())
+            {
+                d[0] = lut[usize::from(s[0])];
+                d[1] = lut[usize::from(s[1])];
+                d[2] = lut[usize::from(s[2])];
+                d[3] = f32::from(s[3]) * inv255;
+            }
+        });
+    Rgba32FImage::from_raw(width, height, linear).ok_or_else(|| ERR_FFMPEG_DECODE.to_string())
+}
+
+/// Converts a linear [`Rgba32FImage`] into packed 8-bit RGBA bytes in parallel via `OnceLock` LUT.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear RGBA32F source frame.
+///
+/// # Returns
+/// - `Vec<u8>` - Packed 8-bit sRGB RGBA bytes.
+pub(crate) fn linear_image_to_rgba_u8_impl(image: &Rgba32FImage) -> Vec<u8> {
+    let raw: &[f32] = image.as_raw();
+    let lut: &[u8] = linear_to_srgb_u8_lut();
+    let scale: f32 = LINEAR_U8_LUT_MAX as f32;
+    let row_len: usize = (image.width() as usize * 4).max(4);
+    let mut out: Vec<u8> = vec![0u8; raw.len()];
+    out.par_chunks_exact_mut(row_len)
+        .zip(raw.par_chunks_exact(row_len))
+        .for_each(|(dst_row, src_row): (&mut [u8], &[f32])| {
+            for (dst, src) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0.iter())
+            {
+                let r_idx: usize =
+                    ((src[0].clamp(0.0, 1.0) * scale + 0.5) as usize).min(LINEAR_U8_LUT_MAX);
+                let g_idx: usize =
+                    ((src[1].clamp(0.0, 1.0) * scale + 0.5) as usize).min(LINEAR_U8_LUT_MAX);
+                let b_idx: usize =
+                    ((src[2].clamp(0.0, 1.0) * scale + 0.5) as usize).min(LINEAR_U8_LUT_MAX);
+                dst[0] = lut[r_idx];
+                dst[1] = lut[g_idx];
+                dst[2] = lut[b_idx];
+                dst[3] = (src[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        });
+    out
+}
+
+/// Converts a linear light sample into a 16-bit SMPTE ST.2084 PQ HDR code value.
+///
+/// # Arguments
+/// - `f32` - Linear RGB channel value.
+///
+/// # Returns
+/// - `u16` - 16-bit PQ code value.
+fn linear_to_pq_u16(value: f32) -> u16 {
+    let norm: f32 = (value.max(0.0) * 0.02).clamp(0.0, 1.0);
+    let enc: f32 = TransferFunction::PqSt2084.from_linear(norm);
+    (enc.clamp(0.0, 1.0) * 65_535.0).round() as u16
+}
+
+/// Converts a linear [`Rgba32FImage`] into packed 16-bit RGB (`rgb48le`) bytes in parallel.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear RGBA32F source frame.
+/// - `bool` - True for PQ ST.2084 HDR encoding, false for 16-bit sRGB encoding.
+///
+/// # Returns
+/// - `Vec<u8>` - Packed little-endian `rgb48le` bytes.
+pub(crate) fn linear_image_to_rgb48le_impl(image: &Rgba32FImage, hdr_pq: bool) -> Vec<u8> {
+    let raw: &[f32] = image.as_raw();
+    let px_count: usize = raw.len() / 4;
+    let mut out: Vec<u8> = vec![0u8; px_count * 6];
+    let _lut_init: &[f32] = linear_to_srgb_f32_lut();
+    out.par_chunks_exact_mut(6)
+        .zip(raw.par_chunks_exact(4))
+        .for_each(|(dst, src): (&mut [u8], &[f32])| {
+            let (r16, g16, b16): (u16, u16, u16) = if hdr_pq {
+                (
+                    linear_to_pq_u16(src[0]),
+                    linear_to_pq_u16(src[1]),
+                    linear_to_pq_u16(src[2]),
+                )
+            } else {
+                (
+                    linear_to_srgb_u16_fast_impl(src[0]),
+                    linear_to_srgb_u16_fast_impl(src[1]),
+                    linear_to_srgb_u16_fast_impl(src[2]),
+                )
+            };
+            let rb: [u8; 2] = r16.to_le_bytes();
+            let gb: [u8; 2] = g16.to_le_bytes();
+            let bb: [u8; 2] = b16.to_le_bytes();
+            dst[0] = rb[0];
+            dst[1] = rb[1];
+            dst[2] = gb[0];
+            dst[3] = gb[1];
+            dst[4] = bb[0];
+            dst[5] = bb[1];
+        });
+    out
+}
+
 /// Renders the requested timeline window into encoded PNG frames across all platforms.
 ///
 /// # Arguments
@@ -7,7 +208,7 @@ use super::*;
 /// - `&VideoExportOptions` - Export settings.
 ///
 /// # Returns
-/// `Result<Vec<Vec<u8>>, String>` - Encoded PNG buffers.
+/// - `Result<Vec<Vec<u8>>, String>` - Encoded PNG buffers.
 pub(crate) fn render_png_sequence_impl(
     session: &mut VideoSession,
     options: &VideoExportOptions,
@@ -36,7 +237,7 @@ pub(crate) fn render_png_sequence_impl(
 /// - `&VideoExportOptions` - Requested overrides.
 ///
 /// # Returns
-/// `Result<(f64, f64, f64, u32, u32), String>` - `(start, end, fps, width, height)`.
+/// - `Result<(f64, f64, f64, u32, u32), String>` - `(start, end, fps, width, height)`.
 fn resolve_export_params(
     session: &VideoSession,
     options: &VideoExportOptions,
@@ -63,18 +264,23 @@ fn resolve_export_params(
     } else {
         proj.get_height()
     };
-    let out_w: u32 = raw_w.max(16) & !1;
-    let out_h: u32 = raw_h.max(16) & !1;
+    let (min_w, min_h): (u32, u32) = if options.get_codec() == VideoCodec::DnxHr {
+        (256, 120)
+    } else {
+        (16, 16)
+    };
+    let out_w: u32 = raw_w.max(min_w) & !1;
+    let out_h: u32 = raw_h.max(min_h) & !1;
     Ok((start, end, fps, out_w, out_h))
 }
 
 /// Resolves the FFmpeg executable path honoring `DARKROOM_FFMPEG_DIR` when set to an absolute path.
 ///
 /// # Returns
-/// `PathBuf` - Resolved FFmpeg command path.
+/// - `PathBuf` - Resolved FFmpeg command path.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
-fn resolve_ffmpeg_bin() -> PathBuf {
+pub(crate) fn resolve_ffmpeg_bin() -> PathBuf {
     if let Some(dir) = env::var_os(ENV_FFMPEG_DIR) {
         let dir_path: PathBuf = PathBuf::from(dir);
         if dir_path.is_absolute() {
@@ -82,6 +288,557 @@ fn resolve_ffmpeg_bin() -> PathBuf {
         }
     }
     PathBuf::from(FFMPEG_BIN)
+}
+
+/// Queries and caches available encoder names from the host FFmpeg executable.
+///
+/// # Returns
+/// - `&'static [String]` - Cached list of supported FFmpeg encoder names.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn available_ffmpeg_encoders() -> &'static [String] {
+    FFMPEG_ENCODERS_CACHE
+        .get_or_init(|| {
+            let Ok(out) = Command::new(resolve_ffmpeg_bin())
+                .args([
+                    FFMPEG_ARG_HIDE_BANNER,
+                    FFMPEG_ARG_LOGLEVEL,
+                    FFMPEG_VAL_ERROR,
+                    FFMPEG_ARG_ENCODERS,
+                ])
+                .output()
+            else {
+                return Vec::new();
+            };
+            let text: String = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut names: Vec<String> = Vec::new();
+            for line in text.lines() {
+                let trimmed: &str = line.trim();
+                let mut parts: SplitWhitespace<'_> = trimmed.split_whitespace();
+                let Some(flags) = parts.next() else {
+                    continue;
+                };
+                if flags.len() == 6
+                    && (flags.starts_with('V') || flags.starts_with('A'))
+                    && let Some(name) = parts.next()
+                {
+                    names.push(name.to_string());
+                }
+            }
+            names
+        })
+        .as_slice()
+}
+
+/// Reports whether the host FFmpeg installation provides `encoder_name`.
+///
+/// # Arguments
+/// - `&str` - FFmpeg encoder identifier.
+///
+/// # Returns
+/// - `bool` - True when the encoder is available on this host.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn has_ffmpeg_encoder(encoder_name: &str) -> bool {
+    available_ffmpeg_encoders()
+        .iter()
+        .any(|e: &String| e == encoder_name)
+}
+
+/// Non-desktop stub reporting no native FFmpeg encoders.
+///
+/// # Arguments
+/// - `&str` - FFmpeg encoder identifier.
+///
+/// # Returns
+/// - `bool` - Always false on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+fn has_ffmpeg_encoder(_encoder_name: &str) -> bool {
+    false
+}
+
+/// Probes and caches whether a hardware FFmpeg encoder can actually encode a frame on this host GPU.
+///
+/// # Arguments
+/// - `&str` - Hardware FFmpeg encoder identifier (e.g. `h264_nvenc`, `h264_vaapi`, `h264_videotoolbox`).
+///
+/// # Returns
+/// - `bool` - True only when both compiled into FFmpeg and usable on the active host runtime.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn has_usable_hw_encoder(encoder_name: &str) -> bool {
+    if !has_ffmpeg_encoder(encoder_name) {
+        return false;
+    }
+    let cache: &Mutex<BTreeMap<String, bool>> =
+        FFMPEG_USABLE_HW_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    {
+        let guard: MutexGuard<'_, BTreeMap<String, bool>> = cache.lock().unwrap_or_else(
+            |e: PoisonError<MutexGuard<'_, BTreeMap<String, bool>>>| e.into_inner(),
+        );
+        if let Some(&cached) = guard.get(encoder_name) {
+            return cached;
+        }
+    }
+    let usable: bool = Command::new(resolve_ffmpeg_bin())
+        .args([
+            FFMPEG_ARG_NOSTDIN,
+            FFMPEG_ARG_HIDE_BANNER,
+            FFMPEG_ARG_LOGLEVEL,
+            FFMPEG_VAL_ERROR,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_LAVFI,
+            FFMPEG_ARG_INPUT,
+            FFMPEG_VAL_HW_PROBE_SRC,
+            FFMPEG_ARG_VFRAMES,
+            FFMPEG_VAL_ONE,
+            FFMPEG_ARG_VCODEC,
+            encoder_name,
+            FFMPEG_ARG_FMT,
+            FFMPEG_VAL_NULL,
+            FFMPEG_VAL_DASH,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s: ExitStatus| s.success())
+        .unwrap_or(false);
+    let mut guard: MutexGuard<'_, BTreeMap<String, bool>> = cache
+        .lock()
+        .unwrap_or_else(|e: PoisonError<MutexGuard<'_, BTreeMap<String, bool>>>| e.into_inner());
+    guard.insert(encoder_name.to_string(), usable);
+    usable
+}
+
+/// Non-desktop stub reporting no usable hardware FFmpeg encoders.
+///
+/// # Arguments
+/// - `&str` - Hardware FFmpeg encoder identifier.
+///
+/// # Returns
+/// - `bool` - Always false on non-desktop targets.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+fn has_usable_hw_encoder(_encoder_name: &str) -> bool {
+    false
+}
+
+/// Resolves the concrete FFmpeg encoder name for `(codec, hw_accel, bit_depth)` with software fallback.
+///
+/// # Arguments
+/// - `VideoCodec` - Target codec.
+/// - `HwAccel` - Hardware acceleration preference.
+/// - `ExportBitDepth` - Target bit depth.
+///
+/// # Returns
+/// - `&'static str` - Resolved FFmpeg encoder identifier.
+pub(crate) fn resolve_video_encoder_impl(
+    codec: VideoCodec,
+    hw_accel: HwAccel,
+    bit_depth: ExportBitDepth,
+) -> &'static str {
+    let is_10bit: bool = bit_depth != ExportBitDepth::Bit8;
+    let try_vt: bool = matches!(hw_accel, HwAccel::VideoToolbox)
+        || (matches!(hw_accel, HwAccel::Auto) && cfg!(target_os = "macos"));
+    let try_nvenc: bool = matches!(hw_accel, HwAccel::Nvenc | HwAccel::Auto);
+    let try_vaapi: bool = matches!(hw_accel, HwAccel::Vaapi)
+        || (matches!(hw_accel, HwAccel::Auto) && cfg!(target_os = "linux"));
+    match codec {
+        VideoCodec::H264 => {
+            if !is_10bit && try_vt && has_usable_hw_encoder(FFMPEG_CODEC_H264_VT) {
+                return FFMPEG_CODEC_H264_VT;
+            }
+            if !is_10bit && try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_H264_NVENC) {
+                return FFMPEG_CODEC_H264_NVENC;
+            }
+            if !is_10bit && try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_H264_VAAPI) {
+                return FFMPEG_CODEC_H264_VAAPI;
+            }
+            FFMPEG_CODEC_H264
+        }
+        VideoCodec::H265 => {
+            if !is_10bit && try_vt && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_VT) {
+                return FFMPEG_CODEC_HEVC_VT;
+            }
+            if try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_NVENC) {
+                return FFMPEG_CODEC_HEVC_NVENC;
+            }
+            if try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_HEVC_VAAPI) {
+                return FFMPEG_CODEC_HEVC_VAAPI;
+            }
+            FFMPEG_CODEC_H265
+        }
+        VideoCodec::ProRes => {
+            if try_vt && has_usable_hw_encoder(FFMPEG_CODEC_PRORES_VT) {
+                return FFMPEG_CODEC_PRORES_VT;
+            }
+            FFMPEG_CODEC_PRORES
+        }
+        VideoCodec::Av1 => {
+            if try_nvenc && has_usable_hw_encoder(FFMPEG_CODEC_AV1_NVENC) {
+                return FFMPEG_CODEC_AV1_NVENC;
+            }
+            if try_vaapi && has_usable_hw_encoder(FFMPEG_CODEC_AV1_VAAPI) {
+                return FFMPEG_CODEC_AV1_VAAPI;
+            }
+            if has_ffmpeg_encoder(FFMPEG_CODEC_SVTAV1) {
+                FFMPEG_CODEC_SVTAV1
+            } else {
+                FFMPEG_CODEC_AOMAV1
+            }
+        }
+        VideoCodec::DnxHr => FFMPEG_CODEC_DNXHD,
+        VideoCodec::Vp9 => FFMPEG_CODEC_VP9,
+        VideoCodec::Gif => FFMPEG_CODEC_GIF,
+        VideoCodec::PngSequence => EXT_PNG,
+        VideoCodec::AudioWav => FFMPEG_ACODEC_PCM_S16LE,
+        VideoCodec::AudioAac => FFMPEG_ACODEC_AAC,
+        VideoCodec::AudioFlac => FFMPEG_ACODEC_FLAC,
+    }
+}
+
+/// Opens a persistent desktop FFmpeg rawvideo pipe decoder.
+///
+/// # Arguments
+/// - `&str` - Local video container path.
+/// - `f64` - Initial seek position in seconds.
+/// - `f64` - Target stream frame rate in fps.
+/// - `Option<(u32, u32)>` - Optional `(width, height)` scaling dimensions.
+///
+/// # Returns
+/// - `Result<StreamingDecoder, String>` - Ready persistent streaming decoder.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_open_impl(
+    path: &str,
+    start_sec: f64,
+    fps: f64,
+    target_dims: Option<(u32, u32)>,
+) -> Result<StreamingDecoder, String> {
+    let (w, h): (u32, u32) = match target_dims {
+        Some((tw, th)) if tw > 0 && th > 0 => (tw, th),
+        _ => {
+            let p: MediaProbe = probe_file_impl(path)?;
+            (p.get_width(), p.get_height())
+        }
+    };
+    let safe_fps: f64 = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let safe_start: f64 = start_sec.max(0.0);
+    let mut decoder: StreamingDecoder = StreamingDecoder {
+        path: path.to_string(),
+        width: w,
+        height: h,
+        fps: safe_fps,
+        start_sec: safe_start,
+        next_frame_idx: (safe_start * safe_fps).round() as i64,
+        eof: false,
+        spawn_count: 0,
+        raw_buf: vec![0u8; w as usize * h as usize * 4],
+        last_frame: None,
+        child: None,
+        stdout: None,
+    };
+    streaming_decoder_reset_impl(&mut decoder, safe_start)?;
+    Ok(decoder)
+}
+
+/// Non-desktop stub for opening a [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&str` - Local path.
+/// - `f64` - Start timestamp.
+/// - `f64` - Frame rate.
+/// - `Option<(u32, u32)>` - Target dimensions.
+///
+/// # Returns
+/// - `Result<StreamingDecoder, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_open_impl(
+    _path: &str,
+    _start_sec: f64,
+    _fps: f64,
+    _target_dims: Option<(u32, u32)>,
+) -> Result<StreamingDecoder, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Closes any open FFmpeg child process on desktop [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder whose child process should be reaped.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_close_impl(decoder: &mut StreamingDecoder) {
+    decoder.get_mut_stdout().take();
+    if let Some(mut child) = decoder.get_mut_child().take() {
+        let _: Result<(), Error> = child.kill();
+        let _: Result<ExitStatus, Error> = child.wait();
+    }
+}
+
+/// Non-desktop no-op close stub for [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder instance.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_close_impl(_decoder: &mut StreamingDecoder) {}
+
+/// Spawns or restarts the persistent FFmpeg rawvideo pipe at `start_sec`.
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder instance to reset.
+/// - `f64` - New stream start timestamp in seconds.
+///
+/// # Returns
+/// - `Result<(), String>` - Success or spawn failure.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_reset_impl(
+    decoder: &mut StreamingDecoder,
+    start_sec: f64,
+) -> Result<(), String> {
+    streaming_decoder_close_impl(decoder);
+    let safe_start: f64 = start_sec.max(0.0);
+    let w: u32 = decoder.get_width();
+    let h: u32 = decoder.get_height();
+    let fps: f64 = decoder.get_fps();
+    let path: String = decoder.get_path().clone();
+    let mut args: Vec<String> = vec![
+        FFMPEG_ARG_NOSTDIN.to_string(),
+        FFMPEG_ARG_LOGLEVEL.to_string(),
+        FFMPEG_VAL_ERROR.to_string(),
+    ];
+    if safe_start > 1.0e-6 {
+        args.push(FFMPEG_ARG_SEEK.to_string());
+        args.push(format!("{safe_start:.6}"));
+    }
+    let vf_arg: String = format!("fps={fps:.6},scale={w}:{h}:flags=fast_bilinear");
+    args.extend([
+        FFMPEG_ARG_INPUT.to_string(),
+        path,
+        FFMPEG_ARG_VF.to_string(),
+        vf_arg,
+        FFMPEG_ARG_FMT.to_string(),
+        FFMPEG_VAL_RAWVIDEO.to_string(),
+        FFMPEG_ARG_PIXFMT.to_string(),
+        FFMPEG_VAL_RGBA.to_string(),
+        FFMPEG_VAL_PIPE_OUT.to_string(),
+    ]);
+    let mut child: Child = Command::new(resolve_ffmpeg_bin())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
+    let stdout: ChildStdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ERR_FFMPEG_EXEC.to_string())?;
+    let next_spawns: u64 = decoder.get_spawn_count() + 1;
+    decoder
+        .set_start_sec(safe_start)
+        .set_next_frame_idx((safe_start * fps).round() as i64)
+        .set_eof(false)
+        .set_spawn_count(next_spawns)
+        .set_stdout(Some(stdout))
+        .set_child(Some(child));
+    Ok(())
+}
+
+/// Non-desktop stub for resetting [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder instance.
+/// - `f64` - Start timestamp.
+///
+/// # Returns
+/// - `Result<(), String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_reset_impl(
+    _decoder: &mut StreamingDecoder,
+    _start_sec: f64,
+) -> Result<(), String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Reads exactly `buf.len()` bytes from the pipe handle, returning `Ok(false)` on clean EOF.
+///
+/// # Arguments
+/// - `&mut ChildStdout` - FFmpeg stdout pipe handle.
+/// - `&mut [u8]` - Reusable destination frame buffer.
+///
+/// # Returns
+/// - `Result<bool, String>` - `Ok(true)` if a full frame was read, `Ok(false)` on EOF.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn read_exact_frame(reader: &mut ChildStdout, buf: &mut [u8]) -> Result<bool, String> {
+    let mut filled: usize = 0;
+    while filled < buf.len() {
+        let n: usize = reader
+            .read(&mut buf[filled..])
+            .map_err(|_| ERR_FFMPEG_DECODE.to_string())?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Ok(false);
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+/// Reads and converts the next sequential frame from an open desktop [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Open streaming decoder.
+///
+/// # Returns
+/// - `Result<Option<Rgba32FImage>, String>` - Linear RGBA32F frame or `None` on EOF.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_next_impl(
+    decoder: &mut StreamingDecoder,
+) -> Result<Option<Rgba32FImage>, String> {
+    if decoder.get_eof() {
+        return Ok(None);
+    }
+    let w: u32 = decoder.get_width();
+    let h: u32 = decoder.get_height();
+    let frame_idx: i64 = decoder.get_next_frame_idx();
+    let expected: usize = w as usize * h as usize * 4;
+    if decoder.get_raw_buf().len() != expected {
+        decoder.set_raw_buf(vec![0u8; expected]);
+    }
+    let mut reader_opt: Option<ChildStdout> = decoder.get_mut_stdout().take();
+    let read_res: Result<bool, String> = match reader_opt.as_mut() {
+        Some(reader) => read_exact_frame(reader, decoder.get_mut_raw_buf()),
+        None => Ok(false),
+    };
+    decoder.set_stdout(reader_opt);
+    match read_res? {
+        false => {
+            decoder.set_eof(true);
+            Ok(None)
+        }
+        true => {
+            let img: Rgba32FImage = rgba_u8_to_linear_image_impl(decoder.get_raw_buf(), w, h)?;
+            decoder.set_next_frame_idx(frame_idx + 1);
+            Ok(Some(img))
+        }
+    }
+}
+
+/// Non-desktop stub for reading next frame from [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder instance.
+///
+/// # Returns
+/// - `Result<Option<Rgba32FImage>, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_next_impl(
+    _decoder: &mut StreamingDecoder,
+) -> Result<Option<Rgba32FImage>, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
+}
+
+/// Decodes the frame at `time_sec` from a persistent desktop pipe, skipping small forward gaps without spawning.
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Open streaming decoder.
+/// - `f64` - Source timestamp in seconds.
+///
+/// # Returns
+/// - `Result<Arc<Rgba32FImage>, String>` - Shared decoded linear RGBA32F frame.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn streaming_decoder_decode_at_impl(
+    decoder: &mut StreamingDecoder,
+    time_sec: f64,
+) -> Result<Arc<Rgba32FImage>, String> {
+    let fps: f64 = decoder.get_fps().max(1.0);
+    let safe_t: f64 = time_sec.max(0.0);
+    let target_idx: i64 = (safe_t * fps).round() as i64;
+    if let Some((cached_idx, cached_img)) = decoder.get_mut_last_frame().as_ref()
+        && *cached_idx == target_idx
+    {
+        return Ok(Arc::clone(cached_img));
+    }
+    let next_idx: i64 = decoder.get_next_frame_idx();
+    let delta: i64 = target_idx - next_idx;
+    if !decoder.get_eof() && (0..=STREAM_SKIP_THRESHOLD).contains(&delta) {
+        if delta > 0 {
+            let mut reader_opt: Option<ChildStdout> = decoder.get_mut_stdout().take();
+            let mut skipped: i64 = 0;
+            let mut hit_eof: bool = false;
+            if let Some(reader) = reader_opt.as_mut() {
+                let buf: &mut Vec<u8> = decoder.get_mut_raw_buf();
+                for _ in 0..delta {
+                    if read_exact_frame(reader, buf)? {
+                        skipped += 1;
+                    } else {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+            decoder.set_stdout(reader_opt);
+            decoder.set_next_frame_idx(next_idx + skipped);
+            if hit_eof {
+                decoder.set_eof(true);
+            }
+        }
+        if let Some(frame) = streaming_decoder_next_impl(decoder)? {
+            let arc: Arc<Rgba32FImage> = Arc::new(frame);
+            decoder.set_last_frame(Some((target_idx, Arc::clone(&arc))));
+            return Ok(arc);
+        }
+        if let Some((_, last)) = decoder.get_mut_last_frame().as_ref() {
+            return Ok(Arc::clone(last));
+        }
+    }
+    streaming_decoder_reset_impl(decoder, safe_t)?;
+    if let Some(frame) = streaming_decoder_next_impl(decoder)? {
+        let arc: Arc<Rgba32FImage> = Arc::new(frame);
+        decoder.set_last_frame(Some((target_idx, Arc::clone(&arc))));
+        return Ok(arc);
+    }
+    let fallback: Arc<Rgba32FImage> = Arc::new(decode_frame_impl(
+        decoder.get_path(),
+        safe_t,
+        Some((decoder.get_width(), decoder.get_height())),
+    )?);
+    decoder.set_last_frame(Some((target_idx, Arc::clone(&fallback))));
+    Ok(fallback)
+}
+
+/// Non-desktop stub for timestamped decode on [`StreamingDecoder`].
+///
+/// # Arguments
+/// - `&mut StreamingDecoder` - Decoder instance.
+/// - `f64` - Source timestamp.
+///
+/// # Returns
+/// - `Result<Arc<Rgba32FImage>, String>` - Platform unsupported error.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
+pub(crate) fn streaming_decoder_decode_at_impl(
+    _decoder: &mut StreamingDecoder,
+    _time_sec: f64,
+) -> Result<Arc<Rgba32FImage>, String> {
+    Err(ERR_VIDEO_PLATFORM.to_string())
 }
 
 /// Builds the FFmpeg audio filter graph string for a timeline window without executing FFmpeg.
@@ -92,7 +849,7 @@ fn resolve_ffmpeg_bin() -> PathBuf {
 /// - `f64` - Export end timestamp in seconds.
 ///
 /// # Returns
-/// `String` - Complete `-filter_complex` string, or empty string if no audible clips overlap.
+/// - `String` - Complete `-filter_complex` string, or empty string if no audible clips overlap.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) fn audio_filter_graph_impl(project: &TimelineProject, start: f64, end: f64) -> String {
@@ -100,7 +857,7 @@ pub(crate) fn audio_filter_graph_impl(project: &TimelineProject, start: f64, end
     if items.is_empty() {
         return String::new();
     }
-    build_audio_filter_complex(&items, (end - start).max(0.01))
+    build_audio_filter_complex(&items, (end - start).max(0.01), 1)
 }
 
 /// Probes a video container via desktop `ffmpeg -i` diagnostics.
@@ -109,7 +866,7 @@ pub(crate) fn audio_filter_graph_impl(project: &TimelineProject, start: f64, end
 /// - `&str` - Local file path.
 ///
 /// # Returns
-/// `Result<MediaProbe, String>` - Probed video metadata.
+/// - `Result<MediaProbe, String>` - Probed video metadata.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) fn probe_file_impl(path: &str) -> Result<MediaProbe, String> {
@@ -152,14 +909,14 @@ pub(crate) fn probe_file_impl(path: &str) -> Result<MediaProbe, String> {
 /// - `&str` - Local file path.
 ///
 /// # Returns
-/// `Result<MediaProbe, String>` - Platform unsupported error.
+/// - `Result<MediaProbe, String>` - Platform unsupported error.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
 pub(crate) fn probe_file_impl(_path: &str) -> Result<MediaProbe, String> {
     Err(ERR_VIDEO_PLATFORM.to_string())
 }
 
-/// Decodes a single linear RGBA32F frame via desktop FFmpeg raw RGBA pipe.
+/// Decodes a single linear RGBA32F frame via desktop FFmpeg raw RGBA pipe + `OnceLock` LUT conversion.
 ///
 /// # Arguments
 /// - `&str` - Local video file path.
@@ -167,7 +924,7 @@ pub(crate) fn probe_file_impl(_path: &str) -> Result<MediaProbe, String> {
 /// - `Option<(u32, u32)>` - Optional target dimensions.
 ///
 /// # Returns
-/// `Result<Rgba32FImage, String>` - Decoded linear RGBA32F frame.
+/// - `Result<Rgba32FImage, String>` - Decoded linear RGBA32F frame.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 pub(crate) fn decode_frame_impl(
@@ -209,21 +966,7 @@ pub(crate) fn decode_frame_impl(
     if !out.status.success() || out.stdout.len() != expected {
         return Err(ERR_FFMPEG_DECODE.to_string());
     }
-    let linear: Vec<f32> = out
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .par_iter()
-        .flat_map_iter(|rgba: &[u8; 4]| {
-            [
-                ColorMath::srgb_to_linear(f32::from(rgba[0]) / 255.0),
-                ColorMath::srgb_to_linear(f32::from(rgba[1]) / 255.0),
-                ColorMath::srgb_to_linear(f32::from(rgba[2]) / 255.0),
-                f32::from(rgba[3]) / 255.0,
-            ]
-        })
-        .collect();
-    Rgba32FImage::from_raw(w, h, linear).ok_or_else(|| ERR_FFMPEG_DECODE.to_string())
+    rgba_u8_to_linear_image_impl(&out.stdout, w, h)
 }
 
 /// Fallback frame decode stub on non-desktop targets.
@@ -234,7 +977,7 @@ pub(crate) fn decode_frame_impl(
 /// - `Option<(u32, u32)>` - Target dimensions.
 ///
 /// # Returns
-/// `Result<Rgba32FImage, String>` - Platform unsupported error.
+/// - `Result<Rgba32FImage, String>` - Platform unsupported error.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
 pub(crate) fn decode_frame_impl(
@@ -253,7 +996,7 @@ pub(crate) fn decode_frame_impl(
 /// - `f64` - Export window end in seconds.
 ///
 /// # Returns
-/// `Vec<AudioMixItem>` - Resolved audible segments ready for FFmpeg mixing.
+/// - `Vec<AudioMixItem>` - Resolved audible segments ready for FFmpeg mixing.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<AudioMixItem> {
@@ -264,7 +1007,15 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
             continue;
         }
         for clip in track.get_clips() {
-            if clip.get_muted() || clip.get_volume() <= 0.0 || clip.freeze_frame_sec().is_some() {
+            let vol_track: Option<KeyframeTrack> = clip
+                .get_keyframes()
+                .get(&AnimParam::Volume)
+                .filter(|k: &&KeyframeTrack| !k.is_empty())
+                .cloned();
+            if clip.get_muted()
+                || (clip.get_volume() <= 0.0 && vol_track.is_none())
+                || clip.freeze_frame_sec().is_some()
+            {
                 continue;
             }
             let ClipKind::VideoFile { path } = clip.get_kind() else {
@@ -302,6 +1053,7 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
             }
             items.push(AudioMixItem {
                 path: path.clone(),
+                track_id: None,
                 source_in_sec: src_in.max(0.0),
                 source_out_sec: src_out.max(src_in + 0.01),
                 delay_ms: ((ov_start - start).max(0.0) * 1000.0).round() as u64,
@@ -311,6 +1063,11 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
                 reversed: clip.get_reversed(),
                 fade_in_sec: clip.get_fade_in_sec().max(0.0),
                 fade_out_sec: clip.get_fade_out_sec().max(0.0),
+                clip_effects: AudioEffects::default(),
+                track_effects: AudioEffects::default(),
+                volume_track: vol_track,
+                track_gain: 1.0,
+                overlap_start_sec: ov_start,
             });
         }
     }
@@ -323,12 +1080,17 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
             continue;
         }
         for aclip in atrack.get_clips() {
+            let vol_track: Option<KeyframeTrack> = aclip
+                .get_keyframes()
+                .get(&AnimParam::Volume)
+                .filter(|k: &&KeyframeTrack| !k.is_empty())
+                .cloned();
             let eff_gain: f32 = aclip.get_gain() * atrack.get_gain();
-            if aclip.get_muted() || eff_gain <= 0.0 {
+            if aclip.get_muted() || (eff_gain <= 0.0 && vol_track.is_none()) {
                 continue;
             }
             let a_start: f64 = aclip.get_timeline_start_sec();
-            let a_dur: f64 = (aclip.get_source_out_sec() - aclip.get_source_in_sec()).max(0.0);
+            let a_dur: f64 = aclip.timeline_duration_sec();
             let ov_start: f64 = a_start.max(start);
             let ov_end: f64 = (a_start + a_dur).min(end);
             if ov_end - ov_start < 0.01 {
@@ -343,9 +1105,11 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
             }
             let src_in: f64 = aclip.get_source_in_sec() + (ov_start - a_start);
             let src_out: f64 = aclip.get_source_in_sec() + (ov_end - a_start);
-            let eff_pan: f32 = (atrack.get_pan() + aclip.get_pan()).clamp(-1.0, 1.0);
+            let eff_pan: f32 =
+                (atrack.get_pan() + aclip.effective_pan_at(ov_start)).clamp(-1.0, 1.0);
             items.push(AudioMixItem {
                 path: path.clone(),
+                track_id: Some(atrack.get_id()),
                 source_in_sec: src_in.max(0.0),
                 source_out_sec: src_out.max(src_in + 0.01),
                 delay_ms: ((ov_start - start).max(0.0) * 1000.0).round() as u64,
@@ -355,28 +1119,72 @@ fn collect_audio_mix_items(proj: &TimelineProject, start: f64, end: f64) -> Vec<
                 reversed: false,
                 fade_in_sec: aclip.get_fade_in_sec().max(0.0),
                 fade_out_sec: aclip.get_fade_out_sec().max(0.0),
+                clip_effects: aclip.get_effects(),
+                track_effects: atrack.get_effects(),
+                volume_track: vol_track,
+                track_gain: atrack.get_gain(),
+                overlap_start_sec: ov_start,
             });
         }
     }
     items
 }
 
-/// Formats an FFmpeg `-filter_complex` audio mixing graph producing `[aout]`.
+/// Builds a piecewise-linear FFmpeg `volume` filter clause for a keyframed volume track.
 ///
 /// # Arguments
-/// - `&[AudioMixItem]` - Resolved audio segments matching inputs `1..=N`.
-/// - `f64` - Total output duration in seconds.
+/// - `&KeyframeTrack` - Volume keyframe track on timeline coordinates.
+/// - `f64` - Clip overlap start timestamp in seconds.
+/// - `f64` - Segment duration in seconds.
+/// - `f32` - Track fader gain multiplier.
 ///
 /// # Returns
-/// `String` - Complete FFmpeg filter graph string.
+/// - `String` - FFmpeg `volume` filter string.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
-fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String {
-    let mut chains: Vec<String> = Vec::with_capacity(items.len() + 1);
-    let mut labels: Vec<String> = Vec::with_capacity(items.len());
+fn build_keyframed_volume_filter(
+    track: &KeyframeTrack,
+    overlap_start: f64,
+    seg_dur: f64,
+    track_gain: f32,
+) -> String {
+    let steps: usize = 8;
+    let mut expr: String = format!(
+        "{:.4}",
+        (track.evaluate(overlap_start + seg_dur, 1.0) * track_gain).max(0.0)
+    );
+    for i in (0..steps).rev() {
+        let t0: f64 = seg_dur * (i as f64 / steps as f64);
+        let t1: f64 = seg_dur * ((i + 1) as f64 / steps as f64);
+        let v0: f32 = (track.evaluate(overlap_start + t0, 1.0) * track_gain).max(0.0);
+        let v1: f32 = (track.evaluate(overlap_start + t1, 1.0) * track_gain).max(0.0);
+        let dt: f64 = (t1 - t0).max(1.0e-5);
+        expr = format!("if(lt(t,{t1:.4}),{v0:.4}+({v1:.4}-{v0:.4})*(t-{t0:.4})/{dt:.4},{expr})");
+    }
+    format!("volume='{expr}':eval=frame")
+}
+
+/// Formats an FFmpeg `-filter_complex` audio mixing graph with DSP racks and sidechain ducking producing `[aout]`.
+///
+/// # Arguments
+/// - `&[AudioMixItem]` - Resolved audio segments matching inputs `input_offset..input_offset + N`.
+/// - `f64` - Total output duration in seconds.
+/// - `usize` - First FFmpeg audio input stream index (`1` when video is on `0`, `0` for audio-only export).
+///
+/// # Returns
+/// - `String` - Complete FFmpeg filter graph string.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn build_audio_filter_complex(
+    items: &[AudioMixItem],
+    total_dur: f64,
+    input_offset: usize,
+) -> String {
+    let mut chains: Vec<String> = Vec::with_capacity(items.len() + 4);
+    let mut item_labels: Vec<String> = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let input_idx: usize = idx + 1;
-        let label: String = format!("[a{input_idx}]");
+        let input_idx: usize = idx + input_offset;
+        let label: String = format!("[a{idx}]");
         let mut filters: Vec<String> = vec![
             format!(
                 "atrim=start={:.6}:end={:.6}",
@@ -400,7 +1208,19 @@ fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String 
         if (rem_speed - 1.0).abs() > 1.0e-3 {
             filters.push(format!("atempo={rem_speed:.6}"));
         }
-        if (item.get_gain() - 1.0).abs() > 1.0e-3 {
+        let seg_dur: f64 = ((item.get_source_out_sec() - item.get_source_in_sec())
+            / item.get_speed().max(0.1))
+        .max(0.01);
+        filters.extend(item.get_clip_effects().to_ffmpeg_filters());
+        filters.extend(item.get_track_effects().to_ffmpeg_filters());
+        if let Some(vtrack) = item.volume_track() {
+            filters.push(build_keyframed_volume_filter(
+                vtrack,
+                item.get_overlap_start_sec(),
+                seg_dur,
+                item.get_track_gain(),
+            ));
+        } else if (item.get_gain() - 1.0).abs() > 1.0e-3 {
             filters.push(format!("volume={:.4}", item.get_gain()));
         }
         let pan: f32 = item.get_pan().clamp(-1.0, 1.0);
@@ -410,9 +1230,6 @@ fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String 
             filters.push(FFMPEG_FILTER_STEREO.to_string());
             filters.push(format!("pan=stereo|c0={left:.4}*c0|c1={right:.4}*c1"));
         }
-        let seg_dur: f64 = ((item.get_source_out_sec() - item.get_source_in_sec())
-            / item.get_speed().max(0.1))
-        .max(0.01);
         if item.get_fade_in_sec() > 1.0e-3 {
             let fi: f64 = item.get_fade_in_sec().min(seg_dur);
             filters.push(format!("afade=t=in:st=0:d={fi:.4}"));
@@ -427,172 +1244,407 @@ fn build_audio_filter_complex(items: &[AudioMixItem], total_dur: f64) -> String 
             filters.push(format!("adelay={dms}|{dms}"));
         }
         chains.push(format!("[{input_idx}:a]{}{label}", filters.join(",")));
-        labels.push(label);
+        item_labels.push(label);
     }
-    if labels.len() == 1 {
+    let mut track_items: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(tid) = item.track_id() {
+            track_items.entry(tid).or_default().push(idx);
+        }
+    }
+    let mut key_usage: BTreeMap<u64, usize> = BTreeMap::new();
+    for item in items {
+        let sc: SidechainDucking = item.get_track_effects().get_sidechain();
+        if sc.get_enabled()
+            && sc.get_key_track_id() != 0
+            && item.track_id() != Some(sc.get_key_track_id())
+            && track_items.contains_key(&sc.get_key_track_id())
+        {
+            let count: &mut usize = key_usage.entry(sc.get_key_track_id()).or_insert(0);
+            *count += 1;
+        }
+    }
+    let mut final_labels: Vec<String> = Vec::with_capacity(items.len());
+    let mut key_sc_pads: BTreeMap<u64, VecDeque<String>> = BTreeMap::new();
+    for (&key_tid, &ducker_count) in &key_usage {
+        let indices: &[usize] = &track_items[&key_tid];
+        let src_label: String = if indices.len() == 1 {
+            item_labels[indices[0]].clone()
+        } else {
+            let merged: String = format!("[key_{key_tid}]");
+            let joined: String = indices
+                .iter()
+                .map(|&i: &usize| item_labels[i].clone())
+                .collect::<Vec<String>>()
+                .join("");
+            chains.push(format!(
+                "{joined}amix=inputs={}:duration=longest:normalize=0{merged}",
+                indices.len()
+            ));
+            merged
+        };
+        let total_outs: usize = 1 + ducker_count;
+        let mix_pad: String = format!("[kout_{key_tid}]");
+        let mut split_outs: String = mix_pad.clone();
+        let mut sc_queue: VecDeque<String> = VecDeque::with_capacity(ducker_count);
+        for k in 0..ducker_count {
+            let pad: String = format!("[ksc_{key_tid}_{k}]");
+            split_outs.push_str(&pad);
+            sc_queue.push_back(pad);
+        }
+        chains.push(format!("{src_label}asplit={total_outs}{split_outs}"));
+        key_sc_pads.insert(key_tid, sc_queue);
+        final_labels.push(mix_pad);
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(tid) = item.track_id()
+            && key_usage.contains_key(&tid)
+        {
+            continue;
+        }
+        let sc: SidechainDucking = item.get_track_effects().get_sidechain();
+        if sc.get_enabled()
+            && let Some(queue) = key_sc_pads.get_mut(&sc.get_key_track_id())
+            && let Some(sc_pad) = queue.pop_front()
+        {
+            let thr: f64 =
+                db_to_linear(f64::from(sc.get_threshold_db().clamp(-60.0, 0.0))).clamp(0.001, 1.0);
+            let ratio: f32 = sc.get_ratio().clamp(1.0, 20.0);
+            let atk: f32 = sc.get_attack_ms().clamp(0.01, 2000.0);
+            let rel: f32 = sc.get_release_ms().clamp(0.01, 9000.0);
+            let duck_label: String = format!("[aduck_{idx}]");
+            chains.push(format!(
+                "{}{sc_pad}sidechaincompress=threshold={thr:.6}:ratio={ratio:.3}:attack={atk:.2}:release={rel:.2}{duck_label}",
+                item_labels[idx]
+            ));
+            final_labels.push(duck_label);
+        } else {
+            final_labels.push(item_labels[idx].clone());
+        }
+    }
+    if final_labels.len() == 1 {
         chains.push(format!(
             "{}atrim=0:{total_dur:.6},asetpts=PTS-STARTPTS{FFMPEG_VAL_MAP_AOUT}",
-            labels[0]
+            final_labels[0]
         ));
     } else {
         chains.push(format!(
             "{}amix=inputs={}:duration=longest:normalize=0,atrim=0:{total_dur:.6},asetpts=PTS-STARTPTS{FFMPEG_VAL_MAP_AOUT}",
-            labels.join(""),
-            labels.len()
+            final_labels.join(""),
+            final_labels.len()
         ));
     }
     chains.join(";")
 }
 
-/// Pre-decodes continuous `VideoFile` clip segments into `FrameCache` with one FFmpeg stream per clip.
+/// Appends codec, pixel format, HDR signaling, bitrate and preset arguments for one export pass.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Active timeline session.
-/// - `f64` - Export start time in seconds.
-/// - `f64` - Export end time in seconds.
-/// - `f64` - Output export frame rate.
+/// - `&mut Vec<String>` - FFmpeg CLI argument list.
+/// - `&VideoExportOptions` - Export configuration.
+/// - `&str` - Concrete FFmpeg video encoder name.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
-fn prefill_export_cache(session: &mut VideoSession, start: f64, end: f64, fps: f64) {
-    let proj_w: u32 = session.get_project().get_width();
-    let proj_h: u32 = session.get_project().get_height();
-    let proj_fps: f64 = session.get_project().get_fps().max(1.0);
-    if (fps - proj_fps).abs() > 1.0e-3 || proj_w == 0 || proj_h == 0 {
-        return;
-    }
-    let frame_bytes: usize = proj_w as usize * proj_h as usize * 4;
-    let clips: Vec<(String, f64, f64)> = session
-        .get_project()
-        .get_video_tracks()
-        .iter()
-        .filter(|t: &&VideoTrack| t.get_visible() && !t.get_adjustment_track())
-        .flat_map(|t: &VideoTrack| t.get_clips().iter())
-        .filter_map(|c: &VideoClip| {
-            if (c.get_speed() - 1.0).abs() > 1.0e-3
-                || c.get_reversed()
-                || c.freeze_frame_sec().is_some()
-            {
-                return None;
-            }
-            let ClipKind::VideoFile { path } = c.get_kind() else {
-                return None;
+fn append_video_encoder_args(args: &mut Vec<String>, options: &VideoExportOptions, encoder: &str) {
+    let is_10bit: bool = options.get_bit_depth() != ExportBitDepth::Bit8;
+    let is_hdr: bool = options.get_bit_depth() == ExportBitDepth::Bit10Hdr;
+    let is_vt: bool = encoder == FFMPEG_CODEC_H264_VT
+        || encoder == FFMPEG_CODEC_HEVC_VT
+        || encoder == FFMPEG_CODEC_PRORES_VT;
+    let crf_arg: String = options.get_crf().min(51).to_string();
+    match options.get_codec() {
+        VideoCodec::H264 => {
+            let pix_fmt: &str = if is_10bit && !is_vt {
+                FFMPEG_VAL_YUV420P10LE
+            } else {
+                FFMPEG_VAL_YUV420P
             };
-            let ov_start: f64 = c.get_timeline_start_sec().max(start);
-            let ov_end: f64 = c.timeline_end_sec().min(end);
-            if ov_end <= ov_start {
-                return None;
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                pix_fmt.to_string(),
+            ]);
+            if let Some(kbps) = options.video_bitrate_kbps() {
+                args.extend([
+                    FFMPEG_ARG_VBITRATE.to_string(),
+                    format!("{}k", kbps.max(100)),
+                ]);
+            } else if is_vt {
+                args.extend([FFMPEG_ARG_QV.to_string(), FFMPEG_VAL_VT_QUALITY.to_string()]);
+            } else {
+                args.extend([FFMPEG_ARG_CRF.to_string(), crf_arg]);
             }
-            let src_start: f64 =
-                (c.get_source_in_sec() + (ov_start - c.get_timeline_start_sec())).max(0.0);
-            let src_end: f64 =
-                (c.get_source_in_sec() + (ov_end - c.get_timeline_start_sec())).max(src_start);
-            Some((path.clone(), src_start, src_end))
-        })
-        .collect();
-    let frame_f32_bytes: usize = proj_w as usize * proj_h as usize * 4 * size_of::<f32>();
-    let budget_frames: usize =
-        (session.get_frame_cache().get_max_bytes() / frame_f32_bytes.max(1)).clamp(1, 240);
-    for (path, src_start, src_end) in clips {
-        let count: usize =
-            (((src_end - src_start) * proj_fps).ceil() as usize + 2).min(budget_frames);
-        if count < 3 {
-            continue;
+            if encoder == FFMPEG_CODEC_H264
+                && let Some(p) = options.get_preset().as_ffmpeg_str()
+            {
+                args.extend([FFMPEG_ARG_PRESET.to_string(), p.to_string()]);
+            }
+            args.extend([
+                FFMPEG_ARG_MOVFLAGS.to_string(),
+                FFMPEG_VAL_FASTSTART.to_string(),
+            ]);
         }
-        let seek_arg: String = format!("{src_start:.6}");
-        let vf_arg: String = format!("fps={proj_fps:.6},scale={proj_w}:{proj_h}");
-        let count_arg: String = count.to_string();
-        let Ok(out) = Command::new(resolve_ffmpeg_bin())
-            .args([
-                FFMPEG_ARG_NOSTDIN,
-                FFMPEG_ARG_LOGLEVEL,
-                FFMPEG_VAL_ERROR,
-                FFMPEG_ARG_SEEK,
-                &seek_arg,
-                FFMPEG_ARG_INPUT,
-                &path,
-                FFMPEG_ARG_VFRAMES,
-                &count_arg,
-                FFMPEG_ARG_VF,
-                &vf_arg,
-                FFMPEG_ARG_FMT,
-                FFMPEG_VAL_RAWVIDEO,
-                FFMPEG_ARG_PIXFMT,
-                FFMPEG_VAL_RGBA,
-                FFMPEG_VAL_PIPE_OUT,
-            ])
-            .output()
-        else {
-            continue;
-        };
-        if !out.status.success() || out.stdout.len() < frame_bytes {
-            continue;
-        }
-        let decoded_count: usize = (out.stdout.len() / frame_bytes).min(budget_frames);
-        let needed_cap: usize = session
-            .get_frame_cache()
-            .get_capacity()
-            .max(decoded_count)
-            .min(budget_frames);
-        session.get_mut_frame_cache().set_capacity(needed_cap);
-        let base_idx: i64 = (src_start * proj_fps).round() as i64;
-        for f_i in 0..decoded_count {
-            let chunk: &[u8] = &out.stdout[f_i * frame_bytes..(f_i + 1) * frame_bytes];
-            let linear: Vec<f32> = chunk
-                .as_chunks::<4>()
-                .0
-                .par_iter()
-                .flat_map_iter(|rgba: &[u8; 4]| {
-                    [
-                        ColorMath::srgb_to_linear(f32::from(rgba[0]) / 255.0),
-                        ColorMath::srgb_to_linear(f32::from(rgba[1]) / 255.0),
-                        ColorMath::srgb_to_linear(f32::from(rgba[2]) / 255.0),
-                        f32::from(rgba[3]) / 255.0,
-                    ]
-                })
-                .collect();
-            if let Some(img) = Rgba32FImage::from_raw(proj_w, proj_h, linear) {
-                session.get_mut_frame_cache().insert(
-                    path.clone(),
-                    base_idx + f_i as i64,
-                    Arc::new(img),
-                );
+        VideoCodec::H265 => {
+            let pix_fmt: &str = if is_10bit {
+                FFMPEG_VAL_YUV420P10LE
+            } else {
+                FFMPEG_VAL_YUV420P
+            };
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                pix_fmt.to_string(),
+            ]);
+            if let Some(kbps) = options.video_bitrate_kbps() {
+                args.extend([
+                    FFMPEG_ARG_VBITRATE.to_string(),
+                    format!("{}k", kbps.max(100)),
+                ]);
+            } else if is_vt {
+                args.extend([FFMPEG_ARG_QV.to_string(), FFMPEG_VAL_VT_QUALITY.to_string()]);
+            } else {
+                args.extend([FFMPEG_ARG_CRF.to_string(), crf_arg]);
+            }
+            if encoder == FFMPEG_CODEC_H265
+                && let Some(p) = options.get_preset().as_ffmpeg_str()
+            {
+                args.extend([FFMPEG_ARG_PRESET.to_string(), p.to_string()]);
             }
         }
+        VideoCodec::Av1 => {
+            let pix_fmt: &str = if is_10bit {
+                FFMPEG_VAL_YUV420P10LE
+            } else {
+                FFMPEG_VAL_YUV420P
+            };
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                pix_fmt.to_string(),
+            ]);
+            if let Some(kbps) = options.video_bitrate_kbps() {
+                args.extend([
+                    FFMPEG_ARG_VBITRATE.to_string(),
+                    format!("{}k", kbps.max(100)),
+                ]);
+            } else {
+                args.extend([FFMPEG_ARG_CRF.to_string(), crf_arg]);
+            }
+            if encoder == FFMPEG_CODEC_SVTAV1 {
+                args.extend([
+                    FFMPEG_ARG_PRESET.to_string(),
+                    options.get_preset().as_svtav1_level().to_string(),
+                ]);
+            }
+        }
+        VideoCodec::Vp9 => {
+            let pix_fmt: &str = if is_10bit {
+                FFMPEG_VAL_YUV420P10LE
+            } else {
+                FFMPEG_VAL_YUV420P
+            };
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                pix_fmt.to_string(),
+            ]);
+            if let Some(kbps) = options.video_bitrate_kbps() {
+                args.extend([
+                    FFMPEG_ARG_VBITRATE.to_string(),
+                    format!("{}k", kbps.max(100)),
+                ]);
+            } else {
+                args.extend([FFMPEG_ARG_CRF.to_string(), crf_arg]);
+            }
+        }
+        VideoCodec::ProRes => {
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                FFMPEG_VAL_YUVA444P.to_string(),
+            ]);
+        }
+        VideoCodec::DnxHr => {
+            let (profile, pix_fmt): (&str, &str) = if is_10bit {
+                (FFMPEG_PROFILE_DNXHR_HQX, FFMPEG_VAL_YUVA444P)
+            } else {
+                (FFMPEG_PROFILE_DNXHR_HQ, FFMPEG_VAL_YUV422P)
+            };
+            args.extend([
+                FFMPEG_ARG_VCODEC.to_string(),
+                encoder.to_string(),
+                FFMPEG_ARG_VPROFILE.to_string(),
+                profile.to_string(),
+                FFMPEG_ARG_PIXFMT.to_string(),
+                pix_fmt.to_string(),
+            ]);
+        }
+        VideoCodec::Gif => {
+            args.extend([FFMPEG_ARG_VCODEC.to_string(), FFMPEG_CODEC_GIF.to_string()]);
+        }
+        VideoCodec::PngSequence
+        | VideoCodec::AudioWav
+        | VideoCodec::AudioAac
+        | VideoCodec::AudioFlac => {}
+    }
+    if is_hdr {
+        args.extend([
+            FFMPEG_ARG_COLOR_PRIMARIES.to_string(),
+            FFMPEG_VAL_BT2020.to_string(),
+            FFMPEG_ARG_COLOR_TRC.to_string(),
+            FFMPEG_VAL_SMPTE2084.to_string(),
+            FFMPEG_ARG_COLORSPACE.to_string(),
+            FFMPEG_VAL_BT2020NC.to_string(),
+        ]);
     }
 }
 
-/// Exports a rendered multi-track timeline to a local video container or PNG sequence directory.
+/// Exports an audio-only master (`WAV`, `AAC`, or `FLAC`) from the active timeline window.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Timeline session.
-/// - `&str` - Output file path (or directory for `PngSequence`).
-/// - `&VideoExportOptions` - Codec, resolution, fps and quality settings.
+/// - `&VideoSession` - Active timeline session.
+/// - `&str` - Destination audio file path.
+/// - `&VideoExportOptions` - Export codec, bitrate and time window.
+/// - `f64` - Window start timestamp in seconds.
+/// - `f64` - Window end timestamp in seconds.
+/// - `&mut F` - Progress/cancel callback.
 ///
 /// # Returns
-/// `Result<usize, String>` - Number of frames exported.
+/// - `Result<usize, String>` - `Ok(1)` on completion or error.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
-pub(crate) fn export_to_file_impl(
+fn export_audio_only_impl<F>(
+    session: &VideoSession,
+    output_path: &str,
+    options: &VideoExportOptions,
+    start: f64,
+    end: f64,
+    on_progress: &mut F,
+) -> Result<usize, String>
+where
+    F: FnMut(VideoExportProgress) -> bool,
+{
+    let t0: Instant = Instant::now();
+    let dur: f64 = (end - start).max(0.01);
+    let audio_items: Vec<AudioMixItem> = collect_audio_mix_items(session.get_project(), start, end);
+    let mut args: Vec<String> = vec![
+        FFMPEG_ARG_OVERWRITE.to_string(),
+        FFMPEG_ARG_NOSTDIN.to_string(),
+        FFMPEG_ARG_LOGLEVEL.to_string(),
+        FFMPEG_VAL_ERROR.to_string(),
+    ];
+    if audio_items.is_empty() {
+        args.extend([
+            FFMPEG_ARG_FMT.to_string(),
+            FFMPEG_VAL_LAVFI.to_string(),
+            FFMPEG_ARG_INPUT.to_string(),
+            FFMPEG_VAL_ANULLSRC.to_string(),
+            FFMPEG_ARG_DURATION.to_string(),
+            format!("{dur:.6}"),
+        ]);
+    } else {
+        for item in &audio_items {
+            args.push(FFMPEG_ARG_INPUT.to_string());
+            args.push(item.get_path().clone());
+        }
+        let graph: String = build_audio_filter_complex(&audio_items, dur, 0);
+        args.extend([
+            FFMPEG_ARG_FILTER_COMPLEX.to_string(),
+            graph,
+            FFMPEG_ARG_MAP.to_string(),
+            FFMPEG_VAL_MAP_AOUT.to_string(),
+        ]);
+    }
+    let acodec: &str = match options.get_codec() {
+        VideoCodec::AudioWav => FFMPEG_ACODEC_PCM_S16LE,
+        VideoCodec::AudioAac => FFMPEG_ACODEC_AAC,
+        VideoCodec::AudioFlac => FFMPEG_ACODEC_FLAC,
+        _ => FFMPEG_ACODEC_PCM_S16LE,
+    };
+    args.extend([FFMPEG_ARG_ACODEC.to_string(), acodec.to_string()]);
+    if options.get_codec() == VideoCodec::AudioAac {
+        let kbps: u32 = options.get_audio_bitrate_kbps().clamp(32, 512);
+        args.extend([FFMPEG_ARG_ABITRATE.to_string(), format!("{kbps}k")]);
+    }
+    args.push(output_path.to_string());
+    let out: Output = Command::new(resolve_ffmpeg_bin())
+        .args(&args)
+        .output()
+        .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
+    if !out.status.success() {
+        return Err(ERR_FFMPEG_ENCODE.to_string());
+    }
+    let keep_going: bool = on_progress(VideoExportProgress {
+        frames_done: 1,
+        total_frames: 1,
+        progress: 1.0,
+        elapsed_sec: t0.elapsed().as_secs_f64(),
+    });
+    if !keep_going {
+        let _: Result<(), Error> = fs::remove_file(output_path);
+        return Err(ERR_EXPORT_CANCELLED.to_string());
+    }
+    Ok(1)
+}
+
+/// Terminates an in-flight FFmpeg export process, reaps it and removes partial output files.
+///
+/// # Arguments
+/// - `ChildStdin` - Open stdin pipe to close before terminating the child.
+/// - `&mut Child` - Spawned FFmpeg child process handle.
+/// - `&str` - Destination file path to clean up.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn abort_export_child(stdin: ChildStdin, child: &mut Child, output_path: &str) {
+    drop(stdin);
+    let _: Result<(), Error> = child.kill();
+    let _: Result<ExitStatus, Error> = child.wait();
+    let _: Result<(), Error> = fs::remove_file(output_path);
+}
+
+/// Runs one desktop FFmpeg video export pass using the specified concrete video encoder.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `&str` - Destination file path.
+/// - `&VideoExportOptions` - Export configuration.
+/// - `&str` - Concrete FFmpeg video encoder identifier.
+/// - `(f64, f64, f64, u32, u32)` - Resolved `(start, end, fps, out_w, out_h)`.
+/// - `&mut F` - Progress and cancellation callback.
+///
+/// # Returns
+/// - `Result<usize, String>` - Exported frame count or cancellation/encode error.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+fn run_video_export_pass<F>(
     session: &mut VideoSession,
     output_path: &str,
     options: &VideoExportOptions,
-) -> Result<usize, String> {
-    let (start, end, fps, out_w, out_h): (f64, f64, f64, u32, u32) =
-        resolve_export_params(session, options)?;
-    if options.get_codec() == VideoCodec::PngSequence {
-        let dir: &Path = Path::new(output_path);
-        fs::create_dir_all(dir).map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
-        let pngs: Vec<Vec<u8>> = render_png_sequence_impl(session, options)?;
-        for (i, bytes) in pngs.iter().enumerate() {
-            let file: String = format!("frame_{i:06}.png");
-            fs::write(dir.join(file), bytes).map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
-        }
-        return Ok(pngs.len());
-    }
+    encoder: &str,
+    params: (f64, f64, f64, u32, u32),
+    on_progress: &mut F,
+) -> Result<usize, String>
+where
+    F: FnMut(VideoExportProgress) -> bool,
+{
+    let (start, end, fps, out_w, out_h): (f64, f64, f64, u32, u32) = params;
+    let t0: Instant = Instant::now();
     let frame_count: usize = (((end - start) * fps).round().max(1.0)) as usize;
+    let use_16bit_pipe: bool =
+        options.get_bit_depth() != ExportBitDepth::Bit8 && options.get_codec() != VideoCodec::Gif;
+    let hdr_pq: bool = options.get_bit_depth() == ExportBitDepth::Bit10Hdr;
+    let in_pix_fmt: &str = if use_16bit_pipe {
+        FFMPEG_VAL_RGB48LE
+    } else {
+        FFMPEG_VAL_RGBA
+    };
     let size_arg: String = format!("{out_w}x{out_h}");
     let rate_arg: String = format!("{fps:.6}");
-    let crf_arg: String = options.get_crf().min(51).to_string();
     let mut args: Vec<String> = vec![
         FFMPEG_ARG_OVERWRITE.to_string(),
         FFMPEG_ARG_LOGLEVEL.to_string(),
@@ -600,7 +1652,7 @@ pub(crate) fn export_to_file_impl(
         FFMPEG_ARG_FMT.to_string(),
         FFMPEG_VAL_RAWVIDEO.to_string(),
         FFMPEG_ARG_PIXFMT.to_string(),
-        FFMPEG_VAL_RGBA.to_string(),
+        in_pix_fmt.to_string(),
         FFMPEG_ARG_SIZE.to_string(),
         size_arg,
         FFMPEG_ARG_RATE.to_string(),
@@ -619,7 +1671,7 @@ pub(crate) fn export_to_file_impl(
         args.push(item.get_path().clone());
     }
     if !audio_items.is_empty() {
-        let graph: String = build_audio_filter_complex(&audio_items, (end - start).max(0.01));
+        let graph: String = build_audio_filter_complex(&audio_items, (end - start).max(0.01), 1);
         args.extend([
             FFMPEG_ARG_FILTER_COMPLEX.to_string(),
             graph,
@@ -629,52 +1681,7 @@ pub(crate) fn export_to_file_impl(
             FFMPEG_VAL_MAP_AOUT.to_string(),
         ]);
     }
-    match options.get_codec() {
-        VideoCodec::H264 => {
-            args.extend([
-                FFMPEG_ARG_VCODEC.to_string(),
-                FFMPEG_CODEC_H264.to_string(),
-                FFMPEG_ARG_PIXFMT.to_string(),
-                FFMPEG_VAL_YUV420P.to_string(),
-                FFMPEG_ARG_CRF.to_string(),
-                crf_arg,
-                FFMPEG_ARG_MOVFLAGS.to_string(),
-                FFMPEG_VAL_FASTSTART.to_string(),
-            ]);
-        }
-        VideoCodec::H265 => {
-            args.extend([
-                FFMPEG_ARG_VCODEC.to_string(),
-                FFMPEG_CODEC_H265.to_string(),
-                FFMPEG_ARG_PIXFMT.to_string(),
-                FFMPEG_VAL_YUV420P.to_string(),
-                FFMPEG_ARG_CRF.to_string(),
-                crf_arg,
-            ]);
-        }
-        VideoCodec::Vp9 => {
-            args.extend([
-                FFMPEG_ARG_VCODEC.to_string(),
-                FFMPEG_CODEC_VP9.to_string(),
-                FFMPEG_ARG_PIXFMT.to_string(),
-                FFMPEG_VAL_YUV420P.to_string(),
-                FFMPEG_ARG_CRF.to_string(),
-                crf_arg,
-            ]);
-        }
-        VideoCodec::ProRes => {
-            args.extend([
-                FFMPEG_ARG_VCODEC.to_string(),
-                FFMPEG_CODEC_PRORES.to_string(),
-                FFMPEG_ARG_PIXFMT.to_string(),
-                FFMPEG_VAL_YUVA444P.to_string(),
-            ]);
-        }
-        VideoCodec::Gif => {
-            args.extend([FFMPEG_ARG_VCODEC.to_string(), FFMPEG_CODEC_GIF.to_string()]);
-        }
-        VideoCodec::PngSequence => {}
-    }
+    append_video_encoder_args(&mut args, options, encoder);
     if !audio_items.is_empty() {
         let acodec: &str = if options.get_codec() == VideoCodec::Vp9 {
             FFMPEG_ACODEC_OPUS
@@ -695,48 +1702,161 @@ pub(crate) fn export_to_file_impl(
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
-    let mut stdin: ChildStdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ERR_FFMPEG_EXEC.to_string())?;
-    prefill_export_cache(session, start, end, fps);
+    let mut stdin: ChildStdin = match child.stdin.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _: Result<(), Error> = child.kill();
+            let _: Result<ExitStatus, Error> = child.wait();
+            let _: Result<(), Error> = fs::remove_file(output_path);
+            return Err(ERR_FFMPEG_EXEC.to_string());
+        }
+    };
     for idx in 0..frame_count {
         let t: f64 = start + idx as f64 / fps;
-        let rendered: Rgba32FImage = session.render_frame_at(t)?;
+        let rendered: Rgba32FImage = match session.render_frame_at(t) {
+            Ok(img) => img,
+            Err(err) => {
+                abort_export_child(stdin, &mut child, output_path);
+                return Err(err);
+            }
+        };
         let sized: Rgba32FImage = if rendered.dimensions() == (out_w, out_h) {
             rendered
         } else {
-            Resampler::resize(&rendered, out_w, out_h, ResampleFilter::Bilinear)?
+            match Resampler::resize(&rendered, out_w, out_h, ResampleFilter::Bilinear) {
+                Ok(img) => img,
+                Err(err) => {
+                    abort_export_child(stdin, &mut child, output_path);
+                    return Err(err);
+                }
+            }
         };
-        let bytes: Vec<u8> = sized
-            .as_raw()
-            .as_chunks::<4>()
-            .0
-            .par_iter()
-            .flat_map_iter(|px: &[f32; 4]| {
-                [
-                    ColorMath::linear_to_srgb_u8(px[0]),
-                    ColorMath::linear_to_srgb_u8(px[1]),
-                    ColorMath::linear_to_srgb_u8(px[2]),
-                    (px[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                ]
-            })
-            .collect();
-        stdin
-            .write_all(&bytes)
-            .map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
+        let bytes: Vec<u8> = if use_16bit_pipe {
+            linear_image_to_rgb48le_impl(&sized, hdr_pq)
+        } else {
+            linear_image_to_rgba_u8_impl(&sized)
+        };
+        if stdin.write_all(&bytes).is_err() {
+            abort_export_child(stdin, &mut child, output_path);
+            return Err(ERR_FFMPEG_ENCODE.to_string());
+        }
+        let done: usize = idx + 1;
+        let keep_going: bool = on_progress(VideoExportProgress {
+            frames_done: done,
+            total_frames: frame_count,
+            progress: done as f32 / frame_count as f32,
+            elapsed_sec: t0.elapsed().as_secs_f64(),
+        });
+        if !keep_going {
+            abort_export_child(stdin, &mut child, output_path);
+            return Err(ERR_EXPORT_CANCELLED.to_string());
+        }
     }
     drop(stdin);
-    let output: Output = child
-        .wait_with_output()
-        .map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
-    if !output.status.success() {
+    let status: ExitStatus = child.wait().map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
+    if !status.success() {
+        let _: Result<(), Error> = fs::remove_file(output_path);
         return Err(ERR_FFMPEG_ENCODE.to_string());
     }
     Ok(frame_count)
+}
+
+/// Exports a rendered multi-track timeline to video, audio-only master or PNG sequence with progress/cancel.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Timeline session.
+/// - `&str` - Output file path (or directory for `PngSequence`).
+/// - `&VideoExportOptions` - Codec, HDR bit depth, hardware accel, resolution, fps and quality settings.
+/// - `F` - Progress callback returning `false` to cancel.
+///
+/// # Returns
+/// - `Result<usize, String>` - Number of frames exported (or `1` for audio-only export).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) fn export_to_file_with_progress_impl<F>(
+    session: &mut VideoSession,
+    output_path: &str,
+    options: &VideoExportOptions,
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(VideoExportProgress) -> bool,
+{
+    let params: (f64, f64, f64, u32, u32) = resolve_export_params(session, options)?;
+    let (start, end, fps, out_w, out_h): (f64, f64, f64, u32, u32) = params;
+    match options.get_codec() {
+        VideoCodec::AudioWav | VideoCodec::AudioAac | VideoCodec::AudioFlac => {
+            return export_audio_only_impl(
+                session,
+                output_path,
+                options,
+                start,
+                end,
+                &mut on_progress,
+            );
+        }
+        VideoCodec::PngSequence => {
+            let t0: Instant = Instant::now();
+            let dir: &Path = Path::new(output_path);
+            fs::create_dir_all(dir).map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
+            let frame_count: usize = (((end - start) * fps).round().max(1.0)) as usize;
+            for idx in 0..frame_count {
+                let t: f64 = start + idx as f64 / fps;
+                let rendered: Rgba32FImage = session.render_frame_at(t)?;
+                let sized: Rgba32FImage = if rendered.dimensions() == (out_w, out_h) {
+                    rendered
+                } else {
+                    Resampler::resize(&rendered, out_w, out_h, ResampleFilter::Bilinear)?
+                };
+                let bytes: Vec<u8> = Formats::encode(&sized, EXT_PNG)?;
+                let file: String = format!("frame_{idx:06}.png");
+                fs::write(dir.join(file), bytes).map_err(|_| ERR_FFMPEG_ENCODE.to_string())?;
+                let done: usize = idx + 1;
+                if !on_progress(VideoExportProgress {
+                    frames_done: done,
+                    total_frames: frame_count,
+                    progress: done as f32 / frame_count as f32,
+                    elapsed_sec: t0.elapsed().as_secs_f64(),
+                }) {
+                    return Err(ERR_EXPORT_CANCELLED.to_string());
+                }
+            }
+            return Ok(frame_count);
+        }
+        _ => {}
+    }
+    let encoder: &'static str = resolve_video_encoder_impl(
+        options.get_codec(),
+        options.get_hw_accel(),
+        options.get_bit_depth(),
+    );
+    let sw_encoder: &'static str = resolve_video_encoder_impl(
+        options.get_codec(),
+        HwAccel::Software,
+        options.get_bit_depth(),
+    );
+    match run_video_export_pass(
+        session,
+        output_path,
+        options,
+        encoder,
+        params,
+        &mut on_progress,
+    ) {
+        Ok(n) => Ok(n),
+        Err(err) if err != ERR_EXPORT_CANCELLED && encoder != sw_encoder => run_video_export_pass(
+            session,
+            output_path,
+            options,
+            sw_encoder,
+            params,
+            &mut on_progress,
+        ),
+        Err(err) => Err(err),
+    }
 }
 
 /// Fallback export stub on non-desktop targets.
@@ -745,16 +1865,21 @@ pub(crate) fn export_to_file_impl(
 /// - `&mut VideoSession` - Timeline session.
 /// - `&str` - Destination path.
 /// - `&VideoExportOptions` - Export options.
+/// - `F` - Progress callback.
 ///
 /// # Returns
-/// `Result<usize, String>` - Platform unsupported error.
+/// - `Result<usize, String>` - Platform unsupported error.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[cfg(any(not(target_os = "linux"), target_env = "ohos"))]
-pub(crate) fn export_to_file_impl(
+pub(crate) fn export_to_file_with_progress_impl<F>(
     _session: &mut VideoSession,
     _output_path: &str,
     _options: &VideoExportOptions,
-) -> Result<usize, String> {
+    _on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(VideoExportProgress) -> bool,
+{
     Err(ERR_VIDEO_PLATFORM.to_string())
 }
 
@@ -764,7 +1889,7 @@ pub(crate) fn export_to_file_impl(
 /// - `&str` - Duration token.
 ///
 /// # Returns
-/// `Option<f64>` - Duration in seconds.
+/// - `Option<f64>` - Duration in seconds.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 fn parse_hms(token: &str) -> Option<f64> {
@@ -781,7 +1906,7 @@ fn parse_hms(token: &str) -> Option<f64> {
 /// - `&str` - FFmpeg stream line.
 ///
 /// # Returns
-/// `Option<(u32, u32)>` - Width and height.
+/// - `Option<(u32, u32)>` - Width and height.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 fn parse_dimensions(line: &str) -> Option<(u32, u32)> {
@@ -804,7 +1929,7 @@ fn parse_dimensions(line: &str) -> Option<(u32, u32)> {
 /// - `&str` - FFmpeg stream line.
 ///
 /// # Returns
-/// `Option<f64>` - Frame rate in fps.
+/// - `Option<f64>` - Frame rate in fps.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
 fn parse_fps(line: &str) -> Option<f64> {

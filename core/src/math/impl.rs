@@ -12,17 +12,62 @@ impl ImageMath {
     ///
     /// - `Result<(), String>` - `Ok(())` when valid or a descriptive validation error.
     pub fn validate_rgba(image: &Rgba32FImage) -> Result<(), String> {
+        let _: bool = Self::validate_rgba_opaque(image)?;
+        Ok(())
+    }
+
+    /// Validate an RGBA32F image in parallel and report whether every pixel has alpha equal to `1.0`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha image to validate.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, String>` - `Ok(all_opaque)` when valid or a descriptive validation error.
+    pub(crate) fn validate_rgba_opaque(image: &Rgba32FImage) -> Result<bool, String> {
         if image.width() == 0 || image.height() == 0 {
             return Err(ERROR_EMPTY_IMAGE.to_owned());
         }
         let raw: &[f32] = image.as_raw();
-        let valid: bool = raw.as_chunks::<4>().0.iter().all(|px: &[f32; 4]| {
-            px[0].is_finite()
-                && px[1].is_finite()
-                && px[2].is_finite()
-                && px[3].is_finite()
-                && (0.0..=1.0).contains(&px[3])
-        });
+        let pixels: usize = raw.len() / 4;
+        let (valid, all_opaque): (bool, bool) = if pixels >= VALIDATE_PAR_THRESHOLD {
+            let chunk_floats: usize = VALIDATE_PAR_CHUNK * 4;
+            raw.par_chunks(chunk_floats)
+                .map(|chunk: &[f32]| {
+                    let mut ok: bool = true;
+                    let mut opaque: bool = true;
+                    for px in chunk.as_chunks::<4>().0 {
+                        let a: f32 = px[3];
+                        let px_ok: bool = px[0].is_finite()
+                            && px[1].is_finite()
+                            && px[2].is_finite()
+                            && a.is_finite()
+                            && (0.0..=1.0).contains(&a);
+                        ok &= px_ok;
+                        opaque &= a == 1.0;
+                    }
+                    (ok, opaque)
+                })
+                .reduce(
+                    || (true, true),
+                    |lhs: (bool, bool), rhs: (bool, bool)| (lhs.0 && rhs.0, lhs.1 && rhs.1),
+                )
+        } else {
+            let mut ok: bool = true;
+            let mut opaque: bool = true;
+            for px in raw.as_chunks::<4>().0 {
+                let a: f32 = px[3];
+                let px_ok: bool = px[0].is_finite()
+                    && px[1].is_finite()
+                    && px[2].is_finite()
+                    && a.is_finite()
+                    && (0.0..=1.0).contains(&a);
+                ok &= px_ok;
+                opaque &= a == 1.0;
+            }
+            (ok, opaque)
+        };
         if !valid {
             let has_non_finite: bool = raw.iter().any(|v: &f32| !v.is_finite());
             return Err(if has_non_finite {
@@ -31,7 +76,7 @@ impl ImageMath {
                 ERROR_ALPHA_RANGE.to_owned()
             });
         }
-        Ok(())
+        Ok(all_opaque)
     }
 
     /// Compute the exact median of a non-empty finite slice in linear average time.

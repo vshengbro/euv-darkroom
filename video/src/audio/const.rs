@@ -1,0 +1,54 @@
+/// Error message when audio PCM input has invalid channel count, sample rate or empty buffer.
+pub(crate) const ERR_AUDIO_INPUT: &str = "invalid audio pcm input parameters";
+/// Error message when desktop FFmpeg audio decoding fails.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const ERR_AUDIO_DECODE: &str = "failed to decode audio stream via ffmpeg";
+/// FFmpeg argument selecting float32 little-endian raw PCM output format.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_F32LE: &str = "f32le";
+/// FFmpeg argument selecting no video stream during audio decode.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_VN: &str = "-vn";
+/// FFmpeg argument selecting audio sample rate.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_AR: &str = "-ar";
+/// FFmpeg argument selecting audio channel count.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_ARG_AC: &str = "-ac";
+/// Default PCM analysis sample rate (48 kHz broadcast standard).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const AUDIO_ANALYSIS_SAMPLE_RATE: u32 = 48_000;
+/// Default PCM analysis sample rate formatted for FFmpeg CLI.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_SR_48000: &str = "48000";
+/// Default PCM analysis channel count (stereo).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+pub(crate) const FFMPEG_VAL_AC_2: &str = "2";
+/// Floor decibel level reported for silence.
+pub(crate) const SILENCE_FLOOR_DB: f64 = -144.0;
+/// ITU-R BS.1770-4 loudness offset constant in LUFS.
+pub(crate) const BS1770_LUFS_OFFSET: f64 = -0.691;
+/// ITU-R BS.1770-4 absolute gating threshold in LUFS.
+pub(crate) const BS1770_ABS_GATE_LUFS: f64 = -70.0;
+/// ITU-R BS.1770-4 relative gating offset in LU.
+pub(crate) const BS1770_REL_GATE_LU: f64 = -10.0;
+/// ITU-R BS.1770-4 stage-1 high-shelf analog center frequency in Hz.
+pub(crate) const BS1770_SHELF_F0: f64 = 1_681.974_450_955_533;
+/// ITU-R BS.1770-4 stage-1 high-shelf gain in dB.
+pub(crate) const BS1770_SHELF_GAIN_DB: f64 = 3.999_843_853_973_347;
+/// ITU-R BS.1770-4 stage-1 high-shelf quality factor.
+pub(crate) const BS1770_SHELF_Q: f64 = 0.707_175_236_955_419_6;
+/// ITU-R BS.1770-4 stage-2 RLB high-pass center frequency in Hz.
+pub(crate) const BS1770_HP_F0: f64 = 38.135_470_876_024_44;
+/// ITU-R BS.1770-4 stage-2 RLB high-pass quality factor.
+pub(crate) const BS1770_HP_Q: f64 = 0.500_327_037_323_877_3;
+/// Number of taps per polyphase branch in the 4x oversampling True-Peak FIR filter.
+pub(crate) const TRUE_PEAK_TAPS: usize = 12;

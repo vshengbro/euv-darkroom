@@ -1,6 +1,6 @@
 use super::*;
 
-/// Evaluate 2D polynomial basis monomials for degree `1..=3` at normalized coordinates `(x, y)` in `[-1, 1]`.
+/// Evaluate 2D polynomial basis monomials for degree `1..=3` at normalized coordinates `(x, y)` on the stack.
 ///
 /// # Arguments
 ///
@@ -10,24 +10,27 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `Vec<f64>` - Basis vector of length 3, 6, or 10.
-pub(crate) fn poly_basis(x: f64, y: f64, degree: u8) -> Vec<f64> {
-    let mut terms: Vec<f64> = Vec::with_capacity(10);
-    terms.push(1.0);
-    terms.push(x);
-    terms.push(y);
+/// - `([f64; 10], usize)` - Stack-allocated basis vector and active term count (`3`, `6`, or `10`).
+pub(crate) fn poly_basis_stack(x: f64, y: f64, degree: u8) -> ([f64; 10], usize) {
+    let mut terms: [f64; 10] = [0.0; 10];
+    terms[0] = 1.0;
+    terms[1] = x;
+    terms[2] = y;
+    let mut count: usize = 3;
     if degree >= 2 {
-        terms.push(x * x);
-        terms.push(x * y);
-        terms.push(y * y);
+        terms[3] = x * x;
+        terms[4] = x * y;
+        terms[5] = y * y;
+        count = 6;
     }
     if degree >= 3 {
-        terms.push(x * x * x);
-        terms.push(x * x * y);
-        terms.push(x * y * y);
-        terms.push(y * y * y);
+        terms[6] = x * x * x;
+        terms[7] = x * x * y;
+        terms[8] = x * y * y;
+        terms[9] = y * y * y;
+        count = 10;
     }
-    terms
+    (terms, count)
 }
 
 /// Solve a small symmetric positive-definite linear system `A x = b` via Gaussian elimination with partial pivoting.
@@ -116,4 +119,100 @@ pub(crate) fn focus_sharpness_map(image: &Rgba32FImage, smooth_radius: u32) -> V
             }
         });
     box_blur_plane(&lap, w, h, smooth_radius.clamp(1, 16))
+}
+
+/// Evaluate circular angular distance weight for hue angle `h` against `[lo, hi]` with smooth feathering.
+///
+/// # Arguments
+///
+/// - `f32` - Pixel hue in degrees `[0, 360)`.
+/// - `f32` - Lower bound hue in degrees.
+/// - `f32` - Upper bound hue in degrees.
+/// - `f32` - Smooth angular feather margin in degrees.
+///
+/// # Returns
+///
+/// - `f32` - Smooth membership weight in `[0, 1]`.
+fn hue_range_weight(h: f32, lo: f32, hi: f32, feather: f32) -> f32 {
+    let h_n: f32 = h.rem_euclid(360.0);
+    let lo_n: f32 = lo.rem_euclid(360.0);
+    let hi_n: f32 = hi.rem_euclid(360.0);
+    let span: f32 = (hi_n - lo_n).rem_euclid(360.0);
+    let rel: f32 = (h_n - lo_n).rem_euclid(360.0);
+    if rel <= span {
+        return 1.0;
+    }
+    let dist_hi: f32 = rel - span;
+    let dist_lo: f32 = 360.0 - rel;
+    let dist: f32 = dist_hi.min(dist_lo);
+    1.0 - smoothstep(0.0, feather.max(1.0e-3), dist)
+}
+
+/// Apply edge-masked axial purple and green chromatic aberration defringing while preserving luminance and solid colored subjects.
+///
+/// # Arguments
+///
+/// - `&mut Rgba32FImage` - Linear RGBA32F image to defringe in place.
+/// - `&LensCorrection` - Defringing strengths and hue ranges.
+pub(crate) fn apply_axial_defringe(image: &mut Rgba32FImage, lens: &LensCorrection) {
+    let purple_amt: f32 = clamp01(lens.get_defringe_purple_amount());
+    let green_amt: f32 = clamp01(lens.get_defringe_green_amount());
+    if purple_amt <= 1.0e-5 && green_amt <= 1.0e-5 {
+        return;
+    }
+    let (w, h): (u32, u32) = image.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let luma: Vec<f32> = luma_plane(image);
+    let local_min: Vec<f32> = extreme_filter_plane(&luma, w, h, 2, false);
+    let local_max: Vec<f32> = extreme_filter_plane(&luma, w, h, 2, true);
+    let [p_lo, p_hi]: [f32; 2] = lens.get_defringe_purple_hue();
+    let [g_lo, g_hi]: [f32; 2] = lens.get_defringe_green_hue();
+    image
+        .as_mut()
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(i, px): (usize, &mut [f32])| {
+            if px[3] <= 0.0 {
+                return;
+            }
+            let contrast: f32 = local_max[i] - local_min[i];
+            let edge_w: f32 = smoothstep(DEFRINGE_EDGE_LOW, DEFRINGE_EDGE_HIGH, contrast);
+            if edge_w <= 1.0e-4 {
+                return;
+            }
+            let r: f32 = finite_nonnegative(px[0]);
+            let g: f32 = finite_nonnegative(px[1]);
+            let b: f32 = finite_nonnegative(px[2]);
+            let scale: f32 = r.max(g).max(b).max(1.0);
+            let srgb: [f32; 3] = [
+                ColorMath::linear_to_srgb(r / scale),
+                ColorMath::linear_to_srgb(g / scale),
+                ColorMath::linear_to_srgb(b / scale),
+            ];
+            let [hue, sat, _]: [f32; 3] = ColorMath::rgb_to_hsl(srgb);
+            if sat <= 0.08 {
+                return;
+            }
+            let w_p: f32 = if purple_amt > 1.0e-5 {
+                hue_range_weight(hue, p_lo, p_hi, DEFRINGE_HUE_FEATHER_DEG) * purple_amt
+            } else {
+                0.0
+            };
+            let w_g: f32 = if green_amt > 1.0e-5 {
+                hue_range_weight(hue, g_lo, g_hi, DEFRINGE_HUE_FEATHER_DEG) * green_amt
+            } else {
+                0.0
+            };
+            let strength: f32 = clamp01(w_p.max(w_g) * edge_w);
+            if strength <= 1.0e-5 {
+                return;
+            }
+            let lum: f32 = luma[i].max(0.0);
+            let keep: f32 = 1.0 - strength;
+            px[0] = r * keep + lum * strength;
+            px[1] = g * keep + lum * strength;
+            px[2] = b * keep + lum * strength;
+        });
 }

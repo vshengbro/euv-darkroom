@@ -141,3 +141,580 @@ fn polar_perceptual_ciede2000_bradford_and_soft_gamut_compression_match_referenc
     assert!(out_gamut[0] >= 0.0);
     assert!((out_gamut[1] - 0.8).abs() < 1.0e-5);
 }
+
+fn oracle_srgb_to_linear_f64(value: f64) -> f64 {
+    let clamped: f64 = value.clamp(0.0, 1.0);
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn oracle_linear_to_srgb_f32(value: f32) -> f32 {
+    let clamped: f32 = value.clamp(0.0, 1.0);
+    if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn oracle_linear_to_srgb_u8(value: f32) -> u8 {
+    (oracle_linear_to_srgb_f32(value) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn oracle_linear_to_srgb_u16(value: f32) -> u16 {
+    let clamped: f64 = f64::from(value).clamp(0.0, 1.0);
+    let enc: f64 = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (enc * 65535.0).round().clamp(0.0, 65535.0) as u16
+}
+
+fn oracle_linear_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    let l: f64 = 0.412_221_46 * f64::from(rgb[0])
+        + 0.536_332_55 * f64::from(rgb[1])
+        + 0.051_445_995 * f64::from(rgb[2]);
+    let m: f64 = 0.211_903_5 * f64::from(rgb[0])
+        + 0.680_699_5 * f64::from(rgb[1])
+        + 0.107_396_96 * f64::from(rgb[2]);
+    let s: f64 = 0.088_302_46 * f64::from(rgb[0])
+        + 0.281_718_84 * f64::from(rgb[1])
+        + 0.629_978_7 * f64::from(rgb[2]);
+    let l_: f64 = l.cbrt();
+    let m_: f64 = m.cbrt();
+    let s_: f64 = s.cbrt();
+    [
+        (0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_) as f32,
+        (1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_) as f32,
+        (0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_) as f32,
+    ]
+}
+
+#[test]
+fn srgb_lut_conversions_match_independent_ieee_formulas_with_exact_ulp_bounds() {
+    assert_eq!(ColorMath::srgb_u8_to_linear(0), 0.0);
+    assert_eq!(ColorMath::srgb_u8_to_linear(255), 1.0);
+    let mut prev_u8: f32 = -1.0;
+    for v in 0..=255u8 {
+        let got: f32 = ColorMath::srgb_u8_to_linear(v);
+        let expected: f32 = oracle_srgb_to_linear_f64(f64::from(v) / 255.0) as f32;
+        assert!(
+            (got - expected).abs() < 1.0e-6,
+            "srgb_u8_to_linear({v}): got={got} expected={expected}"
+        );
+        assert!(got >= prev_u8);
+        prev_u8 = got;
+    }
+    assert_eq!(ColorMath::srgb_u16_to_linear(0), 0.0);
+    assert_eq!(ColorMath::srgb_u16_to_linear(65535), 1.0);
+    let mut prev_u16: f32 = -1.0;
+    for v in 0..=65535u16 {
+        let got: f32 = ColorMath::srgb_u16_to_linear(v);
+        let expected: f32 = oracle_srgb_to_linear_f64(f64::from(v) / 65535.0) as f32;
+        assert!(
+            (got - expected).abs() < 1.0e-6,
+            "srgb_u16_to_linear({v}): got={got} expected={expected}"
+        );
+        assert!(got >= prev_u16);
+        prev_u16 = got;
+    }
+    for edge in [
+        -1.5_f32,
+        -0.0,
+        0.0,
+        0.003_130_8,
+        0.18,
+        0.5,
+        1.0,
+        2.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        let got8: u8 = ColorMath::linear_to_srgb_u8(edge);
+        let ref8: u8 = if edge.is_nan() {
+            0
+        } else {
+            oracle_linear_to_srgb_u8(edge)
+        };
+        assert_eq!(got8, ref8, "u8 edge mismatch for {edge}");
+        let got16: u16 = ColorMath::linear_to_srgb_u16(edge);
+        let ref16: u16 = if edge.is_nan() {
+            0
+        } else {
+            oracle_linear_to_srgb_u16(edge)
+        };
+        assert!(
+            got16.abs_diff(ref16) <= 1,
+            "u16 edge mismatch for {edge}: got={got16} ref={ref16}"
+        );
+    }
+    for step in 0..=50_000u32 {
+        let x: f32 = step as f32 / 50_000.0;
+        assert_eq!(
+            ColorMath::linear_to_srgb_u8(x),
+            oracle_linear_to_srgb_u8(x),
+            "0-ULP mismatch at x={x}"
+        );
+        let g16: u16 = ColorMath::linear_to_srgb_u16(x);
+        let r16: u16 = oracle_linear_to_srgb_u16(x);
+        assert!(
+            g16.abs_diff(r16) <= 1,
+            "u16 >1 ULP mismatch at x={x}: got={g16} ref={r16}"
+        );
+    }
+    for k in 1..=255u32 {
+        let boundary_s: f64 = (f64::from(k) - 0.5) / 255.0;
+        let boundary_lin: f32 = oracle_srgb_to_linear_f64(boundary_s) as f32;
+        let base_bits: u32 = boundary_lin.to_bits();
+        for delta in -4i32..=4i32 {
+            let bits: u32 = base_bits.wrapping_add_signed(delta);
+            let x: f32 = f32::from_bits(bits);
+            if x.is_finite() && (0.0..=1.0).contains(&x) {
+                assert_eq!(
+                    ColorMath::linear_to_srgb_u8(x),
+                    oracle_linear_to_srgb_u8(x),
+                    "boundary k={k} delta={delta} x={x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_oklab_and_slice_color_apis_match_scalar_oracles_across_hdr_ranges() {
+    for count in [17usize, 16_384usize] {
+        let mut lin_rgb: Vec<[f32; 3]> = Vec::with_capacity(count);
+        for i in 0..count {
+            let t: f32 = i as f32 / count as f32;
+            let r: f32 = if i % 11 == 0 { -0.25 + t } else { t * 4.5 };
+            let g: f32 = ((i * 7) % 101) as f32 / 100.0;
+            let b: f32 = if i % 13 == 0 { 0.0 } else { (1.0 - t) * 2.0 };
+            lin_rgb.push([r, g, b]);
+        }
+        let mut oklab: Vec<[f32; 3]> = vec![[0.0; 3]; count];
+        let mut back: Vec<[f32; 3]> = vec![[0.0; 3]; count];
+        ColorMath::linear_to_oklab_batch(&lin_rgb, &mut oklab);
+        ColorMath::oklab_to_linear_batch(&oklab, &mut back);
+        for i in 0..count {
+            let ref_lab: [f32; 3] = oracle_linear_to_oklab(lin_rgb[i]);
+            for c in 0..3 {
+                assert!(
+                    (oklab[i][c] - ref_lab[c]).abs() < 1.0e-5,
+                    "oklab batch mismatch at {i}[{c}]: got={} ref={}",
+                    oklab[i][c],
+                    ref_lab[c]
+                );
+                assert!(
+                    (back[i][c] - lin_rgb[i][c]).abs() < 2.0e-4,
+                    "oklab roundtrip mismatch at {i}[{c}]: got={} orig={}",
+                    back[i][c],
+                    lin_rgb[i][c]
+                );
+            }
+        }
+        let mut src_u8: Vec<u8> = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            src_u8.push((i % 256) as u8);
+            src_u8.push(((i * 3) % 256) as u8);
+            src_u8.push(((i * 7 + 19) % 256) as u8);
+            src_u8.push(((i * 13) % 256) as u8);
+        }
+        let mut lin_rgba: Vec<f32> = vec![0.0; count * 4];
+        ColorMath::srgb8_to_linear_rgba_slice(&src_u8, &mut lin_rgba);
+        for i in 0..count {
+            let base: usize = i * 4;
+            for c in 0..3 {
+                let expected: f32 =
+                    oracle_srgb_to_linear_f64(f64::from(src_u8[base + c]) / 255.0) as f32;
+                assert!((lin_rgba[base + c] - expected).abs() < 1.0e-6);
+            }
+            assert!((lin_rgba[base + 3] - f32::from(src_u8[base + 3]) / 255.0).abs() < 1.0e-6);
+        }
+        let mut dst_u8: Vec<u8> = vec![0; count * 4];
+        ColorMath::linear_rgba_to_srgb8_slice(&lin_rgba, &mut dst_u8);
+        assert_eq!(dst_u8, src_u8);
+        let mut dst_u16: Vec<u16> = vec![0; count * 4];
+        ColorMath::linear_rgba_to_srgb16_slice(&lin_rgba, &mut dst_u16);
+        for i in 0..count {
+            let base: usize = i * 4;
+            for c in 0..3 {
+                let expected: u16 = oracle_linear_to_srgb_u16(lin_rgba[base + c]);
+                assert!(dst_u16[base + c].abs_diff(expected) <= 1);
+            }
+            let expected_a: u16 = (lin_rgba[base + 3].clamp(0.0, 1.0) * 65535.0).round() as u16;
+            assert_eq!(dst_u16[base + 3], expected_a);
+        }
+        let matrix: [[f32; 3]; 3] = [
+            [0.822_462_1, 0.177_538, 0.0],
+            [0.033_194_2, 0.966_805_8, 0.0],
+            [0.017_082_6, 0.072_397_4, 0.910_519_9],
+        ];
+        let mut pixels: Vec<[f32; 4]> = (0..count)
+            .map(|i: usize| {
+                let base: usize = i * 4;
+                [
+                    lin_rgba[base],
+                    lin_rgba[base + 1],
+                    lin_rgba[base + 2],
+                    lin_rgba[base + 3],
+                ]
+            })
+            .collect();
+        let orig: Vec<[f32; 4]> = pixels.clone();
+        ColorMath::apply_matrix3_slice(&mut pixels, matrix);
+        for i in 0..count {
+            let p: [f32; 4] = orig[i];
+            let exp_r: f32 = matrix[0][0] * p[0] + matrix[0][1] * p[1] + matrix[0][2] * p[2];
+            let exp_g: f32 = matrix[1][0] * p[0] + matrix[1][1] * p[1] + matrix[1][2] * p[2];
+            let exp_b: f32 = matrix[2][0] * p[0] + matrix[2][1] * p[1] + matrix[2][2] * p[2];
+            assert!((pixels[i][0] - exp_r).abs() < 1.0e-5);
+            assert!((pixels[i][1] - exp_g).abs() < 1.0e-5);
+            assert!((pixels[i][2] - exp_b).abs() < 1.0e-5);
+            assert_eq!(pixels[i][3].to_bits(), p[3].to_bits());
+        }
+    }
+    for tf in [
+        TransferFunction::Srgb,
+        TransferFunction::SrgbExtended,
+        TransferFunction::PqSt2084,
+        TransferFunction::Hlg,
+        TransferFunction::AdobeRgb22,
+        TransferFunction::Rec709,
+        TransferFunction::AcesCct,
+        TransferFunction::SonySLog3,
+        TransferFunction::ArriLogC3,
+        TransferFunction::ArriLogC4,
+    ] {
+        let input: Vec<f32> = (0..5000usize)
+            .map(|i: usize| 0.01 + 0.98 * (i as f32 / 4999.0))
+            .collect();
+        let mut encoded: Vec<f32> = input.clone();
+        ColorMath::apply_transfer_slice(&mut encoded, tf, false);
+        for (i, &v) in encoded.iter().enumerate() {
+            let expected: f32 = tf.from_linear(input[i]);
+            assert!(
+                (v - expected).abs() < 1.0e-5,
+                "apply_transfer_slice encode mismatch for {:?} at {i}",
+                tf
+            );
+        }
+        let mut decoded: Vec<f32> = encoded.clone();
+        ColorMath::apply_transfer_slice(&mut decoded, tf, true);
+        for (i, &v) in decoded.iter().enumerate() {
+            let expected: f32 = tf.to_linear(encoded[i]);
+            assert!(
+                (v - expected).abs() < 1.0e-5,
+                "apply_transfer_slice decode mismatch for {:?} at {i}",
+                tf
+            );
+        }
+    }
+}
+
+#[test]
+fn commercial_color_primitives_satisfy_color_science_invariants() {
+    let aces_black: [f32; 3] = ColorMath::aces_rrt_odt_ap1([0.0, 0.0, 0.0]);
+    assert_eq!(aces_black, [0.0, 0.0, 0.0]);
+    let mut prev_aces_y: f32 = -1.0;
+    for level in [0.0_f32, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0, 100.0] {
+        let out: [f32; 3] = ColorMath::aces_rrt_odt_ap1([level, level, level]);
+        assert!(
+            out.iter()
+                .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert!((out[0] - out[1]).abs() < 1.0e-3 && (out[1] - out[2]).abs() < 1.0e-3);
+        let y: f32 = ColorMath::luminance(out);
+        assert!(y >= prev_aces_y);
+        prev_aces_y = y;
+    }
+    let aces_hdr_red: [f32; 3] = ColorMath::aces_rrt_odt_ap1([20.0, 0.1, 0.1]);
+    assert!(aces_hdr_red[0] > aces_hdr_red[1] && aces_hdr_red[1] > 0.1);
+    let aces_neg: [f32; 3] = ColorMath::aces_rrt_odt_ap1([-0.5, 0.2, 5.0]);
+    assert!(
+        aces_neg
+            .iter()
+            .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+    );
+    let agx_black: [f32; 3] = ColorMath::agx_inset_outset([0.0, 0.0, 0.0]);
+    assert!(
+        agx_black
+            .iter()
+            .all(|v: &f32| v.is_finite() && *v <= 1.0e-4)
+    );
+    let mut prev_agx_y: f32 = -1.0;
+    for level in [0.0_f32, 0.02, 0.18, 0.5, 1.0, 4.0, 16.0, 64.0] {
+        let out: [f32; 3] = ColorMath::agx_inset_outset([level, level, level]);
+        assert!(
+            out.iter()
+                .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert!((out[0] - out[1]).abs() < 2.0e-3 && (out[1] - out[2]).abs() < 2.0e-3);
+        let y: f32 = ColorMath::luminance(out);
+        assert!(y >= prev_agx_y);
+        prev_agx_y = y;
+    }
+    let agx_mid: [f32; 3] = ColorMath::agx_inset_outset([0.18, 0.18, 0.18]);
+    assert!((agx_mid[1] - 0.21).abs() < 0.05);
+    let agx_hdr_red: [f32; 3] = ColorMath::agx_inset_outset([20.0, 0.0, 0.0]);
+    assert!(agx_hdr_red[0] > agx_hdr_red[1] && agx_hdr_red[1] > 0.1);
+    let in_gamut: [f32; 3] = [0.42, 0.25, 0.68];
+    let kept: [f32; 3] = ColorMath::oklch_gamut_map(in_gamut, WorkingColorSpace::LinearSrgb);
+    assert_eq!(kept, in_gamut);
+    let p3_red_in_srgb: [f32; 3] = WorkingColorSpace::DisplayP3.to_linear_srgb([1.0, 0.0, 0.0]);
+    assert!(p3_red_in_srgb[0] > 1.0 && p3_red_in_srgb[1] < 0.0);
+    let p3_kept: [f32; 3] =
+        ColorMath::oklch_gamut_map(p3_red_in_srgb, WorkingColorSpace::DisplayP3);
+    for c in 0..3 {
+        assert!((p3_kept[c] - p3_red_in_srgb[c]).abs() < 1.0e-5);
+    }
+    let mapped_srgb: [f32; 3] =
+        ColorMath::oklch_gamut_map(p3_red_in_srgb, WorkingColorSpace::LinearSrgb);
+    assert!(
+        mapped_srgb
+            .iter()
+            .all(|v: &f32| (-1.0e-5..=1.0 + 1.0e-5).contains(v))
+    );
+    let orig_lch: [f32; 3] = ColorMath::linear_to_oklch(p3_red_in_srgb);
+    let mapped_lch: [f32; 3] = ColorMath::linear_to_oklch(mapped_srgb);
+    assert!((orig_lch[0] - mapped_lch[0]).abs() < 2.0e-3);
+    let hue_diff: f32 = ((orig_lch[2] - mapped_lch[2] + 540.0) % 360.0 - 180.0).abs();
+    assert!(hue_diff < 1.0);
+    assert!(mapped_lch[1] <= orig_lch[1] + 1.0e-4 && mapped_lch[1] > 0.15);
+    let rec2020_green_srgb: [f32; 3] = WorkingColorSpace::Rec2020.to_linear_srgb([0.0, 0.8, 0.0]);
+    let mapped_p3: [f32; 3] =
+        ColorMath::oklch_gamut_map(rec2020_green_srgb, WorkingColorSpace::DisplayP3);
+    let in_p3: [f32; 3] = WorkingColorSpace::DisplayP3.from_linear_srgb(mapped_p3);
+    assert!(
+        in_p3
+            .iter()
+            .all(|v: &f32| (-1.0e-4..=1.0 + 1.0e-4).contains(v))
+    );
+    let d65_xy: [f32; 2] = ColorMath::cie_1931_xy([1.0, 1.0, 1.0]);
+    assert!((d65_xy[0] - 0.312_726_6).abs() < 2.0e-4);
+    assert!((d65_xy[1] - 0.329_023_1).abs() < 2.0e-4);
+    let red_xy: [f32; 2] = ColorMath::cie_1931_xy([1.0, 0.0, 0.0]);
+    assert!((red_xy[0] - 0.64).abs() < 5.0e-4 && (red_xy[1] - 0.33).abs() < 5.0e-4);
+    let green_xy: [f32; 2] = ColorMath::cie_1931_xy([0.0, 1.0, 0.0]);
+    assert!((green_xy[0] - 0.30).abs() < 5.0e-4 && (green_xy[1] - 0.60).abs() < 5.0e-4);
+    let blue_xy: [f32; 2] = ColorMath::cie_1931_xy([0.0, 0.0, 1.0]);
+    assert!((blue_xy[0] - 0.15).abs() < 5.0e-4 && (blue_xy[1] - 0.06).abs() < 5.0e-4);
+    let black_xy: [f32; 2] = ColorMath::cie_1931_xy([0.0, 0.0, 0.0]);
+    assert!((black_xy[0] - 0.312_726_6).abs() < 2.0e-4);
+    for (xy, expected_k, tol) in [
+        ([0.447_57_f32, 0.407_45], 2856.0_f32, 15.0_f32),
+        ([0.345_67, 0.358_50], 5003.0, 15.0),
+        ([0.332_42, 0.347_43], 5503.0, 15.0),
+        ([0.312_726_6, 0.329_023_1], 6504.0, 15.0),
+        ([0.299_02, 0.314_85], 7504.0, 20.0),
+    ] {
+        let got_k: f32 = ColorMath::cct_from_xy(xy);
+        assert!(
+            (got_k - expected_k).abs() < tol,
+            "cct_from_xy({xy:?}): got={got_k} expected={expected_k}"
+        );
+    }
+    for target_k in [
+        2000.0_f32, 3200.0, 5000.0, 6504.0, 10_000.0, 15_000.0, 20_000.0,
+    ] {
+        let xyz: [f32; 3] = ColorMath::planckian_white_xyz(target_k, 0.0);
+        let sum: f32 = xyz[0] + xyz[1] + xyz[2];
+        let got_k: f32 = ColorMath::cct_from_xy([xyz[0] / sum, xyz[1] / sum]);
+        assert!(
+            ((got_k - target_k) / target_k).abs() < 0.02,
+            "cct roundtrip for {target_k}: got={got_k}"
+        );
+    }
+    let size: usize = 9;
+    let denom: f32 = (size - 1) as f32;
+    let mut affine_lut: Vec<[f32; 3]> = Vec::with_capacity(size * size * size);
+    for b in 0..size {
+        for g in 0..size {
+            for r in 0..size {
+                let rf: f32 = r as f32 / denom;
+                let gf: f32 = g as f32 / denom;
+                let bf: f32 = b as f32 / denom;
+                affine_lut.push([
+                    0.5 * rf + 0.3 * gf + 0.1 * bf + 0.05,
+                    0.1 * rf + 0.6 * gf + 0.2 * bf + 0.02,
+                    0.2 * rf + 0.1 * gf + 0.55 * bf + 0.08,
+                ]);
+            }
+        }
+    }
+    let simplex_probes: [[f32; 3]; 8] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.47, 0.31, 0.19],
+        [0.47, 0.19, 0.31],
+        [0.31, 0.19, 0.47],
+        [0.19, 0.31, 0.47],
+        [0.19, 0.47, 0.31],
+        [0.31, 0.47, 0.19],
+    ];
+    for probe in simplex_probes {
+        let got: [f32; 3] = ColorMath::sample_lut_3d_tetrahedral(&affine_lut, size, probe);
+        let expected: [f32; 3] = [
+            0.5 * probe[0] + 0.3 * probe[1] + 0.1 * probe[2] + 0.05,
+            0.1 * probe[0] + 0.6 * probe[1] + 0.2 * probe[2] + 0.02,
+            0.2 * probe[0] + 0.1 * probe[1] + 0.55 * probe[2] + 0.08,
+        ];
+        for c in 0..3 {
+            assert!(
+                (got[c] - expected[c]).abs() < 1.0e-5,
+                "tetrahedral LUT mismatch for {probe:?}[{c}]: got={} exp={}",
+                got[c],
+                expected[c]
+            );
+        }
+    }
+    assert_eq!(
+        ColorMath::sample_lut_3d_tetrahedral(&[], 0, [0.2, 0.4, 0.6]),
+        [0.2, 0.4, 0.6]
+    );
+}
+
+#[test]
+fn oklab_handles_extreme_finite_hdr_values_without_nan() {
+    let extreme_inputs: [[f32; 3]; 13] = [
+        [2.0e38, 2.0e38, 2.0e38],
+        [-2.0e38, -2.0e38, -2.0e38],
+        [1.5e38, 2.5e38, 0.5e38],
+        [0.0, 0.0, 0.0],
+        [0.5, 0.25, 0.75],
+        [1.0e20, 2.0e20, 3.0e20],
+        [1.0e28, 1.0e28, 1.0e28],
+        [1.0e36, 1.0e36, 1.0e36],
+        [1.06e37, 1.06e37, 1.06e37],
+        [8.5e37, 8.5e37, 8.5e37],
+        [f32::MAX, 0.0, 0.0],
+        [3.0e38, 1.0e38, 2.0e38],
+        [2.5e38, -1.5e38, 2.0e38],
+    ];
+    for rgb in extreme_inputs {
+        let got: [f32; 3] = ColorMath::linear_to_oklab(rgb);
+        let expected: [f32; 3] = oracle_linear_to_oklab(rgb);
+        let scale: f32 = expected[0]
+            .abs()
+            .max(expected[1].abs())
+            .max(expected[2].abs())
+            .max(1.0);
+        for c in 0..3 {
+            assert!(
+                got[c].is_finite(),
+                "linear_to_oklab({rgb:?})[{c}] was non-finite: {}",
+                got[c]
+            );
+            assert!(
+                (got[c] - expected[c]).abs() / scale < 1.0e-5,
+                "linear_to_oklab({rgb:?})[{c}] mismatch: got={} exp={} scale={}",
+                got[c],
+                expected[c],
+                scale
+            );
+        }
+    }
+    let mut batch_out: [[f32; 3]; 13] = [[0.0; 3]; 13];
+    ColorMath::linear_to_oklab_batch(&extreme_inputs, &mut batch_out);
+    for i in 0..extreme_inputs.len() {
+        let expected: [f32; 3] = oracle_linear_to_oklab(extreme_inputs[i]);
+        let scale: f32 = expected[0]
+            .abs()
+            .max(expected[1].abs())
+            .max(expected[2].abs())
+            .max(1.0);
+        for c in 0..3 {
+            assert!(batch_out[i][c].is_finite());
+            assert!((batch_out[i][c] - expected[c]).abs() / scale < 1.0e-5);
+        }
+    }
+}
+
+#[test]
+fn color_perf_benchmark_vs_scalar_baseline() {
+    let pixel_count: usize = if cfg!(debug_assertions) {
+        16_384
+    } else {
+        1_048_576
+    };
+    let mut lin_rgba: Vec<f32> = Vec::with_capacity(pixel_count * 4);
+    let mut lin_rgb: Vec<[f32; 3]> = Vec::with_capacity(pixel_count);
+    for i in 0..pixel_count {
+        let r: f32 = ((i * 37) % 1000) as f32 / 1000.0;
+        let g: f32 = ((i * 73) % 1000) as f32 / 1000.0;
+        let b: f32 = ((i * 109) % 1000) as f32 / 1000.0;
+        lin_rgba.extend_from_slice(&[r, g, b, 1.0]);
+        lin_rgb.push([r, g, b]);
+    }
+    let iters: usize = if cfg!(debug_assertions) { 1 } else { 5 };
+    let mut dst_u8_scalar: Vec<u8> = vec![0; pixel_count * 4];
+    let mut dst_u8_fast: Vec<u8> = vec![0; pixel_count * 4];
+    let mut scalar_srgb_runs: Vec<f64> = Vec::with_capacity(iters);
+    let mut fast_srgb_runs: Vec<f64> = Vec::with_capacity(iters);
+    ColorMath::linear_rgba_to_srgb8_slice(&lin_rgba, &mut dst_u8_fast);
+    for _ in 0..iters {
+        let t0: Instant = Instant::now();
+        for i in 0..pixel_count {
+            let base: usize = i * 4;
+            dst_u8_scalar[base] = oracle_linear_to_srgb_u8(lin_rgba[base]);
+            dst_u8_scalar[base + 1] = oracle_linear_to_srgb_u8(lin_rgba[base + 1]);
+            dst_u8_scalar[base + 2] = oracle_linear_to_srgb_u8(lin_rgba[base + 2]);
+            dst_u8_scalar[base + 3] = (lin_rgba[base + 3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        scalar_srgb_runs.push(t0.elapsed().as_nanos().max(1) as f64);
+        black_box(&dst_u8_scalar);
+        let t1: Instant = Instant::now();
+        ColorMath::linear_rgba_to_srgb8_slice(black_box(&lin_rgba), &mut dst_u8_fast);
+        fast_srgb_runs.push(t1.elapsed().as_nanos().max(1) as f64);
+        black_box(&dst_u8_fast);
+    }
+    scalar_srgb_runs.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    fast_srgb_runs.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    let scalar_srgb_ns: f64 = scalar_srgb_runs[iters / 2];
+    let fast_srgb_ns: f64 = fast_srgb_runs[iters / 2];
+    assert_eq!(dst_u8_fast, dst_u8_scalar);
+    let mut oklab_scalar: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
+    let mut oklab_fast: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
+    let mut scalar_ok_runs: Vec<f64> = Vec::with_capacity(iters);
+    let mut fast_ok_runs: Vec<f64> = Vec::with_capacity(iters);
+    ColorMath::linear_to_oklab_batch(&lin_rgb, &mut oklab_fast);
+    for _ in 0..iters {
+        let t2: Instant = Instant::now();
+        for i in 0..pixel_count {
+            oklab_scalar[i] = oracle_linear_to_oklab(lin_rgb[i]);
+        }
+        scalar_ok_runs.push(t2.elapsed().as_nanos().max(1) as f64);
+        black_box(&oklab_scalar);
+        let t3: Instant = Instant::now();
+        ColorMath::linear_to_oklab_batch(black_box(&lin_rgb), &mut oklab_fast);
+        fast_ok_runs.push(t3.elapsed().as_nanos().max(1) as f64);
+        black_box(&oklab_fast);
+    }
+    scalar_ok_runs.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    fast_ok_runs.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    let scalar_ok_ns: f64 = scalar_ok_runs[iters / 2];
+    let fast_ok_ns: f64 = fast_ok_runs[iters / 2];
+    let srgb_speedup: f64 = scalar_srgb_ns / fast_srgb_ns;
+    let ok_speedup: f64 = scalar_ok_ns / fast_ok_ns;
+    println!(
+        "[bench:color] n={} srgb8: {:.2}ms -> {:.2}ms ({:.1}x) | oklab: {:.2}ms -> {:.2}ms ({:.1}x)",
+        pixel_count,
+        scalar_srgb_ns / 1.0e6,
+        fast_srgb_ns / 1.0e6,
+        srgb_speedup,
+        scalar_ok_ns / 1.0e6,
+        fast_ok_ns / 1.0e6,
+        ok_speedup,
+    );
+    for i in (0..pixel_count).step_by(257) {
+        for c in 0..3 {
+            assert!((oklab_fast[i][c] - oklab_scalar[i][c]).abs() < 1.0e-5);
+        }
+    }
+}

@@ -67,6 +67,7 @@ impl From<[f32; 19]> for Adjustments {
             hot_pixel: values[16],
             stretch: values[17],
             gradient: values[18],
+            ..Self::default()
         }
     }
 }

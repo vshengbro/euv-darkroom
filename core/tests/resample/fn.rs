@@ -68,3 +68,308 @@ fn lanczos3_avoids_alpha_ringing_blowup_and_homography_prefilters_minification()
         }
     }
 }
+
+fn oracle_kernel(filter: ResampleFilter, x: f32) -> f32 {
+    let ax: f32 = x.abs();
+    match filter {
+        ResampleFilter::Nearest => {
+            if ax < 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        ResampleFilter::Bilinear => (1.0 - ax).max(0.0),
+        ResampleFilter::Bicubic => {
+            if ax < 1.0 {
+                (1.5 * ax - 2.5) * ax * ax + 1.0
+            } else if ax < 2.0 {
+                ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+            } else {
+                0.0
+            }
+        }
+        ResampleFilter::Lanczos3 => {
+            if ax < 1.0e-6 {
+                1.0
+            } else if ax < 3.0 {
+                let px: f32 = PI * ax;
+                let px3: f32 = px / 3.0;
+                (px.sin() / px) * (px3.sin() / px3)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn oracle_radius(filter: ResampleFilter) -> f32 {
+    match filter {
+        ResampleFilter::Nearest => 0.5,
+        ResampleFilter::Bilinear => 1.0,
+        ResampleFilter::Bicubic => 2.0,
+        ResampleFilter::Lanczos3 => 3.0,
+    }
+}
+
+fn oracle_2d_resize(
+    image: &Rgba32FImage,
+    dst_w: u32,
+    dst_h: u32,
+    filter: ResampleFilter,
+) -> Rgba32FImage {
+    let src_w: u32 = image.width();
+    let src_h: u32 = image.height();
+    let scale_x: f32 = src_w as f32 / dst_w as f32;
+    let scale_y: f32 = src_h as f32 / dst_h as f32;
+    let sup_x: f32 = scale_x.max(1.0);
+    let sup_y: f32 = scale_y.max(1.0);
+    let rx: f32 = oracle_radius(filter) * sup_x;
+    let ry: f32 = oracle_radius(filter) * sup_y;
+    let mut out: Rgba32FImage = Rgba32FImage::new(dst_w, dst_h);
+    for dy in 0..dst_h {
+        let cy: f32 = (dy as f32 + 0.5) * scale_y - 0.5;
+        let y0: i32 = (cy - ry).floor().max(0.0) as i32;
+        let y1: i32 = (cy + ry).ceil().min((src_h - 1) as f32) as i32;
+        for dx in 0..dst_w {
+            let cx: f32 = (dx as f32 + 0.5) * scale_x - 0.5;
+            if filter == ResampleFilter::Nearest {
+                let ix: u32 = cx.round().clamp(0.0, (src_w - 1) as f32) as u32;
+                let iy: u32 = cy.round().clamp(0.0, (src_h - 1) as f32) as u32;
+                out.put_pixel(dx, dy, *image.get_pixel(ix, iy));
+                continue;
+            }
+            let x0: i32 = (cx - rx).floor().max(0.0) as i32;
+            let x1: i32 = (cx + rx).ceil().min((src_w - 1) as f32) as i32;
+            let mut pr: f32 = 0.0;
+            let mut pg: f32 = 0.0;
+            let mut pb: f32 = 0.0;
+            let mut pa: f32 = 0.0;
+            let mut w_sum: f32 = 0.0;
+            for sy in y0..=y1 {
+                let wy: f32 = oracle_kernel(filter, (sy as f32 - cy) / sup_y);
+                for sx in x0..=x1 {
+                    let wx: f32 = oracle_kernel(filter, (sx as f32 - cx) / sup_x);
+                    let w: f32 = wx * wy;
+                    w_sum += w;
+                    let p: [f32; 4] = image.get_pixel(sx as u32, sy as u32).0;
+                    let a: f32 = p[3].clamp(0.0, 1.0);
+                    pr += p[0] * a * w;
+                    pg += p[1] * a * w;
+                    pb += p[2] * a * w;
+                    pa += a * w;
+                }
+            }
+            let out_a: f32 = if w_sum.abs() > 1.0e-7 {
+                (pa / w_sum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if out_a > 1.0e-7 && pa > 1.0e-7 {
+                out.put_pixel(dx, dy, Rgba([pr / pa, pg / pa, pb / pa, out_a]));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn separable_resize_matches_independent_2d_reference_and_preserves_alpha_invariants() {
+    let mut img: Rgba32FImage = Rgba32FImage::new(23, 17);
+    for y in 0..17 {
+        for x in 0..23 {
+            let a: f32 = if x < 3 {
+                0.0
+            } else if x < 6 {
+                0.5
+            } else {
+                1.0
+            };
+            let r: f32 = if x == 15 && y == 4 {
+                3.5
+            } else {
+                x as f32 / 22.0
+            };
+            let g: f32 = y as f32 / 16.0;
+            let b: f32 = 0.25 + 0.5 * ((x + y * 2) % 7) as f32 / 6.0;
+            img.put_pixel(x, y, Rgba([r, g, b, a]));
+        }
+    }
+    for filter in [
+        ResampleFilter::Nearest,
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+    ] {
+        for (dst_w, dst_h) in [(11u32, 7u32), (37u32, 29u32)] {
+            let got: Rgba32FImage = Resampler::resize(&img, dst_w, dst_h, filter).unwrap();
+            let expected: Rgba32FImage = oracle_2d_resize(&img, dst_w, dst_h, filter);
+            for y in 0..dst_h {
+                for x in 0..dst_w {
+                    let g: [f32; 4] = got.get_pixel(x, y).0;
+                    let e: [f32; 4] = expected.get_pixel(x, y).0;
+                    for c in 0..4 {
+                        assert!(
+                            (g[c] - e[c]).abs() < 2.0e-4,
+                            "resize {:?} {}x{} mismatch at ({x},{y})[{c}]: got={} exp={}",
+                            filter,
+                            dst_w,
+                            dst_h,
+                            g[c],
+                            e[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let lanczos: Rgba32FImage = Resampler::resize(&img, 11, 7, ResampleFilter::Lanczos3).unwrap();
+    for px in lanczos.pixels() {
+        assert!(px.0.iter().all(|v: &f32| v.is_finite()));
+        assert!((0.0..=1.0).contains(&px.0[3]));
+    }
+    assert!(Resampler::resize(&img, 0, 10, ResampleFilter::Bilinear).is_err());
+}
+
+#[test]
+fn warp_affine_matches_warp_homography_and_rejects_singular_matrices() {
+    let mut img: Rgba32FImage = Rgba32FImage::new(31, 23);
+    for y in 0..23 {
+        for x in 0..31 {
+            let r: f32 = x as f32 / 30.0;
+            let g: f32 = y as f32 / 22.0;
+            let b: f32 = if x == 21 && y == 6 { 2.5 } else { 0.3 };
+            let a: f32 = if x < 2 { 0.25 } else { 1.0 };
+            img.put_pixel(x, y, Rgba([r, g, b, a]));
+        }
+    }
+    let transforms: [[[f64; 3]; 3]; 3] = [
+        Resampler::affine_matrix((15.0, 11.0), (2.5, -1.5), (1.0, 1.0), 37.0, (0.0, 0.0)),
+        Resampler::affine_matrix((15.0, 11.0), (0.0, 0.0), (0.35, 0.45), 15.0, (8.0, 0.0)),
+        Resampler::affine_matrix((15.0, 11.0), (-3.0, 2.0), (1.75, 1.5), -22.0, (0.0, -5.0)),
+    ];
+    for mat in transforms {
+        for filter in [
+            ResampleFilter::Nearest,
+            ResampleFilter::Bilinear,
+            ResampleFilter::Bicubic,
+            ResampleFilter::Lanczos3,
+        ] {
+            let aff: Rgba32FImage = Resampler::warp_affine(&img, mat, 36, 28, filter).unwrap();
+            let hom: Rgba32FImage = Resampler::warp_homography(&img, mat, 36, 28, filter).unwrap();
+            for y in 0..28 {
+                for x in 0..36 {
+                    let a_px: [f32; 4] = aff.get_pixel(x, y).0;
+                    let h_px: [f32; 4] = hom.get_pixel(x, y).0;
+                    for c in 0..4 {
+                        assert!(
+                            (a_px[c] - h_px[c]).abs() < 2.0e-5,
+                            "affine vs homography {:?} mismatch at ({x},{y})[{c}]: aff={} hom={}",
+                            filter,
+                            a_px[c],
+                            h_px[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let rot90: [[f64; 3]; 3] =
+        Resampler::affine_matrix((15.0, 11.0), (0.0, 0.0), (1.0, 1.0), 90.0, (0.0, 0.0));
+    let warped90: Rgba32FImage =
+        Resampler::warp_affine(&img, rot90, 31, 23, ResampleFilter::Nearest).unwrap();
+    let hit: [f32; 4] = warped90.get_pixel(20, 17).0;
+    let miss: [f32; 4] = warped90.get_pixel(17, 20).0;
+    assert!((hit[2] - 2.5).abs() < 1.0e-5);
+    assert!((miss[2] - 2.5).abs() > 1.0);
+    let perspective: [[f64; 3]; 3] = [[1.0, 0.05, 1.0], [-0.03, 0.95, 2.0], [0.004, -0.002, 1.0]];
+    let proj: Rgba32FImage =
+        Resampler::warp_homography(&img, perspective, 32, 24, ResampleFilter::Bilinear).unwrap();
+    assert!(
+        proj.pixels()
+            .all(|p: &Rgba<f32>| p.0.iter().all(|v: &f32| v.is_finite()))
+    );
+    let singular: [[f64; 3]; 3] = [[1.0, 2.0, 0.0], [2.0, 4.0, 0.0], [0.0, 0.0, 1.0]];
+    assert!(Resampler::warp_affine(&img, singular, 16, 16, ResampleFilter::Bilinear).is_err());
+    assert!(Resampler::warp_affine(&img, rot90, 0, 16, ResampleFilter::Bilinear).is_err());
+}
+
+#[test]
+fn resample_perf_benchmark_vs_2d_scalar_baseline() {
+    let (src_w, src_h, dst_w, dst_h): (u32, u32, u32, u32) = if cfg!(debug_assertions) {
+        (64, 48, 32, 24)
+    } else {
+        (640, 360, 320, 180)
+    };
+    let mut img: Rgba32FImage = Rgba32FImage::new(src_w, src_h);
+    for y in 0..src_h {
+        for x in 0..src_w {
+            img.put_pixel(
+                x,
+                y,
+                Rgba([x as f32 / src_w as f32, y as f32 / src_h as f32, 0.5, 1.0]),
+            );
+        }
+    }
+    let _: Rgba32FImage = Resampler::resize(&img, dst_w, dst_h, ResampleFilter::Lanczos3).unwrap();
+    let t0: Instant = Instant::now();
+    let ref_out: Rgba32FImage = oracle_2d_resize(&img, dst_w, dst_h, ResampleFilter::Lanczos3);
+    let baseline_ns: f64 = t0.elapsed().as_nanos().max(1) as f64;
+    black_box(&ref_out);
+    let t1: Instant = Instant::now();
+    let fast_out: Rgba32FImage =
+        Resampler::resize(black_box(&img), dst_w, dst_h, ResampleFilter::Lanczos3).unwrap();
+    let fast_ns: f64 = t1.elapsed().as_nanos().max(1) as f64;
+    black_box(&fast_out);
+    let speedup: f64 = baseline_ns / fast_ns;
+    println!(
+        "[bench:resample] {}x{}->{}x{} Lanczos3: 2d-scalar {:.2}ms -> separable {:.2}ms ({:.1}x)",
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        baseline_ns / 1.0e6,
+        fast_ns / 1.0e6,
+        speedup,
+    );
+    for (f_px, r_px) in fast_out.pixels().zip(ref_out.pixels()) {
+        for c in 0..4 {
+            assert!(f_px.0[c].is_finite() && r_px.0[c].is_finite());
+        }
+    }
+    if !cfg!(debug_assertions) {
+        let img_4k: Rgba32FImage =
+            Rgba32FImage::from_pixel(3840, 2160, Rgba([0.35, 0.55, 0.25, 1.0]));
+        let _: Rgba32FImage =
+            Resampler::resize(&img_4k, 1920, 1080, ResampleFilter::Lanczos3).unwrap();
+        let t_l: Instant = Instant::now();
+        let l_out: Rgba32FImage =
+            Resampler::resize(black_box(&img_4k), 1920, 1080, ResampleFilter::Lanczos3).unwrap();
+        let lanczos_4k_ms: f64 = t_l.elapsed().as_nanos() as f64 / 1.0e6;
+        black_box(&l_out);
+        let t_b: Instant = Instant::now();
+        let b_out: Rgba32FImage =
+            Resampler::resize(black_box(&img_4k), 1920, 1080, ResampleFilter::Bicubic).unwrap();
+        let bicubic_4k_ms: f64 = t_b.elapsed().as_nanos() as f64 / 1.0e6;
+        black_box(&b_out);
+        let t_c: Instant = Instant::now();
+        let conv_out: Rgba32FImage = WorkingColorSpace::LinearSrgb
+            .convert_image(black_box(&img_4k), WorkingColorSpace::DisplayP3);
+        let conv_4k_ms: f64 = t_c.elapsed().as_nanos() as f64 / 1.0e6;
+        black_box(&conv_out);
+        let img_2k: Rgba32FImage = Rgba32FImage::from_pixel(2048, 1024, Rgba([0.4, 0.6, 0.2, 1.0]));
+        let rot: [[f64; 3]; 3] =
+            Resampler::affine_matrix((1024.0, 512.0), (12.0, -8.0), (1.0, 1.0), 18.0, (0.0, 0.0));
+        let _: Rgba32FImage =
+            Resampler::warp_affine(&img_2k, rot, 2048, 1024, ResampleFilter::Bicubic).unwrap();
+        let t_w: Instant = Instant::now();
+        let w_out: Rgba32FImage =
+            Resampler::warp_affine(black_box(&img_2k), rot, 2048, 1024, ResampleFilter::Bicubic)
+                .unwrap();
+        let warp_2k_ms: f64 = t_w.elapsed().as_nanos() as f64 / 1.0e6;
+        black_box(&w_out);
+        println!(
+            "[bench:4k-2k] convert_image 4K: {:.2}ms | resize 4K->1080p Lanczos3: {:.2}ms, Bicubic: {:.2}ms | warp_affine 2K Bicubic: {:.2}ms",
+            conv_4k_ms, lanczos_4k_ms, bicubic_4k_ms, warp_2k_ms,
+        );
+    }
+}

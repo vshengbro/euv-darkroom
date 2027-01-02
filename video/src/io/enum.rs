@@ -1,6 +1,6 @@
 use super::*;
 
-/// Output codec selection for timeline video export.
+/// Output codec selection for timeline video or audio-only export.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum VideoCodec {
     /// Standard H.264 MP4 delivery.
@@ -12,8 +12,72 @@ pub enum VideoCodec {
     Vp9,
     /// 10-bit Apple ProRes 422 HQ mastering codec.
     ProRes,
+    /// Royalty-free AV1 delivery (`libsvtav1` / `libaom-av1`).
+    Av1,
+    /// Avid DNxHR editorial mezzanine mastering codec (`dnxhr_hq` / `dnxhr_hqx`).
+    DnxHr,
     /// Animated GIF export.
     Gif,
     /// Lossless PNG image sequence.
     PngSequence,
+    /// Audio-only uncompressed 16-bit PCM WAV master export.
+    AudioWav,
+    /// Audio-only AAC export.
+    AudioAac,
+    /// Audio-only lossless FLAC master export.
+    AudioFlac,
+}
+
+/// Hardware video encoder acceleration preference with automatic software fallback.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum HwAccel {
+    /// Pure software encoder (`libx264`, `libx265`, `libsvtav1`, `prores_ks`, etc.).
+    #[default]
+    Software,
+    /// Automatically choose the best supported hardware encoder on this host or fall back safely to software.
+    Auto,
+    /// Apple VideoToolbox hardware encoder (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`).
+    VideoToolbox,
+    /// NVIDIA NVENC hardware encoder (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`).
+    Nvenc,
+    /// Linux VA-API hardware encoder (`h264_vaapi`, `hevc_vaapi`, `av1_vaapi`).
+    Vaapi,
+}
+
+/// Export pixel bit depth and HDR transfer signaling mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ExportBitDepth {
+    /// Standard 8-bit SDR sRGB/Rec.709 (`rgba` pipe -> `yuv420p`).
+    #[default]
+    Bit8,
+    /// High-precision 10-bit SDR (`rgb48le` pipe -> `yuv420p10le` / `yuv422p10le`).
+    Bit10,
+    /// 10-bit HDR10 PQ ST.2084 with BT.2020 signaling (`rgb48le` pipe -> `yuv420p10le`).
+    Bit10Hdr,
+}
+
+/// Speed vs compression trade-off preset for software video encoders.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum EncodePreset {
+    /// Encoder native default preset.
+    #[default]
+    Default,
+    /// Fastest possible encode speed.
+    Ultrafast,
+    /// Very high speed with light compression.
+    Superfast,
+    /// Fast speed suitable for quick previews.
+    Veryfast,
+    /// Slightly faster than standard fast preset.
+    Faster,
+    /// Balanced fast encoding.
+    Fast,
+    /// Standard medium quality/speed balance.
+    Medium,
+    /// High compression efficiency.
+    Slow,
+    /// Very high compression efficiency.
+    Slower,
+    /// Maximum archival compression efficiency.
+    Veryslow,
 }

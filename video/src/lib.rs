@@ -1,18 +1,20 @@
 //! darkroom-video
 //!
-//! Cross-platform multi-track video editing, Video PS grading, masking, tracking and export engine.
+//! Cross-platform multi-track video editing, Video PS grading, masking, tracking, audio DSP, subtitles and high-speed streaming export engine.
 
+mod audio;
 mod io;
 mod mask;
 mod project;
 mod render;
+mod subtitle;
 mod track;
 
-pub use {io::*, mask::*, project::*, render::*, track::*};
+pub use {audio::*, io::*, mask::*, project::*, render::*, subtitle::*, track::*};
 
 pub use darkroom_core::BlendMode;
 
-use darkroom_core::{ColorMath, ResampleFilter, Resampler};
+use darkroom_core::{ColorMath, ResampleFilter, Resampler, TransferFunction};
 use darkroom_develop::{
     Adjustments, ColorGrade, CubeLut, DenoiseProfile, Develop, ImageScopes, LensCorrection,
     UnsharpMask,
@@ -27,8 +29,9 @@ use serde_json::{from_str, to_string_pretty};
 use std::fs;
 use std::{
     collections::{BTreeMap, VecDeque},
+    f64::consts::PI,
     mem::size_of,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(not(target_env = "ohos"))]
@@ -36,9 +39,10 @@ use {
     lombok_macros::Getter,
     std::{
         env,
-        io::Write,
+        io::{Error, Read, Write},
         path::{Path, PathBuf},
-        process::{Child, ChildStdin, Command, Output, Stdio},
-        str::Split,
+        process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
+        str::{Split, SplitWhitespace},
+        time::Instant,
     },
 };

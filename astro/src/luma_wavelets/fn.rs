@@ -72,18 +72,20 @@ fn apply_luma_wavelets_mode(
     }
     let (width, height): (u32, u32) = image.dimensions();
     let width_usize: usize = width as usize;
+    let height_usize: usize = height as usize;
     let height_i64: i64 = i64::from(height);
     let width_i64: i64 = i64::from(width);
-    let count: usize = width_usize * height as usize;
-    let visible: usize = count_visible(image, count);
+    let count: usize = width_usize * height_usize;
+    let src_pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
+    let visible: usize = count_visible(src_pixels);
     if visible == 0 {
         return try_clone_image(image);
     }
-    let mut states: Vec<[f64; 3]> = initial_state(image, count)?;
+    let mut states: Vec<[f64; 3]> = initial_state(src_pixels, count)?;
     let indices: Vec<usize> = if noise == [0.0; LEVELS] {
         Vec::new()
     } else {
-        sample_indices(image, visible)?
+        sample_indices(src_pixels, visible)?
     };
     let mut samples: Vec<f64> = Vec::new();
     if samples.try_reserve_exact(indices.len()).is_err() {
@@ -91,20 +93,65 @@ fn apply_luma_wavelets_mode(
     }
     samples.resize(indices.len(), 0.0);
     let mut horizontal: Vec<[f64; 2]> = scratch_plane(count)?;
+    let k0: f64 = KERNEL[0];
+    let k1: f64 = KERNEL[1];
+    let k2: f64 = KERNEL[2];
     for level in 0..last {
-        let dilation: i64 = 1 << level;
-        parallel_for(&mut horizontal, |index: usize, slot: &mut [f64; 2]| {
-            let x: usize = index % width_usize;
-            let row: usize = index - x;
-            let mut sum: [f64; 2] = [0.0; 2];
-            for (tap, weight) in KERNEL.iter().enumerate() {
-                let sx: i64 = (x as i64 + (tap as i64 - 2) * dilation).clamp(0, width_i64 - 1);
-                let state: &[f64; 3] = &states[row + sx as usize];
-                sum[0] += weight * state[0];
-                sum[1] += weight * state[1];
-            }
-            *slot = sum;
-        });
+        let dilation: usize = 1 << level;
+        let dilation_i64: i64 = dilation as i64;
+        let d2: usize = dilation * 2;
+        let left_end: usize = d2.min(width_usize);
+        let right_start: usize = width_usize.saturating_sub(d2).max(left_end);
+        parallel_rows(
+            &mut horizontal,
+            width_usize,
+            |y: usize, row: &mut [[f64; 2]]| {
+                let src_row: &[[f64; 3]] = &states[y * width_usize..(y + 1) * width_usize];
+                for (x, slot) in row.iter_mut().enumerate().take(left_end) {
+                    let xi: i64 = x as i64;
+                    let s_m2: &[f64; 3] =
+                        &src_row[(xi - 2 * dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_m1: &[f64; 3] =
+                        &src_row[(xi - dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_0: &[f64; 3] = &src_row[x];
+                    let s_p1: &[f64; 3] =
+                        &src_row[(xi + dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_p2: &[f64; 3] =
+                        &src_row[(xi + 2 * dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    *slot = [
+                        k0 * (s_m2[0] + s_p2[0]) + k1 * (s_m1[0] + s_p1[0]) + k2 * s_0[0],
+                        k0 * (s_m2[1] + s_p2[1]) + k1 * (s_m1[1] + s_p1[1]) + k2 * s_0[1],
+                    ];
+                }
+                for x in left_end..right_start {
+                    let s_m2: &[f64; 3] = &src_row[x - d2];
+                    let s_m1: &[f64; 3] = &src_row[x - dilation];
+                    let s_0: &[f64; 3] = &src_row[x];
+                    let s_p1: &[f64; 3] = &src_row[x + dilation];
+                    let s_p2: &[f64; 3] = &src_row[x + d2];
+                    row[x] = [
+                        k0 * (s_m2[0] + s_p2[0]) + k1 * (s_m1[0] + s_p1[0]) + k2 * s_0[0],
+                        k0 * (s_m2[1] + s_p2[1]) + k1 * (s_m1[1] + s_p1[1]) + k2 * s_0[1],
+                    ];
+                }
+                for (x, slot) in row.iter_mut().enumerate().skip(right_start) {
+                    let xi: i64 = x as i64;
+                    let s_m2: &[f64; 3] =
+                        &src_row[(xi - 2 * dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_m1: &[f64; 3] =
+                        &src_row[(xi - dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_0: &[f64; 3] = &src_row[x];
+                    let s_p1: &[f64; 3] =
+                        &src_row[(xi + dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    let s_p2: &[f64; 3] =
+                        &src_row[(xi + 2 * dilation_i64).clamp(0, width_i64 - 1) as usize];
+                    *slot = [
+                        k0 * (s_m2[0] + s_p2[0]) + k1 * (s_m1[0] + s_p1[0]) + k2 * s_0[0],
+                        k0 * (s_m2[1] + s_p2[1]) + k1 * (s_m1[1] + s_p1[1]) + k2 * s_0[1],
+                    ];
+                }
+            },
+        );
         let threshold: f64 = if noise[level] == 0.0 {
             0.0
         } else {
@@ -112,62 +159,95 @@ fn apply_luma_wavelets_mode(
                 let index: usize = indices[i];
                 *sample = band_detail(
                     &states[index],
-                    vertical(&horizontal, width_usize, height_i64, dilation, index),
+                    vertical(&horizontal, width_usize, height_i64, dilation_i64, index),
                 );
             });
             threshold_value(&mut samples, f64::from(noise[level]))
         };
         let gain: f64 = f64::from(gains[level]);
-        parallel_for(&mut states, |index: usize, state: &mut [f64; 3]| {
-            let coarse: [f64; 2] = vertical(&horizontal, width_usize, height_i64, dilation, index);
-            if gain != 0.0 || threshold != 0.0 {
-                let value: f64 = band_detail(state, coarse);
-                let shrunk: f64 = value.signum() * (value.abs() - threshold).max(0.0);
-                state[2] += (1.0 + gain) * shrunk - value;
-            }
-            state[0] = coarse[0];
-            state[1] = coarse[1];
-        });
+        let active: bool = gain != 0.0 || threshold != 0.0;
+        parallel_rows(
+            &mut states,
+            width_usize,
+            |y: usize, row: &mut [[f64; 3]]| {
+                let yi: i64 = y as i64;
+                let ym2: usize =
+                    (yi - 2 * dilation_i64).clamp(0, height_i64 - 1) as usize * width_usize;
+                let ym1: usize =
+                    (yi - dilation_i64).clamp(0, height_i64 - 1) as usize * width_usize;
+                let y0: usize = y * width_usize;
+                let yp1: usize =
+                    (yi + dilation_i64).clamp(0, height_i64 - 1) as usize * width_usize;
+                let yp2: usize =
+                    (yi + 2 * dilation_i64).clamp(0, height_i64 - 1) as usize * width_usize;
+                let h_m2: &[[f64; 2]] = &horizontal[ym2..ym2 + width_usize];
+                let h_m1: &[[f64; 2]] = &horizontal[ym1..ym1 + width_usize];
+                let h_0: &[[f64; 2]] = &horizontal[y0..y0 + width_usize];
+                let h_p1: &[[f64; 2]] = &horizontal[yp1..yp1 + width_usize];
+                let h_p2: &[[f64; 2]] = &horizontal[yp2..yp2 + width_usize];
+                for (x, state) in row.iter_mut().enumerate() {
+                    let coarse: [f64; 2] = [
+                        k0 * (h_m2[x][0] + h_p2[x][0])
+                            + k1 * (h_m1[x][0] + h_p1[x][0])
+                            + k2 * h_0[x][0],
+                        k0 * (h_m2[x][1] + h_p2[x][1])
+                            + k1 * (h_m1[x][1] + h_p1[x][1])
+                            + k2 * h_0[x][1],
+                    ];
+                    if active {
+                        let value: f64 = band_detail(state, coarse);
+                        let shrunk: f64 = value.signum() * (value.abs() - threshold).max(0.0);
+                        state[2] += (1.0 + gain) * shrunk - value;
+                    }
+                    state[0] = coarse[0];
+                    state[1] = coarse[1];
+                }
+            },
+        );
     }
     drop(horizontal);
     let mut output: Rgba32FImage = try_clone_image(image)?;
-    parallel_rgba(
-        &mut output.as_mut()[..count * 4],
-        |index: usize, slot: &mut [f32]| {
-            let source: &Rgba<f32> = pixel_at(image, index);
-            if !visible_pixel(source) {
-                return;
-            }
-            let original: f64 = luminance(source);
-            let mut filtered: f64 = original + states[index][2];
-            if guard > 0.0 {
-                let (minimum, maximum): (f64, f64) = local_range(image, index);
-                let clamped: f64 = filtered.clamp(minimum, maximum);
-                filtered = (1.0 - f64::from(guard)) * filtered + f64::from(guard) * clamped;
-            }
-            let delta: f64 = filtered - original;
-            if delta != 0.0 {
-                if oklab_chroma && original > 0.0 && filtered >= 0.0 {
-                    let src_rgb: [f32; 3] = [
-                        source.0[0].max(0.0),
-                        source.0[1].max(0.0),
-                        source.0[2].max(0.0),
-                    ];
-                    let lab: [f32; 3] = ColorMath::linear_to_oklab(src_rgb);
-                    let ratio: f32 = ((filtered / original).clamp(0.0, 16.0) as f32).cbrt();
-                    let new_l: f32 = (lab[0] * ratio).max(0.0);
-                    let chroma_scale: f32 = ratio.min(1.0);
-                    let rgb: [f32; 3] = ColorMath::oklab_to_linear([
-                        new_l,
-                        lab[1] * chroma_scale,
-                        lab[2] * chroma_scale,
-                    ]);
-                    for channel in 0..3 {
-                        slot[channel] = finite_f32(f64::from(rgb[channel].max(0.0)));
-                    }
-                } else {
-                    for channel in 0..3 {
-                        slot[channel] = finite_f32(f64::from(source.0[channel]) + delta);
+    let dst_pixels: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    parallel_rows(
+        dst_pixels,
+        width_usize,
+        |y: usize, out_row: &mut [[f32; 4]]| {
+            let base: usize = y * width_usize;
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let index: usize = base + x;
+                let source: [f32; 4] = src_pixels[index];
+                if !visible_raw(source) {
+                    continue;
+                }
+                let original: f64 = luminance_raw(source);
+                let mut filtered: f64 = original + states[index][2];
+                if guard > 0.0 {
+                    let (minimum, maximum): (f64, f64) =
+                        local_range_raw(src_pixels, width_usize, height_usize, x, y);
+                    let clamped: f64 = filtered.clamp(minimum, maximum);
+                    filtered = (1.0 - f64::from(guard)) * filtered + f64::from(guard) * clamped;
+                }
+                let delta: f64 = filtered - original;
+                if delta != 0.0 {
+                    if oklab_chroma && original > 0.0 && filtered >= 0.0 {
+                        let src_rgb: [f32; 3] =
+                            [source[0].max(0.0), source[1].max(0.0), source[2].max(0.0)];
+                        let lab: [f32; 3] = ColorMath::linear_to_oklab(src_rgb);
+                        let ratio: f32 = ((filtered / original).clamp(0.0, 16.0) as f32).cbrt();
+                        let new_l: f32 = (lab[0] * ratio).max(0.0);
+                        let chroma_scale: f32 = ratio.min(1.0);
+                        let rgb: [f32; 3] = ColorMath::oklab_to_linear([
+                            new_l,
+                            lab[1] * chroma_scale,
+                            lab[2] * chroma_scale,
+                        ]);
+                        slot[0] = finite_f32(f64::from(rgb[0].max(0.0)));
+                        slot[1] = finite_f32(f64::from(rgb[1].max(0.0)));
+                        slot[2] = finite_f32(f64::from(rgb[2].max(0.0)));
+                    } else {
+                        slot[0] = finite_f32(f64::from(source[0]) + delta);
+                        slot[1] = finite_f32(f64::from(source[1]) + delta);
+                        slot[2] = finite_f32(f64::from(source[2]) + delta);
                     }
                 }
             }
@@ -243,58 +323,55 @@ fn try_clone_image(image: &Rgba32FImage) -> Result<Rgba32FImage, String> {
     }
 }
 
-/// Resolves a row-major pixel index.
+/// Tests whether a raw RGBA sample is finite and has positive alpha.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Nonempty source image.
-/// - `usize` - Row-major pixel index.
-///
-/// # Returns
-///
-/// - `&Rgba<f32>` - Pixel at the index.
-fn pixel_at(image: &Rgba32FImage, index: usize) -> &Rgba<f32> {
-    let (width, _): (u32, u32) = image.dimensions();
-    image.get_pixel(
-        (index % width as usize) as u32,
-        (index / width as usize) as u32,
-    )
-}
-
-/// Tests whether a sample is finite and has positive alpha.
-///
-/// # Arguments
-///
-/// - `&Rgba<f32>` - Sample to test.
+/// - `[f32; 4]` - Sample to test.
 ///
 /// # Returns
 ///
 /// - `bool` - Whether the sample participates in filtering.
-fn visible_pixel(pixel: &Rgba<f32>) -> bool {
-    pixel.0[3] > 0.0 && pixel.0.iter().all(|value: &f32| value.is_finite())
+fn visible_raw(pixel: [f32; 4]) -> bool {
+    pixel[3] > 0.0
+        && pixel[0].is_finite()
+        && pixel[1].is_finite()
+        && pixel[2].is_finite()
+        && pixel[3].is_finite()
 }
 
 /// Finds the original visible luminance range in a clamped 3x3 neighborhood.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Source image.
-/// - `usize` - Row-major center index.
+/// - `&[[f32; 4]]` - Source pixels slice.
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `usize` - Column coordinate.
+/// - `usize` - Row coordinate.
 ///
 /// # Returns
 ///
 /// - `(f64, f64)` - Inclusive minimum and maximum luminance.
-fn local_range(image: &Rgba32FImage, index: usize) -> (f64, f64) {
-    let (width, height): (u32, u32) = image.dimensions();
-    let x: usize = index % width as usize;
-    let y: usize = index / width as usize;
+fn local_range_raw(
+    src_pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+) -> (f64, f64) {
     let mut minimum: f64 = f64::INFINITY;
     let mut maximum: f64 = f64::NEG_INFINITY;
-    for sy in y.saturating_sub(1)..=(y + 1).min(height as usize - 1) {
-        for sx in x.saturating_sub(1)..=(x + 1).min(width as usize - 1) {
-            let pixel: &Rgba<f32> = image.get_pixel(sx as u32, sy as u32);
-            if visible_pixel(pixel) {
-                let value: f64 = luminance(pixel);
+    let y0: usize = y.saturating_sub(1);
+    let y1: usize = (y + 1).min(height - 1);
+    let x0: usize = x.saturating_sub(1);
+    let x1: usize = (x + 1).min(width - 1);
+    for sy in y0..=y1 {
+        let base: usize = sy * width;
+        for sx in x0..=x1 {
+            let pixel: [f32; 4] = src_pixels[base + sx];
+            if visible_raw(pixel) {
+                let value: f64 = luminance_raw(pixel);
                 minimum = minimum.min(value);
                 maximum = maximum.max(value);
             }
@@ -303,38 +380,38 @@ fn local_range(image: &Rgba32FImage, index: usize) -> (f64, f64) {
     (minimum, maximum)
 }
 
-/// Computes linear Rec.709 luminance.
+/// Computes linear Rec.709 luminance from a raw RGBA pixel.
 ///
 /// # Arguments
 ///
-/// - `&Rgba<f32>` - Linear RGB sample.
+/// - `[f32; 4]` - Linear RGBA sample.
 ///
 /// # Returns
 ///
 /// - `f64` - Rec.709 luminance.
-fn luminance(pixel: &Rgba<f32>) -> f64 {
-    f64::from(pixel.0[0]) * RED_WEIGHT
-        + f64::from(pixel.0[1]) * GREEN_WEIGHT
-        + f64::from(pixel.0[2]) * BLUE_WEIGHT
+fn luminance_raw(pixel: [f32; 4]) -> f64 {
+    f64::from(pixel[0]) * RED_WEIGHT
+        + f64::from(pixel[1]) * GREEN_WEIGHT
+        + f64::from(pixel[2]) * BLUE_WEIGHT
 }
 
 /// Builds premultiplied luminance and alpha planes.
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Source image.
+/// - `&[[f32; 4]]` - Source pixels slice.
 /// - `usize` - Pixel count.
 ///
 /// # Returns
 ///
 /// - `Result<Vec<[f64; 3]>, String>` - Premultiplied light, coverage and correction or an allocation error.
-fn initial_state(image: &Rgba32FImage, count: usize) -> Result<Vec<[f64; 3]>, String> {
+fn initial_state(src_pixels: &[[f32; 4]], count: usize) -> Result<Vec<[f64; 3]>, String> {
     let mut state: Vec<[f64; 3]> = scratch_plane(count)?;
     parallel_for(&mut state, |index: usize, slot: &mut [f64; 3]| {
-        let pixel: &Rgba<f32> = pixel_at(image, index);
-        if visible_pixel(pixel) {
-            let alpha: f64 = f64::from(pixel.0[3]);
-            *slot = [luminance(pixel) * alpha, alpha, 0.0];
+        let pixel: [f32; 4] = src_pixels[index];
+        if visible_raw(pixel) {
+            let alpha: f64 = f64::from(pixel[3]);
+            *slot = [luminance_raw(pixel) * alpha, alpha, 0.0];
         }
     });
     Ok(state)
@@ -344,16 +421,22 @@ fn initial_state(image: &Rgba32FImage, count: usize) -> Result<Vec<[f64; 3]>, St
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Source image.
-/// - `usize` - Pixel count.
+/// - `&[[f32; 4]]` - Source pixels slice.
 ///
 /// # Returns
 ///
 /// - `usize` - Visible sample count.
-fn count_visible(image: &Rgba32FImage, count: usize) -> usize {
-    parallel_sum(count, |index: usize| {
-        usize::from(visible_pixel(pixel_at(image, index)))
-    })
+fn count_visible(src_pixels: &[[f32; 4]]) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    return src_pixels
+        .par_iter()
+        .map(|p: &[f32; 4]| usize::from(visible_raw(*p)))
+        .sum();
+    #[cfg(target_arch = "wasm32")]
+    return src_pixels
+        .iter()
+        .map(|p: &[f32; 4]| usize::from(visible_raw(*p)))
+        .sum();
 }
 
 /// Reserve the indicated working plane before writing any values.
@@ -396,13 +479,13 @@ fn band_detail(fine: &[f64; 3], coarse: [f64; 2]) -> f64 {
 ///
 /// # Arguments
 ///
-/// - `&Rgba32FImage` - Original linear image.
+/// - `&[[f32; 4]]` - Original linear pixel slice.
 /// - `usize` - Number of finite positive-alpha pixels.
 ///
 /// # Returns
 ///
 /// - `Result<Vec<usize>, String>` - Original pixel indices or an allocation error.
-fn sample_indices(image: &Rgba32FImage, visible: usize) -> Result<Vec<usize>, String> {
+fn sample_indices(src_pixels: &[[f32; 4]], visible: usize) -> Result<Vec<usize>, String> {
     let size: usize = visible.min(FULL_SAMPLE);
     let mut indices: Vec<usize> = Vec::new();
     if indices.try_reserve_exact(size).is_err() {
@@ -416,11 +499,11 @@ fn sample_indices(image: &Rgba32FImage, visible: usize) -> Result<Vec<usize>, St
         let end: u64 = (bin + 1) as u64 * visible as u64 / size as u64;
         (start + mix64(bin as u64) % (end - start)) as usize
     }));
-    if visible < image.width() as usize * image.height() as usize {
+    if visible < src_pixels.len() {
         let mut selected: usize = 0;
         let mut ordinal: usize = 0;
-        for (index, pixel) in image.pixels().enumerate() {
-            if !visible_pixel(pixel) {
+        for (index, pixel) in src_pixels.iter().enumerate() {
+            if !visible_raw(*pixel) {
                 continue;
             }
             if ordinal == indices[selected] {
@@ -502,14 +585,19 @@ fn vertical(
 ) -> [f64; 2] {
     let x: usize = index % width_usize;
     let y: i64 = (index / width_usize) as i64;
-    let mut sum: [f64; 2] = [0.0; 2];
-    for (tap, weight) in KERNEL.iter().enumerate() {
-        let sy: i64 = (y + (tap as i64 - 2) * dilation).clamp(0, height_i64 - 1);
-        let state: &[f64; 2] = &horizontal[sy as usize * width_usize + x];
-        sum[0] += weight * state[0];
-        sum[1] += weight * state[1];
-    }
-    sum
+    let s_m2: [f64; 2] =
+        horizontal[(y - 2 * dilation).clamp(0, height_i64 - 1) as usize * width_usize + x];
+    let s_m1: [f64; 2] =
+        horizontal[(y - dilation).clamp(0, height_i64 - 1) as usize * width_usize + x];
+    let s_0: [f64; 2] = horizontal[y as usize * width_usize + x];
+    let s_p1: [f64; 2] =
+        horizontal[(y + dilation).clamp(0, height_i64 - 1) as usize * width_usize + x];
+    let s_p2: [f64; 2] =
+        horizontal[(y + 2 * dilation).clamp(0, height_i64 - 1) as usize * width_usize + x];
+    [
+        KERNEL[0] * (s_m2[0] + s_p2[0]) + KERNEL[1] * (s_m1[0] + s_p1[0]) + KERNEL[2] * s_0[0],
+        KERNEL[0] * (s_m2[1] + s_p2[1]) + KERNEL[1] * (s_m1[1] + s_p1[1]) + KERNEL[2] * s_0[1],
+    ]
 }
 
 /// Converts to finite f32, saturating overflow and mapping NaN to zero.
@@ -529,24 +617,29 @@ fn finite_f32(value: f64) -> f32 {
     }
 }
 
-/// Runs a pixel operation with Rayon on native targets.
+/// Runs a row-chunked slice operation with Rayon on native targets.
 ///
 /// # Arguments
 ///
-/// - `&mut [f32]` - Flat RGBA output.
-/// - `F` - Per-pixel operation.
-fn parallel_rgba<F>(values: &mut [f32], operation: F)
+/// - `&mut [T]` - Flat slice of rows.
+/// - `usize` - Elements per row.
+/// - `F` - Per-row operation receiving `(y, row)`.
+fn parallel_rows<T, F>(values: &mut [T], row_len: usize, operation: F)
 where
-    F: Fn(usize, &mut [f32]) + Send + Sync,
+    T: Send + Sync,
+    F: Fn(usize, &mut [T]) + Send + Sync,
 {
+    if row_len == 0 {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    rayon::prelude::ParallelIterator::for_each(
-        values.par_chunks_mut(4).enumerate(),
-        |(index, value): (usize, &mut [f32])| operation(index, value),
-    );
+    values
+        .par_chunks_mut(row_len)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [T])| operation(y, row));
     #[cfg(target_arch = "wasm32")]
-    for (index, value) in values.chunks_mut(4).enumerate() {
-        operation(index, value);
+    for (y, row) in values.chunks_mut(row_len).enumerate() {
+        operation(y, row);
     }
 }
 
@@ -562,36 +655,12 @@ where
     F: Fn(usize, &mut T) + Send + Sync,
 {
     #[cfg(not(target_arch = "wasm32"))]
-    rayon::prelude::ParallelIterator::for_each(
-        values.par_iter_mut().enumerate(),
-        |(index, value): (usize, &mut T)| operation(index, value),
-    );
+    values
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(index, value): (usize, &mut T)| operation(index, value));
     #[cfg(target_arch = "wasm32")]
     for (index, value) in values.iter_mut().enumerate() {
         operation(index, value);
     }
-}
-
-/// Sums indexed results with Rayon on native targets.
-///
-/// # Arguments
-///
-/// - `usize` - Index count.
-/// - `F` - Indexed result operation.
-///
-/// # Returns
-///
-/// - `usize` - Sum of results.
-fn parallel_sum<F>(count: usize, operation: F) -> usize
-where
-    F: Fn(usize) -> usize + Send + Sync,
-{
-    #[cfg(not(target_arch = "wasm32"))]
-    return rayon::prelude::ParallelIterator::sum(
-        (0..count)
-            .into_par_iter()
-            .map(|index: usize| operation(index)),
-    );
-    #[cfg(target_arch = "wasm32")]
-    return (0..count).map(|index: usize| operation(index)).sum();
 }

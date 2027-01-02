@@ -8,7 +8,7 @@ impl AspectPreset {
     /// - `u32` - Reference horizontal width in pixels.
     ///
     /// # Returns
-    /// `(u32, u32)` - Even-aligned `(width, height)`.
+    /// - `(u32, u32)` - Even-aligned `(width, height)`.
     pub fn dimensions_for(self, base_width: u32) -> (u32, u32) {
         let w: u32 = base_width.max(16) & !1;
         let h_raw: u32 = match self {
@@ -28,7 +28,7 @@ impl AspectPreset {
     /// - `u32` - Source frame height.
     ///
     /// # Returns
-    /// `CropRect` - Centered normalized crop bounds.
+    /// - `CropRect` - Centered normalized crop bounds.
     pub fn fit_crop(self, src_width: u32, src_height: u32) -> CropRect {
         if self == Self::Free || src_width == 0 || src_height == 0 {
             return CropRect::full();
@@ -75,7 +75,7 @@ impl AspectPreset {
 
 /// Default text styling for readable centered white titles.
 impl Default for TextStyle {
-    /// Creates white centered title defaults.
+    /// Creates white centered title defaults with anti-aliased black outline and automatic wrap.
     ///
     /// # Returns
     /// - `Self` - Default title style.
@@ -89,6 +89,14 @@ impl Default for TextStyle {
             pos_y: 0.84,
             stroke_px: 2,
             align: TextAlign::Center,
+            stroke_color: default_stroke_color(),
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_blur_px: 0.0,
+            letter_spacing: 0.0,
+            line_height: default_line_height(),
+            max_width_frac: default_max_width_frac(),
         }
     }
 }
@@ -138,12 +146,423 @@ impl CropRect {
     }
 }
 
+/// Inherent implementation of [`ScalarKeyframe`].
+impl ScalarKeyframe {
+    /// Constructs one scalar animation keyframe.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    /// - `f32` - Parameter value at `time_sec`.
+    /// - `KeyframeInterp` - Outgoing easing curve toward the next keyframe.
+    ///
+    /// # Returns
+    /// - `Self` - Initialized scalar keyframe.
+    pub fn new(time_sec: f64, value: f32, interp: KeyframeInterp) -> Self {
+        Self {
+            time_sec,
+            value,
+            interp,
+        }
+    }
+}
+
+/// Inherent implementation of [`KeyframeTrack`].
+impl KeyframeTrack {
+    /// Creates an empty keyframe track.
+    ///
+    /// # Returns
+    /// - `Self` - Empty track.
+    pub fn new() -> Self {
+        Self {
+            keyframes: Vec::new(),
+        }
+    }
+
+    /// Returns the number of keyframes stored in this track.
+    ///
+    /// # Returns
+    /// - `usize` - Keyframe count.
+    pub fn len(&self) -> usize {
+        self.get_keyframes().len()
+    }
+
+    /// Reports whether this track has zero keyframes.
+    ///
+    /// # Returns
+    /// - `bool` - True when empty.
+    pub fn is_empty(&self) -> bool {
+        self.get_keyframes().is_empty()
+    }
+
+    /// Inserts or replaces a keyframe at its timestamp while keeping knots sorted by ascending time.
+    ///
+    /// # Arguments
+    /// - `ScalarKeyframe` - Keyframe to insert or update.
+    pub fn set_keyframe(&mut self, key: ScalarKeyframe) {
+        if !key.get_time_sec().is_finite() || !key.get_value().is_finite() {
+            return;
+        }
+        let keys: &mut Vec<ScalarKeyframe> = self.get_mut_keyframes();
+        if let Some(existing) = keys
+            .iter_mut()
+            .find(|k: &&mut ScalarKeyframe| (k.get_time_sec() - key.get_time_sec()).abs() < 1.0e-5)
+        {
+            *existing = key;
+        } else {
+            keys.push(key);
+            keys.sort_by(|a: &ScalarKeyframe, b: &ScalarKeyframe| {
+                a.get_time_sec().total_cmp(&b.get_time_sec())
+            });
+        }
+    }
+
+    /// Removes the keyframe matching `time_sec` within epsilon tolerance.
+    ///
+    /// # Arguments
+    /// - `f64` - Target keyframe timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `bool` - True if a keyframe was removed.
+    pub fn remove_keyframe_at(&mut self, time_sec: f64) -> bool {
+        let keys: &mut Vec<ScalarKeyframe> = self.get_mut_keyframes();
+        let before: usize = keys.len();
+        keys.retain(|k: &ScalarKeyframe| (k.get_time_sec() - time_sec).abs() >= 1.0e-5);
+        keys.len() != before
+    }
+
+    /// Evaluates this keyframe track at `time_sec`, returning exact stored knot bits at endpoints.
+    ///
+    /// # Arguments
+    /// - `f64` - Query timestamp in seconds.
+    /// - `f32` - Fallback constant value returned when the track is empty.
+    ///
+    /// # Returns
+    /// - `f32` - Evaluated scalar value.
+    pub fn evaluate(&self, time_sec: f64, default_value: f32) -> f32 {
+        let keys: &[ScalarKeyframe] = self.get_keyframes();
+        if keys.is_empty() {
+            return default_value;
+        }
+        if keys.len() == 1 || time_sec <= keys[0].get_time_sec() {
+            return keys[0].get_value();
+        }
+        let last: usize = keys.len() - 1;
+        if time_sec >= keys[last].get_time_sec() {
+            return keys[last].get_value();
+        }
+        for i in 0..last {
+            let a: ScalarKeyframe = keys[i];
+            let b: ScalarKeyframe = keys[i + 1];
+            if time_sec == a.get_time_sec() {
+                return a.get_value();
+            }
+            if time_sec == b.get_time_sec() {
+                return b.get_value();
+            }
+            if time_sec > a.get_time_sec() && time_sec < b.get_time_sec() {
+                if matches!(a.get_interp(), KeyframeInterp::Hold) {
+                    return a.get_value();
+                }
+                let span: f64 = (b.get_time_sec() - a.get_time_sec()).max(1.0e-9);
+                let raw_t: f32 = ((time_sec - a.get_time_sec()) / span).clamp(0.0, 1.0) as f32;
+                let eased: f32 = a.get_interp().evaluate(raw_t);
+                return a.get_value() + (b.get_value() - a.get_value()) * eased;
+            }
+        }
+        keys[last].get_value()
+    }
+
+    /// Splits this keyframe track cleanly at `split_sec` with an exact evaluated boundary knot on both halves.
+    ///
+    /// # Arguments
+    /// - `f64` - Split timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `(Self, Self)` - Left (`<= split_sec`) and right (`>= split_sec`) keyframe tracks.
+    pub fn split_at(&self, split_sec: f64) -> (Self, Self) {
+        if self.is_empty() {
+            return (Self::new(), Self::new());
+        }
+        let boundary_val: f32 = self.evaluate(split_sec, 0.0);
+        let boundary_interp: KeyframeInterp = self
+            .get_keyframes()
+            .iter()
+            .rev()
+            .find(|k: &&ScalarKeyframe| k.get_time_sec() <= split_sec)
+            .map_or(KeyframeInterp::Linear, |k: &ScalarKeyframe| k.get_interp());
+        let mut left: Self = Self::new();
+        let mut right: Self = Self::new();
+        for &k in self.get_keyframes() {
+            if k.get_time_sec() < split_sec - 1.0e-6 {
+                left.set_keyframe(k);
+            } else if k.get_time_sec() > split_sec + 1.0e-6 {
+                right.set_keyframe(k);
+            }
+        }
+        left.set_keyframe(ScalarKeyframe::new(
+            split_sec,
+            boundary_val,
+            boundary_interp,
+        ));
+        right.set_keyframe(ScalarKeyframe::new(
+            split_sec,
+            boundary_val,
+            boundary_interp,
+        ));
+        (left, right)
+    }
+}
+
+/// Inherent implementation of [`SpeedKeyframe`].
+impl SpeedKeyframe {
+    /// Creates one speed ramp control knot with speed clamped to `0.05..=16.0`.
+    ///
+    /// # Arguments
+    /// - `f64` - Local clip elapsed timestamp in seconds (`>= 0.0`).
+    /// - `f64` - Instantaneous speed multiplier (`0.05..=16.0`).
+    ///
+    /// # Returns
+    /// - `Self` - Validated speed keyframe.
+    pub fn new(time_sec: f64, speed: f64) -> Self {
+        Self {
+            time_sec: time_sec.max(0.0),
+            speed: speed.clamp(0.05, 16.0),
+        }
+    }
+}
+
+/// Inherent implementation of [`SpeedRamp`].
+impl SpeedRamp {
+    /// Creates an empty speed ramp (defers to the clip's constant `speed`).
+    ///
+    /// # Returns
+    /// - `Self` - Empty speed ramp.
+    pub fn new() -> Self {
+        Self {
+            keyframes: Vec::new(),
+        }
+    }
+
+    /// Reports whether this speed ramp contains no keyframes.
+    ///
+    /// # Returns
+    /// - `bool` - True when empty.
+    pub fn is_empty(&self) -> bool {
+        self.get_keyframes().is_empty()
+    }
+
+    /// Returns the number of speed keyframes.
+    ///
+    /// # Returns
+    /// - `usize` - Knot count.
+    pub fn len(&self) -> usize {
+        self.get_keyframes().len()
+    }
+
+    /// Inserts or updates a speed knot at local timeline offset `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Local elapsed timeline timestamp (`>= 0.0`).
+    /// - `f64` - Speed multiplier (`0.05..=16.0`).
+    pub fn set_keyframe(&mut self, time_sec: f64, speed: f64) {
+        if !time_sec.is_finite() || !speed.is_finite() {
+            return;
+        }
+        let key: SpeedKeyframe = SpeedKeyframe::new(time_sec, speed);
+        let keys: &mut Vec<SpeedKeyframe> = self.get_mut_keyframes();
+        if let Some(existing) = keys
+            .iter_mut()
+            .find(|k: &&mut SpeedKeyframe| (k.get_time_sec() - key.get_time_sec()).abs() < 1.0e-5)
+        {
+            *existing = key;
+        } else {
+            keys.push(key);
+            keys.sort_by(|a: &SpeedKeyframe, b: &SpeedKeyframe| {
+                a.get_time_sec().total_cmp(&b.get_time_sec())
+            });
+        }
+    }
+
+    /// Removes the speed knot at local elapsed time `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Target knot timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `bool` - True if a knot was removed.
+    pub fn remove_keyframe_at(&mut self, time_sec: f64) -> bool {
+        let keys: &mut Vec<SpeedKeyframe> = self.get_mut_keyframes();
+        let before: usize = keys.len();
+        keys.retain(|k: &SpeedKeyframe| (k.get_time_sec() - time_sec).abs() >= 1.0e-5);
+        keys.len() != before
+    }
+
+    /// Evaluates the instantaneous playback speed multiplier at `local_time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Elapsed clip timeline time in seconds (`>= 0.0`).
+    /// - `f64` - Fallback constant clip speed when the ramp is empty.
+    ///
+    /// # Returns
+    /// - `f64` - Instantaneous speed multiplier in `0.05..=16.0`.
+    pub fn speed_at(&self, local_time_sec: f64, base_speed: f64) -> f64 {
+        let keys: &[SpeedKeyframe] = self.get_keyframes();
+        if keys.is_empty() {
+            return base_speed.clamp(0.05, 16.0);
+        }
+        let t: f64 = local_time_sec.max(0.0);
+        if keys.len() == 1 || t <= keys[0].get_time_sec() {
+            return keys[0].get_speed().clamp(0.05, 16.0);
+        }
+        let last: usize = keys.len() - 1;
+        if t >= keys[last].get_time_sec() {
+            return keys[last].get_speed().clamp(0.05, 16.0);
+        }
+        for i in 0..last {
+            let a: SpeedKeyframe = keys[i];
+            let b: SpeedKeyframe = keys[i + 1];
+            if t >= a.get_time_sec() && t <= b.get_time_sec() {
+                let dt: f64 = (b.get_time_sec() - a.get_time_sec()).max(1.0e-12);
+                let u: f64 = ((t - a.get_time_sec()) / dt).clamp(0.0, 1.0);
+                let va: f64 = a.get_speed().clamp(0.05, 16.0);
+                let vb: f64 = b.get_speed().clamp(0.05, 16.0);
+                return va + (vb - va) * u;
+            }
+        }
+        keys[last].get_speed().clamp(0.05, 16.0)
+    }
+
+    /// Integrates the exact piecewise-linear speed curve from `0` to `local_time_sec` to get source offset.
+    ///
+    /// # Arguments
+    /// - `f64` - Elapsed clip timeline time in seconds (`>= 0.0`).
+    /// - `f64` - Fallback constant clip speed when the ramp is empty.
+    ///
+    /// # Returns
+    /// - `f64` - Exact integrated source duration consumed in seconds.
+    pub fn integrate_source_offset(&self, local_time_sec: f64, base_speed: f64) -> f64 {
+        let t: f64 = local_time_sec.max(0.0);
+        if t <= 0.0 {
+            return 0.0;
+        }
+        let keys: &[SpeedKeyframe] = self.get_keyframes();
+        if keys.is_empty() {
+            return t * base_speed.clamp(0.05, 16.0);
+        }
+        let first_t: f64 = keys[0].get_time_sec().max(0.0);
+        let first_v: f64 = keys[0].get_speed().clamp(0.05, 16.0);
+        if t <= first_t {
+            return first_v * t;
+        }
+        let mut total: f64 = first_v * first_t;
+        for i in 0..keys.len() - 1 {
+            let t0: f64 = keys[i].get_time_sec().max(0.0);
+            let t1: f64 = keys[i + 1].get_time_sec().max(t0);
+            let v0: f64 = keys[i].get_speed().clamp(0.05, 16.0);
+            let v1: f64 = keys[i + 1].get_speed().clamp(0.05, 16.0);
+            let dt: f64 = t1 - t0;
+            if dt <= 1.0e-12 {
+                continue;
+            }
+            if t <= t1 {
+                let u: f64 = (t - t0).clamp(0.0, dt);
+                let slope: f64 = (v1 - v0) / dt;
+                return total + v0 * u + 0.5 * slope * u * u;
+            }
+            total += 0.5 * (v0 + v1) * dt;
+        }
+        let last: SpeedKeyframe = keys[keys.len() - 1];
+        let tail_dt: f64 = (t - last.get_time_sec().max(0.0)).max(0.0);
+        total + tail_dt * last.get_speed().clamp(0.05, 16.0)
+    }
+
+    /// Computes exact timeline duration needed to consume `source_span_sec` via analytical quadratic inversion.
+    ///
+    /// # Arguments
+    /// - `f64` - Source media span `source_out_sec - source_in_sec` in seconds.
+    /// - `f64` - Fallback constant clip speed when the ramp is empty.
+    ///
+    /// # Returns
+    /// - `f64` - Exact timeline duration in seconds.
+    pub fn timeline_duration_for_span(&self, source_span_sec: f64, base_speed: f64) -> f64 {
+        let span: f64 = source_span_sec.max(0.0);
+        if span <= 0.0 {
+            return 0.0;
+        }
+        let keys: &[SpeedKeyframe] = self.get_keyframes();
+        if keys.is_empty() {
+            return span / base_speed.clamp(0.05, 16.0);
+        }
+        let mut rem: f64 = span;
+        let first_t: f64 = keys[0].get_time_sec().max(0.0);
+        let first_v: f64 = keys[0].get_speed().clamp(0.05, 16.0);
+        let pre_area: f64 = first_v * first_t;
+        if rem <= pre_area {
+            return rem / first_v;
+        }
+        rem -= pre_area;
+        for i in 0..keys.len() - 1 {
+            let t0: f64 = keys[i].get_time_sec().max(0.0);
+            let t1: f64 = keys[i + 1].get_time_sec().max(t0);
+            let v0: f64 = keys[i].get_speed().clamp(0.05, 16.0);
+            let v1: f64 = keys[i + 1].get_speed().clamp(0.05, 16.0);
+            let dt: f64 = t1 - t0;
+            if dt <= 1.0e-12 {
+                continue;
+            }
+            let seg_area: f64 = 0.5 * (v0 + v1) * dt;
+            if rem <= seg_area + 1.0e-12 {
+                let clamped_rem: f64 = rem.clamp(0.0, seg_area);
+                let slope: f64 = (v1 - v0) / dt;
+                let u: f64 = if slope.abs() < 1.0e-12 {
+                    clamped_rem / v0
+                } else {
+                    let disc: f64 = (v0 * v0 + 2.0 * slope * clamped_rem).max(0.0);
+                    ((-v0 + disc.sqrt()) / slope).clamp(0.0, dt)
+                };
+                return t0 + u;
+            }
+            rem -= seg_area;
+        }
+        let last: SpeedKeyframe = keys[keys.len() - 1];
+        last.get_time_sec().max(0.0) + rem / last.get_speed().clamp(0.05, 16.0)
+    }
+
+    /// Splits this speed ramp at local clip time `local_split_sec`, shifting right knots to origin zero.
+    ///
+    /// # Arguments
+    /// - `f64` - Local timeline offset inside the clip in seconds.
+    /// - `f64` - Fallback constant speed when empty.
+    ///
+    /// # Returns
+    /// - `(Self, Self)` - Left and shifted right speed ramps.
+    pub fn split_at(&self, local_split_sec: f64, base_speed: f64) -> (Self, Self) {
+        if self.is_empty() {
+            return (Self::new(), Self::new());
+        }
+        let cut: f64 = local_split_sec.max(0.0);
+        let split_speed: f64 = self.speed_at(cut, base_speed);
+        let mut left: Self = Self::new();
+        let mut right: Self = Self::new();
+        for &k in self.get_keyframes() {
+            if k.get_time_sec() < cut - 1.0e-6 {
+                left.set_keyframe(k.get_time_sec(), k.get_speed());
+            } else if k.get_time_sec() > cut + 1.0e-6 {
+                right.set_keyframe((k.get_time_sec() - cut).max(0.0), k.get_speed());
+            }
+        }
+        left.set_keyframe(cut, split_speed);
+        right.set_keyframe(0.0, split_speed);
+        (left, right)
+    }
+}
+
 /// Inherent implementation of [`VideoPsGrade`].
 impl VideoPsGrade {
     /// Borrows the optional `.cube` 3D LUT string.
     ///
     /// # Returns
-    /// `Option<&str>` - Embedded LUT contents if set.
+    /// - `Option<&str>` - Embedded LUT contents if set.
     pub fn lut_cube(&self) -> Option<&str> {
         let Self { lut_cube, .. } = self;
         lut_cube.as_deref()
@@ -152,7 +571,7 @@ impl VideoPsGrade {
     /// Borrows the optional spatial denoise profile.
     ///
     /// # Returns
-    /// `Option<&DenoiseProfile>` - Spatial denoising settings if enabled.
+    /// - `Option<&DenoiseProfile>` - Spatial denoising settings if enabled.
     pub fn denoise(&self) -> Option<&DenoiseProfile> {
         let Self { denoise, .. } = self;
         denoise.as_ref()
@@ -161,7 +580,7 @@ impl VideoPsGrade {
     /// Borrows the optional Unsharp Mask pass.
     ///
     /// # Returns
-    /// `Option<&UnsharpMask>` - Sharpening settings if enabled.
+    /// - `Option<&UnsharpMask>` - Sharpening settings if enabled.
     pub fn unsharp(&self) -> Option<&UnsharpMask> {
         let Self { unsharp, .. } = self;
         unsharp.as_ref()
@@ -170,7 +589,7 @@ impl VideoPsGrade {
     /// Borrows the optional lens correction pass.
     ///
     /// # Returns
-    /// `Option<&LensCorrection>` - Lens correction settings if enabled.
+    /// - `Option<&LensCorrection>` - Lens correction settings if enabled.
     pub fn lens(&self) -> Option<&LensCorrection> {
         let Self { lens, .. } = self;
         lens.as_ref()
@@ -179,7 +598,7 @@ impl VideoPsGrade {
     /// Reports whether every grading and FX setting is at its neutral identity state.
     ///
     /// # Returns
-    /// `bool` - True when grading is a no-op.
+    /// - `bool` - True when grading is a no-op.
     pub fn is_neutral(&self) -> bool {
         let no_opt: bool = self.lut_cube().is_none()
             && self.denoise().is_none()
@@ -208,7 +627,7 @@ impl VideoClip {
     /// - `f64` - Source out-point in seconds.
     ///
     /// # Returns
-    /// `Self` - Initialized video clip.
+    /// - `Self` - Initialized video clip.
     pub fn from_video(
         id: u64,
         name: String,
@@ -237,7 +656,7 @@ impl VideoClip {
     /// - `f64` - Clip duration in seconds.
     ///
     /// # Returns
-    /// `Self` - Initialized text overlay clip.
+    /// - `Self` - Initialized text overlay clip.
     pub fn text_clip(
         id: u64,
         name: String,
@@ -268,7 +687,7 @@ impl VideoClip {
     /// - `f64` - Source out-point in seconds.
     ///
     /// # Returns
-    /// `Self` - Initialized clip.
+    /// - `Self` - Initialized clip.
     pub fn with_kind(
         id: u64,
         name: String,
@@ -299,13 +718,16 @@ impl VideoClip {
             volume: 1.0,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
+            keyframes: BTreeMap::new(),
+            speed_ramp: SpeedRamp::new(),
+            retiming: RetimingMode::Nearest,
         }
     }
 
     /// Returns the optional frozen source timestamp.
     ///
     /// # Returns
-    /// `Option<f64>` - Frozen timestamp in seconds if active.
+    /// - `Option<f64>` - Frozen timestamp in seconds if active.
     pub fn freeze_frame_sec(&self) -> Option<f64> {
         let Self {
             freeze_frame_sec, ..
@@ -313,31 +735,194 @@ impl VideoClip {
         *freeze_frame_sec
     }
 
-    /// Returns the timeline duration of this clip in seconds accounting for playback speed.
+    /// Inserts or updates a keyframe on the specified [`AnimParam`] track.
     ///
-    /// # Returns
-    /// `f64` - Positive timeline duration in seconds.
-    pub fn timeline_duration_sec(&self) -> f64 {
-        let span: f64 = (self.get_source_out_sec() - self.get_source_in_sec()).max(0.0);
-        let rate: f64 = self.get_speed().clamp(0.1, 16.0);
-        span / rate
+    /// # Arguments
+    /// - `AnimParam` - Target animated parameter channel.
+    /// - `ScalarKeyframe` - Keyframe to record.
+    pub fn set_keyframe(&mut self, param: AnimParam, key: ScalarKeyframe) {
+        self.get_mut_keyframes()
+            .entry(param)
+            .or_default()
+            .set_keyframe(key);
     }
 
-    /// Returns the exclusive end time of this clip on the timeline in seconds.
+    /// Removes a keyframe at `time_sec` from the specified [`AnimParam`] track.
+    ///
+    /// # Arguments
+    /// - `AnimParam` - Target animated parameter channel.
+    /// - `f64` - Keyframe timestamp in seconds.
     ///
     /// # Returns
-    /// `f64` - Timeline out-point in seconds.
-    pub fn timeline_end_sec(&self) -> f64 {
-        self.get_timeline_start_sec() + self.timeline_duration_sec()
+    /// - `bool` - True when a keyframe was removed.
+    pub fn remove_keyframe(&mut self, param: AnimParam, time_sec: f64) -> bool {
+        if let Some(track) = self.get_mut_keyframes().get_mut(&param) {
+            track.remove_keyframe_at(time_sec)
+        } else {
+            false
+        }
     }
 
-    /// Maps a timeline timestamp inside this clip to its source media timestamp.
+    /// Evaluates an animatable scalar parameter at `time_sec`, defaulting to the static clip field value.
+    ///
+    /// # Arguments
+    /// - `AnimParam` - Parameter channel to evaluate.
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `f32` - Effective scalar value at `time_sec`.
+    pub fn evaluate_param(&self, param: AnimParam, time_sec: f64) -> f32 {
+        let base: f32 = match param {
+            AnimParam::Opacity => self.get_opacity(),
+            AnimParam::Tx => self.get_transform().get_tx(),
+            AnimParam::Ty => self.get_transform().get_ty(),
+            AnimParam::ScaleX => self.get_transform().get_scale_x(),
+            AnimParam::ScaleY => self.get_transform().get_scale_y(),
+            AnimParam::RotationDeg => self.get_transform().get_rotation_deg(),
+            AnimParam::CropX => self.get_crop().get_x(),
+            AnimParam::CropY => self.get_crop().get_y(),
+            AnimParam::CropWidth => self.get_crop().get_width(),
+            AnimParam::CropHeight => self.get_crop().get_height(),
+            AnimParam::Volume => self.get_volume(),
+            AnimParam::Exposure => self.get_grade().get_adjustments().get_exposure(),
+            AnimParam::Saturation => self.get_grade().get_adjustments().get_saturation(),
+            AnimParam::BlurRadius => self.get_grade().get_blur_radius(),
+            AnimParam::Pan => 0.0,
+        };
+        self.get_keyframes()
+            .get(&param)
+            .map_or(base, |t: &KeyframeTrack| t.evaluate(time_sec, base))
+    }
+
+    /// Evaluates effective clip opacity at `time_sec`.
     ///
     /// # Arguments
     /// - `f64` - Timeline timestamp in seconds.
     ///
     /// # Returns
-    /// `Option<f64>` - Corresponding source time if the clip covers `timeline_sec`.
+    /// - `f32` - Effective opacity clamped to `0..=1`.
+    pub fn effective_opacity_at(&self, time_sec: f64) -> f32 {
+        self.evaluate_param(AnimParam::Opacity, time_sec)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Evaluates effective clip 2D affine transform at `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `ClipTransform` - Evaluated transform state.
+    pub fn effective_transform_at(&self, time_sec: f64) -> ClipTransform {
+        if self.get_keyframes().is_empty() {
+            return self.get_transform();
+        }
+        ClipTransform {
+            tx: self.evaluate_param(AnimParam::Tx, time_sec),
+            ty: self.evaluate_param(AnimParam::Ty, time_sec),
+            scale_x: self.evaluate_param(AnimParam::ScaleX, time_sec),
+            scale_y: self.evaluate_param(AnimParam::ScaleY, time_sec),
+            rotation_deg: self.evaluate_param(AnimParam::RotationDeg, time_sec),
+        }
+    }
+
+    /// Evaluates effective normalized crop rectangle at `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `CropRect` - Evaluated crop rectangle.
+    pub fn effective_crop_at(&self, time_sec: f64) -> CropRect {
+        if self.get_keyframes().is_empty() {
+            return self.get_crop();
+        }
+        CropRect {
+            x: self
+                .evaluate_param(AnimParam::CropX, time_sec)
+                .clamp(0.0, 0.99),
+            y: self
+                .evaluate_param(AnimParam::CropY, time_sec)
+                .clamp(0.0, 0.99),
+            width: self
+                .evaluate_param(AnimParam::CropWidth, time_sec)
+                .clamp(0.01, 1.0),
+            height: self
+                .evaluate_param(AnimParam::CropHeight, time_sec)
+                .clamp(0.01, 1.0),
+            aspect: self.get_crop().get_aspect(),
+        }
+    }
+
+    /// Evaluates effective [`VideoPsGrade`] incorporating animated `exposure`, `saturation` and `blur_radius`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `VideoPsGrade` - Evaluated grading pipeline state.
+    pub fn effective_grade_at(&self, time_sec: f64) -> VideoPsGrade {
+        let mut grade: VideoPsGrade = self.get_grade().clone();
+        if self.get_keyframes().contains_key(&AnimParam::Exposure) {
+            grade
+                .get_mut_adjustments()
+                .set_exposure(self.evaluate_param(AnimParam::Exposure, time_sec));
+        }
+        if self.get_keyframes().contains_key(&AnimParam::Saturation) {
+            grade
+                .get_mut_adjustments()
+                .set_saturation(self.evaluate_param(AnimParam::Saturation, time_sec));
+        }
+        if self.get_keyframes().contains_key(&AnimParam::BlurRadius) {
+            grade.set_blur_radius(
+                self.evaluate_param(AnimParam::BlurRadius, time_sec)
+                    .max(0.0),
+            );
+        }
+        grade
+    }
+
+    /// Evaluates effective embedded clip audio volume at `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `f32` - Effective linear audio volume (`>= 0.0`).
+    pub fn effective_volume_at(&self, time_sec: f64) -> f32 {
+        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+    }
+
+    /// Returns the timeline duration of this clip in seconds accounting for constant speed or [`SpeedRamp`].
+    ///
+    /// # Returns
+    /// - `f64` - Positive timeline duration in seconds.
+    pub fn timeline_duration_sec(&self) -> f64 {
+        let span: f64 = (self.get_source_out_sec() - self.get_source_in_sec()).max(0.0);
+        if self.get_speed_ramp().is_empty() {
+            let rate: f64 = self.get_speed().clamp(0.1, 16.0);
+            span / rate
+        } else {
+            self.get_speed_ramp()
+                .timeline_duration_for_span(span, self.get_speed())
+        }
+    }
+
+    /// Returns the exclusive end time of this clip on the timeline in seconds.
+    ///
+    /// # Returns
+    /// - `f64` - Timeline out-point in seconds.
+    pub fn timeline_end_sec(&self) -> f64 {
+        self.get_timeline_start_sec() + self.timeline_duration_sec()
+    }
+
+    /// Maps a timeline timestamp inside this clip to its source media timestamp using exact speed integration.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `Option<f64>` - Corresponding source time if the clip covers `timeline_sec`.
     pub fn source_time_at(&self, timeline_sec: f64) -> Option<f64> {
         let start: f64 = self.get_timeline_start_sec();
         let end: f64 = self.timeline_end_sec();
@@ -347,7 +932,13 @@ impl VideoClip {
         if let Some(frozen) = self.freeze_frame_sec() {
             return Some(frozen.clamp(self.get_source_in_sec(), self.get_source_out_sec()));
         }
-        let local: f64 = (timeline_sec - start) * self.get_speed().clamp(0.1, 16.0);
+        let elapsed: f64 = (timeline_sec - start).max(0.0);
+        let local: f64 = if self.get_speed_ramp().is_empty() {
+            elapsed * self.get_speed().clamp(0.1, 16.0)
+        } else {
+            self.get_speed_ramp()
+                .integrate_source_offset(elapsed, self.get_speed())
+        };
         let src: f64 = if self.get_reversed() {
             (self.get_source_out_sec() - local).max(self.get_source_in_sec())
         } else {
@@ -384,7 +975,7 @@ impl TimelineProject {
     /// - `f64` - Timeline frame rate in fps.
     ///
     /// # Returns
-    /// `Self` - Initialized project.
+    /// - `Self` - Initialized project.
     pub fn new(name: String, width: u32, height: u32, fps: f64) -> Self {
         let w: u32 = width.max(16);
         let h: u32 = height.max(16);
@@ -419,24 +1010,26 @@ impl TimelineProject {
                 gain: 1.0,
                 pan: 0.0,
                 clips: Vec::new(),
+                effects: AudioEffects::standard_3band(),
             }],
+            subtitle_tracks: Vec::new(),
         }
     }
 
     /// Allocates the next unique entity identifier in this project.
     ///
     /// # Returns
-    /// `u64` - Fresh unique ID.
+    /// - `u64` - Fresh unique ID.
     pub fn allocate_id(&mut self) -> u64 {
         let id: u64 = self.get_next_id();
         self.set_next_id(id + 1);
         id
     }
 
-    /// Computes total timeline duration in seconds across all video and audio clips.
+    /// Computes total timeline duration in seconds across all video, audio and subtitle tracks.
     ///
     /// # Returns
-    /// `f64` - Maximum timeline end time in seconds.
+    /// - `f64` - Maximum timeline end time in seconds.
     pub fn duration_sec(&self) -> f64 {
         let v_max: f64 = self
             .get_video_tracks()
@@ -448,18 +1041,21 @@ impl TimelineProject {
             .get_audio_tracks()
             .iter()
             .flat_map(|t: &AudioTrack| t.get_clips().iter())
-            .map(|c: &AudioClip| {
-                c.get_timeline_start_sec()
-                    + (c.get_source_out_sec() - c.get_source_in_sec()).max(0.0)
-            })
+            .map(|c: &AudioClip| c.timeline_end_sec())
             .fold(0.0_f64, f64::max);
-        v_max.max(a_max)
+        let s_max: f64 = self
+            .get_subtitle_tracks()
+            .iter()
+            .flat_map(|t: &SubtitleTrack| t.get_cues().iter())
+            .map(|c: &SubtitleCue| c.get_end_sec())
+            .fold(0.0_f64, f64::max);
+        v_max.max(a_max).max(s_max)
     }
 
     /// Serializes this timeline project into pretty `.dvid` JSON.
     ///
     /// # Returns
-    /// `Result<String, String>` - JSON project string or serialization error.
+    /// - `Result<String, String>` - JSON project string or serialization error.
     pub fn to_json(&self) -> Result<String, String> {
         to_string_pretty(self).map_err(|_| ERR_PROJECT_JSON.to_string())
     }
@@ -470,7 +1066,7 @@ impl TimelineProject {
     /// - `&str` - Serialized `.dvid` JSON text.
     ///
     /// # Returns
-    /// `Result<Self, String>` - Parsed project or error.
+    /// - `Result<Self, String>` - Parsed project or error.
     pub fn from_json(text: &str) -> Result<Self, String> {
         from_str(text).map_err(|_| ERR_PROJECT_JSON.to_string())
     }
@@ -481,7 +1077,7 @@ impl TimelineProject {
     /// - `&str` - Legacy `.dcut` file text.
     ///
     /// # Returns
-    /// `Result<Self, String>` - Converted timeline project or parse error.
+    /// - `Result<Self, String>` - Converted timeline project or parse error.
     pub fn from_legacy_dcut(text: &str) -> Result<Self, String> {
         parse_legacy_dcut(text)
     }
@@ -506,7 +1102,7 @@ impl VideoSession {
     /// - `TimelineProject` - Initial project state.
     ///
     /// # Returns
-    /// `Self` - Clean session at revision 0.
+    /// - `Self` - Clean session at revision 0.
     pub fn new(project: TimelineProject) -> Self {
         Self {
             project,
@@ -517,13 +1113,35 @@ impl VideoSession {
             memory_sources: BTreeMap::new(),
             frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
             lut_cache: BTreeMap::new(),
+            stream_pool: Arc::new(Mutex::new(StreamingDecoderPool::new())),
         }
+    }
+
+    /// Returns total FFmpeg streaming decoder process spawns performed by this session's pool.
+    ///
+    /// # Returns
+    /// - `u64` - Cumulative persistent stream spawn count.
+    pub fn stream_spawn_count(&self) -> u64 {
+        let pool: MutexGuard<'_, StreamingDecoderPool> = self
+            .get_stream_pool()
+            .lock()
+            .unwrap_or_else(|e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner());
+        pool.total_spawns()
+    }
+
+    /// Closes all active persistent FFmpeg streaming pipes held by this session.
+    pub fn close_streams(&mut self) {
+        let mut pool: MutexGuard<'_, StreamingDecoderPool> = self
+            .get_stream_pool()
+            .lock()
+            .unwrap_or_else(|e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner());
+        pool.clear();
     }
 
     /// Reports whether the timeline has uncommitted changes relative to the last save point.
     ///
     /// # Returns
-    /// `bool` - True when modified since save.
+    /// - `bool` - True when modified since save.
     pub fn is_dirty(&self) -> bool {
         self.get_revision() != self.get_saved_revision()
     }
@@ -564,7 +1182,7 @@ impl VideoSession {
     /// Undoes the most recent timeline edit.
     ///
     /// # Returns
-    /// `Result<String, String>` - Label of the undone operation or an empty-history error.
+    /// - `Result<String, String>` - Label of the undone operation or an empty-history error.
     pub fn undo(&mut self) -> Result<String, String> {
         let (label, previous): (String, TimelineProject) = self
             .get_mut_undo_stack()
@@ -581,7 +1199,7 @@ impl VideoSession {
     /// Redoes the most recently undone timeline edit.
     ///
     /// # Returns
-    /// `Result<String, String>` - Label of the redone operation or an empty-history error.
+    /// - `Result<String, String>` - Label of the redone operation or an empty-history error.
     pub fn redo(&mut self) -> Result<String, String> {
         let (label, next): (String, TimelineProject) = self
             .get_mut_redo_stack()
@@ -602,7 +1220,7 @@ impl VideoSession {
     /// - `bool` - True to create a non-destructive adjustment track.
     ///
     /// # Returns
-    /// `u64` - Identifier of the newly created track.
+    /// - `u64` - Identifier of the newly created track.
     pub fn add_video_track(&mut self, name: String, adjustment_track: bool) -> u64 {
         self.push_undo(DEFAULT_TRACK_VIDEO);
         let id: u64 = self.get_mut_project().allocate_id();
@@ -627,7 +1245,7 @@ impl VideoSession {
     /// - `String` - Audio track display name.
     ///
     /// # Returns
-    /// `u64` - Identifier of the newly created audio track.
+    /// - `u64` - Identifier of the newly created audio track.
     pub fn add_audio_track(&mut self, name: String) -> u64 {
         self.push_undo(DEFAULT_TRACK_AUDIO);
         let id: u64 = self.get_mut_project().allocate_id();
@@ -641,6 +1259,7 @@ impl VideoSession {
                 gain: 1.0,
                 pan: 0.0,
                 clips: Vec::new(),
+                effects: AudioEffects::standard_3band(),
             });
         id
     }
@@ -652,7 +1271,7 @@ impl VideoSession {
     /// - `AudioClip` - Audio clip to insert (its ID is reassigned if zero).
     ///
     /// # Returns
-    /// `Result<u64, String>` - Assigned audio clip ID or validation error.
+    /// - `Result<u64, String>` - Assigned audio clip ID or validation error.
     pub fn add_audio_clip(&mut self, track_id: u64, mut clip: AudioClip) -> Result<u64, String> {
         if clip.get_source_out_sec() <= clip.get_source_in_sec()
             || !clip.get_timeline_start_sec().is_finite()
@@ -700,6 +1319,167 @@ impl VideoSession {
         Ok(assigned)
     }
 
+    /// Finds an immutable reference to an audio clip by ID across all audio tracks.
+    ///
+    /// # Arguments
+    /// - `u64` - Audio clip identifier.
+    ///
+    /// # Returns
+    /// - `Option<&AudioClip>` - Matching audio clip if present.
+    pub fn find_audio_clip(&self, clip_id: u64) -> Option<&AudioClip> {
+        self.get_project()
+            .get_audio_tracks()
+            .iter()
+            .flat_map(|t: &AudioTrack| t.get_clips().iter())
+            .find(|c: &&AudioClip| c.get_id() == clip_id)
+    }
+
+    /// Applies a mutation closure to an audio clip by ID while recording an undo snapshot.
+    ///
+    /// # Arguments
+    /// - `u64` - Target audio clip ID.
+    /// - `F` - Mutation closure receiving `&mut AudioClip`.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or clip-not-found error.
+    pub fn mutate_audio_clip<F>(&mut self, clip_id: u64, op: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut AudioClip),
+    {
+        if self.find_audio_clip(clip_id).is_none() {
+            return Err(ERR_CLIP_NOT_FOUND.to_string());
+        }
+        self.push_undo(DEFAULT_TRACK_AUDIO);
+        for track in self.get_mut_project().get_mut_audio_tracks().iter_mut() {
+            if let Some(clip) = track
+                .get_mut_clips()
+                .iter_mut()
+                .find(|c: &&mut AudioClip| c.get_id() == clip_id)
+            {
+                op(clip);
+                return Ok(());
+            }
+        }
+        Err(ERR_CLIP_NOT_FOUND.to_string())
+    }
+
+    /// Splits an audio clip at `split_sec` into two contiguous clips, partitioning fades and keyframes.
+    ///
+    /// # Arguments
+    /// - `u64` - Audio clip ID to split.
+    /// - `f64` - Split position on the timeline in seconds.
+    ///
+    /// # Returns
+    /// - `Result<(u64, u64), String>` - Left and newly allocated right audio clip IDs.
+    pub fn split_audio_clip_at(
+        &mut self,
+        clip_id: u64,
+        split_sec: f64,
+    ) -> Result<(u64, u64), String> {
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_audio_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        let orig: AudioClip = self.get_project().get_audio_tracks()[ti].get_clips()[ci].clone();
+        let start: f64 = orig.get_timeline_start_sec();
+        let end: f64 = orig.timeline_end_sec();
+        if !split_sec.is_finite() || split_sec <= start + 1.0e-4 || split_sec >= end - 1.0e-4 {
+            return Err(ERR_INVALID_SPLIT.to_string());
+        }
+        self.push_undo(DEFAULT_TRACK_AUDIO);
+        let right_id: u64 = self.get_mut_project().allocate_id();
+        let cut_src: f64 =
+            (orig.get_source_in_sec() + (split_sec - start)).min(orig.get_source_out_sec());
+        let mut left_clip: AudioClip = orig.clone();
+        let mut right_clip: AudioClip = orig.clone();
+        left_clip.set_source_out_sec(cut_src).set_fade_out_sec(0.0);
+        right_clip
+            .set_id(right_id)
+            .set_timeline_start_sec(split_sec)
+            .set_source_in_sec(cut_src)
+            .set_fade_in_sec(0.0);
+        Self::split_param_keyframes(
+            left_clip.get_mut_keyframes(),
+            right_clip.get_mut_keyframes(),
+            split_sec,
+        );
+        let clips: &mut Vec<AudioClip> =
+            self.get_mut_project().get_mut_audio_tracks()[ti].get_mut_clips();
+        clips[ci] = left_clip;
+        clips.insert(ci + 1, right_clip);
+        Ok((clip_id, right_id))
+    }
+
+    /// Trims an audio clip's source in/out boundaries with undo tracking.
+    ///
+    /// # Arguments
+    /// - `u64` - Audio clip identifier.
+    /// - `f64` - New inclusive source in-point in seconds.
+    /// - `f64` - New exclusive source out-point in seconds.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or validation error.
+    pub fn trim_audio_clip(
+        &mut self,
+        clip_id: u64,
+        source_in_sec: f64,
+        source_out_sec: f64,
+    ) -> Result<(), String> {
+        let valid: bool = source_in_sec.is_finite()
+            && source_out_sec.is_finite()
+            && source_in_sec >= 0.0
+            && source_out_sec > source_in_sec;
+        if !valid {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        self.mutate_audio_clip(clip_id, |clip: &mut AudioClip| {
+            clip.set_source_in_sec(source_in_sec)
+                .set_source_out_sec(source_out_sec);
+        })
+    }
+
+    /// Deletes an audio clip and optionally ripples subsequent clips on the same audio track earlier.
+    ///
+    /// # Arguments
+    /// - `u64` - Audio clip identifier to remove.
+    /// - `bool` - Shift later clips on the same audio track backward by the removed duration.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or clip-not-found error.
+    pub fn remove_audio_clip(&mut self, clip_id: u64, ripple: bool) -> Result<(), String> {
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_audio_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        self.push_undo(DEFAULT_TRACK_AUDIO);
+        let clips: &mut Vec<AudioClip> =
+            self.get_mut_project().get_mut_audio_tracks()[ti].get_mut_clips();
+        let removed: AudioClip = clips.remove(ci);
+        if ripple {
+            let gap: f64 = removed.timeline_duration_sec();
+            let threshold: f64 = removed.get_timeline_start_sec();
+            for clip in clips.iter_mut() {
+                if clip.get_timeline_start_sec() > threshold {
+                    let next: f64 = (clip.get_timeline_start_sec() - gap).max(0.0);
+                    clip.set_timeline_start_sec(next);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Mutates mixer settings on an audio track while recording an undo snapshot.
     ///
     /// # Arguments
@@ -707,7 +1487,7 @@ impl VideoSession {
     /// - `F` - Mutation closure receiving `&mut AudioTrack`.
     ///
     /// # Returns
-    /// `Result<(), String>` - Success or track-not-found error.
+    /// - `Result<(), String>` - Success or track-not-found error.
     pub fn mutate_audio_track<F>(&mut self, track_id: u64, op: F) -> Result<(), String>
     where
         F: FnOnce(&mut AudioTrack),
@@ -730,6 +1510,147 @@ impl VideoSession {
         Err(ERR_TRACK_NOT_FOUND.to_string())
     }
 
+    /// Adds a new visible subtitle track to the timeline project.
+    ///
+    /// # Arguments
+    /// - `String` - Track display name.
+    ///
+    /// # Returns
+    /// - `u64` - Newly allocated subtitle track identifier.
+    pub fn add_subtitle_track(&mut self, name: String) -> u64 {
+        self.push_undo(DEFAULT_SUBTITLE_TRACK_NAME);
+        let id: u64 = self.get_mut_project().allocate_id();
+        self.get_mut_project()
+            .get_mut_subtitle_tracks()
+            .push(SubtitleTrack::new(id, name));
+        id
+    }
+
+    /// Appends a subtitle cue to the specified subtitle track keeping cues sorted by start time.
+    ///
+    /// # Arguments
+    /// - `u64` - Target subtitle track ID.
+    /// - `SubtitleCue` - Subtitle cue to insert (ID allocated if zero).
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Assigned cue ID or validation error.
+    pub fn add_subtitle_cue(&mut self, track_id: u64, mut cue: SubtitleCue) -> Result<u64, String> {
+        if !cue.get_start_sec().is_finite()
+            || !cue.get_end_sec().is_finite()
+            || cue.get_end_sec() <= cue.get_start_sec()
+        {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let exists: bool = self
+            .get_project()
+            .get_subtitle_tracks()
+            .iter()
+            .any(|t: &SubtitleTrack| t.get_id() == track_id);
+        if !exists {
+            return Err(ERR_SUBTITLE_TRACK_NOT_FOUND.to_string());
+        }
+        self.push_undo(DEFAULT_SUBTITLE_TRACK_NAME);
+        if cue.get_id() == 0 {
+            let id: u64 = self.get_mut_project().allocate_id();
+            cue.set_id(id);
+        }
+        let assigned: u64 = cue.get_id();
+        if let Some(track) = self
+            .get_mut_project()
+            .get_mut_subtitle_tracks()
+            .iter_mut()
+            .find(|t: &&mut SubtitleTrack| t.get_id() == track_id)
+        {
+            track.get_mut_cues().push(cue);
+            track
+                .get_mut_cues()
+                .sort_by(|a: &SubtitleCue, b: &SubtitleCue| {
+                    a.get_start_sec().total_cmp(&b.get_start_sec())
+                });
+        }
+        Ok(assigned)
+    }
+
+    /// Parses an SRT, WebVTT or ASS subtitle document and adds it as a new subtitle track.
+    ///
+    /// # Arguments
+    /// - `String` - Track display label.
+    /// - `&str` - Raw UTF-8 subtitle document text.
+    /// - `SubtitleFormat` - Format of `content`.
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Newly created subtitle track identifier or parse error.
+    pub fn import_subtitles(
+        &mut self,
+        name: String,
+        content: &str,
+        format: SubtitleFormat,
+    ) -> Result<u64, String> {
+        let mut parsed: Vec<SubtitleCue> = SubtitleIo::parse(content, format)?;
+        self.push_undo(DEFAULT_SUBTITLE_TRACK_NAME);
+        let track_id: u64 = self.get_mut_project().allocate_id();
+        for cue in parsed.iter_mut() {
+            let cid: u64 = self.get_mut_project().allocate_id();
+            cue.set_id(cid);
+        }
+        let mut track: SubtitleTrack = SubtitleTrack::new(track_id, name);
+        track.set_cues(parsed);
+        self.get_mut_project().get_mut_subtitle_tracks().push(track);
+        Ok(track_id)
+    }
+
+    /// Serializes a subtitle track's cues into SRT, WebVTT or ASS text.
+    ///
+    /// # Arguments
+    /// - `u64` - Source subtitle track ID.
+    /// - `SubtitleFormat` - Desired output format.
+    ///
+    /// # Returns
+    /// - `Result<String, String>` - Serialized subtitle text or track-not-found error.
+    pub fn export_subtitles(
+        &self,
+        track_id: u64,
+        format: SubtitleFormat,
+    ) -> Result<String, String> {
+        let track: &SubtitleTrack = self
+            .get_project()
+            .get_subtitle_tracks()
+            .iter()
+            .find(|t: &&SubtitleTrack| t.get_id() == track_id)
+            .ok_or_else(|| ERR_SUBTITLE_TRACK_NOT_FOUND.to_string())?;
+        Ok(SubtitleIo::serialize(track.get_cues(), format))
+    }
+
+    /// Mutates a subtitle track with undo tracking.
+    ///
+    /// # Arguments
+    /// - `u64` - Target subtitle track ID.
+    /// - `F` - Mutation closure receiving `&mut SubtitleTrack`.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or track-not-found error.
+    pub fn mutate_subtitle_track<F>(&mut self, track_id: u64, op: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut SubtitleTrack),
+    {
+        let exists: bool = self
+            .get_project()
+            .get_subtitle_tracks()
+            .iter()
+            .any(|t: &SubtitleTrack| t.get_id() == track_id);
+        if !exists {
+            return Err(ERR_SUBTITLE_TRACK_NOT_FOUND.to_string());
+        }
+        self.push_undo(DEFAULT_SUBTITLE_TRACK_NAME);
+        for track in self.get_mut_project().get_mut_subtitle_tracks().iter_mut() {
+            if track.get_id() == track_id {
+                op(track);
+                return Ok(());
+            }
+        }
+        Err(ERR_SUBTITLE_TRACK_NOT_FOUND.to_string())
+    }
+
     /// Mutates properties on a video track (visibility, lock, opacity, blend) with undo tracking.
     ///
     /// # Arguments
@@ -737,7 +1658,7 @@ impl VideoSession {
     /// - `F` - Mutation closure receiving `&mut VideoTrack`.
     ///
     /// # Returns
-    /// `Result<(), String>` - Success or track-not-found error.
+    /// - `Result<(), String>` - Success or track-not-found error.
     pub fn mutate_video_track<F>(&mut self, track_id: u64, op: F) -> Result<(), String>
     where
         F: FnOnce(&mut VideoTrack),
@@ -767,7 +1688,7 @@ impl VideoSession {
     /// - `VideoClip` - Clip to insert (its ID is reassigned if zero).
     ///
     /// # Returns
-    /// `Result<u64, String>` - Assigned clip ID or track-not-found/locked error.
+    /// - `Result<u64, String>` - Assigned clip ID or track-not-found/locked error.
     pub fn add_video_clip(&mut self, track_id: u64, mut clip: VideoClip) -> Result<u64, String> {
         if clip.get_source_out_sec() <= clip.get_source_in_sec() || clip.get_speed() <= 0.0 {
             return Err(ERR_INVALID_RANGE.to_string());
@@ -811,7 +1732,7 @@ impl VideoSession {
     /// - `f64` - Split position on the timeline in seconds.
     ///
     /// # Returns
-    /// `Result<(u64, u64), String>` - Left and newly created right clip IDs.
+    /// - `Result<(u64, u64), String>` - Left and newly created right clip IDs.
     pub fn split_clip_at(&mut self, clip_id: u64, split_sec: f64) -> Result<(u64, u64), String> {
         let mut found: Option<(usize, usize)> = None;
         for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
@@ -834,7 +1755,13 @@ impl VideoSession {
         }
         self.push_undo(DEFAULT_CLIP_NAME);
         let right_id: u64 = self.get_mut_project().allocate_id();
-        let delta_src: f64 = (split_sec - start) * orig.get_speed().clamp(0.1, 16.0);
+        let local_split: f64 = split_sec - start;
+        let delta_src: f64 = if orig.get_speed_ramp().is_empty() {
+            local_split * orig.get_speed().clamp(0.1, 16.0)
+        } else {
+            orig.get_speed_ramp()
+                .integrate_source_offset(local_split, orig.get_speed())
+        };
         let mut left_clip: VideoClip = orig.clone();
         let mut right_clip: VideoClip = orig.clone();
         left_clip
@@ -856,12 +1783,45 @@ impl VideoSession {
             left_clip.set_source_out_sec(cut_src);
             right_clip.set_source_in_sec(cut_src);
         }
+        if !orig.get_speed_ramp().is_empty() {
+            let (left_ramp, right_ramp): (SpeedRamp, SpeedRamp) = orig
+                .get_speed_ramp()
+                .split_at(local_split, orig.get_speed());
+            left_clip.set_speed_ramp(left_ramp);
+            right_clip.set_speed_ramp(right_ramp);
+        }
         Self::split_mask_keyframes(&mut left_clip, &mut right_clip, split_sec);
+        Self::split_param_keyframes(
+            left_clip.get_mut_keyframes(),
+            right_clip.get_mut_keyframes(),
+            split_sec,
+        );
         let clips: &mut Vec<VideoClip> =
             self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
         clips[ci] = left_clip;
         clips.insert(ci + 1, right_clip);
         Ok((clip_id, right_id))
+    }
+
+    /// Partitions parameter keyframe maps cleanly at `split_sec` with an exact boundary knot.
+    ///
+    /// # Arguments
+    /// - `&mut BTreeMap<AnimParam, KeyframeTrack>` - Left clip keyframe map updated in place.
+    /// - `&mut BTreeMap<AnimParam, KeyframeTrack>` - Right clip keyframe map updated in place.
+    /// - `f64` - Split timeline timestamp in seconds.
+    fn split_param_keyframes(
+        left_map: &mut BTreeMap<AnimParam, KeyframeTrack>,
+        right_map: &mut BTreeMap<AnimParam, KeyframeTrack>,
+        split_sec: f64,
+    ) {
+        let params: Vec<AnimParam> = left_map.keys().copied().collect();
+        for param in params {
+            if let Some(track) = left_map.get(&param) {
+                let (l_track, r_track): (KeyframeTrack, KeyframeTrack) = track.split_at(split_sec);
+                left_map.insert(param, l_track);
+                right_map.insert(param, r_track);
+            }
+        }
     }
 
     /// Partitions keyframed mask trajectories cleanly at `split_sec` with an exact boundary knot.
@@ -900,7 +1860,7 @@ impl VideoSession {
     /// - `f64` - New playback speed multiplier (`0.1..=16.0`).
     ///
     /// # Returns
-    /// `Result<(), String>` - Success or validation error.
+    /// - `Result<(), String>` - Success or validation error.
     pub fn trim_clip(
         &mut self,
         clip_id: u64,
@@ -931,7 +1891,7 @@ impl VideoSession {
     /// - `bool` - Shift later clips on the same track backward by the removed clip's duration.
     ///
     /// # Returns
-    /// `Result<(), String>` - Success or clip-not-found error.
+    /// - `Result<(), String>` - Success or clip-not-found error.
     pub fn remove_clip(&mut self, clip_id: u64, ripple: bool) -> Result<(), String> {
         let mut found: Option<(usize, usize)> = None;
         for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
@@ -970,7 +1930,7 @@ impl VideoSession {
     /// - `F` - Mutation closure receiving `&mut VideoClip`.
     ///
     /// # Returns
-    /// `Result<(), String>` - Success or clip-not-found error.
+    /// - `Result<(), String>` - Success or clip-not-found error.
     pub fn mutate_clip<F>(&mut self, clip_id: u64, op: F) -> Result<(), String>
     where
         F: FnOnce(&mut VideoClip),
@@ -1011,7 +1971,7 @@ impl VideoSession {
     /// - `u64` - Clip identifier.
     ///
     /// # Returns
-    /// `Option<&VideoClip>` - Matching clip if present.
+    /// - `Option<&VideoClip>` - Matching clip if present.
     pub fn find_clip(&self, clip_id: u64) -> Option<&VideoClip> {
         self.get_project()
             .get_video_tracks()
@@ -1026,7 +1986,7 @@ impl VideoSession {
     /// - `f64` - Timeline timestamp in seconds.
     ///
     /// # Returns
-    /// `Result<Rgba32FImage, String>` - Rendered linear RGBA32F frame.
+    /// - `Result<Rgba32FImage, String>` - Rendered linear RGBA32F frame.
     pub fn render_frame_at(&mut self, time_sec: f64) -> Result<Rgba32FImage, String> {
         render_timeline_frame(self, time_sec)
     }
@@ -1038,7 +1998,7 @@ impl VideoSession {
     /// - `f64` - Timeline timestamp in seconds.
     ///
     /// # Returns
-    /// `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame of canvas dimensions.
+    /// - `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame of canvas dimensions.
     pub fn render_clip_frame_at(
         &mut self,
         clip_id: u64,
@@ -1053,7 +2013,7 @@ impl VideoSession {
     /// - `f64` - Timeline timestamp in seconds.
     ///
     /// # Returns
-    /// `Result<ImageScopes, String>` - Computed multi-dimensional scopes.
+    /// - `Result<ImageScopes, String>` - Computed multi-dimensional scopes.
     pub fn scopes_at(&mut self, time_sec: f64) -> Result<ImageScopes, String> {
         let frame: Rgba32FImage = self.render_frame_at(time_sec)?;
         Ok(Develop::compute_scopes(&frame, 256, 128, 128))
@@ -1073,7 +2033,7 @@ impl AudioClip {
     /// - `f64` - Source trim out-point in seconds.
     ///
     /// # Returns
-    /// `Self` - Initialized unity-gain audio clip.
+    /// - `Self` - Initialized unity-gain audio clip.
     pub fn from_file(
         id: u64,
         name: String,
@@ -1094,6 +2054,94 @@ impl AudioClip {
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
             muted: false,
+            keyframes: BTreeMap::new(),
+            effects: AudioEffects::standard_3band(),
         }
+    }
+
+    /// Returns the timeline duration of this audio clip in seconds.
+    ///
+    /// # Returns
+    /// - `f64` - Non-negative duration in seconds.
+    pub fn timeline_duration_sec(&self) -> f64 {
+        (self.get_source_out_sec() - self.get_source_in_sec()).max(0.0)
+    }
+
+    /// Returns the exclusive end timestamp of this audio clip on the timeline.
+    ///
+    /// # Returns
+    /// - `f64` - Timeline end timestamp in seconds.
+    pub fn timeline_end_sec(&self) -> f64 {
+        self.get_timeline_start_sec() + self.timeline_duration_sec()
+    }
+
+    /// Inserts or updates a keyframe on an animatable audio parameter channel (`Volume`, `Pan`).
+    ///
+    /// # Arguments
+    /// - `AnimParam` - Target audio parameter.
+    /// - `ScalarKeyframe` - Keyframe knot to store.
+    pub fn set_keyframe(&mut self, param: AnimParam, key: ScalarKeyframe) {
+        self.get_mut_keyframes()
+            .entry(param)
+            .or_default()
+            .set_keyframe(key);
+    }
+
+    /// Removes a keyframe at `time_sec` from the specified parameter channel.
+    ///
+    /// # Arguments
+    /// - `AnimParam` - Target audio parameter.
+    /// - `f64` - Keyframe timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `bool` - True when a keyframe was removed.
+    pub fn remove_keyframe(&mut self, param: AnimParam, time_sec: f64) -> bool {
+        if let Some(track) = self.get_mut_keyframes().get_mut(&param) {
+            track.remove_keyframe_at(time_sec)
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates an animatable audio parameter at timeline timestamp `time_sec`.
+    ///
+    /// # Arguments
+    /// - `AnimParam` - Target audio parameter.
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `f32` - Effective scalar value.
+    pub fn evaluate_param(&self, param: AnimParam, time_sec: f64) -> f32 {
+        let base: f32 = match param {
+            AnimParam::Volume => self.get_gain(),
+            AnimParam::Pan => self.get_pan(),
+            _ => 0.0,
+        };
+        self.get_keyframes()
+            .get(&param)
+            .map_or(base, |t: &KeyframeTrack| t.evaluate(time_sec, base))
+    }
+
+    /// Evaluates effective linear audio gain at `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `f32` - Effective gain (`>= 0.0`).
+    pub fn effective_gain_at(&self, time_sec: f64) -> f32 {
+        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+    }
+
+    /// Evaluates effective stereo pan position at `time_sec`.
+    ///
+    /// # Arguments
+    /// - `f64` - Timeline timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `f32` - Effective stereo pan in `-1.0..=1.0`.
+    pub fn effective_pan_at(&self, time_sec: f64) -> f32 {
+        self.evaluate_param(AnimParam::Pan, time_sec)
+            .clamp(-1.0, 1.0)
     }
 }

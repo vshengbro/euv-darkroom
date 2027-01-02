@@ -333,6 +333,246 @@ impl Astro {
     pub fn measure_stars(image: &Rgba32FImage, sigma: f32) -> Result<StarFieldReport, String> {
         masters::measure_stars(image, sigma)
     }
+
+    /// Extracts a starless background layer and a flux-conserving stars-only layer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `&StarlessOptions` - Star detection, wavelet scale, dilation and inpainting settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Rgba32FImage, Rgba32FImage), String>` - `(starless, stars_only)` pair or validation error.
+    pub fn extract_starless(
+        image: &Rgba32FImage,
+        options: &StarlessOptions,
+    ) -> Result<(Rgba32FImage, Rgba32FImage), String> {
+        starless::extract_starless(image, options)
+    }
+
+    /// Recomposes a starless image and a stars-only layer using an HDR-safe blend mode.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Starless background/nebula image.
+    /// - `&Rgba32FImage` - Extracted stars-only image of identical dimensions.
+    /// - `StarRecomposeMode` - Blending rule (`Screen`, `LinearAdd`, or `Unscreen`).
+    /// - `f32` - Star intensity scale factor in `0.0..=5.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Recomposed linear image or validation error.
+    pub fn recompose_stars(
+        starless_img: &Rgba32FImage,
+        stars: &Rgba32FImage,
+        mode: StarRecomposeMode,
+        strength: f32,
+    ) -> Result<Rgba32FImage, String> {
+        starless::recompose_stars(starless_img, stars, mode, strength)
+    }
+
+    /// Applies Subtractive Chromatic Noise Reduction (SCNR) to suppress a target color cast.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `ScnrChannel` - Target color channel to suppress.
+    /// - `ScnrMethod` - Neutral protection bound computed from the other two channels.
+    /// - `f32` - Suppression strength in `0.0..=1.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Color-neutralized image or validation error.
+    pub fn scnr(
+        image: &Rgba32FImage,
+        channel: ScnrChannel,
+        method: ScnrMethod,
+        amount: f32,
+    ) -> Result<Rgba32FImage, String> {
+        stretch::scnr(image, channel, method, amount)
+    }
+
+    /// Applies Generalized Hyperbolic Stretch (GHS) non-linear tone mapping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `&GhsOptions` - Stretch factor `D`, local intensity `b`, `SP`, `HP`, `LP` and color mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Stretched image or validation error.
+    pub fn stretch_ghs(image: &Rgba32FImage, options: &GhsOptions) -> Result<Rgba32FImage, String> {
+        stretch::stretch_ghs(image, options)
+    }
+
+    /// Applies hue-preserving inverse hyperbolic sine (Arcsinh) astrophotography stretch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `f32` - Stretch factor `beta` in `0.0..=1000.0`, where `0.0` is linear.
+    /// - `f32` - Black point pedestal in `0.0..1.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Hue-preserving stretched image or validation error.
+    pub fn stretch_arcsinh(
+        image: &Rgba32FImage,
+        stretch_factor: f32,
+        black_point: f32,
+    ) -> Result<Rgba32FImage, String> {
+        stretch::stretch_arcsinh(image, stretch_factor, black_point)
+    }
+
+    /// Applies the Midtones Transfer Function (MTF) with shadows and highlights clipping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `f32` - Shadows clip point in `0.0..1.0`.
+    /// - `f32` - Midtones balance parameter in `(0.0, 1.0)`, where `0.5` is identity.
+    /// - `f32` - Highlights clip point in `(shadows, 1.0]`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Stretched image or validation error.
+    pub fn stretch_mtf(
+        image: &Rgba32FImage,
+        shadows: f32,
+        midtones: f32,
+        highlights: f32,
+    ) -> Result<Rgba32FImage, String> {
+        stretch::stretch_mtf(image, shadows, midtones, highlights)
+    }
+
+    /// Computes and applies an automatic MAD/median Screen Transfer Function (STF) stretch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `&AutoStfOptions` - Target background brightness, shadow clipping sigma and channel linking.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Automatically stretched image or validation error.
+    pub fn auto_stf(
+        image: &Rgba32FImage,
+        options: &AutoStfOptions,
+    ) -> Result<Rgba32FImage, String> {
+        stretch::auto_stf(image, options)
+    }
+
+    /// Neutralizes sky background color cast using pixels below an upper brightness limit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `f32` - Inclusive upper brightness ceiling selecting sky background pixels.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Background-neutralized image or validation error.
+    pub fn neutralize_background(
+        image: &Rgba32FImage,
+        upper_limit: f32,
+    ) -> Result<Rgba32FImage, String> {
+        color_cal::neutralize_background(image, upper_limit)
+    }
+
+    /// Performs Photometric Color Calibration (PCC) via unsaturated field star blackbody fitting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `&PccOptions` - Reference Kelvin temperature, star thresholds and outlier rejection settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Color-calibrated linear image or validation error.
+    pub fn photometric_color_calibrate(
+        image: &Rgba32FImage,
+        options: &PccOptions,
+    ) -> Result<Rgba32FImage, String> {
+        color_cal::photometric_color_calibrate(image, options)
+    }
+
+    /// Repairs hot/cold pixels, master defect maps, and defective sensor columns or rows.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha source image.
+    /// - `&CosmeticOptions` - Sigma auto-detection, defect map and bad-line coordinates.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Cosmetically repaired image or validation error.
+    pub fn cosmetic_correct(
+        image: &Rgba32FImage,
+        options: &CosmeticOptions,
+    ) -> Result<Rgba32FImage, String> {
+        calibration::cosmetic_correct(image, options)
+    }
+
+    /// Calibrates a light frame with dark-current scale optimization, flat division and pedestal handling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Raw linear light frame.
+    /// - `Option<&Rgba32FImage>` - Optional Master Dark frame.
+    /// - `Option<&Rgba32FImage>` - Optional Master Flat frame.
+    /// - `Option<&Rgba32FImage>` - Optional Master Bias frame.
+    /// - `&CalibrationOptions` - Dark scale optimization and read/output pedestal settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Calibrated linear image or validation error.
+    pub fn calibrate_optimized(
+        light: &Rgba32FImage,
+        dark: Option<&Rgba32FImage>,
+        flat: Option<&Rgba32FImage>,
+        bias: Option<&Rgba32FImage>,
+        options: &CalibrationOptions,
+    ) -> Result<Rgba32FImage, String> {
+        calibration::calibrate_optimized(light, dark, flat, bias, options)
+    }
+
+    /// Normalizes a target frame's 2D local scale and sky gradient to match a reference frame.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Reference linear frame defining target sky and scale.
+    /// - `&Rgba32FImage` - Target linear frame of identical dimensions to normalize.
+    /// - `&LocalNormOptions` - Tile scale, outlier rejection and multiplicative clamp settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Locally normalized frame or validation error.
+    pub fn local_normalize(
+        reference: &Rgba32FImage,
+        target: &Rgba32FImage,
+        options: &LocalNormOptions,
+    ) -> Result<Rgba32FImage, String> {
+        local_norm::local_normalize(reference, target, options)
+    }
+
+    /// Registers overlapping starfield panels and stitches them into a feathered mosaic.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Nonempty slice of overlapping linear starfield panels.
+    /// - `&MosaicOptions` - Feather width, background matching, star match threshold and resampler.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Stitched linear mosaic image or validation/registration error.
+    pub fn stitch_mosaic(
+        panels: &[&Rgba32FImage],
+        options: &MosaicOptions,
+    ) -> Result<Rgba32FImage, String> {
+        mosaic::stitch_mosaic(panels, options)
+    }
 }
 
 /// Inherent implementation of [`StackResult`].
@@ -437,6 +677,148 @@ impl Default for DerotationOptions {
             axial_tilt_rad: 0.0,
             limb_softness: DEFAULT_LIMB_SOFTNESS,
             combine: Combine::Winsorized,
+        }
+    }
+}
+
+/// Default construction for [`StarlessOptions`].
+impl Default for StarlessOptions {
+    /// Creates balanced four-scale starless extraction and inpainting defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default starless extraction configuration.
+    fn default() -> Self {
+        Self {
+            sigma: DEFAULT_STARLESS_SIGMA,
+            scales: DEFAULT_STARLESS_SCALES,
+            dilation: DEFAULT_STARLESS_DILATION,
+            inpaint_iters: DEFAULT_STARLESS_INPAINT_ITERS,
+        }
+    }
+}
+
+/// Default construction for [`GhsOptions`].
+impl Default for GhsOptions {
+    /// Creates moderate Generalized Hyperbolic Stretch defaults centered at low midtones.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default GHS configuration.
+    fn default() -> Self {
+        Self {
+            stretch_factor: DEFAULT_GHS_STRETCH,
+            local_intensity: DEFAULT_GHS_LOCAL_INTENSITY,
+            symmetry_point: DEFAULT_GHS_SYMMETRY,
+            highlight_protect: 1.0,
+            shadow_protect: 0.0,
+            color_stretch: false,
+        }
+    }
+}
+
+/// Default construction for [`AutoStfOptions`].
+impl Default for AutoStfOptions {
+    /// Creates unlinked PixInsight-standard STF defaults targeting `0.25` background median.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default Auto STF configuration.
+    fn default() -> Self {
+        Self {
+            target_background: DEFAULT_STF_TARGET_BG,
+            shadows_clip: DEFAULT_STF_SHADOWS_CLIP,
+            linked: false,
+        }
+    }
+}
+
+/// Default construction for [`PccOptions`].
+impl Default for PccOptions {
+    /// Creates G2V solar-reference Photometric Color Calibration defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default PCC configuration.
+    fn default() -> Self {
+        Self {
+            white_reference_kelvin: DEFAULT_PCC_KELVIN,
+            star_sigma: DEFAULT_PCC_SIGMA,
+            saturation_limit: DEFAULT_PCC_SATURATION,
+            outlier_sigma: DEFAULT_PCC_OUTLIER_SIGMA,
+            neutralize_background: true,
+        }
+    }
+}
+
+/// Default construction for [`CosmeticOptions`].
+impl Default for CosmeticOptions {
+    /// Creates 3-sigma hot and cold auto-detection defaults with no explicit defect map.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default cosmetic correction configuration.
+    fn default() -> Self {
+        Self {
+            hot_sigma: DEFAULT_COSMETIC_SIGMA,
+            cold_sigma: DEFAULT_COSMETIC_SIGMA,
+            defect_map: None,
+            bad_columns: Vec::new(),
+            bad_rows: Vec::new(),
+        }
+    }
+}
+
+/// Default construction for [`CalibrationOptions`].
+impl Default for CalibrationOptions {
+    /// Creates automatic dark optimization defaults with zero pedestal offsets.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default calibration configuration.
+    fn default() -> Self {
+        Self {
+            optimize_dark: true,
+            dark_scale: 1.0,
+            dark_scale_min: 0.0,
+            dark_scale_max: DEFAULT_DARK_SCALE_MAX,
+            read_pedestal: 0.0,
+            output_pedestal: 0.0,
+        }
+    }
+}
+
+/// Default construction for [`LocalNormOptions`].
+impl Default for LocalNormOptions {
+    /// Creates 64-pixel tile local scale and gradient normalization defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default local normalization configuration.
+    fn default() -> Self {
+        Self {
+            scale_px: DEFAULT_LOCAL_NORM_SCALE,
+            reject_sigma: DEFAULT_LOCAL_NORM_SIGMA,
+            match_scale: true,
+            min_scale: DEFAULT_LOCAL_NORM_MIN_SCALE,
+            max_scale: DEFAULT_LOCAL_NORM_MAX_SCALE,
+        }
+    }
+}
+
+/// Default construction for [`MosaicOptions`].
+impl Default for MosaicOptions {
+    /// Creates 64-pixel distance-feathered mosaic stitching defaults with background matching.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default mosaic stitching configuration.
+    fn default() -> Self {
+        Self {
+            feather_px: DEFAULT_MOSAIC_FEATHER,
+            match_background: true,
+            min_star_matches: DEFAULT_MOSAIC_MIN_MATCHES,
+            resample: ResampleFilter::Bilinear,
         }
     }
 }
