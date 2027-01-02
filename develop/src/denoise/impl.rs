@@ -95,8 +95,13 @@ impl Develop {
         } else {
             0.0
         };
-        if (luma_s <= 1.0e-5 && chroma_s <= 1.0e-5) || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if luma_s <= 1.0e-5 && chroma_s <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let dims: (u32, u32) = image.dimensions();
         let (orig_l, orig_a, orig_b): (Vec<f32>, Vec<f32>, Vec<f32>) = image_to_oklab_planes(image);
@@ -108,41 +113,45 @@ impl Develop {
             0.0
         };
         let method: DenoiseMethod = profile.get_method();
-        let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
-            || {
-                if luma_s > 1.0e-5 {
-                    denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14)
-                } else {
-                    Vec::new()
-                }
-            },
-            || {
+        let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) =
+            if luma_s > 1.0e-5 && chroma_s <= 1.0e-5 {
+                (
+                    denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14),
+                    (Vec::new(), Vec::new()),
+                )
+            } else if chroma_s > 1.0e-5 && luma_s <= 1.0e-5 {
+                (
+                    Vec::new(),
+                    join(
+                        || denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10),
+                        || denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10),
+                    ),
+                )
+            } else {
                 join(
+                    || denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14),
                     || {
-                        if chroma_s > 1.0e-5 {
-                            denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10)
-                        } else {
-                            Vec::new()
-                        }
-                    },
-                    || {
-                        if chroma_s > 1.0e-5 {
-                            denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10)
-                        } else {
-                            Vec::new()
-                        }
+                        join(
+                            || denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10),
+                            || denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10),
+                        )
                     },
                 )
-            },
-        );
+            };
         let l_slice: &[f32] = if luma_s > 1.0e-5 {
             if detail > 0.0 {
                 let keep: f32 = detail * 0.45;
-                new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
-                    |(dst, &src): (&mut f32, &f32)| {
+                if new_l.len() < 262_144 {
+                    for (dst, &src) in new_l.iter_mut().zip(orig_l.iter()) {
                         *dst = *dst + (src - *dst) * keep;
-                    },
-                );
+                    }
+                } else {
+                    new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
+                        |(dst, &src): (&mut f32, &f32)| {
+                            *dst = *dst + (src - *dst) * keep;
+                        },
+                    );
+                }
             }
             &new_l
         } else {
@@ -165,8 +174,13 @@ impl Develop {
     /// - `Rgba32FImage` - Sharpened image preserving alpha and hue.
     pub fn unsharp_mask(image: &Rgba32FImage, settings: &UnsharpMask) -> Rgba32FImage {
         let amount: f32 = settings.get_amount().clamp(0.0, 5.0);
-        if amount <= 1.0e-5 || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if amount <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let (w, h): (u32, u32) = image.dimensions();
         let radius: u32 = settings.get_radius().clamp(1, 32);
@@ -181,9 +195,11 @@ impl Develop {
                     let excess: f32 = diff.signum() * (diff.abs() - threshold);
                     let target: f32 = (luma[i] + excess * amount).max(0.0);
                     let scale: f32 = (target / luma[i]).clamp(0.0, 4.0);
-                    px[0] *= scale;
-                    px[1] *= scale;
-                    px[2] *= scale;
+                    px[0] = sanitize_finite(sanitize_finite(px[0]).clamp(-1.0e12, 1.0e12) * scale);
+                    px[1] = sanitize_finite(sanitize_finite(px[1]).clamp(-1.0e12, 1.0e12) * scale);
+                    px[2] = sanitize_finite(sanitize_finite(px[2]).clamp(-1.0e12, 1.0e12) * scale);
+                } else {
+                    sanitize_rgb_nonfinite(px);
                 }
             },
         );
@@ -203,8 +219,13 @@ impl Develop {
     /// - `Rgba32FImage` - Detail-enhanced image preserving alpha.
     pub fn high_pass_sharpen(image: &Rgba32FImage, radius: u32, strength: f32) -> Rgba32FImage {
         let amt: f32 = strength.clamp(0.0, 2.0);
-        if amt <= 1.0e-5 || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if amt <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let (w, h): (u32, u32) = image.dimensions();
         let r: u32 = radius.clamp(1, 32);
@@ -214,9 +235,9 @@ impl Develop {
         out.as_mut().par_chunks_exact_mut(4).enumerate().for_each(
             |(i, px): (usize, &mut [f32])| {
                 let hp: f32 = (luma[i] - low[i]) * amt;
-                px[0] = (px[0] + hp).max(0.0);
-                px[1] = (px[1] + hp).max(0.0);
-                px[2] = (px[2] + hp).max(0.0);
+                px[0] = sanitize_finite((sanitize_finite(px[0]) + hp).max(0.0));
+                px[1] = sanitize_finite((sanitize_finite(px[1]) + hp).max(0.0));
+                px[2] = sanitize_finite((sanitize_finite(px[2]) + hp).max(0.0));
             },
         );
         out

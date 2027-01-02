@@ -1171,7 +1171,172 @@ pub(crate) fn render_scopes_png_bytes_from_scopes(scopes: &ImageScopes) -> Resul
     encode_fast_png_rgba8(&rgba, 512, 288)
 }
 
-/// Renders a downscaled PNG preview for an open session and returns standard Base64 (used by MCP resources).
+/// Resolves `(session_id, revision, time_bits)` for cache keys without rendering image buffers.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `Option<f64>` - Optional video timestamp in seconds.
+///
+/// # Returns
+/// `Result<(String, u64, u64), String>` - Resolved `(session_id, revision, time_bits)`.
+pub(crate) fn resolve_cache_identity(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    time_opt: Option<f64>,
+) -> Result<(String, u64, u64), String> {
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let entry: &SessionEntry = engine
+        .get_sessions()
+        .get(&target_sid)
+        .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+    let tbits: u64 = match entry.get_payload() {
+        SessionPayload::Photo(_) => PHOTO_SCOPES_TIME_SENTINEL,
+        SessionPayload::Video(vs) => {
+            let t: f64 = time_opt.unwrap_or_else(|| vs.get_project().get_playhead_sec());
+            t.to_bits()
+        }
+    };
+    Ok((target_sid, entry.get_revision(), tbits))
+}
+
+/// Looks up a cached encoded PNG/JPEG preview entry or renders, encodes and caches it on miss.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state holding sessions and preview LRU cache.
+/// - `Option<&str>` - Optional session ID.
+/// - `u32` - Maximum preview dimension (`16..=2048`).
+/// - `&str` - Output format (`"png"` or `"jpeg"`).
+/// - `u8` - JPEG quality (`1..=100`).
+/// - `bool` - Whether to append a scopes footer overlay.
+/// - `Option<f64>` - Optional video timestamp in seconds.
+///
+/// # Returns
+/// `Result<(String, u64, CachedPreviewEntry, bool), String>` - `(session_id, revision, entry, cache_hit)`.
+pub(crate) fn get_or_render_preview_entry(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    max_dim: u32,
+    format: &str,
+    jpeg_quality: u8,
+    include_scopes_overlay: bool,
+    time_opt: Option<f64>,
+) -> Result<(String, u64, CachedPreviewEntry, bool), String> {
+    let clamped_dim: u32 = max_dim.clamp(16, 2048);
+    let fmt: String = format.to_ascii_lowercase();
+    let eff_q: u8 = if fmt == V_JPEG {
+        jpeg_quality.clamp(1, 100)
+    } else {
+        0
+    };
+    let (target_sid, rev, time_bits): (String, u64, u64) =
+        resolve_cache_identity(engine, sid, time_opt)?;
+    let key: PreviewCacheKey = (
+        target_sid.clone(),
+        rev,
+        clamped_dim,
+        fmt.clone(),
+        eff_q,
+        include_scopes_overlay,
+        time_bits,
+    );
+    if let Some(hit) = engine.get_cached_preview(&key) {
+        return Ok((target_sid, rev, hit, true));
+    }
+    let cached_scopes: Option<ImageScopes> = if include_scopes_overlay {
+        let (_, _, sc): (String, u64, ImageScopes) =
+            get_or_compute_scopes(engine, Some(&target_sid), 128, 64, 64, time_opt)?;
+        Some(sc)
+    } else {
+        None
+    };
+    let (src_w, src_h, out_w, out_h, bytes): (u32, u32, u32, u32, Vec<u8>) =
+        if let Some((_, _, view)) = try_borrow_photo_snapshot(engine, Some(&target_sid), None)? {
+            let (sw, sh): (u32, u32) = view.dimensions();
+            let (ow, oh, enc): (u32, u32, Vec<u8>) = encode_preview_image(
+                view.image(),
+                view.mask_zero_alpha(),
+                clamped_dim,
+                &fmt,
+                jpeg_quality.clamp(1, 100),
+                include_scopes_overlay,
+                cached_scopes.as_ref(),
+            )?;
+            (sw, sh, ow, oh, enc)
+        } else {
+            let (_, _, source_img): (String, u64, Rgba32FImage) =
+                render_snapshot_image(engine, Some(&target_sid), None, time_opt)?;
+            let (sw, sh): (u32, u32) = source_img.dimensions();
+            let (ow, oh, enc): (u32, u32, Vec<u8>) = encode_preview_image(
+                &source_img,
+                false,
+                clamped_dim,
+                &fmt,
+                jpeg_quality.clamp(1, 100),
+                include_scopes_overlay,
+                cached_scopes.as_ref(),
+            )?;
+            (sw, sh, ow, oh, enc)
+        };
+    let mime: &str = if fmt == V_JPEG { MIME_JPEG } else { MIME_PNG };
+    let encoded_bytes: usize = bytes.len();
+    let b64_arc: Arc<String> = Arc::new(encode_base64(&bytes));
+    let entry: CachedPreviewEntry = CachedPreviewEntry {
+        width: out_w,
+        height: out_h,
+        source_width: src_w,
+        source_height: src_h,
+        format: fmt,
+        mime_type: mime.to_string(),
+        encoded_bytes,
+        data_base64: b64_arc,
+        last_used_tick: 0,
+    };
+    engine.insert_cached_preview(key, entry.clone());
+    Ok((target_sid, rev, entry, false))
+}
+
+/// Returns a zero-copy `Arc<String>` Base64 preview tuple backed by the revision-keyed LRU cache.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `u32` - Maximum preview dimension (`16..=2048`).
+/// - `&str` - Output format (`"png"` or `"jpeg"`).
+/// - `u8` - JPEG quality (`1..=100`).
+/// - `bool` - Whether to append a scopes footer overlay.
+/// - `Option<f64>` - Optional video timestamp in seconds.
+///
+/// # Returns
+/// `Result<(u32, u32, String, Arc<String>, bool), String>` - `(width, height, mime_type, base64_arc, cache_hit)`.
+pub(crate) fn get_or_render_preview_arc(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    max_dim: u32,
+    format: &str,
+    jpeg_quality: u8,
+    include_scopes_overlay: bool,
+    time_opt: Option<f64>,
+) -> Result<(u32, u32, String, Arc<String>, bool), String> {
+    let (_, _, entry, hit): (String, u64, CachedPreviewEntry, bool) = get_or_render_preview_entry(
+        engine,
+        sid,
+        max_dim,
+        format,
+        jpeg_quality,
+        include_scopes_overlay,
+        time_opt,
+    )?;
+    Ok((
+        entry.get_width(),
+        entry.get_height(),
+        entry.get_mime_type().clone(),
+        Arc::clone(entry.get_data_base64()),
+        hit,
+    ))
+}
+
+/// Renders a downscaled PNG preview for an open session using the revision-keyed LRU cache.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
@@ -1185,26 +1350,12 @@ pub(crate) fn render_session_preview_png_base64(
     sid: &str,
     max_dim: u32,
 ) -> Result<String, String> {
-    if let Some((_, _, view)) = try_borrow_photo_snapshot(engine, Some(sid), None)? {
-        let (_, _, bytes): (u32, u32, Vec<u8>) = encode_preview_image(
-            view.image(),
-            view.mask_zero_alpha(),
-            max_dim,
-            K_PNG_EXT,
-            90,
-            false,
-            None,
-        )?;
-        return Ok(encode_base64(&bytes));
-    }
-    let (_, _, img): (String, u64, Rgba32FImage) =
-        render_snapshot_image(engine, Some(sid), None, None)?;
-    let (_, _, bytes): (u32, u32, Vec<u8>) =
-        encode_preview_image(&img, false, max_dim, K_PNG_EXT, 90, false, None)?;
-    Ok(encode_base64(&bytes))
+    let (_, _, entry, _): (String, u64, CachedPreviewEntry, bool) =
+        get_or_render_preview_entry(engine, Some(sid), max_dim, K_PNG_EXT, 90, false, None)?;
+    Ok(entry.get_data_base64().as_ref().clone())
 }
 
-/// Renders a broadcast scopes PNG chart for an open session and returns standard Base64 (used by MCP resources).
+/// Renders a broadcast scopes PNG chart for an open session using the revision-keyed LRU cache.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
@@ -1216,10 +1367,18 @@ pub(crate) fn render_session_scopes_png_base64(
     engine: &mut AgentEngine,
     sid: &str,
 ) -> Result<String, String> {
+    let (target_sid, rev, time_bits): (String, u64, u64) =
+        resolve_cache_identity(engine, Some(sid), None)?;
+    let key: ScopesPngCacheKey = (target_sid.clone(), rev, time_bits);
+    if let Some(hit) = engine.get_cached_scopes_png(&key) {
+        return Ok(hit.as_ref().clone());
+    }
     let (_, _, scopes): (String, u64, ImageScopes) =
-        get_or_compute_scopes(engine, Some(sid), 256, 128, 128, None)?;
+        get_or_compute_scopes(engine, Some(&target_sid), 256, 128, 128, None)?;
     let bytes: Vec<u8> = render_scopes_png_bytes_from_scopes(&scopes)?;
-    Ok(encode_base64(&bytes))
+    let b64_arc: Arc<String> = Arc::new(encode_base64(&bytes));
+    engine.insert_cached_scopes_png(key, Arc::clone(&b64_arc));
+    Ok(b64_arc.as_ref().clone())
 }
 
 /// Executes a closure with mutable access to the resolved photo [`Document`], bumping revision.

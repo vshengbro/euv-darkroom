@@ -173,3 +173,16 @@ pub enum RetimingMode {
     /// Block-matching motion-compensated bidirectional optical flow synthesis.
     OpticalFlow,
 }
+
+/// Commercial split-screen and Picture-in-Picture layout presets applied across multiple clips.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SplitLayout {
+    /// Two clips placed side-by-side in equal left and right halves.
+    SideBySide,
+    /// Two clips stacked vertically in equal top and bottom halves.
+    TopBottom,
+    /// Up to four clips arranged in an equal 2x2 quadrant grid.
+    Grid2x2,
+    /// Primary full-frame clip with a secondary Picture-in-Picture inset in the bottom-right corner.
+    PipBottomRight,
+}

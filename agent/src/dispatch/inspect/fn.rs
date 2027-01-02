@@ -19,6 +19,7 @@ pub(crate) fn dispatch_inspect(
     match tool {
         TOOL_SYSTEM_CAPABILITIES => Some(Ok(system_capabilities())),
         TOOL_CATALOG_SEARCH => Some(Ok(catalog_search(args))),
+        TOOL_CATALOG_EXPORT_OPENAPI => Some(Ok(catalog_export_openapi(args))),
         TOOL_SESSION_DIFF_SUMMARY => Some(session_diff_summary(engine, sid, args)),
         TOOL_INSPECT_SUMMARY => Some(inspect_summary(engine, sid)),
         TOOL_INSPECT_SCOPES => Some(inspect_scopes(engine, sid, args)),
@@ -97,6 +98,10 @@ fn catalog_search(args: &Value) -> (Option<String>, u64, Value) {
                 K_DESCRIPTION.to_string(),
                 Value::String(def.get_description().clone()),
             );
+            obj.insert(
+                K_ANNOTATIONS.to_string(),
+                to_value(def.get_annotations()).unwrap_or(Value::Null),
+            );
             if include_schema {
                 obj.insert(K_INPUT_SCHEMA.to_string(), def.get_input_schema().clone());
             }
@@ -111,6 +116,141 @@ fn catalog_search(args: &Value) -> (Option<String>, u64, Value) {
     out.insert(K_CATEGORIES.to_string(), Value::Array(cats_json));
     out.insert(K_TOOLS.to_string(), Value::Array(tools_json));
     (None, 0, Value::Object(out))
+}
+
+/// Exports a valid OpenAPI 3.1.0 JSON specification covering registered AI Agent tools and schemas.
+///
+/// # Arguments
+/// - `&Value` - Optional export arguments (`title`, `version`, `server_url`, `category`, `include_mcp_annotations`).
+///
+/// # Returns
+/// `(Option<String>, u64, Value)` - Complete OpenAPI 3.1.0 JSON document.
+fn catalog_export_openapi(args: &Value) -> (Option<String>, u64, Value) {
+    let title: &str = opt_str(args, K_OA_TITLE).unwrap_or(OPENAPI_DEFAULT_TITLE);
+    let version: &str = opt_str(args, KEY_VERSION).unwrap_or(OPENAPI_DEFAULT_VERSION);
+    let server_url: &str = opt_str(args, K_OA_SERVER_URL).unwrap_or(OPENAPI_DEFAULT_SERVER);
+    let filter_cat: Option<String> = opt_str(args, K_CATEGORY)
+        .map(|s: &str| s.trim().to_ascii_lowercase())
+        .filter(|s: &String| !s.is_empty());
+    let include_ann: bool = opt_bool(args, K_OA_INCLUDE_ANN, true);
+    let all_defs: Vec<ToolDefinition> = ToolCatalog::all();
+    let mut tag_set: BTreeSet<String> = BTreeSet::new();
+    let mut paths: Map<String, Value> = Map::new();
+    for def in &all_defs {
+        if let Some(ref cat) = filter_cat
+            && !def.get_category().eq_ignore_ascii_case(cat)
+        {
+            continue;
+        }
+        tag_set.insert(def.get_category().clone());
+        let mut req_media: Map<String, Value> = Map::new();
+        req_media.insert(K_OA_SCHEMA.to_string(), def.get_input_schema().clone());
+        let mut req_content: Map<String, Value> = Map::new();
+        req_content.insert(MIME_APPLICATION_JSON.to_string(), Value::Object(req_media));
+        let mut req_body: Map<String, Value> = Map::new();
+        req_body.insert(K_OA_REQUIRED.to_string(), Value::Bool(true));
+        req_body.insert(K_OA_CONTENT.to_string(), Value::Object(req_content));
+        let mut ref_schema: Map<String, Value> = Map::new();
+        ref_schema.insert(
+            "$ref".to_string(),
+            Value::String(OA_REF_RESPONSE.to_string()),
+        );
+        let mut resp_media: Map<String, Value> = Map::new();
+        resp_media.insert(K_OA_SCHEMA.to_string(), Value::Object(ref_schema));
+        let mut resp_content: Map<String, Value> = Map::new();
+        resp_content.insert(MIME_APPLICATION_JSON.to_string(), Value::Object(resp_media));
+        let mut resp_200: Map<String, Value> = Map::new();
+        resp_200.insert(
+            K_DESCRIPTION.to_string(),
+            Value::String(OA_DESC_200.to_string()),
+        );
+        resp_200.insert(
+            K_OA_CONTENT.to_string(),
+            Value::Object(resp_content.clone()),
+        );
+        let mut resp_400: Map<String, Value> = Map::new();
+        resp_400.insert(
+            K_DESCRIPTION.to_string(),
+            Value::String(OA_DESC_400.to_string()),
+        );
+        resp_400.insert(K_OA_CONTENT.to_string(), Value::Object(resp_content));
+        let mut responses: Map<String, Value> = Map::new();
+        responses.insert(OA_HTTP_200.to_string(), Value::Object(resp_200));
+        responses.insert(OA_HTTP_400.to_string(), Value::Object(resp_400));
+        let mut post_op: Map<String, Value> = Map::new();
+        post_op.insert(
+            K_OA_OPERATION_ID.to_string(),
+            Value::String(def.get_name().replace('.', "_")),
+        );
+        post_op.insert(
+            K_OA_SUMMARY.to_string(),
+            Value::String(def.get_description().clone()),
+        );
+        post_op.insert(
+            K_OA_TAGS.to_string(),
+            Value::Array(vec![Value::String(def.get_category().clone())]),
+        );
+        post_op.insert(K_OA_REQUEST_BODY.to_string(), Value::Object(req_body));
+        post_op.insert(K_OA_RESPONSES.to_string(), Value::Object(responses));
+        if include_ann {
+            post_op.insert(
+                K_OA_X_MCP_ANN.to_string(),
+                to_value(def.get_annotations()).unwrap_or(Value::Null),
+            );
+        }
+        let mut path_item: Map<String, Value> = Map::new();
+        path_item.insert(K_OA_POST.to_string(), Value::Object(post_op));
+        paths.insert(
+            format!("{OA_TOOL_PATH_PREFIX}{}", def.get_name()),
+            Value::Object(path_item),
+        );
+    }
+    let tags: Vec<Value> = tag_set
+        .into_iter()
+        .map(|cat: String| {
+            let mut tm: Map<String, Value> = Map::new();
+            tm.insert(K_NAME.to_string(), Value::String(cat));
+            Value::Object(tm)
+        })
+        .collect();
+    let mut info: Map<String, Value> = Map::new();
+    info.insert(K_OA_TITLE.to_string(), Value::String(title.to_string()));
+    info.insert(KEY_VERSION.to_string(), Value::String(version.to_string()));
+    info.insert(
+        K_DESCRIPTION.to_string(),
+        Value::String(OPENAPI_DEFAULT_DESC.to_string()),
+    );
+    let mut server: Map<String, Value> = Map::new();
+    server.insert("url".to_string(), Value::String(server_url.to_string()));
+    let mut schemas: Map<String, Value> = Map::new();
+    schemas.insert(
+        OA_SCHEMA_REQUEST.to_string(),
+        from_str(OA_AGENT_REQUEST_JSON).unwrap_or(Value::Null),
+    );
+    schemas.insert(
+        OA_SCHEMA_RESPONSE.to_string(),
+        from_str(OA_AGENT_RESPONSE_JSON).unwrap_or(Value::Null),
+    );
+    schemas.insert(
+        OA_SCHEMA_ANNOTATIONS.to_string(),
+        from_str(OA_TOOL_ANNOTATIONS_JSON).unwrap_or(Value::Null),
+    );
+    let mut components: Map<String, Value> = Map::new();
+    components.insert(K_OA_SCHEMAS.to_string(), Value::Object(schemas));
+    let mut doc: Map<String, Value> = Map::new();
+    doc.insert(
+        K_OA_OPENAPI.to_string(),
+        Value::String(OPENAPI_VERSION.to_string()),
+    );
+    doc.insert(K_OA_INFO.to_string(), Value::Object(info));
+    doc.insert(
+        K_OA_SERVERS.to_string(),
+        Value::Array(vec![Value::Object(server)]),
+    );
+    doc.insert(K_OA_TAGS.to_string(), Value::Array(tags));
+    doc.insert(K_OA_PATHS.to_string(), Value::Object(paths));
+    doc.insert(K_OA_COMPONENTS.to_string(), Value::Object(components));
+    (None, 0, Value::Object(doc))
 }
 
 /// Computes a structural diff summary between any two photo or video sessions or named checkpoints.
@@ -760,63 +900,45 @@ fn inspect_preview_image(
     let jpeg_q: u8 = opt_u32(args, K_JPEG_QUALITY, 85).clamp(1, 100) as u8;
     let time_opt: Option<f64> = args.get(K_TIME_SEC).and_then(Value::as_f64);
     let include_overlay: bool = opt_bool(args, K_INCLUDE_SCOPES_OVERLAY, false);
-    let cached_scopes: Option<ImageScopes> = if include_overlay {
-        let (_, _, sc): (String, u64, ImageScopes) =
-            get_or_compute_scopes(engine, sid, 128, 64, 64, time_opt)?;
-        Some(sc)
-    } else {
-        None
-    };
-    let (target_sid, rev, src_w, src_h, out_w, out_h, bytes): (
-        String,
-        u64,
-        u32,
-        u32,
-        u32,
-        u32,
-        Vec<u8>,
-    ) = if let Some((tsid, r, view)) = try_borrow_photo_snapshot(engine, sid, None)? {
-        let (sw, sh): (u32, u32) = view.dimensions();
-        let (ow, oh, enc): (u32, u32, Vec<u8>) = encode_preview_image(
-            view.image(),
-            view.mask_zero_alpha(),
+    let (target_sid, rev, entry, cache_hit): (String, u64, CachedPreviewEntry, bool) =
+        get_or_render_preview_entry(
+            engine,
+            sid,
             max_dim,
             &fmt,
             jpeg_q,
             include_overlay,
-            cached_scopes.as_ref(),
+            time_opt,
         )?;
-        (tsid, r, sw, sh, ow, oh, enc)
-    } else {
-        let (tsid, r, source_img): (String, u64, Rgba32FImage) =
-            render_snapshot_image(engine, sid, None, time_opt)?;
-        let (sw, sh): (u32, u32) = source_img.dimensions();
-        let (ow, oh, enc): (u32, u32, Vec<u8>) = encode_preview_image(
-            &source_img,
-            false,
-            max_dim,
-            &fmt,
-            jpeg_q,
-            include_overlay,
-            cached_scopes.as_ref(),
-        )?;
-        (tsid, r, sw, sh, ow, oh, enc)
-    };
-    let mime: &str = if fmt == V_JPEG { MIME_JPEG } else { MIME_PNG };
-    let b64: String = encode_base64(&bytes);
     let mut out: Map<String, Value> = Map::new();
-    out.insert(K_WIDTH.to_string(), Value::from(out_w));
-    out.insert(K_HEIGHT.to_string(), Value::from(out_h));
-    out.insert(K_SOURCE_WIDTH.to_string(), Value::from(src_w));
-    out.insert(K_SOURCE_HEIGHT.to_string(), Value::from(src_h));
-    out.insert(K_FORMAT.to_string(), Value::String(fmt));
-    out.insert(K_MIME_TYPE.to_string(), Value::String(mime.to_string()));
-    out.insert(K_BYTES.to_string(), Value::from(bytes.len()));
+    out.insert(K_WIDTH.to_string(), Value::from(entry.get_width()));
+    out.insert(K_HEIGHT.to_string(), Value::from(entry.get_height()));
+    out.insert(
+        K_SOURCE_WIDTH.to_string(),
+        Value::from(entry.get_source_width()),
+    );
+    out.insert(
+        K_SOURCE_HEIGHT.to_string(),
+        Value::from(entry.get_source_height()),
+    );
+    out.insert(
+        K_FORMAT.to_string(),
+        Value::String(entry.get_format().clone()),
+    );
+    out.insert(
+        K_MIME_TYPE.to_string(),
+        Value::String(entry.get_mime_type().clone()),
+    );
+    out.insert(K_BYTES.to_string(), Value::from(entry.get_encoded_bytes()));
     out.insert(
         K_INCLUDE_SCOPES_OVERLAY.to_string(),
         Value::Bool(include_overlay),
     );
-    out.insert(K_DATA_BASE64.to_string(), Value::String(b64));
+    out.insert(K_CACHE_HIT.to_string(), Value::Bool(cache_hit));
+    out.insert(
+        K_DATA_BASE64.to_string(),
+        Value::String(entry.get_data_base64().as_ref().clone()),
+    );
     Ok((Some(target_sid), rev, Value::Object(out)))
 }
 
@@ -1296,7 +1418,7 @@ fn fast_ciede2000_f32(lab1: [f32; 3], lab2: [f32; 3], hue_lut: &[(f32, f32); HUE
 ///
 /// # Returns
 /// `Value` - Structured JSON visual QA metrics object.
-fn compute_image_qa_metrics(
+pub(crate) fn compute_image_qa_metrics(
     img_a: &Rgba32FImage,
     mask_a: bool,
     img_b: &Rgba32FImage,

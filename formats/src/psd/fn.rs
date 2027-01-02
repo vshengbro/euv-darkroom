@@ -169,13 +169,43 @@ pub(crate) fn encode_document(
         ExportBitDepth::Bits16 => PSD_DEPTH_16,
         ExportBitDepth::Float16 | ExportBitDepth::Float32 => PSD_DEPTH_32,
     };
-    let encoded_layers: Vec<(Vec<u8>, Vec<Vec<u8>>)> = layers
-        .par_iter()
-        .map(|layer: &PsdLayer| encode_layer(layer, width, height, depth, version))
-        .collect::<Result<Vec<(Vec<u8>, Vec<Vec<u8>>)>, String>>()?;
+    let single_direct: bool = layers.len() == 1
+        && layers[0].get_section_divider() == PsdSectionDivider::Normal
+        && layers[0].get_visible()
+        && layers[0].mask().is_none()
+        && !layers[0].get_clipped()
+        && (layers[0].get_opacity() * layers[0].get_fill_opacity() - 1.0).abs() <= 1.0e-6;
+    let (encoded_layers, composite_planes): (Vec<PsdEncodedLayer>, Vec<Vec<u8>>) = if single_direct
+    {
+        let (planes, all_positive_alpha): ([Vec<u8>; 4], bool) =
+            extract_rgba_planes_fused(layers[0].get_image(), depth);
+        let encoded: PsdEncodedLayer =
+            encode_layer_with_planes(&layers[0], &planes, width, height, depth, version)?;
+        let comp: Vec<Vec<u8>> = if all_positive_alpha {
+            planes.into_iter().collect()
+        } else {
+            let composite: Rgba32FImage = composite_layers(layers, width, height)?;
+            extract_rgba_planes_fused(&composite, depth)
+                .0
+                .into_iter()
+                .collect()
+        };
+        (vec![encoded], comp)
+    } else {
+        let encoded: Vec<PsdEncodedLayer> = layers
+            .par_iter()
+            .map(|layer: &PsdLayer| encode_layer(layer, width, height, depth, version))
+            .collect::<Result<Vec<PsdEncodedLayer>, String>>()?;
+        let composite: Rgba32FImage = composite_layers(layers, width, height)?;
+        let comp: Vec<Vec<u8>> = extract_rgba_planes_fused(&composite, depth)
+            .0
+            .into_iter()
+            .collect();
+        (encoded, comp)
+    };
     let layer_info_len: usize = 2 + encoded_layers
         .iter()
-        .map(|(record, blocks): &(Vec<u8>, Vec<Vec<u8>>)| {
+        .map(|(record, blocks): &PsdEncodedLayer| {
             record.len()
                 + blocks
                     .iter()
@@ -183,11 +213,6 @@ pub(crate) fn encode_document(
                     .sum::<usize>()
         })
         .sum::<usize>();
-    let composite: Rgba32FImage = composite_layers(layers, width, height)?;
-    let composite_planes: Vec<Vec<u8>> = (0..PSD_LAYER_CHANNELS as usize)
-        .into_par_iter()
-        .map(|channel: usize| extract_plane_depth(&composite, channel, depth))
-        .collect();
     let composite_bytes: usize = composite_planes
         .iter()
         .map(|plane: &Vec<u8>| plane.len())
@@ -301,6 +326,21 @@ fn composite_layers(layers: &[PsdLayer], width: u32, height: u32) -> Result<Rgba
                     composite_pixel(out, [pixel[0], pixel[1], pixel[2], alpha], blend, x, y);
                 });
             previous_clipped = true;
+        } else if last_content.is_none()
+            && blend == PsdBlend::Normal
+            && mask.is_none()
+            && (opacity - 1.0).abs() <= 1.0e-6
+        {
+            previous_clipped = false;
+            pixels
+                .par_chunks_exact_mut(4)
+                .zip(layer.get_image().as_raw().par_chunks_exact(4))
+                .with_min_len(4096)
+                .for_each(|(out, pixel): (&mut [f32], &[f32])| {
+                    if pixel[3] > 0.0 {
+                        out.copy_from_slice(pixel);
+                    }
+                });
         } else {
             previous_clipped = false;
             pixels
@@ -880,13 +920,92 @@ fn assemble_rgba_planes(
                 &mut dst_row[dst_x_start * 4..(dst_x_start + (x_end - x_start)) * 4];
             match doc.color_mode {
                 PSD_RGB_MODE => {
-                    for (dx, px) in dst_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let sidx: usize = src_row_base + x_start + dx;
-                        px[0] = decode_srgb_fast(c0, sidx, doc.depth, lut8, lut16);
-                        px[1] = decode_srgb_fast(c1, sidx, doc.depth, lut8, lut16);
-                        px[2] = decode_srgb_fast(c2, sidx, doc.depth, lut8, lut16);
-                        px[3] =
-                            alpha_plane.map_or(1.0, |a: &[u8]| decode_raw_unit(a, sidx, doc.depth));
+                    let row_pixels: usize = x_end - x_start;
+                    let src_start: usize = src_row_base + x_start;
+                    let dst_px: &mut [[f32; 4]] = dst_slice.as_chunks_mut::<4>().0;
+                    match doc.depth {
+                        PSD_DEPTH_8 => {
+                            let r_s: &[u8] = &c0[src_start..src_start + row_pixels];
+                            let g_s: &[u8] = &c1[src_start..src_start + row_pixels];
+                            let b_s: &[u8] = &c2[src_start..src_start + row_pixels];
+                            if let Some(a_p) = alpha_plane {
+                                let a_s: &[u8] = &a_p[src_start..src_start + row_pixels];
+                                let inv255: f32 = 1.0 / 255.0;
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        lut8[usize::from(r_s[idx])],
+                                        lut8[usize::from(g_s[idx])],
+                                        lut8[usize::from(b_s[idx])],
+                                        f32::from(a_s[idx]) * inv255,
+                                    ];
+                                }
+                            } else {
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        lut8[usize::from(r_s[idx])],
+                                        lut8[usize::from(g_s[idx])],
+                                        lut8[usize::from(b_s[idx])],
+                                        1.0,
+                                    ];
+                                }
+                            }
+                        }
+                        PSD_DEPTH_16 => {
+                            let b0: usize = src_start * 2;
+                            let b1: usize = (src_start + row_pixels) * 2;
+                            let r_s: &[[u8; 2]] = c0[b0..b1].as_chunks::<2>().0;
+                            let g_s: &[[u8; 2]] = c1[b0..b1].as_chunks::<2>().0;
+                            let b_s: &[[u8; 2]] = c2[b0..b1].as_chunks::<2>().0;
+                            if let Some(a_p) = alpha_plane {
+                                let a_s: &[[u8; 2]] = a_p[b0..b1].as_chunks::<2>().0;
+                                let inv65535: f32 = 1.0 / 65_535.0;
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        lut16[usize::from(u16::from_be_bytes(r_s[idx]))],
+                                        lut16[usize::from(u16::from_be_bytes(g_s[idx]))],
+                                        lut16[usize::from(u16::from_be_bytes(b_s[idx]))],
+                                        f32::from(u16::from_be_bytes(a_s[idx])) * inv65535,
+                                    ];
+                                }
+                            } else {
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        lut16[usize::from(u16::from_be_bytes(r_s[idx]))],
+                                        lut16[usize::from(u16::from_be_bytes(g_s[idx]))],
+                                        lut16[usize::from(u16::from_be_bytes(b_s[idx]))],
+                                        1.0,
+                                    ];
+                                }
+                            }
+                        }
+                        PSD_DEPTH_32 => {
+                            let b0: usize = src_start * 4;
+                            let b1: usize = (src_start + row_pixels) * 4;
+                            let r_s: &[[u8; 4]] = c0[b0..b1].as_chunks::<4>().0;
+                            let g_s: &[[u8; 4]] = c1[b0..b1].as_chunks::<4>().0;
+                            let b_s: &[[u8; 4]] = c2[b0..b1].as_chunks::<4>().0;
+                            if let Some(a_p) = alpha_plane {
+                                let a_s: &[[u8; 4]] = a_p[b0..b1].as_chunks::<4>().0;
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        f32::from_be_bytes(r_s[idx]),
+                                        f32::from_be_bytes(g_s[idx]),
+                                        f32::from_be_bytes(b_s[idx]),
+                                        f32::from_be_bytes(a_s[idx]),
+                                    ];
+                                }
+                            } else {
+                                for idx in 0..row_pixels {
+                                    dst_px[idx] = [
+                                        f32::from_be_bytes(r_s[idx]),
+                                        f32::from_be_bytes(g_s[idx]),
+                                        f32::from_be_bytes(b_s[idx]),
+                                        1.0,
+                                    ];
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 PSD_GRAYSCALE_MODE => {
@@ -1317,10 +1436,8 @@ fn decode_composite(
             return Err(PSD_ERROR_TRUNCATED.to_string());
         }
         if !keep {
-            for _ in 0..channels as usize {
-                let plane: &[u8] = reader.take(plane_bytes)?;
-                validate_plane_finite(plane, doc.depth)?;
-            }
+            let raw_all: &[u8] = reader.take(composite_bytes)?;
+            validate_plane_finite(raw_all, doc.depth)?;
             if !doc.compat && !reader.is_empty() {
                 return Err(PSD_ERROR_LENGTH.to_string());
             }
@@ -1603,24 +1720,25 @@ fn undo_prediction(data: &mut [u8], width: u32, depth: u16) -> Result<(), String
         return Ok(());
     }
     let w: usize = width as usize;
-    data.par_chunks_exact_mut(row_bytes)
-        .for_each(|row: &mut [u8]| {
+    data.par_chunks_exact_mut(row_bytes).for_each_init(
+        || vec![0_u8; if depth == PSD_DEPTH_32 { row_bytes } else { 0 }],
+        |restored: &mut Vec<u8>, row: &mut [u8]| {
             let mut previous: u8 = 0;
             for value in row.iter_mut() {
                 previous = previous.wrapping_add(*value);
                 *value = previous;
             }
             if depth == PSD_DEPTH_32 {
-                let mut restored: Vec<u8> = vec![0; row.len()];
                 for pixel in 0..w {
                     restored[pixel * 4] = row[pixel];
                     restored[pixel * 4 + 1] = row[w + pixel];
                     restored[pixel * 4 + 2] = row[w * 2 + pixel];
                     restored[pixel * 4 + 3] = row[w * 3 + pixel];
                 }
-                row.copy_from_slice(&restored);
+                row.copy_from_slice(restored);
             }
-        });
+        },
+    );
     Ok(())
 }
 
@@ -1810,23 +1928,49 @@ fn encode_layer(
     depth: u16,
     version: u16,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let (planes, _): ([Vec<u8>; 4], bool) = extract_rgba_planes_fused(layer.get_image(), depth);
+    encode_layer_with_planes(layer, &planes, width, height, depth, version)
+}
+
+/// Encode one layer record and compress its pre-extracted channel planes in parallel.
+///
+/// # Arguments
+/// - `&PsdLayer` - Layer to encode.
+/// - `&[Vec<u8>; 4]` - Pre-extracted big-endian `[R, G, B, A]` planar channel bytes.
+/// - `u32` - Canvas width.
+/// - `u32` - Canvas height.
+/// - `u16` - Target bit depth (`8`, `16`, or `32`).
+/// - `u16` - PSD or PSB file version.
+///
+/// # Returns
+/// `Result<(Vec<u8>, Vec<Vec<u8>>), String>` - Layer record and channel payloads or a size error.
+fn encode_layer_with_planes(
+    layer: &PsdLayer,
+    planes: &[Vec<u8>; 4],
+    width: u32,
+    height: u32,
+    depth: u16,
+    version: u16,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     let has_mask: bool = layer.mask().is_some();
     let total_channels: usize = PSD_LAYER_CHANNELS as usize + usize::from(has_mask);
     let blocks: Vec<Vec<u8>> = (0..total_channels)
         .into_par_iter()
         .map(|index: usize| {
-            let plane: Vec<u8> = if index < PSD_LAYER_CHANNELS as usize {
-                extract_plane_depth(layer.get_image(), index, depth)
+            let owned_mask: Vec<u8>;
+            let plane: &[u8] = if index < PSD_LAYER_CHANNELS as usize {
+                &planes[index]
             } else {
-                extract_mask_plane_depth(layer.mask().unwrap_or(&[]), depth)
+                owned_mask = extract_mask_plane_depth(layer.mask().unwrap_or(&[]), depth);
+                &owned_mask
             };
             if version == PSB_VERSION {
-                match encode_zip_prediction_plane_depth(&plane, width, depth)? {
+                match encode_zip_prediction_plane_depth(plane, width, depth)? {
                     Some(block) => Ok(block),
-                    None => encode_channel_depth(&plane, width, height, depth, version),
+                    None => encode_channel_depth(plane, width, height, depth, version),
                 }
             } else {
-                encode_channel_depth(&plane, width, height, depth, version)
+                encode_channel_depth(plane, width, height, depth, version)
             }
         })
         .collect::<Result<Vec<Vec<u8>>, String>>()?;
@@ -1965,65 +2109,110 @@ fn push_layer_mask(
     Ok(())
 }
 
-/// Extract one big-endian 8-bit, 16-bit, or 32-bit float channel plane in parallel.
+/// Split an RGBA32F image into all four big-endian planar buffers in a single parallel row pass.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Source linear RGBA32F image.
-/// - `usize` - RGBA channel index (`0..4`).
 /// - `u16` - Target bit depth (`8`, `16`, or `32`).
 ///
 /// # Returns
-/// `Vec<u8>` - Big-endian planar channel bytes.
-fn extract_plane_depth(image: &Rgba32FImage, channel: usize, depth: u16) -> Vec<u8> {
-    let raw: &[f32] = image.as_raw();
-    let pixels: usize = raw.len() / 4;
-    let is_color: bool = channel < 3;
-    match depth {
+/// `([Vec<u8>; 4], bool)` - Big-endian `[R, G, B, A]` planes and whether all pixels have `alpha > 0.0`.
+fn extract_rgba_planes_fused(image: &Rgba32FImage, depth: u16) -> ([Vec<u8>; 4], bool) {
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let pixels: usize = width * height;
+    let src_px: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let elem_bytes: usize = usize::from(depth / 8);
+    let row_bytes: usize = width * elem_bytes;
+    let mut r_plane: Vec<u8> = vec![0; pixels * elem_bytes];
+    let mut g_plane: Vec<u8> = vec![0; pixels * elem_bytes];
+    let mut b_plane: Vec<u8> = vec![0; pixels * elem_bytes];
+    let mut a_plane: Vec<u8> = vec![0; pixels * elem_bytes];
+    let all_positive: bool = match depth {
         PSD_DEPTH_8 => {
             let srgb8_lut: &[u8] = linear_to_srgb_u8_lut();
-            let mut plane: Vec<u8> = vec![0; pixels];
-            plane
-                .par_iter_mut()
-                .zip(raw.par_chunks_exact(4))
-                .with_min_len(4096)
-                .for_each(|(dst, px): (&mut u8, &[f32])| {
-                    *dst = if is_color {
-                        srgb8_lut[(px[channel].clamp(0.0, 1.0) * 65_535.0).round() as usize]
-                    } else {
-                        (px[3].clamp(0.0, 1.0) * 255.0).round() as u8
-                    };
-                });
-            plane
+            let lut_max: usize = SRGB_U16_LUT_LEN - 1;
+            r_plane
+                .par_chunks_exact_mut(row_bytes)
+                .zip(g_plane.par_chunks_exact_mut(row_bytes))
+                .zip(b_plane.par_chunks_exact_mut(row_bytes))
+                .zip(a_plane.par_chunks_exact_mut(row_bytes))
+                .zip(src_px.par_chunks_exact(width))
+                .map(|((((rr, gr), br), ar), src_row): FusedPlaneRow<'_>| {
+                    let mut row_pos: bool = true;
+                    for idx in 0..width {
+                        let px: [f32; 4] = src_row[idx];
+                        if px[3] <= 0.0 {
+                            row_pos = false;
+                        }
+                        rr[idx] = srgb8_lut
+                            [((px[0].clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                        gr[idx] = srgb8_lut
+                            [((px[1].clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                        br[idx] = srgb8_lut
+                            [((px[2].clamp(0.0, 1.0) * 65_535.0).round() as usize).min(lut_max)];
+                        ar[idx] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    row_pos
+                })
+                .reduce(|| true, |a: bool, b: bool| a && b)
         }
         PSD_DEPTH_16 => {
             let srgb16_table: &[f64] = srgb_u16_curve_table();
-            let mut plane: Vec<u8> = vec![0; pixels * 2];
-            plane
-                .par_chunks_exact_mut(2)
-                .zip(raw.par_chunks_exact(4))
-                .with_min_len(4096)
-                .for_each(|(dst, px): (&mut [u8], &[f32])| {
-                    let code: u16 = if is_color {
-                        linear_to_srgb_u16(px[channel], srgb16_table)
-                    } else {
-                        (px[3].clamp(0.0, 1.0) * 65_535.0).round() as u16
-                    };
-                    dst.copy_from_slice(&code.to_be_bytes());
-                });
-            plane
+            r_plane
+                .par_chunks_exact_mut(row_bytes)
+                .zip(g_plane.par_chunks_exact_mut(row_bytes))
+                .zip(b_plane.par_chunks_exact_mut(row_bytes))
+                .zip(a_plane.par_chunks_exact_mut(row_bytes))
+                .zip(src_px.par_chunks_exact(width))
+                .map(|((((rr, gr), br), ar), src_row): FusedPlaneRow<'_>| {
+                    let mut row_pos: bool = true;
+                    let r_out: &mut [[u8; 2]] = rr.as_chunks_mut::<2>().0;
+                    let g_out: &mut [[u8; 2]] = gr.as_chunks_mut::<2>().0;
+                    let b_out: &mut [[u8; 2]] = br.as_chunks_mut::<2>().0;
+                    let a_out: &mut [[u8; 2]] = ar.as_chunks_mut::<2>().0;
+                    for idx in 0..width {
+                        let px: [f32; 4] = src_row[idx];
+                        if px[3] <= 0.0 {
+                            row_pos = false;
+                        }
+                        r_out[idx] = linear_to_srgb_u16(px[0], srgb16_table).to_be_bytes();
+                        g_out[idx] = linear_to_srgb_u16(px[1], srgb16_table).to_be_bytes();
+                        b_out[idx] = linear_to_srgb_u16(px[2], srgb16_table).to_be_bytes();
+                        a_out[idx] =
+                            ((px[3].clamp(0.0, 1.0) * 65_535.0).round() as u16).to_be_bytes();
+                    }
+                    row_pos
+                })
+                .reduce(|| true, |a: bool, b: bool| a && b)
         }
-        _ => {
-            let mut plane: Vec<u8> = vec![0; pixels * 4];
-            plane
-                .par_chunks_exact_mut(4)
-                .zip(raw.par_chunks_exact(4))
-                .with_min_len(4096)
-                .for_each(|(dst, px): (&mut [u8], &[f32])| {
-                    dst.copy_from_slice(&px[channel].to_be_bytes());
-                });
-            plane
-        }
-    }
+        _ => r_plane
+            .par_chunks_exact_mut(row_bytes)
+            .zip(g_plane.par_chunks_exact_mut(row_bytes))
+            .zip(b_plane.par_chunks_exact_mut(row_bytes))
+            .zip(a_plane.par_chunks_exact_mut(row_bytes))
+            .zip(src_px.par_chunks_exact(width))
+            .map(|((((rr, gr), br), ar), src_row): FusedPlaneRow<'_>| {
+                let mut row_pos: bool = true;
+                let r_out: &mut [[u8; 4]] = rr.as_chunks_mut::<4>().0;
+                let g_out: &mut [[u8; 4]] = gr.as_chunks_mut::<4>().0;
+                let b_out: &mut [[u8; 4]] = br.as_chunks_mut::<4>().0;
+                let a_out: &mut [[u8; 4]] = ar.as_chunks_mut::<4>().0;
+                for idx in 0..width {
+                    let px: [f32; 4] = src_row[idx];
+                    if px[3] <= 0.0 {
+                        row_pos = false;
+                    }
+                    r_out[idx] = px[0].to_be_bytes();
+                    g_out[idx] = px[1].to_be_bytes();
+                    b_out[idx] = px[2].to_be_bytes();
+                    a_out[idx] = px[3].to_be_bytes();
+                }
+                row_pos
+            })
+            .reduce(|| true, |a: bool, b: bool| a && b),
+    };
+    ([r_plane, g_plane, b_plane, a_plane], all_positive)
 }
 
 /// Extract a layer mask plane at 8-bit, 16-bit, or 32-bit float depth in parallel.
@@ -2214,56 +2403,84 @@ fn encode_rle_plane(
     if plane.len() != expected_bytes {
         return Err(PSD_ERROR_LENGTH.to_string());
     }
-    let rows: Vec<Vec<u8>> = if height >= 32 {
+    let strip_rows: usize = 16;
+    let strip_bytes: usize = row_bytes
+        .checked_mul(strip_rows)
+        .ok_or_else(|| PSD_ERROR_LENGTH.to_string())?;
+    let strips: Vec<(Vec<u8>, Vec<usize>)> = if height >= 32 {
         plane
-            .par_chunks_exact(row_bytes)
-            .map(encode_packbits_row)
+            .par_chunks(strip_bytes)
+            .map(|strip: &[u8]| encode_packbits_strip(strip, row_bytes))
             .collect()
     } else {
         plane
-            .chunks_exact(row_bytes)
-            .map(encode_packbits_row)
+            .chunks(strip_bytes)
+            .map(|strip: &[u8]| encode_packbits_strip(strip, row_bytes))
             .collect()
     };
     let mut payload_len: usize = 0_usize;
-    for row in &rows {
-        if row.len() > max_row {
-            return Ok(None);
+    for (buf, lens) in &strips {
+        for &rlen in lens {
+            if rlen > max_row {
+                return Ok(None);
+            }
         }
-        payload_len += row.len();
+        payload_len += buf.len();
     }
-    let table_len: usize = rows.len() * if version == PSB_VERSION { 4 } else { 2 };
+    let table_len: usize = height as usize * if version == PSB_VERSION { 4 } else { 2 };
     let mut output: Vec<u8> = Vec::with_capacity(2 + table_len + payload_len);
     push_u16(&mut output, PSD_COMPRESSION_RLE);
-    for row in &rows {
-        if version == PSB_VERSION {
-            push_u32(
-                &mut output,
-                u32::try_from(row.len()).map_err(|_| PSD_ERROR_OUTPUT.to_string())?,
-            );
-        } else {
-            push_u16(
-                &mut output,
-                u16::try_from(row.len()).map_err(|_| PSD_ERROR_OUTPUT.to_string())?,
-            );
+    for (_, lens) in &strips {
+        for &rlen in lens {
+            if version == PSB_VERSION {
+                push_u32(
+                    &mut output,
+                    u32::try_from(rlen).map_err(|_| PSD_ERROR_OUTPUT.to_string())?,
+                );
+            } else {
+                push_u16(
+                    &mut output,
+                    u16::try_from(rlen).map_err(|_| PSD_ERROR_OUTPUT.to_string())?,
+                );
+            }
         }
     }
-    for row in rows {
-        output.extend_from_slice(&row);
+    for (buf, _) in strips {
+        output.extend_from_slice(&buf);
     }
     Ok(Some(output))
 }
 
-/// Encode one row with Photoshop PackBits literal and repeat controls.
+/// Encode a contiguous strip of PSD rows with PackBits into one shared output buffer.
+///
+/// # Arguments
+/// - `&[u8]` - Uncompressed strip bytes containing whole rows of `row_bytes`.
+/// - `usize` - Byte width of one row.
+///
+/// # Returns
+/// `(Vec<u8>, Vec<usize>)` - Concatenated PackBits row bytes and per-row encoded lengths.
+fn encode_packbits_strip(strip: &[u8], row_bytes: usize) -> (Vec<u8>, Vec<usize>) {
+    let row_count: usize = strip.len() / row_bytes;
+    let mut buf: Vec<u8> = Vec::with_capacity(strip.len() + (strip.len() >> 6) + row_count * 2);
+    let mut lens: Vec<usize> = Vec::with_capacity(row_count);
+    for row in strip.chunks_exact(row_bytes) {
+        let start: usize = buf.len();
+        encode_packbits_row_into(row, &mut buf);
+        lens.push(buf.len() - start);
+    }
+    (buf, lens)
+}
+
+/// Append one PackBits-compressed PSD row directly into `output`.
 ///
 /// # Arguments
 /// - `&[u8]` - Uncompressed row bytes.
+/// - `&mut Vec<u8>` - Destination byte buffer.
 ///
 /// # Returns
-/// `Vec<u8>` - PackBits row bytes.
-fn encode_packbits_row(row: &[u8]) -> Vec<u8> {
+/// `()` - Appends PackBits literal and repeat packets in place.
+fn encode_packbits_row_into(row: &[u8], output: &mut Vec<u8>) {
     let len: usize = row.len();
-    let mut output: Vec<u8> = Vec::with_capacity(len + (len >> 6) + 4);
     let mut position: usize = 0;
     while position < len {
         let b0: u8 = row[position];
@@ -2294,7 +2511,6 @@ fn encode_packbits_row(row: &[u8]) -> Vec<u8> {
         output.push((literal.len() - 1) as u8);
         output.extend_from_slice(literal);
     }
-    output
 }
 
 /// Append a padded ASCII or UTF-8 Pascal layer name.

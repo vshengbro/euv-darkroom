@@ -764,6 +764,46 @@ impl ColorMath {
         Self::oklab_to_linear([lch[0], lch[1] * cos_h, lch[1] * sin_h])
     }
 
+    /// Convert a slice of linear sRGB colors to polar OKLCh `[L, C, H_deg(0..360)]` in parallel.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 3]]` - Source linear sRGB slice.
+    /// - `&mut [[f32; 3]]` - Destination polar OKLCh slice.
+    pub fn linear_to_oklch_batch(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+        let len: usize = src.len().min(dst.len());
+        if len >= COLOR_PAR_THRESHOLD {
+            src[..len]
+                .par_chunks(COLOR_PAR_CHUNK)
+                .zip(dst[..len].par_chunks_mut(COLOR_PAR_CHUNK))
+                .for_each(|(s_c, d_c): (&[[f32; 3]], &mut [[f32; 3]])| {
+                    linear_to_oklch_chunk(s_c, d_c);
+                });
+        } else {
+            linear_to_oklch_chunk(&src[..len], &mut dst[..len]);
+        }
+    }
+
+    /// Convert a slice of polar OKLCh `[L, C, H_deg]` colors back to linear sRGB in parallel.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 3]]` - Source polar OKLCh slice.
+    /// - `&mut [[f32; 3]]` - Destination linear sRGB slice.
+    pub fn oklch_to_linear_batch(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+        let len: usize = src.len().min(dst.len());
+        if len >= COLOR_PAR_THRESHOLD {
+            src[..len]
+                .par_chunks(COLOR_PAR_CHUNK)
+                .zip(dst[..len].par_chunks_mut(COLOR_PAR_CHUNK))
+                .for_each(|(s_c, d_c): (&[[f32; 3]], &mut [[f32; 3]])| {
+                    oklch_to_linear_chunk(s_c, d_c);
+                });
+        } else {
+            oklch_to_linear_chunk(&src[..len], &mut dst[..len]);
+        }
+    }
+
     /// Convert CIE Lab `(L*, a*, b*)` to polar CIE LCh `[L*, C*, H_deg(0..360)]`.
     ///
     /// # Arguments
@@ -1098,7 +1138,55 @@ impl ColorMath {
         if !sum.is_finite() || sum <= 1.0e-7 {
             return D65_XY;
         }
-        [xyz[0] / sum, xyz[1] / sum]
+        let cx: f32 = xyz[0] / sum;
+        let cy: f32 = xyz[1] / sum;
+        if cx.is_finite() && cy.is_finite() {
+            [cx, cy]
+        } else {
+            D65_XY
+        }
+    }
+
+    /// Convert a slice of linear sRGB colors to CIE 1931 `[x, y]` chromaticity coordinates in parallel.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[[f32; 3]]` - Source linear sRGB slice.
+    /// - `&mut [[f32; 2]]` - Destination CIE 1931 `[x, y]` slice.
+    pub fn cie_1931_xy_slice(rgb: &[[f32; 3]], out: &mut [[f32; 2]]) {
+        let len: usize = rgb.len().min(out.len());
+        if len >= COLOR_PAR_THRESHOLD {
+            rgb[..len]
+                .par_chunks(COLOR_PAR_CHUNK)
+                .zip(out[..len].par_chunks_mut(COLOR_PAR_CHUNK))
+                .for_each(|(s_c, d_c): (&[[f32; 3]], &mut [[f32; 2]])| {
+                    cie_1931_xy_chunk(s_c, d_c);
+                });
+        } else {
+            cie_1931_xy_chunk(&rgb[..len], &mut out[..len]);
+        }
+    }
+
+    /// Evaluate the normalized linear sRGB color (`max_channel == 1.0`) of a Planckian blackbody radiator at `kelvin`.
+    ///
+    /// # Arguments
+    ///
+    /// - `f32` - Correlated color temperature in Kelvin (`1667..=25000`; non-finite defaults to `6504` K).
+    ///
+    /// # Returns
+    ///
+    /// - `[f32; 3]` - Clamped linear sRGB color normalized so its brightest channel equals `1.0`.
+    pub fn blackbody_rgb(kelvin: f32) -> [f32; 3] {
+        let safe_k: f32 = if kelvin.is_finite() { kelvin } else { 6504.0 };
+        let xyz: [f32; 3] = Self::planckian_white_xyz(safe_k, 0.0);
+        let rgb: [f32; 3] = mat3_mul(XYZ_TO_SRGB, xyz);
+        let clamped: [f32; 3] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        let peak: f32 = clamped[0].max(clamped[1]).max(clamped[2]);
+        if !peak.is_finite() || peak <= 1.0e-7 {
+            [1.0, 1.0, 1.0]
+        } else {
+            [clamped[0] / peak, clamped[1] / peak, clamped[2] / peak]
+        }
     }
 
     /// Estimate correlated color temperature in Kelvin from CIE 1931 `[x, y]` chromaticity.
@@ -1172,6 +1260,59 @@ impl ColorMath {
                 });
         } else {
             sample_lut_3d_tetrahedral_chunk(lut_exact, size, pixels);
+        }
+    }
+
+    /// Apply a row-major 3x3 linear color matrix across RGBA pixels in parallel, preserving alpha bit-for-bit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice transformed in place.
+    /// - `[[f32; 3]; 3]` - Row-major 3x3 color matrix applied to RGB channels.
+    pub fn apply_matrix_3x3_rgba_slice(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]) {
+        if pixels.len() >= COLOR_PAR_THRESHOLD {
+            pixels
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .for_each(|chunk: &mut [[f32; 4]]| {
+                    apply_matrix_3x3_rgba_chunk(chunk, matrix);
+                });
+        } else {
+            apply_matrix_3x3_rgba_chunk(pixels, matrix);
+        }
+    }
+
+    /// Apply per-channel linearly interpolated 1D shaper/tone LUTs across RGBA pixels in parallel, preserving alpha.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [[f32; 4]]` - Mutable RGBA pixel slice transformed in place.
+    /// - `&[f32]` - Red channel 1D lookup table (empty leaves channel unchanged; 1 entry sets constant).
+    /// - `&[f32]` - Green channel 1D lookup table.
+    /// - `&[f32]` - Blue channel 1D lookup table.
+    /// - `f32` - Inclusive lower domain bound mapped to LUT index `0`.
+    /// - `f32` - Inclusive upper domain bound mapped to LUT last index (must exceed `domain_min`).
+    pub fn apply_tone_lut_1d_rgba_slice(
+        pixels: &mut [[f32; 4]],
+        lut_r: &[f32],
+        lut_g: &[f32],
+        lut_b: &[f32],
+        domain_min: f32,
+        domain_max: f32,
+    ) {
+        let valid_bounds: bool =
+            domain_min.is_finite() && domain_max.is_finite() && domain_max > domain_min;
+        if !valid_bounds || pixels.is_empty() {
+            return;
+        }
+        let domain: (f64, f64) = (f64::from(domain_min), f64::from(domain_max));
+        if pixels.len() >= COLOR_PAR_THRESHOLD {
+            pixels
+                .par_chunks_mut(COLOR_PAR_CHUNK)
+                .for_each(|chunk: &mut [[f32; 4]]| {
+                    apply_tone_lut_1d_rgba_chunk(chunk, lut_r, lut_g, lut_b, domain);
+                });
+        } else {
+            apply_tone_lut_1d_rgba_chunk(pixels, lut_r, lut_g, lut_b, domain);
         }
     }
 }

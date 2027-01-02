@@ -81,6 +81,14 @@ pub(crate) fn deconvolve_rl(
                 let est_slice: &[f32] = &est[start..start + len];
                 for i in 0..len {
                     let src: [f32; 4] = src_slice[i];
+                    let finite_src: bool = src[0].is_finite()
+                        && src[1].is_finite()
+                        && src[2].is_finite()
+                        && src[3].is_finite();
+                    if !finite_src {
+                        dst_chunk[i] = [0.0; 4];
+                        continue;
+                    }
                     let orig_y: f32 = obs_slice[i];
                     if src[3] <= 0.0 || orig_y <= FLOOR_EPSILON {
                         continue;
@@ -140,10 +148,17 @@ pub(crate) fn deconvolve_rl(
                 let eg: &[f32] = &eg_all[start..start + len];
                 let eb: &[f32] = &eb_all[start..start + len];
                 for i in 0..len {
-                    if src_slice[i][3] > 0.0 {
+                    let src: [f32; 4] = src_slice[i];
+                    let rgb_bad: bool =
+                        !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite());
+                    if !src[3].is_finite() {
+                        dst_chunk[i] = [0.0; 4];
+                    } else if src[3] > 0.0 {
                         dst_chunk[i][0] = er[i].max(0.0);
                         dst_chunk[i][1] = eg[i].max(0.0);
                         dst_chunk[i][2] = eb[i].max(0.0);
+                    } else if rgb_bad {
+                        dst_chunk[i] = [0.0, 0.0, 0.0, src[3]];
                     }
                 }
             },

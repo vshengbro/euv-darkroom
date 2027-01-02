@@ -1619,9 +1619,14 @@ pub(crate) fn working_space_from_srgb_matrix(space: WorkingColorSpace) -> [[f32;
 ///
 /// - `f32` - Tone-mapped AP1 channel value.
 pub(crate) fn aces_rrt_odt_channel(value: f32) -> f32 {
-    let v: f32 = value.max(0.0);
-    let a: f32 = v * (v + 0.024_578_6) - 0.000_090_537;
-    let b: f32 = v * (0.983_729 * v + 0.432_951) + 0.238_081;
+    if value.is_nan() || value <= 0.0 {
+        return 0.0;
+    }
+    if value >= 1.0e18 {
+        return 1.0 / 0.983_729;
+    }
+    let a: f32 = value * (value + 0.024_578_6) - 0.000_090_537;
+    let b: f32 = value * (0.983_729 * value + 0.432_951) + 0.238_081;
     a / b
 }
 
@@ -1729,12 +1734,15 @@ pub(crate) fn sample_lut_3d_tetrahedral_inner(
     }
     let max_cell: usize = size - 2;
     let scale: f32 = (size - 1) as f32;
-    let rf: f32 = rgb[0].clamp(0.0, 1.0) * scale;
-    let gf: f32 = rgb[1].clamp(0.0, 1.0) * scale;
-    let bf: f32 = rgb[2].clamp(0.0, 1.0) * scale;
-    let r0: usize = (rf.floor() as usize).min(max_cell);
-    let g0: usize = (gf.floor() as usize).min(max_cell);
-    let b0: usize = (bf.floor() as usize).min(max_cell);
+    let r_in: f32 = if rgb[0] > 0.0 { rgb[0].min(1.0) } else { 0.0 };
+    let g_in: f32 = if rgb[1] > 0.0 { rgb[1].min(1.0) } else { 0.0 };
+    let b_in: f32 = if rgb[2] > 0.0 { rgb[2].min(1.0) } else { 0.0 };
+    let rf: f32 = r_in * scale;
+    let gf: f32 = g_in * scale;
+    let bf: f32 = b_in * scale;
+    let r0: usize = (rf as usize).min(max_cell);
+    let g0: usize = (gf as usize).min(max_cell);
+    let b0: usize = (bf as usize).min(max_cell);
     let dr: f32 = rf - r0 as f32;
     let dg: f32 = gf - g0 as f32;
     let db: f32 = bf - b0 as f32;
@@ -1831,4 +1839,417 @@ pub(crate) fn sample_lut_3d_tetrahedral_chunk(
         px[1] = c000[1] + w1 * (v1[1] - c000[1]) + w2 * (v2[1] - v1[1]) + w3 * (c111[1] - v2[1]);
         px[2] = c000[2] + w1 * (v1[2] - c000[2]) + w2 * (v2[2] - v1[2]) + w3 * (c111[2] - v2[2]);
     }
+}
+
+/// Return the cached 4097-entry `(cos, sin)` lookup table over `[0, 360]` degrees for batch OKLCh decode.
+///
+/// # Returns
+///
+/// - `&'static [(f32, f32); OKLCH_TRIG_LEN]` - Precomputed `(cos_h, sin_h)` entries.
+fn oklch_trig_lut() -> &'static [(f32, f32); OKLCH_TRIG_LEN] {
+    OKLCH_TRIG_LUT
+        .get_or_init(|| {
+            let mut entries: Box<[(f32, f32); OKLCH_TRIG_LEN]> =
+                Box::new([(0.0, 0.0); OKLCH_TRIG_LEN]);
+            let step: f64 = 2.0 * consts::PI / OKLCH_TRIG_BUCKETS as f64;
+            for (i, slot) in entries.iter_mut().enumerate() {
+                let (s, c): (f64, f64) = (step * i as f64).sin_cos();
+                *slot = (c as f32, s as f32);
+            }
+            entries[OKLCH_TRIG_BUCKETS] = (1.0, 0.0);
+            entries
+        })
+        .as_ref()
+}
+
+/// Convert a chunk of linear sRGB triplets to CIE 1931 `[x, y]` chromaticity coordinates in 4-wide planar SIMD.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Input linear sRGB slice.
+/// - `&mut [[f32; 2]]` - Output CIE 1931 `[x, y]` slice.
+pub(crate) fn cie_1931_xy_chunk(rgb: &[[f32; 3]], out: &mut [[f32; 2]]) {
+    let m00: f32 = SRGB_TO_XYZ[0][0];
+    let m01: f32 = SRGB_TO_XYZ[0][1];
+    let m02: f32 = SRGB_TO_XYZ[0][2];
+    let m10: f32 = SRGB_TO_XYZ[1][0];
+    let m11: f32 = SRGB_TO_XYZ[1][1];
+    let m12: f32 = SRGB_TO_XYZ[1][2];
+    let m20: f32 = SRGB_TO_XYZ[2][0];
+    let m21: f32 = SRGB_TO_XYZ[2][1];
+    let m22: f32 = SRGB_TO_XYZ[2][2];
+    let (src_q, src_rem): (&[[[f32; 3]; 4]], &[[f32; 3]]) = rgb.as_chunks::<4>();
+    let (dst_q, dst_rem): (&mut [[[f32; 2]; 4]], &mut [[f32; 2]]) = out.as_chunks_mut::<4>();
+    for (s_q, d_q) in src_q.iter().zip(dst_q.iter_mut()) {
+        let r: [f32; 4] = [s_q[0][0], s_q[1][0], s_q[2][0], s_q[3][0]];
+        let g: [f32; 4] = [s_q[0][1], s_q[1][1], s_q[2][1], s_q[3][1]];
+        let b: [f32; 4] = [s_q[0][2], s_q[1][2], s_q[2][2], s_q[3][2]];
+        let mut ox: [f32; 4] = [0.0; 4];
+        let mut oy: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            let x: f32 = m00 * r[i] + m01 * g[i] + m02 * b[i];
+            let y: f32 = m10 * r[i] + m11 * g[i] + m12 * b[i];
+            let z: f32 = m20 * r[i] + m21 * g[i] + m22 * b[i];
+            let sum: f32 = x + y + z;
+            let ok: bool = sum.abs() <= f32::MAX && sum > 1.0e-7;
+            let inv: f32 = if ok { 1.0 / sum } else { 0.0 };
+            let cx: f32 = x * inv;
+            let cy: f32 = y * inv;
+            let valid: bool = ok && cx.abs() <= f32::MAX && cy.abs() <= f32::MAX;
+            ox[i] = if valid { cx } else { D65_XY[0] };
+            oy[i] = if valid { cy } else { D65_XY[1] };
+        }
+        d_q[0] = [ox[0], oy[0]];
+        d_q[1] = [ox[1], oy[1]];
+        d_q[2] = [ox[2], oy[2]];
+        d_q[3] = [ox[3], oy[3]];
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        *d = ColorMath::cie_1931_xy(*s);
+    }
+}
+
+/// Convert one OKLab triplet to polar OKLCh `[L, C, H_deg(0..360)]` using range-reduced `atan2`.
+///
+/// # Arguments
+///
+/// - `[f32; 3]` - OKLab triplet `[L, a, b]`.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Polar OKLCh triplet `[L, C, H_deg]`.
+fn oklab_to_oklch_fast(lab: [f32; 3]) -> [f32; 3] {
+    let a: f32 = lab[1];
+    let b: f32 = lab[2];
+    let peak: f32 = a.abs().max(b.abs());
+    let c: f32 = if peak.is_finite() && peak < 1.0e18 {
+        (a * a + b * b).sqrt()
+    } else {
+        a.hypot(b)
+    };
+    let h: f32 = if !c.is_finite() || c <= 1.0e-7 {
+        0.0
+    } else {
+        fast_atan2_deg_pos(f64::from(b), f64::from(a)) as f32
+    };
+    [lab[0], c, h]
+}
+
+/// Convert a contiguous slice of linear sRGB triplets to polar OKLCh `[L, C, H_deg]` in 4-pixel quads.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Source linear sRGB slice.
+/// - `&mut [[f32; 3]]` - Destination OKLCh slice.
+pub(crate) fn linear_to_oklch_chunk(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+    let (src_q, src_rem): (&[[[f32; 3]; 4]], &[[f32; 3]]) = src.as_chunks::<4>();
+    let (dst_q, dst_rem): (&mut [[[f32; 3]; 4]], &mut [[f32; 3]]) = dst.as_chunks_mut::<4>();
+    for (s_q, d_q) in src_q.iter().zip(dst_q.iter_mut()) {
+        let r: [f32; 4] = [s_q[0][0], s_q[1][0], s_q[2][0], s_q[3][0]];
+        let g: [f32; 4] = [s_q[0][1], s_q[1][1], s_q[2][1], s_q[3][1]];
+        let b: [f32; 4] = [s_q[0][2], s_q[1][2], s_q[2][2], s_q[3][2]];
+        let mut l: [f32; 4] = [0.0; 4];
+        let mut m: [f32; 4] = [0.0; 4];
+        let mut s: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            l[i] = 0.412_221_46 * r[i] + 0.536_332_55 * g[i] + 0.051_445_995 * b[i];
+            m[i] = 0.211_903_5 * r[i] + 0.680_699_5 * g[i] + 0.107_396_96 * b[i];
+            s[i] = 0.088_302_46 * r[i] + 0.281_718_84 * g[i] + 0.629_978_7 * b[i];
+        }
+        let l_: [f32; 4] = fast_cbrt_quad(l);
+        let m_: [f32; 4] = fast_cbrt_quad(m);
+        let s_: [f32; 4] = fast_cbrt_quad(s);
+        for i in 0..4 {
+            let out_l: f32 = 0.210_454_26 * l_[i] + 0.793_617_8 * m_[i] - 0.004_072_047 * s_[i];
+            let out_a: f32 = 1.977_998_5 * l_[i] - 2.428_592_2 * m_[i] + 0.450_593_7 * s_[i];
+            let out_b: f32 = 0.025_904_037 * l_[i] + 0.782_771_77 * m_[i] - 0.808_675_77 * s_[i];
+            d_q[i] = oklab_to_oklch_fast([out_l, out_a, out_b]);
+        }
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        *d = oklab_to_oklch_fast(linear_to_oklab_fast(*s));
+    }
+}
+
+/// Evaluate `(cos(h_deg), sin(h_deg))` via the cached 4097-entry L1 LUT with exact fallback on non-finite angles.
+///
+/// # Arguments
+///
+/// - `&[(f32, f32); OKLCH_TRIG_LEN]` - Precomputed `(cos, sin)` lookup table.
+/// - `f32` - Hue angle in degrees.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Pair `(cos_h, sin_h)`.
+fn sample_oklch_cos_sin(lut: &[(f32, f32); OKLCH_TRIG_LEN], h_deg: f32) -> (f32, f32) {
+    let wrapped: f32 = if (0.0..360.0).contains(&h_deg) {
+        h_deg
+    } else if h_deg.is_finite() {
+        h_deg.rem_euclid(360.0)
+    } else {
+        let (s, c): (f32, f32) = h_deg.to_radians().sin_cos();
+        return (c, s);
+    };
+    let scaled: f32 = wrapped * OKLCH_TRIG_SCALE;
+    let idx: usize = (scaled as usize).min(OKLCH_TRIG_BUCKETS - 1);
+    let frac: f32 = scaled - idx as f32;
+    let (c0, s0): (f32, f32) = lut[idx];
+    let (c1, s1): (f32, f32) = lut[idx + 1];
+    (c0 + (c1 - c0) * frac, s0 + (s1 - s0) * frac)
+}
+
+/// Convert a contiguous slice of polar OKLCh `[L, C, H_deg]` triplets back to linear sRGB in 4-pixel quads.
+///
+/// # Arguments
+///
+/// - `&[[f32; 3]]` - Source polar OKLCh slice.
+/// - `&mut [[f32; 3]]` - Destination linear sRGB slice.
+pub(crate) fn oklch_to_linear_chunk(src: &[[f32; 3]], dst: &mut [[f32; 3]]) {
+    let lut: &'static [(f32, f32); OKLCH_TRIG_LEN] = oklch_trig_lut();
+    let (src_q, src_rem): (&[[[f32; 3]; 4]], &[[f32; 3]]) = src.as_chunks::<4>();
+    let (dst_q, dst_rem): (&mut [[[f32; 3]; 4]], &mut [[f32; 3]]) = dst.as_chunks_mut::<4>();
+    for (s_q, d_q) in src_q.iter().zip(dst_q.iter_mut()) {
+        let mut ll: [f32; 4] = [0.0; 4];
+        let mut aa: [f32; 4] = [0.0; 4];
+        let mut bb: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            let (cos_h, sin_h): (f32, f32) = sample_oklch_cos_sin(lut, s_q[i][2]);
+            ll[i] = s_q[i][0];
+            aa[i] = s_q[i][1] * cos_h;
+            bb[i] = s_q[i][1] * sin_h;
+        }
+        let mut out_r: [f32; 4] = [0.0; 4];
+        let mut out_g: [f32; 4] = [0.0; 4];
+        let mut out_b: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            let l_: f32 = ll[i] + 0.396_337_78 * aa[i] + 0.215_803_76 * bb[i];
+            let m_: f32 = ll[i] - 0.105_561_346 * aa[i] - 0.063_854_17 * bb[i];
+            let s_: f32 = ll[i] - 0.089_484_18 * aa[i] - 1.291_485_5 * bb[i];
+            let l: f32 = l_ * l_ * l_;
+            let m: f32 = m_ * m_ * m_;
+            let s: f32 = s_ * s_ * s_;
+            out_r[i] = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s;
+            out_g[i] = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
+            out_b[i] = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+        }
+        d_q[0] = [out_r[0], out_g[0], out_b[0]];
+        d_q[1] = [out_r[1], out_g[1], out_b[1]];
+        d_q[2] = [out_r[2], out_g[2], out_b[2]];
+        d_q[3] = [out_r[3], out_g[3], out_b[3]];
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        let (cos_h, sin_h): (f32, f32) = sample_oklch_cos_sin(lut, s[2]);
+        *d = oklab_to_linear_fast([s[0], s[1] * cos_h, s[1] * sin_h]);
+    }
+}
+
+/// Apply a row-major 3x3 linear color matrix across an RGBA chunk in 4-pixel planar quads, preserving alpha.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `[[f32; 3]; 3]` - Row-major 3x3 color transform matrix.
+pub(crate) fn apply_matrix_3x3_rgba_chunk(pixels: &mut [[f32; 4]], matrix: [[f32; 3]; 3]) {
+    let m00: f32 = matrix[0][0];
+    let m01: f32 = matrix[0][1];
+    let m02: f32 = matrix[0][2];
+    let m10: f32 = matrix[1][0];
+    let m11: f32 = matrix[1][1];
+    let m12: f32 = matrix[1][2];
+    let m20: f32 = matrix[2][0];
+    let m21: f32 = matrix[2][1];
+    let m22: f32 = matrix[2][2];
+    let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+    for q in quads.iter_mut() {
+        let r: [f32; 4] = [q[0][0], q[1][0], q[2][0], q[3][0]];
+        let g: [f32; 4] = [q[0][1], q[1][1], q[2][1], q[3][1]];
+        let b: [f32; 4] = [q[0][2], q[1][2], q[2][2], q[3][2]];
+        let mut nr: [f32; 4] = [0.0; 4];
+        let mut ng: [f32; 4] = [0.0; 4];
+        let mut nb: [f32; 4] = [0.0; 4];
+        for i in 0..4 {
+            nr[i] = m00 * r[i] + m01 * g[i] + m02 * b[i];
+            ng[i] = m10 * r[i] + m11 * g[i] + m12 * b[i];
+            nb[i] = m20 * r[i] + m21 * g[i] + m22 * b[i];
+        }
+        q[0][0] = nr[0];
+        q[0][1] = ng[0];
+        q[0][2] = nb[0];
+        q[1][0] = nr[1];
+        q[1][1] = ng[1];
+        q[1][2] = nb[1];
+        q[2][0] = nr[2];
+        q[2][1] = ng[2];
+        q[2][2] = nb[2];
+        q[3][0] = nr[3];
+        q[3][1] = ng[3];
+        q[3][2] = nb[3];
+    }
+    for px in rem.iter_mut() {
+        let r: f32 = px[0];
+        let g: f32 = px[1];
+        let b: f32 = px[2];
+        px[0] = m00 * r + m01 * g + m02 * b;
+        px[1] = m10 * r + m11 * g + m12 * b;
+        px[2] = m20 * r + m21 * g + m22 * b;
+    }
+}
+
+/// Evaluate one linearly interpolated 1D shaper LUT sample over `[domain_min, domain_max]` with NaN/Inf clamping.
+///
+/// # Arguments
+///
+/// - `&[f32]` - 1D lookup table slice (`len >= 2`).
+/// - `f32` - Input scalar channel value.
+/// - `f64` - Finite lower domain bound.
+/// - `f64` - Finite upper domain bound (`domain_max > domain_min`).
+/// - `f64` - Precomputed `(lut.len() - 1) / (domain_max - domain_min)`.
+///
+/// # Returns
+///
+/// - `f32` - Linearly interpolated LUT output clamped to endpoint entries.
+fn sample_tone_lut_1d_val(lut: &[f32], v: f32, d_min: f64, d_max: f64, scale: f64) -> f32 {
+    let v_d: f64 = f64::from(v);
+    if v_d.is_nan() || v_d <= d_min {
+        return lut[0];
+    }
+    if v_d >= d_max {
+        return lut[lut.len() - 1];
+    }
+    let pos: f64 = (v_d - d_min) * scale;
+    let idx: usize = (pos as usize).min(lut.len() - 2);
+    let frac: f64 = (pos - idx as f64).clamp(0.0, 1.0);
+    let y0: f64 = f64::from(lut[idx]);
+    let y1: f64 = f64::from(lut[idx + 1]);
+    (y0 + (y1 - y0) * frac) as f32
+}
+
+/// Apply a single optional 1D shaper LUT channel across an RGBA chunk handling empty and 1-entry tables.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `usize` - Channel index (`0..3`).
+/// - `&[f32]` - Channel lookup table slice.
+/// - `f64` - Lower domain bound.
+/// - `f64` - Upper domain bound.
+fn apply_tone_lut_1d_channel(
+    pixels: &mut [[f32; 4]],
+    ch: usize,
+    lut: &[f32],
+    d_min: f64,
+    d_max: f64,
+) {
+    if lut.is_empty() {
+        return;
+    }
+    if lut.len() == 1 {
+        let constant: f32 = lut[0];
+        for px in pixels.iter_mut() {
+            px[ch] = constant;
+        }
+        return;
+    }
+    let scale: f64 = (lut.len() - 1) as f64 / (d_max - d_min);
+    for px in pixels.iter_mut() {
+        px[ch] = sample_tone_lut_1d_val(lut, px[ch], d_min, d_max, scale);
+    }
+}
+
+/// Apply per-channel 1D interpolated shaper LUTs across an RGBA chunk, preserving alpha bit-for-bit.
+///
+/// # Arguments
+///
+/// - `&mut [[f32; 4]]` - Mutable RGBA pixel chunk.
+/// - `&[f32]` - Red channel 1D LUT.
+/// - `&[f32]` - Green channel 1D LUT.
+/// - `&[f32]` - Blue channel 1D LUT.
+/// - `(f64, f64)` - Validated `(domain_min, domain_max)` bounds.
+pub(crate) fn apply_tone_lut_1d_rgba_chunk(
+    pixels: &mut [[f32; 4]],
+    lut_r: &[f32],
+    lut_g: &[f32],
+    lut_b: &[f32],
+    domain: (f64, f64),
+) {
+    let (d_min, d_max): (f64, f64) = domain;
+    if lut_r.len() >= 2 && lut_g.len() >= 2 && lut_b.len() >= 2 {
+        let span: f64 = d_max - d_min;
+        let inv_span: f64 = 1.0 / span;
+        let scale_r: f64 = (lut_r.len() - 1) as f64 * inv_span;
+        let scale_g: f64 = (lut_g.len() - 1) as f64 * inv_span;
+        let scale_b: f64 = (lut_b.len() - 1) as f64 * inv_span;
+        let domain_ok: bool = (1.0e-18..=1.0e18).contains(&span) && d_min.abs() <= 1.0e18;
+        let scales_ok: bool = scale_r <= 1.0e18 && scale_g <= 1.0e18 && scale_b <= 1.0e18;
+        let use_f32: bool = domain_ok && scales_ok;
+        if use_f32 {
+            let dmin_f: f32 = d_min as f32;
+            let dmax_f: f32 = d_max as f32;
+            let sr: f32 = scale_r as f32;
+            let sg: f32 = scale_g as f32;
+            let sb: f32 = scale_b as f32;
+            let max_r: usize = lut_r.len() - 2;
+            let max_g: usize = lut_g.len() - 2;
+            let max_b: usize = lut_b.len() - 2;
+            let last_r: f32 = lut_r[lut_r.len() - 1];
+            let last_g: f32 = lut_g[lut_g.len() - 1];
+            let last_b: f32 = lut_b[lut_b.len() - 1];
+            let first_r: f32 = lut_r[0];
+            let first_g: f32 = lut_g[0];
+            let first_b: f32 = lut_b[0];
+            let (quads, rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) = pixels.as_chunks_mut::<4>();
+            for q in quads.iter_mut() {
+                for px in q.iter_mut() {
+                    let vr: f32 = px[0];
+                    px[0] = if vr >= dmax_f {
+                        last_r
+                    } else if vr > dmin_f {
+                        let pos: f32 = (vr - dmin_f) * sr;
+                        let idx: usize = (pos as usize).min(max_r);
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
+                        lut_r[idx] + (lut_r[idx + 1] - lut_r[idx]) * frac
+                    } else {
+                        first_r
+                    };
+                    let vg: f32 = px[1];
+                    px[1] = if vg >= dmax_f {
+                        last_g
+                    } else if vg > dmin_f {
+                        let pos: f32 = (vg - dmin_f) * sg;
+                        let idx: usize = (pos as usize).min(max_g);
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
+                        lut_g[idx] + (lut_g[idx + 1] - lut_g[idx]) * frac
+                    } else {
+                        first_g
+                    };
+                    let vb: f32 = px[2];
+                    px[2] = if vb >= dmax_f {
+                        last_b
+                    } else if vb > dmin_f {
+                        let pos: f32 = (vb - dmin_f) * sb;
+                        let idx: usize = (pos as usize).min(max_b);
+                        let frac: f32 = (pos - idx as f32).clamp(0.0, 1.0);
+                        lut_b[idx] + (lut_b[idx + 1] - lut_b[idx]) * frac
+                    } else {
+                        first_b
+                    };
+                }
+            }
+            for px in rem.iter_mut() {
+                px[0] = sample_tone_lut_1d_val(lut_r, px[0], d_min, d_max, scale_r);
+                px[1] = sample_tone_lut_1d_val(lut_g, px[1], d_min, d_max, scale_g);
+                px[2] = sample_tone_lut_1d_val(lut_b, px[2], d_min, d_max, scale_b);
+            }
+        } else {
+            for px in pixels.iter_mut() {
+                px[0] = sample_tone_lut_1d_val(lut_r, px[0], d_min, d_max, scale_r);
+                px[1] = sample_tone_lut_1d_val(lut_g, px[1], d_min, d_max, scale_g);
+                px[2] = sample_tone_lut_1d_val(lut_b, px[2], d_min, d_max, scale_b);
+            }
+        }
+        return;
+    }
+    apply_tone_lut_1d_channel(pixels, 0, lut_r, d_min, d_max);
+    apply_tone_lut_1d_channel(pixels, 1, lut_g, d_min, d_max);
+    apply_tone_lut_1d_channel(pixels, 2, lut_b, d_min, d_max);
 }

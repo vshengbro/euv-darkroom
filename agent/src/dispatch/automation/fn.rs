@@ -28,14 +28,99 @@ pub(crate) fn dispatch_automation(
     }
 }
 
-/// Applies a multi-step pipeline across a list of local input files and exports results into `output_dir`.
+/// Allocates collision-free sandbox-validated output file paths for batch items in input order.
+///
+/// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy for write-path validation.
+/// - `&Path` - Validated output directory path.
+/// - `&[String]` - Ordered input file paths.
+/// - `&str` - Optional filename suffix appended before the extension.
+/// - `&str` - Lowercase target export extension.
+///
+/// # Returns
+/// `Result<Vec<String>, String>` - Unique validated output paths aligned 1:1 with `inputs`.
+pub(crate) fn allocate_batch_output_paths(
+    sandbox: &AgentSandboxConfig,
+    out_dir: &Path,
+    inputs: &[String],
+    suffix: &str,
+    export_fmt: &str,
+) -> Result<Vec<String>, String> {
+    let mut output_paths: Vec<String> = Vec::with_capacity(inputs.len());
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for input_path in inputs {
+        let stem: String = Path::new(input_path)
+            .file_stem()
+            .and_then(|s: &OsStr| s.to_str())
+            .filter(|s: &&str| !s.is_empty())
+            .unwrap_or(DEFAULT_BATCH_STEM)
+            .to_string();
+        let mut candidate_name: String = format!("{stem}{suffix}.{export_fmt}");
+        let mut disambig: usize = 2;
+        while seen_names.contains(&candidate_name.to_ascii_lowercase()) {
+            candidate_name = format!("{stem}_{disambig}{suffix}.{export_fmt}");
+            disambig += 1;
+        }
+        seen_names.insert(candidate_name.to_ascii_lowercase());
+        let output_file: PathBuf = out_dir.join(candidate_name);
+        let output_path_str: String = output_file.to_string_lossy().to_string();
+        let _: PathBuf = sandbox.validate_write_path(&output_path_str)?;
+        output_paths.push(output_path_str);
+    }
+    Ok(output_paths)
+}
+
+/// Executes indexed batch items either sequentially or across a bounded Rayon thread pool in exact input order.
+///
+/// # Arguments
+/// - `&[String]` - Validated input file paths.
+/// - `&[String]` - Validated output file paths matching `inputs`.
+/// - `usize` - Requested worker concurrency (`1..=32`).
+/// - `F` - Per-item thread-safe worker closure returning `(input, output, outcome, elapsed_ms)`.
+///
+/// # Returns
+/// `Vec<(String, String, Result<u64, String>, f64)>` - Deterministic ordered per-item results.
+pub(crate) fn run_batch_workers<F>(
+    inputs: &[String],
+    outputs: &[String],
+    concurrency: usize,
+    worker_fn: F,
+) -> Vec<(String, String, Result<u64, String>, f64)>
+where
+    F: Fn(usize, &str, &str) -> (String, String, Result<u64, String>, f64) + Sync,
+{
+    let total: usize = inputs.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    if concurrency > 1 && total > 1 {
+        let threads: usize = concurrency.min(total);
+        if let Ok(pool) = ThreadPoolBuilder::new().num_threads(threads).build() {
+            return pool.install(|| {
+                (0..total)
+                    .into_par_iter()
+                    .map(|idx: usize| worker_fn(idx, &inputs[idx], &outputs[idx]))
+                    .collect()
+            });
+        }
+        return (0..total)
+            .into_par_iter()
+            .map(|idx: usize| worker_fn(idx, &inputs[idx], &outputs[idx]))
+            .collect();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _: usize = concurrency;
+    (0..total)
+        .map(|idx: usize| worker_fn(idx, &inputs[idx], &outputs[idx]))
+        .collect()
+}
+
+/// Applies a multi-step pipeline across local input files with optional Rayon concurrency and telemetry.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
-/// - `&Value` - Batch arguments (`inputs`, `output_dir`, `steps`, `export_format`, `export_options`, `continue_on_error`, `suffix`).
+/// - `&Value` - Batch arguments (`inputs`, `output_dir`, `steps`, `export_format`, `export_options`, `continue_on_error`, `suffix`, `concurrency`).
 ///
 /// # Returns
-/// `Result<(Option<String>, u64, Value), String>` - Batch summary and per-file outcomes.
+/// `Result<(Option<String>, u64, Value), String>` - Batch summary, telemetry and ordered per-file outcomes.
 fn batch_run(
     engine: &mut AgentEngine,
     args: &Value,
@@ -68,100 +153,222 @@ fn batch_run(
     let export_opts: Option<Value> = args.get(K_EXPORT_OPTIONS).cloned();
     let continue_on_error: bool = opt_bool(args, K_CONTINUE_ON_ERROR, false);
     let suffix: &str = opt_str(args, K_SUFFIX).unwrap_or("");
+    let concurrency: usize = opt_u32(args, K_CONCURRENCY, 1).clamp(1, 32) as usize;
     let total: usize = inputs.len();
+    let output_paths: Vec<String> =
+        allocate_batch_output_paths(engine.get_sandbox(), &out_dir, &inputs, suffix, &export_fmt)?;
+    let batch_start: BenchTimer = bench_start();
     let mut succeeded: usize = 0;
     let mut failed: usize = 0;
+    let mut sum_item_ms: f64 = 0.0;
     let mut items: Vec<Value> = Vec::with_capacity(total);
-    let prev_active: Option<String> = engine.active_session().map(str::to_string);
-    let saved_progress_token: Option<Value> = engine.progress_token().cloned();
-    for (idx, input_path) in inputs.iter().enumerate() {
-        let stem: String = Path::new(input_path)
-            .file_stem()
-            .and_then(|s: &OsStr| s.to_str())
-            .filter(|s: &&str| !s.is_empty())
-            .unwrap_or(DEFAULT_BATCH_STEM)
-            .to_string();
-        let output_file: PathBuf = out_dir.join(format!("{stem}{suffix}.{export_fmt}"));
-        let output_path_str: String = output_file.to_string_lossy().to_string();
-        let _: PathBuf = engine.get_sandbox().validate_write_path(&output_path_str)?;
-        let temp_sid: String = engine.allocate_session_id(PREFIX_BATCH_SESSION);
-        engine.set_active_progress_token(None);
-        let item_outcome: Result<u64, String> = (|| -> Result<u64, String> {
-            let mut open_args: Map<String, Value> = Map::new();
-            open_args.insert(K_PATH.to_string(), Value::String(input_path.clone()));
-            let open_resp: AgentResponse = engine.call(AgentRequest::new(
-                TOOL_SESSION_OPEN_FILE.to_string(),
-                Some(temp_sid.clone()),
-                Value::Object(open_args),
-            ));
-            if !open_resp.get_ok() {
-                return Err(open_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
+    if concurrency > 1 && total > 1 {
+        let sandbox_cfg: AgentSandboxConfig = engine.get_sandbox().clone();
+        let presets_snap: BTreeMap<String, AgentPreset> = engine.get_presets().clone();
+        let macros_snap: BTreeMap<String, AgentMacro> = engine.get_macros().clone();
+        let log_level: String = engine.mcp_log_level().to_string();
+        let steps_owned: Vec<Value> = steps.clone();
+        let outcomes: Vec<(String, String, Result<u64, String>, f64)> = run_batch_workers(
+            &inputs,
+            &output_paths,
+            concurrency,
+            |idx: usize, in_p: &str, out_p: &str| {
+                let item_start: BenchTimer = bench_start();
+                let mut worker: AgentEngine = AgentEngine::with_sandbox(sandbox_cfg.clone());
+                worker.set_presets(presets_snap.clone());
+                worker.set_macros(macros_snap.clone());
+                worker.set_mcp_log_level(log_level.clone());
+                let temp_sid: String = format!("{PREFIX_BATCH_SESSION}w-{idx}");
+                let res: Result<u64, String> = run_single_batch_file(
+                    &mut worker,
+                    &temp_sid,
+                    in_p,
+                    out_p,
+                    &steps_owned,
+                    &export_fmt,
+                    export_opts.as_ref(),
+                );
+                let elapsed: f64 = bench_elapsed_ms(item_start);
+                (in_p.to_string(), out_p.to_string(), res, elapsed)
+            },
+        );
+        let mut first_err: Option<String> = None;
+        for (idx, (input_path, output_path_str, item_outcome, item_ms)) in
+            outcomes.into_iter().enumerate()
+        {
+            sum_item_ms += item_ms;
+            engine.emit_progress(idx + 1, total, &input_path);
+            match item_outcome {
+                Ok(bytes) => {
+                    succeeded += 1;
+                    let mut row: Map<String, Value> = Map::new();
+                    row.insert(K_INPUT.to_string(), Value::String(input_path));
+                    row.insert(K_OUTPUT.to_string(), Value::String(output_path_str));
+                    row.insert(KEY_STEP_OK.to_string(), Value::Bool(true));
+                    row.insert(K_BYTES.to_string(), Value::from(bytes));
+                    row.insert(K_ELAPSED_MS.to_string(), Value::from(item_ms));
+                    items.push(Value::Object(row));
+                }
+                Err(err) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(err.clone());
+                    }
+                    let mut row: Map<String, Value> = Map::new();
+                    row.insert(K_INPUT.to_string(), Value::String(input_path));
+                    row.insert(K_OUTPUT.to_string(), Value::String(output_path_str));
+                    row.insert(KEY_STEP_OK.to_string(), Value::Bool(false));
+                    row.insert(K_ERROR.to_string(), Value::String(err));
+                    row.insert(K_ELAPSED_MS.to_string(), Value::from(item_ms));
+                    items.push(Value::Object(row));
+                }
             }
-            let mut pipe_args: Map<String, Value> = Map::new();
-            pipe_args.insert(KEY_STEPS.to_string(), Value::Array(steps.clone()));
-            let pipe_resp: AgentResponse = engine.call(AgentRequest::new(
-                TOOL_PIPELINE_RUN.to_string(),
-                Some(temp_sid.clone()),
-                Value::Object(pipe_args),
-            ));
-            if !pipe_resp.get_ok() {
-                return Err(pipe_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
-            }
-            let mut exp_args: Map<String, Value> = Map::new();
-            exp_args.insert(K_PATH.to_string(), Value::String(output_path_str.clone()));
-            exp_args.insert(K_EXTENSION.to_string(), Value::String(export_fmt.clone()));
-            if let Some(ref opts) = export_opts {
-                exp_args.insert(K_OPTIONS.to_string(), opts.clone());
-            }
-            let exp_resp: AgentResponse = engine.call(AgentRequest::new(
-                TOOL_SESSION_EXPORT_IMAGE.to_string(),
-                Some(temp_sid.clone()),
-                Value::Object(exp_args),
-            ));
-            if !exp_resp.get_ok() {
-                return Err(exp_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
-            }
-            Ok(exp_resp
-                .get_result()
-                .get(K_BYTES)
-                .and_then(Value::as_u64)
-                .unwrap_or(0))
-        })();
-        engine.get_mut_sessions().remove(&temp_sid);
-        engine.evict_scopes_for_session(&temp_sid);
-        engine.set_active_session(prev_active.clone());
-        engine.set_active_progress_token(saved_progress_token.clone());
-        engine.emit_progress(idx + 1, total, input_path);
-        match item_outcome {
-            Ok(bytes) => {
-                succeeded += 1;
-                let mut row: Map<String, Value> = Map::new();
-                row.insert(K_INPUT.to_string(), Value::String(input_path.clone()));
-                row.insert(K_OUTPUT.to_string(), Value::String(output_path_str));
-                row.insert(KEY_STEP_OK.to_string(), Value::Bool(true));
-                row.insert(K_BYTES.to_string(), Value::from(bytes));
-                items.push(Value::Object(row));
-            }
-            Err(err) => {
-                failed += 1;
-                let mut row: Map<String, Value> = Map::new();
-                row.insert(K_INPUT.to_string(), Value::String(input_path.clone()));
-                row.insert(K_OUTPUT.to_string(), Value::String(output_path_str));
-                row.insert(KEY_STEP_OK.to_string(), Value::Bool(false));
-                row.insert(K_ERROR.to_string(), Value::String(err.clone()));
-                items.push(Value::Object(row));
-                if !continue_on_error {
-                    return Err(err);
+        }
+        if let Some(err) = first_err
+            && !continue_on_error
+        {
+            return Err(err);
+        }
+    } else {
+        let prev_active: Option<String> = engine.active_session().map(str::to_string);
+        let saved_progress_token: Option<Value> = engine.progress_token().cloned();
+        for (idx, (input_path, output_path_str)) in
+            inputs.iter().zip(output_paths.iter()).enumerate()
+        {
+            let temp_sid: String = engine.allocate_session_id(PREFIX_BATCH_SESSION);
+            engine.set_active_progress_token(None);
+            let item_start: BenchTimer = bench_start();
+            let item_outcome: Result<u64, String> = run_single_batch_file(
+                engine,
+                &temp_sid,
+                input_path,
+                output_path_str,
+                steps,
+                &export_fmt,
+                export_opts.as_ref(),
+            );
+            let item_ms: f64 = bench_elapsed_ms(item_start);
+            sum_item_ms += item_ms;
+            engine.get_mut_sessions().remove(&temp_sid);
+            engine.evict_scopes_for_session(&temp_sid);
+            engine.set_active_session(prev_active.clone());
+            engine.set_active_progress_token(saved_progress_token.clone());
+            engine.emit_progress(idx + 1, total, input_path);
+            match item_outcome {
+                Ok(bytes) => {
+                    succeeded += 1;
+                    let mut row: Map<String, Value> = Map::new();
+                    row.insert(K_INPUT.to_string(), Value::String(input_path.clone()));
+                    row.insert(K_OUTPUT.to_string(), Value::String(output_path_str.clone()));
+                    row.insert(KEY_STEP_OK.to_string(), Value::Bool(true));
+                    row.insert(K_BYTES.to_string(), Value::from(bytes));
+                    row.insert(K_ELAPSED_MS.to_string(), Value::from(item_ms));
+                    items.push(Value::Object(row));
+                }
+                Err(err) => {
+                    failed += 1;
+                    let mut row: Map<String, Value> = Map::new();
+                    row.insert(K_INPUT.to_string(), Value::String(input_path.clone()));
+                    row.insert(K_OUTPUT.to_string(), Value::String(output_path_str.clone()));
+                    row.insert(KEY_STEP_OK.to_string(), Value::Bool(false));
+                    row.insert(K_ERROR.to_string(), Value::String(err.clone()));
+                    row.insert(K_ELAPSED_MS.to_string(), Value::from(item_ms));
+                    items.push(Value::Object(row));
+                    if !continue_on_error {
+                        return Err(err);
+                    }
                 }
             }
         }
     }
+    let total_elapsed_ms: f64 = bench_elapsed_ms(batch_start);
+    let parallel_speedup: f64 = if total_elapsed_ms > 0.000_1 {
+        sum_item_ms / total_elapsed_ms
+    } else {
+        1.0
+    };
     let mut out: Map<String, Value> = Map::new();
     out.insert(K_TOTAL.to_string(), Value::from(total));
     out.insert(K_SUCCEEDED.to_string(), Value::from(succeeded));
     out.insert(K_FAILED.to_string(), Value::from(failed));
+    out.insert(K_CONCURRENCY.to_string(), Value::from(concurrency));
+    out.insert(
+        K_TOTAL_ELAPSED_MS.to_string(),
+        Value::from(total_elapsed_ms),
+    );
+    out.insert(K_SUM_ITEM_MS.to_string(), Value::from(sum_item_ms));
+    out.insert(
+        K_PARALLEL_SPEEDUP.to_string(),
+        Value::from(parallel_speedup),
+    );
     out.insert(K_ITEMS.to_string(), Value::Array(items));
     Ok((None, 0, Value::Object(out)))
+}
+
+/// Runs `session.open_file` -> `pipeline.run` -> `session.export_image` for one batch item.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Target or isolated worker engine.
+/// - `&str` - Temporary session identifier.
+/// - `&str` - Input file path.
+/// - `&str` - Output file path.
+/// - `&[Value]` - Pipeline steps array.
+/// - `&str` - Export format extension.
+/// - `Option<&Value>` - Optional serialized `ExportOptions`.
+///
+/// # Returns
+/// `Result<u64, String>` - Exported byte length or error message.
+fn run_single_batch_file(
+    engine: &mut AgentEngine,
+    temp_sid: &str,
+    input_path: &str,
+    output_path: &str,
+    steps: &[Value],
+    export_fmt: &str,
+    export_opts: Option<&Value>,
+) -> Result<u64, String> {
+    let mut open_args: Map<String, Value> = Map::new();
+    open_args.insert(K_PATH.to_string(), Value::String(input_path.to_string()));
+    let open_resp: AgentResponse = engine.call(AgentRequest::new(
+        TOOL_SESSION_OPEN_FILE.to_string(),
+        Some(temp_sid.to_string()),
+        Value::Object(open_args),
+    ));
+    if !open_resp.get_ok() {
+        return Err(open_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
+    }
+    let mut pipe_args: Map<String, Value> = Map::new();
+    pipe_args.insert(KEY_STEPS.to_string(), Value::Array(steps.to_vec()));
+    let pipe_resp: AgentResponse = engine.call(AgentRequest::new(
+        TOOL_PIPELINE_RUN.to_string(),
+        Some(temp_sid.to_string()),
+        Value::Object(pipe_args),
+    ));
+    if !pipe_resp.get_ok() {
+        return Err(pipe_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
+    }
+    let mut exp_args: Map<String, Value> = Map::new();
+    exp_args.insert(K_PATH.to_string(), Value::String(output_path.to_string()));
+    exp_args.insert(
+        K_EXTENSION.to_string(),
+        Value::String(export_fmt.to_string()),
+    );
+    if let Some(opts) = export_opts {
+        exp_args.insert(K_OPTIONS.to_string(), opts.clone());
+    }
+    let exp_resp: AgentResponse = engine.call(AgentRequest::new(
+        TOOL_SESSION_EXPORT_IMAGE.to_string(),
+        Some(temp_sid.to_string()),
+        Value::Object(exp_args),
+    ));
+    if !exp_resp.get_ok() {
+        return Err(exp_resp.error().unwrap_or(ERR_INVALID_ARG).to_string());
+    }
+    Ok(exp_resp
+        .get_result()
+        .get(K_BYTES)
+        .and_then(Value::as_u64)
+        .unwrap_or(0))
 }
 
 /// Saves a validated multi-step pipeline preset/macro into [`AgentEngine`].

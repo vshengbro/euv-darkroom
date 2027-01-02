@@ -1,5 +1,13 @@
 use super::*;
 
+/// Returns the default macro schema version (`1`) for serde deserialization.
+///
+/// # Returns
+/// `u32` - Default version number `1`.
+pub(crate) fn default_macro_version() -> u32 {
+    DEFAULT_MACRO_VERSION
+}
+
 /// Starts a monotonic wall-clock timer token for `pipeline.benchmark`.
 ///
 /// # Returns
@@ -113,7 +121,10 @@ pub(crate) fn validate_step_sandbox_paths(
     if tool == TOOL_VIDEO_OPEN_PROJECT {
         validate_video_project_arg_paths(sandbox, args)?;
     }
-    if (tool == TOOL_BATCH_RUN || tool == TOOL_PIPELINE_RUN || tool == TOOL_PIPELINE_BENCHMARK)
+    if (tool == TOOL_BATCH_RUN
+        || tool == TOOL_PIPELINE_RUN
+        || tool == TOOL_PIPELINE_BENCHMARK
+        || tool == TOOL_MACRO_PLAY)
         && let Some(nested_steps) = args.get(KEY_STEPS).and_then(Value::as_array)
     {
         for nested in nested_steps {

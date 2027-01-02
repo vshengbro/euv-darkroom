@@ -1,11 +1,12 @@
 //! darkroom-develop
 //!
-//! Linear-light photography development, commercial color grading, denoising, lens optics, computational HDR/panorama, display diagnostics, and visual scopes.
+//! Linear-light photography development, commercial color grading, film emulation, optical filters, denoising, lens optics, computational HDR/panorama, display diagnostics, and visual scopes.
 
 mod adjustments;
 mod auto;
 mod calibration;
 mod camera_calibration;
+mod creative;
 mod denoise;
 mod develop;
 mod diagnostics;
@@ -17,6 +18,7 @@ mod masking;
 mod operations;
 mod optics;
 mod panorama;
+mod pipeline;
 mod scopes;
 mod spatial;
 mod tone_curve;
@@ -26,6 +28,7 @@ mod values;
 pub use {
     adjustments::*,
     camera_calibration::CameraCalibration,
+    creative::FilmStock,
     denoise::{DenoiseMethod, DenoiseProfile, UnsharpMask},
     develop::Develop,
     grading::{
@@ -58,11 +61,21 @@ pub(crate) use std::{
     sync::OnceLock,
 };
 pub(crate) use {
+    camera_calibration::{SHADOW_TINT_CUTOFF, SHADOW_TINT_GAIN},
     denoise::{guided_filter_plane, guided_filter_with_guide},
-    develop::neutral_gains,
+    develop::{
+        GlobalDevelopParams, build_global_params, develop_global_pixel_into, fast_exp2_clamped,
+        grade_is_neutral, neutral_gains,
+    },
+    grading::{HSL_BAND_CENTERS, apply_tone_map_pixel, organic_film_grain},
     levels::*,
+    lut::{
+        fast_lin_to_srgb, fast_srgb_to_lin, lin_to_srgb_lut, sample_1d_table,
+        sample_tetrahedral_norm, sanitize_lut_coord, srgb_to_lin_lut,
+    },
     optics::solve_linear,
     spatial::*,
+    tone_curve::build_curve_tables,
     utils::*,
     values::*,
 };

@@ -15,6 +15,7 @@ pub(crate) const METHOD_RESOURCES_READ: &str = "resources/read";
 pub(crate) const METHOD_PROMPTS_LIST: &str = "prompts/list";
 pub(crate) const METHOD_PROMPTS_GET: &str = "prompts/get";
 pub(crate) const METHOD_LOGGING_SET_LEVEL: &str = "logging/setLevel";
+pub(crate) const METHOD_COMPLETION_COMPLETE: &str = "completion/complete";
 pub(crate) const RESOURCE_URI_PREFIX: &str = "darkroom://session/";
 pub(crate) const RESOURCE_SUFFIX_PREVIEW: &str = "/preview.png";
 pub(crate) const RESOURCE_SUFFIX_SCOPES: &str = "/scopes.png";
@@ -59,6 +60,76 @@ pub(crate) const KEY_RESOURCE_TEMPLATES: &str = "resourceTemplates";
 pub(crate) const KEY_URI_TEMPLATE: &str = "uriTemplate";
 pub(crate) const KEY_PROMPTS: &str = "prompts";
 pub(crate) const KEY_LOGGING: &str = "logging";
+pub(crate) const KEY_COMPLETIONS: &str = "completions";
+pub(crate) const KEY_COMPLETION: &str = "completion";
+pub(crate) const KEY_ANNOTATIONS: &str = "annotations";
+pub(crate) const KEY_ARGUMENT: &str = "argument";
+pub(crate) const KEY_VALUE: &str = "value";
+pub(crate) const KEY_VALUES: &str = "values";
+pub(crate) const KEY_HAS_MORE: &str = "hasMore";
+pub(crate) const REF_PROMPT: &str = "ref/prompt";
+pub(crate) const REF_RESOURCE: &str = "ref/resource";
+pub(crate) const REF_TOOL: &str = "ref/tool";
+pub(crate) const MAX_COMPLETION_VALUES: usize = 100;
+pub(crate) const ERR_INVALID_COMPLETION_PARAMS: &str =
+    "completion/complete requires ref and argument objects";
+pub(crate) const KEY_ARG_TOOL: &str = "tool";
+pub(crate) const KEY_ARG_TOOL_NAME: &str = "tool_name";
+pub(crate) const KEY_ARG_GOAL: &str = "goal";
+pub(crate) const KEY_ARG_RECIPE: &str = "recipe";
+pub(crate) const KEY_ARG_PRESET: &str = "preset";
+pub(crate) const KEY_ARG_PRESET_NAME: &str = "preset_name";
+pub(crate) const KEY_ARG_MACRO: &str = "macro";
+pub(crate) const KEY_ARG_MACRO_NAME: &str = "macro_name";
+pub(crate) const KEY_ARG_CHECKPOINT: &str = "checkpoint";
+pub(crate) const KEY_ARG_SRC_SESSION: &str = "source_session_id";
+pub(crate) const KEY_ARG_DST_SESSION: &str = "target_session_id";
+pub(crate) const KEY_ARG_SRC_CHECKPOINT: &str = "source_checkpoint";
+pub(crate) const KEY_ARG_DST_CHECKPOINT: &str = "target_checkpoint";
+pub(crate) const KEY_ARG_REF_CHECKPOINT: &str = "reference_checkpoint";
+pub(crate) const KEY_ARG_CATEGORY: &str = "category";
+pub(crate) const KEY_ARG_FORMAT: &str = "format";
+pub(crate) const KEY_SCHEMA_PROPS: &str = "properties";
+pub(crate) const KEY_SCHEMA_ENUM: &str = "enum";
+pub(crate) const KEY_SCHEMA_ITEMS: &str = "items";
+pub(crate) const KEY_SCHEMA_ONE_OF: &str = "oneOf";
+pub(crate) const KEY_SCHEMA_ANY_OF: &str = "anyOf";
+pub(crate) const PREFIX_PRESET_DOT: &str = "preset.";
+pub(crate) const PREFIX_MACRO_DOT: &str = "macro.";
+pub(crate) const PREFIX_CHECKPOINT_DOT: &str = "checkpoint.";
+pub(crate) const COMPLETION_LOOKS: &[&str] = &[
+    "cinematic",
+    "teal_orange",
+    "filmic_warm",
+    "bleach_bypass",
+    "monochrome",
+];
+pub(crate) const COMPLETION_ASPECTS: &[&str] = &["free", "16:9", "9:16", "2.39:1", "4:3", "1:1"];
+pub(crate) const COMPLETION_TONE_MAPS: &[&str] = &["none", "reinhard", "aces", "ag_x", "filmic"];
+pub(crate) const COMPLETION_FORMATS: &[&str] = &[
+    "png", "jpeg", "tiff", "webp", "exr", "fits", "psd", "psb", "mp4", "mov",
+];
+pub(crate) const COMPLETION_RECIPES: &[&str] = &[
+    "portrait_retouch",
+    "portrait_studio",
+    "landscape_enhance",
+    "raw_landscape_hdr",
+    "astro_stretch",
+    "astro_narrowband",
+    "astro_planetary",
+    "product_cleanup",
+    "product_white_bg",
+    "color_grade_cinematic",
+    "low_light_denoise",
+    "hdr_tone_map",
+    "video_social_cut",
+    "video_cinema_grade",
+    "video_shorts_9x16",
+    "batch_web_export",
+    "print_soft_proof",
+    "focus_macro_stack",
+    "social_thumbnails",
+];
 pub(crate) const KEY_LIST_CHANGED: &str = "listChanged";
 pub(crate) const KEY_SUBSCRIBE: &str = "subscribe";
 pub(crate) const KEY_SERVER_INFO: &str = "serverInfo";

@@ -333,4 +333,31 @@ impl AudioIo {
         }
         Ok(levels)
     }
+
+    /// Detects contiguous silence intervals `(start_sec, end_sec)` below `threshold_db` lasting at least `min_duration_sec`.
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Interleaved linear PCM samples in `-1..=1`.
+    /// - `u32` - Sample rate in Hertz (`>= 1`).
+    /// - `u16` - Channel count (`>= 1`).
+    /// - `f32` - RMS silence threshold in dBFS (e.g. `-40.0`).
+    /// - `f64` - Minimum silence region length in seconds.
+    ///
+    /// # Returns
+    /// - `Vec<(f64, f64)>` - Ordered `(start_sec, end_sec)` silence spans suitable for jump-cut editing.
+    pub fn detect_silence_regions(
+        samples: &[f32],
+        sample_rate: u32,
+        channels: u16,
+        threshold_db: f32,
+        min_duration_sec: f64,
+    ) -> Vec<(f64, f64)> {
+        detect_silence_regions_impl(
+            samples,
+            sample_rate,
+            channels,
+            threshold_db,
+            min_duration_sec,
+        )
+    }
 }

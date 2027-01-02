@@ -165,6 +165,21 @@ pub(crate) fn mount(d: Desk) -> NodeId {
             let _: StudioLocale = d.extras.locale.get();
             let _: WorkspaceMode = d.extras.workspace.get();
             let _: usize = d.tab.get();
+            let _: usize = d.tool.get();
+            let _: f32 = d.zoom.get();
+            let _: f32 = d.radius.get();
+            let _: String = d.status.get();
+            let _: CompareMode = d.extras.compare_mode.get();
+            let _: Option<[f32; 4]> = d.extras.crop_box.get();
+            let _: bool = d.extras.show_rulers.get();
+            let _: CanvasGuideMode = d.extras.guide_mode.get();
+            let _: bool = d.extras.show_navigator.get();
+            let _: bool = d.extras.quick_mask.get();
+            let _: VideoSession = d.extras.video.get();
+            let _: u64 = d.extras.video_clip.get();
+            let _: f32 = d.extras.timeline_zoom.get();
+            let _: f64 = d.extras.video_shuttle.get();
+            let _: bool = d.extras.mobile_drawer.get();
             let _: bool = d.extras.cmd_open.get();
             let _: bool = d.extras.shortcuts_open.get();
             let _: bool = d.extras.new_doc_open.get();
@@ -342,6 +357,23 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 },
             ));
         }
+        if !wide {
+            let drawer_open: bool = d.extras.mobile_drawer.get();
+            items.push(button(
+                i18n::tr(
+                    loc,
+                    if drawer_open {
+                        i18n::L_DRAWER_HIDE
+                    } else {
+                        i18n::L_DRAWER_SHOW
+                    },
+                ),
+                false,
+                move || {
+                    let _: bool = d.extras.mobile_drawer.set(!drawer_open);
+                },
+            ));
+        }
         items.push(button(i18n::tr(loc, i18n::L_OPEN), false, move || {
             open_dialog(d, 0);
         }));
@@ -506,153 +538,149 @@ fn job_progress_bar(d: Desk) -> NodeId {
 ///
 /// - `NodeId`: Left tool dock container.
 fn left_tool_dock(d: Desk, size: Signal<Size>) -> NodeId {
-    let host_style: Style = style! {
+    let col_style: Style = style! {
         Flex::Direction(FlexDirection::Column)
+        Flex::AlignItems(AlignItems::Stretch)
+        Width::Size(Length::Number(42.0))
         Flex::Shrink(FlexFactor::Number(0.0))
+        Space::Gap(Length::Number(4.0))
+        Space::Padding(Edges::all(3.0))
+        Paint::Background(panel_bg(d.extras.studio_theme.get_untracked(), theme()))
+        Paint::Radius(Length::Number(6.0))
     };
-    let dock: NodeId = view! { column{style:host_style} };
-    Context::current().bind_style(dock, move || {
+    let inner_style: Style = style! {
+        Flex::Direction(FlexDirection::Column)
+        Flex::AlignItems(AlignItems::Stretch)
+        Width::Size(Length::Percent(100.0))
+        Space::Gap(Length::Number(4.0))
+    };
+    let rail: NodeId = panel_boundary(
+        BOUNDARY_DOCK,
+        d.extras.boundary_reset,
+        col_style,
+        move || {
+            let btn_host: NodeId = view! { column{style:inner_style} };
+            Context::current().bind_children(btn_host, move || {
+                let w: f32 = size.get().get_width();
+                let ws: WorkspaceMode = d.extras.workspace.get();
+                if w < 1040.0 || ws != WorkspaceMode::Photo || !d.extras.tool_dock.get() {
+                    return Vec::new();
+                }
+                let loc: StudioLocale = d.extras.locale.get();
+                let active_tool: usize = d.tool.get();
+                let active_panel: ToolPanel = d.tool_panel.get();
+                let entries: [DockToolEntry; 9] = [
+                    (
+                        i18n::L_DOCK_SELECT,
+                        i18n::L_DOCK_A11Y_SELECT,
+                        active_panel == ToolPanel::Shelf && active_tool == 6,
+                        6,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_BRUSH,
+                        i18n::L_DOCK_A11Y_BRUSH,
+                        active_panel == ToolPanel::Shelf && active_tool == 1,
+                        1,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_HEAL,
+                        i18n::L_DOCK_A11Y_HEAL,
+                        active_panel == ToolPanel::Shelf && active_tool == 17,
+                        17,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_CLONE,
+                        i18n::L_DOCK_A11Y_CLONE,
+                        active_panel == ToolPanel::Stamp,
+                        0,
+                        ToolPanel::Stamp,
+                    ),
+                    (
+                        i18n::L_DOCK_GRAD,
+                        i18n::L_DOCK_A11Y_GRAD,
+                        active_panel == ToolPanel::Gradient,
+                        0,
+                        ToolPanel::Gradient,
+                    ),
+                    (
+                        i18n::L_DOCK_CROP,
+                        i18n::L_DOCK_A11Y_CROP,
+                        active_panel == ToolPanel::Shelf && active_tool == 8,
+                        8,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_MOVE,
+                        i18n::L_DOCK_A11Y_MOVE,
+                        active_panel == ToolPanel::Shelf && active_tool == 9,
+                        9,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_DROPPER,
+                        i18n::L_DOCK_A11Y_DROPPER,
+                        active_panel == ToolPanel::Shelf && active_tool == 11,
+                        11,
+                        ToolPanel::Shelf,
+                    ),
+                    (
+                        i18n::L_DOCK_HAND,
+                        i18n::L_DOCK_A11Y_HAND,
+                        active_panel == ToolPanel::Shelf && active_tool == 0,
+                        0,
+                        ToolPanel::Shelf,
+                    ),
+                ];
+                let mut buttons: Vec<NodeId> = Vec::with_capacity(entries.len());
+                for (lbl_pair, a11y_pair, is_active, tool_idx, target_panel) in entries {
+                    buttons.push(dock_button(
+                        i18n::tr(loc, lbl_pair),
+                        is_active,
+                        i18n::tr(loc, a11y_pair),
+                        move || {
+                            d.trail.set(Vec::new());
+                            if target_panel != ToolPanel::Stamp {
+                                let _: bool = d.stamp_origin.set_if_changed(None);
+                            }
+                            let _: bool = d.tool_panel.set(target_panel);
+                            if target_panel == ToolPanel::Shelf {
+                                let _: bool = d.tool.set(tool_idx);
+                                if tool_idx == 8 {
+                                    start_crop_box(d);
+                                } else {
+                                    let _: bool = d.extras.crop_box.set_if_changed(None);
+                                }
+                            } else {
+                                let _: bool = d.extras.crop_box.set_if_changed(None);
+                            }
+                        },
+                    ));
+                }
+                buttons
+            });
+            btn_host
+        },
+    );
+    Context::current().bind_style(rail, move || {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();
         let visible: bool = w >= 1040.0 && ws == WorkspaceMode::Photo && d.extras.tool_dock.get();
+        let preset: StudioTheme = d.extras.studio_theme.get();
+        let tok: ThemeTokens = live_theme();
         style! {
-            host_style
+            col_style
             Layout::Display(if visible { Display::Flex } else { Display::None })
+            Paint::Background(panel_bg(preset, tok))
         }
     });
-    Context::current().bind_children(dock, move || {
-        let w: f32 = size.get().get_width();
-        let ws: WorkspaceMode = d.extras.workspace.get();
-        if w < 1040.0 || ws != WorkspaceMode::Photo || !d.extras.tool_dock.get() {
-            return Vec::new();
-        }
-        let loc: StudioLocale = d.extras.locale.get();
-        let active_tool: usize = d.tool.get();
-        let active_panel: ToolPanel = d.tool_panel.get();
-        let entries: [DockToolEntry; 9] = [
-            (
-                i18n::L_DOCK_SELECT,
-                i18n::L_DOCK_A11Y_SELECT,
-                active_panel == ToolPanel::Shelf && active_tool == 6,
-                6,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_BRUSH,
-                i18n::L_DOCK_A11Y_BRUSH,
-                active_panel == ToolPanel::Shelf && active_tool == 1,
-                1,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_HEAL,
-                i18n::L_DOCK_A11Y_HEAL,
-                active_panel == ToolPanel::Shelf && active_tool == 17,
-                17,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_CLONE,
-                i18n::L_DOCK_A11Y_CLONE,
-                active_panel == ToolPanel::Stamp,
-                0,
-                ToolPanel::Stamp,
-            ),
-            (
-                i18n::L_DOCK_GRAD,
-                i18n::L_DOCK_A11Y_GRAD,
-                active_panel == ToolPanel::Gradient,
-                0,
-                ToolPanel::Gradient,
-            ),
-            (
-                i18n::L_DOCK_CROP,
-                i18n::L_DOCK_A11Y_CROP,
-                active_panel == ToolPanel::Shelf && active_tool == 8,
-                8,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_MOVE,
-                i18n::L_DOCK_A11Y_MOVE,
-                active_panel == ToolPanel::Shelf && active_tool == 9,
-                9,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_DROPPER,
-                i18n::L_DOCK_A11Y_DROPPER,
-                active_panel == ToolPanel::Shelf && active_tool == 11,
-                11,
-                ToolPanel::Shelf,
-            ),
-            (
-                i18n::L_DOCK_HAND,
-                i18n::L_DOCK_A11Y_HAND,
-                active_panel == ToolPanel::Shelf && active_tool == 0,
-                0,
-                ToolPanel::Shelf,
-            ),
-        ];
-        let mut buttons: Vec<NodeId> = Vec::with_capacity(entries.len());
-        for (lbl_pair, a11y_pair, is_active, tool_idx, target_panel) in entries {
-            buttons.push(dock_button(
-                i18n::tr(loc, lbl_pair),
-                is_active,
-                i18n::tr(loc, a11y_pair),
-                move || {
-                    d.trail.set(Vec::new());
-                    if target_panel != ToolPanel::Stamp {
-                        let _: bool = d.stamp_origin.set_if_changed(None);
-                    }
-                    let _: bool = d.tool_panel.set(target_panel);
-                    if target_panel == ToolPanel::Shelf {
-                        let _: bool = d.tool.set(tool_idx);
-                    }
-                },
-            ));
-        }
-        let col_style: Style = style! {
-            Flex::Direction(FlexDirection::Column)
-            Flex::AlignItems(AlignItems::Stretch)
-            Width::Size(Length::Number(42.0))
-            Flex::Shrink(FlexFactor::Number(0.0))
-            Space::Gap(Length::Number(4.0))
-            Space::Padding(Edges::all(3.0))
-            Paint::Background(panel_bg(d.extras.studio_theme.get_untracked(), theme()))
-            Paint::Radius(Length::Number(6.0))
-        };
-        let rail: NodeId = panel_boundary(
-            BOUNDARY_DOCK,
-            d.extras.boundary_reset,
-            col_style,
-            move || {
-                let inner_style: Style = style! {
-                    Flex::Direction(FlexDirection::Column)
-                    Flex::AlignItems(AlignItems::Stretch)
-                    Width::Size(Length::Percent(100.0))
-                    Space::Gap(Length::Number(4.0))
-                };
-                let host: NodeId = view! { column{style:inner_style} };
-                Context::current().append_many(host, &buttons);
-                host
-            },
-        );
-        Context::current().bind_style(rail, move || {
-            let preset: StudioTheme = d.extras.studio_theme.get();
-            let tok: ThemeTokens = live_theme();
-            style! {
-                col_style
-                Paint::Background(panel_bg(preset, tok))
-            }
-        });
-        Context::current().get_scene().with_write(
-            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[rail]),
-            (),
-        );
-        vec![rail]
-    });
-    dock
+    Context::current().get_scene().with_write(
+        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[rail]),
+        (),
+    );
+    rail
 }
 
 /// Mount a responsive `EuvSplitter` separating the main workspace and inspector with interactive drag resize.
@@ -762,6 +790,7 @@ fn resizable_studio_splitter(
                 let vp: Size = size.get();
                 let ratio: f32 = d.extras.split_ratio.get().clamp(55.0, 82.0);
                 let narrow: bool = vp.get_width() < 780.0;
+                let drawer_open: bool = d.extras.mobile_drawer.get();
                 let data_page: bool = d.library.get() == DATA_PAGE;
                 let tok: ThemeTokens = live_theme();
                 scene_layout.with_write(
@@ -810,6 +839,11 @@ fn resizable_studio_splitter(
                             if narrow {
                                 let minimum: f32 = if data_page { 188.0 } else { 130.0 };
                                 let _: &mut LayoutStyle = layout
+                                    .set_display(if drawer_open {
+                                        Display::Flex
+                                    } else {
+                                        Display::None
+                                    })
                                     .set_width(Length::Percent(100.0))
                                     .set_height(Length::Number(
                                         (vp.get_height() * 0.44).max(minimum),
@@ -818,6 +852,7 @@ fn resizable_studio_splitter(
                                     .set_flex_shrink(0.0);
                             } else {
                                 let _: &mut LayoutStyle = layout
+                                    .set_display(Display::Flex)
                                     .set_width(Length::Auto)
                                     .set_height(Length::Percent(100.0))
                                     .set_flex_grow(1.0)
@@ -852,6 +887,20 @@ fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
     let info: NodeId =
         Context::current().reactive_text(label_style(12.0, status_fg(theme())), move || {
             let msg: String = d.status.get();
+            let loc: StudioLocale = d.extras.locale.get();
+            if d.extras.workspace.get() == WorkspaceMode::VideoStudio {
+                let vs: VideoSession = d.extras.video.get();
+                let proj: &TimelineProject = vs.get_project();
+                return format!(
+                    "{} × {}  @{:.0}fps  ·  {}V / {}A    |    {}",
+                    proj.get_width(),
+                    proj.get_height(),
+                    proj.get_fps(),
+                    proj.get_video_tracks().len(),
+                    proj.get_audio_tracks().len(),
+                    msg
+                );
+            }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
             if d.library.get() == cut::PAGE {
@@ -863,6 +912,15 @@ fn status_bar_text(d: Desk, size: Signal<Size>) -> NodeId {
             let Some(snap) = d.shot.try_get() else {
                 return msg;
             };
+            if loc == StudioLocale::En {
+                let (dw, dh): (u32, u32) = snap.doc.active_image().dimensions();
+                return format!(
+                    "{dw} × {dh}  /  {}L  /  RGB 32f  •  {}    |    {}",
+                    snap.doc.layers().len(),
+                    snap.doc.layers()[snap.doc.active()].get_name_ref(),
+                    msg
+                );
+            }
             format!(
                 "{}    •    {}    /    {}     |     {}",
                 snap.description,
@@ -935,6 +993,20 @@ pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
             studio_modals::close_all_modals(d);
             return true;
         }
+        if d.extras.crop_box.get_untracked().is_some() {
+            cancel_crop_box(d);
+            return true;
+        }
+        if d.extras.space_pan.get_untracked() {
+            let _: bool = d.extras.space_pan.set(false);
+            d.message(SPACE_PAN_OFF_MSG);
+            return true;
+        }
+        if d.extras.pin_mode.get_untracked() {
+            let _: bool = d.extras.pin_mode.set(false);
+            d.message(DONE);
+            return true;
+        }
         d.trail.set(Vec::new());
         return true;
     }
@@ -960,8 +1032,22 @@ pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
         return true;
     }
     let in_video: bool = d.extras.workspace.get_untracked() == WorkspaceMode::VideoStudio;
-    if *code == KeyCode::Space && in_video {
-        video_studio::toggle_play(d);
+    if *code == KeyCode::Enter && !in_video && d.extras.crop_box.get_untracked().is_some() {
+        apply_crop_box(d);
+        return true;
+    }
+    if *code == KeyCode::Space {
+        if in_video {
+            video_studio::toggle_play(d);
+        } else {
+            let next: bool = !d.extras.space_pan.get_untracked();
+            let _: bool = d.extras.space_pan.set(next);
+            d.message(if next {
+                SPACE_PAN_ON_MSG
+            } else {
+                SPACE_PAN_OFF_MSG
+            });
+        }
         return true;
     }
     if in_video && *code == KeyCode::ArrowLeft {
@@ -1017,6 +1103,18 @@ pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
                     }
                     return true;
                 }
+                '1' => {
+                    if !in_video {
+                        actual_pixels(d);
+                        return true;
+                    }
+                }
+                'r' => {
+                    if !in_video {
+                        toggle_rulers(d);
+                        return true;
+                    }
+                }
                 '=' | '+' => {
                     if in_video {
                         let next: f32 =
@@ -1048,17 +1146,23 @@ pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
         } else if in_video {
             match lower {
                 'j' => {
-                    video_studio::step_playhead(d, -1.0);
+                    video_studio::set_shuttle(d, -1);
                     return true;
                 }
                 'k' => {
-                    let _: bool = d.extras.video_playing.set(false);
+                    video_studio::set_shuttle(d, 0);
                     return true;
                 }
                 'l' => {
-                    if !d.extras.video_playing.get_untracked() {
-                        video_studio::toggle_play(d);
-                    }
+                    video_studio::set_shuttle(d, 1);
+                    return true;
+                }
+                ',' => {
+                    video_studio::step_playhead(d, -1.0);
+                    return true;
+                }
+                '.' => {
+                    video_studio::step_playhead(d, 1.0);
                     return true;
                 }
                 's' => {
@@ -1067,12 +1171,26 @@ pub(crate) fn dispatch_studio_hotkey(d: Desk, event: &Event) -> bool {
                 }
                 _ => {}
             }
-        } else if lower == '\\' {
-            let show: bool = !d.compare.get_untracked();
-            d.clear_source();
-            d.compare.set(show);
-            d.message(if show { BEFORE_MSG } else { DONE });
-            return true;
+        } else {
+            match lower {
+                '\\' => {
+                    toggle_compare_mode(d, CompareMode::Original);
+                    return true;
+                }
+                'q' => {
+                    toggle_quick_mask(d);
+                    return true;
+                }
+                '[' => {
+                    adjust_brush_radius(d, 0.85);
+                    return true;
+                }
+                ']' => {
+                    adjust_brush_radius(d, 1.18);
+                    return true;
+                }
+                _ => {}
+            }
         }
     }
     false
@@ -1098,39 +1216,101 @@ fn attach_root_hotkeys(root: NodeId, d: Desk) {
 ///
 /// # Returns
 ///
-/// - `NodeId` - Zoom and comparison bar.
+/// - `NodeId` - Zoom, comparison, overlay, crop and actual-pixel bar.
 fn image_tools(d: Desk) -> NodeId {
-    let zoom: NodeId = Context::current()
-        .reactive_text(label_style(12.0, readout_fg(theme())), move || {
-            format!("{:.0}%", d.zoom.get() * 100.0)
-        });
-    Context::current().bind_style(zoom, move || label_style(12.0, readout_fg(live_theme())));
-    Context::current().get_scene().with_write(
-        |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[zoom]),
-        (),
-    );
-    let compare: NodeId = button(COMPARE, false, move || {
-        let show: bool = !d.compare.get_untracked();
-        d.clear_source();
-        d.compare.set(show);
-        d.message(if show { BEFORE_MSG } else { DONE });
-    });
-    let stretch: NodeId = row(Vec::new());
-    Context::current().bind_children(stretch, move || {
-        let on: bool = d.stretch.get().is_some();
-        vec![button(
-            if on { DISPLAY_LINEAR } else { DISPLAY_STRETCH },
-            on,
+    let size: Signal<Size> = Context::current().get_viewport_size();
+    dynamic(move || {
+        let w: f32 = size.get().get_width();
+        let loc: StudioLocale = d.extras.locale.get();
+        let cmp: CompareMode = d.extras.compare_mode.get();
+        let orig_on: bool = d.compare.get() || cmp == CompareMode::Original;
+        let stretch_on: bool = d.stretch.get().is_some();
+        let rulers_on: bool = d.extras.show_rulers.get();
+        let guide_on: bool = d.extras.guide_mode.get() != CanvasGuideMode::Off;
+        let nav_on: bool = d.extras.show_navigator.get();
+        let cropping: bool = d.extras.crop_box.get().is_some();
+        let pct_text: String = format!("{:.0}%", d.zoom.get() * 100.0);
+        let zoom_base: Style = label_style(12.0, readout_fg(live_theme()));
+        let zoom_style: Style = style! {
+            zoom_base
+            Flex::Shrink(FlexFactor::Number(0.0))
+        };
+        let zoom: NodeId = Context::current().text(pct_text, zoom_style);
+        Context::current().get_scene().with_write(
+            |tree: &mut SceneTree| UiThemeState::mark_owned(tree, &[zoom]),
+            (),
+        );
+        let mut items: Vec<NodeId> = Vec::with_capacity(14);
+        if cropping {
+            items.push(button(i18n::tr(loc, i18n::L_APPLY_CROP), true, move || {
+                apply_crop_box(d);
+            }));
+            items.push(button(
+                i18n::tr(loc, i18n::L_CANCEL_CROP),
+                false,
+                move || {
+                    cancel_crop_box(d);
+                },
+            ));
+        }
+        items.push(button(i18n::tr(loc, i18n::L_COMPARE), orig_on, move || {
+            toggle_compare_mode(d, CompareMode::Original);
+        }));
+        if w >= 520.0 && !cropping {
+            items.push(button(
+                i18n::tr(loc, i18n::L_SPLIT),
+                cmp == CompareMode::SplitWipe,
+                move || {
+                    toggle_compare_mode(d, CompareMode::SplitWipe);
+                },
+            ));
+        }
+        if w >= 1120.0 && !cropping {
+            items.push(button(
+                i18n::tr(loc, i18n::L_SIDE),
+                cmp == CompareMode::SideBySide,
+                move || {
+                    toggle_compare_mode(d, CompareMode::SideBySide);
+                },
+            ));
+        }
+        items.push(button(
+            i18n::tr(
+                loc,
+                if stretch_on {
+                    i18n::L_LINEAR
+                } else {
+                    i18n::L_STRETCH
+                },
+            ),
+            stretch_on,
             move || d.display_stretch(),
-        )]
-    });
-    row(vec![
-        compare,
-        stretch,
-        spacer(),
-        button(ZOOM_OUT, false, move || zoom_by(d, 0.8)),
-        zoom,
-        button(ZOOM_IN, false, move || zoom_by(d, 1.25)),
-        button(FIT, false, move || d.fit()),
-    ])
+        ));
+        if w >= 920.0 {
+            items.push(button(
+                i18n::tr(loc, i18n::L_RULERS),
+                rulers_on,
+                move || {
+                    toggle_rulers(d);
+                },
+            ));
+        }
+        if w >= 1120.0 {
+            items.push(button(i18n::tr(loc, i18n::L_GUIDE), guide_on, move || {
+                cycle_guide_mode(d);
+            }));
+            items.push(button(i18n::tr(loc, i18n::L_NAV), nav_on, move || {
+                toggle_navigator(d);
+            }));
+        }
+        items.push(spacer());
+        items.push(button(ZOOM_OUT, false, move || zoom_by(d, 0.8)));
+        items.push(zoom);
+        items.push(button(ZOOM_IN, false, move || zoom_by(d, 1.25)));
+        if w >= 520.0 {
+            items.push(button(ACTUAL_BTN, false, move || actual_pixels(d)));
+        }
+        items.push(button(i18n::tr(loc, i18n::L_FIT), false, move || d.fit()));
+        vec![row(items)]
+    })
 }

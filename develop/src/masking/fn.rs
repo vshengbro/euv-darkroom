@@ -185,7 +185,12 @@ pub(crate) fn evaluate_mask(image: &Rgba32FImage, mask: &LocalMask) -> Vec<f32> 
                         *slot = 0.0;
                         return;
                     }
-                    let lin_l: f32 = luminance([px[0], px[1], px[2]]).max(0.0);
+                    let lin_l: f32 = luminance([
+                        sanitize_finite(px[0]),
+                        sanitize_finite(px[1]),
+                        sanitize_finite(px[2]),
+                    ])
+                    .max(0.0);
                     let s_l: f32 = ColorMath::linear_to_srgb(lin_l.clamp(0.0, 1.0));
                     let lo_w: f32 = if fw <= 1.0e-6 {
                         if s_l >= lo { 1.0 } else { 0.0 }
@@ -222,7 +227,11 @@ pub(crate) fn evaluate_mask(image: &Rgba32FImage, mask: &LocalMask) -> Vec<f32> 
                         *slot = 0.0;
                         return;
                     }
-                    let lab: [f32; 3] = ColorMath::linear_to_oklab([px[0], px[1], px[2]]);
+                    let lab: [f32; 3] = ColorMath::linear_to_oklab([
+                        sanitize_finite(px[0]).clamp(-1.0e12, 1.0e12),
+                        sanitize_finite(px[1]).clamp(-1.0e12, 1.0e12),
+                        sanitize_finite(px[2]).clamp(-1.0e12, 1.0e12),
+                    ]);
                     let dl: f32 = lab[0] - target_lab[0];
                     let da: f32 = lab[1] - target_lab[1];
                     let db: f32 = lab[2] - target_lab[2];

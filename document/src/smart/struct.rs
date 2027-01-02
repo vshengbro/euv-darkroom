@@ -1,10 +1,9 @@
 use super::*;
 
 /// Single re-editable filter entry in a [`SmartObject`] filter stack.
-#[derive(Clone, Copy, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+#[derive(Clone, Data, Debug, Deserialize, New, PartialEq, Serialize)]
 pub struct SmartFilter {
     /// Filter algorithm and parameters.
-    #[get(type(copy))]
     pub(crate) kind: SmartFilterKind,
     /// Blend mode combining filtered output over the pre-filter image.
     #[get(type(copy))]

@@ -119,6 +119,71 @@ pub(crate) fn compose_result(
     compose_pixels(doc, mode, stack, rendered)
 }
 
+/// Pre-rasterize Marching Ants contour and Rubylith Quick Mask textures for an active selection.
+///
+/// # Arguments
+///
+/// - `&Document` - Committed document holding an optional selection alpha plane.
+/// - `u32` - Preview texture width.
+/// - `u32` - Preview texture height.
+///
+/// # Returns
+///
+/// - `(Option<ImageBuffer>, Option<ImageBuffer>)`: Marching ants and Rubylith RGBA8 overlays.
+fn selection_overlays(
+    doc: &Document,
+    pw: u32,
+    ph: u32,
+) -> (Option<ImageBuffer>, Option<ImageBuffer>) {
+    let Some(sel) = doc.selection() else {
+        return (None, None);
+    };
+    let (dw, dh): (u32, u32) = doc.active_image().dimensions();
+    if dw == 0 || dh == 0 || pw == 0 || ph == 0 {
+        return (None, None);
+    }
+    let rw: u32 = pw.min(1024);
+    let rh: u32 = ph.min(1024);
+    let mut ants: Vec<u8> = vec![0u8; (rw * rh * 4) as usize];
+    let mut ruby: Vec<u8> = vec![0u8; (rw * rh * 4) as usize];
+    let sample_sel: &dyn Fn(u32, u32) -> f32 = &|x: u32, y: u32| -> f32 {
+        let sx: usize = ((x as u64 * dw as u64) / rw as u64).min(dw as u64 - 1) as usize;
+        let sy: usize = ((y as u64 * dh as u64) / rh as u64).min(dh as u64 - 1) as usize;
+        sel.get(sy * dw as usize + sx).copied().unwrap_or(0.0)
+    };
+    for y in 0..rh {
+        for x in 0..rw {
+            let v: f32 = sample_sel(x, y);
+            let idx: usize = ((y * rw + x) * 4) as usize;
+            let unmasked: f32 = (1.0 - v).clamp(0.0, 1.0);
+            if unmasked > 0.01 {
+                ruby[idx] = 224;
+                ruby[idx + 1] = 28;
+                ruby[idx + 2] = 44;
+                ruby[idx + 3] = (unmasked * 136.0) as u8;
+            }
+            let inside: bool = v >= 0.5;
+            let edge: bool = (x > 0 && (sample_sel(x - 1, y) >= 0.5) != inside)
+                || (x + 1 < rw && (sample_sel(x + 1, y) >= 0.5) != inside)
+                || (y > 0 && (sample_sel(x, y - 1) >= 0.5) != inside)
+                || (y + 1 < rh && (sample_sel(x, y + 1) >= 0.5) != inside)
+                || (inside && (x == 0 || y == 0 || x + 1 == rw || y + 1 == rh));
+            if edge {
+                let dash: bool = ((x + y) / 4).is_multiple_of(2);
+                let tone: u8 = if dash { 250 } else { 18 };
+                ants[idx] = tone;
+                ants[idx + 1] = tone;
+                ants[idx + 2] = tone;
+                ants[idx + 3] = 240;
+            }
+        }
+    }
+    (
+        Some(ImageBuffer::new(rw, rh, ants)),
+        Some(ImageBuffer::new(rw, rh, ruby)),
+    )
+}
+
 /// Build the preview and measurements from one untouched composite. A selection
 /// changes the overlay, but never the source samples used for measurement.
 ///
@@ -138,6 +203,8 @@ pub(crate) fn compose_pixels(
     stack: Option<StackReport>,
     mut rendered: Rgba32FImage,
 ) -> Arc<Snapshot> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started: Instant = Instant::now();
     let (w, h): (u32, u32) = rendered.dimensions();
     let (hist, range): ([[u32; 256]; 3], Option<LinearRange>) =
         match Develop::visible_levels(&rendered, doc.selection()) {
@@ -146,18 +213,27 @@ pub(crate) fn compose_pixels(
         };
     let hist_texture: ImageBuffer = scopes_ui::rasterize_histogram_texture(&hist);
     let buffer: ImageBuffer = canvas_picture(&doc, &rendered);
+    let (ants_texture, rubylith_texture): (Option<ImageBuffer>, Option<ImageBuffer>) =
+        selection_overlays(&doc, buffer.get_width(), buffer.get_height());
     let mapped: Option<ImageBuffer> =
         map_screen(&mut rendered, mode).then(|| canvas_picture(&doc, &rendered));
     let description: String = format!(
         "{w} × {h}    /    {} 层    /    RGB 32f",
         doc.layers().len()
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let render_ms: f32 = started.elapsed().as_secs_f32() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let render_ms: f32 = 0.0;
     Arc::new(Snapshot {
         doc,
         buffer,
         mapped,
         hist,
         hist_texture,
+        ants_texture,
+        rubylith_texture,
+        render_ms,
         range,
         description,
         stack,

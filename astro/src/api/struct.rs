@@ -626,3 +626,29 @@ pub struct StarTiltReport {
     #[get(type(copy))]
     pub(crate) tilt_y_hfr: f32,
 }
+
+/// Controls narrowband false-color palette mapping and HaRGB continuum blending.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct NarrowbandOptions {
+    /// Narrowband palette mapping rule.
+    #[get(type(copy))]
+    pub(crate) palette: NarrowbandPalette,
+    /// Hydrogen-alpha channel weight or continuum injection strength, in `0.0..=5.0`.
+    #[get(type(copy))]
+    pub(crate) ha_weight: f32,
+    /// Doubly ionized oxygen (OIII) channel gain multiplier, in `0.0..=5.0`.
+    #[get(type(copy))]
+    pub(crate) oiii_weight: f32,
+    /// Singly ionized sulfur (SII) channel gain multiplier, in `0.0..=5.0`.
+    #[get(type(copy))]
+    pub(crate) sii_weight: f32,
+    /// Broadband red continuum subtraction scale for `HaRgbContinuum`, in `0.0..=2.0`.
+    #[get(type(copy))]
+    pub(crate) continuum_scale: f32,
+    /// Post-blend SCNR green suppression strength in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) scnr_amount: f32,
+    /// Blend broadband RGB star colors into detected star footprints when `rgb` is supplied.
+    #[get(type(copy))]
+    pub(crate) preserve_star_color: bool,
+}

@@ -1154,3 +1154,258 @@ pub(crate) fn apply_select_subject(state: &mut State) -> Result<(), String> {
     state.set_selection(Some(Arc::from(final_sel)));
     Ok(())
 }
+
+/// Sanitizes an RGBA pixel's RGB channels to finite non-negative HDR values in `0..=1e6`.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Raw linear RGBA pixel.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Finite non-negative linear RGB channels.
+fn sanitize_mask_rgb(p: [f32; 4]) -> [f32; 3] {
+    [
+        if p[0].is_finite() {
+            p[0].clamp(0.0, 1.0e6)
+        } else {
+            0.0
+        },
+        if p[1].is_finite() {
+            p[1].clamp(0.0, 1.0e6)
+        } else {
+            0.0
+        },
+        if p[2].is_finite() {
+            p[2].clamp(0.0, 1.0e6)
+        } else {
+            0.0
+        },
+    ]
+}
+
+/// Selects pixels by perceptual OKLab Euclidean distance from `target_rgb` with smooth `fuzziness` falloff.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `[f32; 3]` - Target linear RGB color (finite, `>= 0`).
+/// - `f32` - OKLab perceptual fuzziness radius in `0.001..=1.5`.
+/// - `SelectionOp` - Combination mode against any existing selection.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_select_color_range(
+    state: &mut State,
+    target_rgb: [f32; 3],
+    fuzziness: f32,
+    op: SelectionOp,
+) -> Result<(), String> {
+    let rgb_ok: bool = target_rgb
+        .iter()
+        .all(|c: &f32| c.is_finite() && *c >= 0.0 && *c <= 1.0e6);
+    let fuzz_ok: bool = fuzziness.is_finite() && (0.001..=1.5).contains(&fuzziness);
+    if !rgb_ok || !fuzz_ok {
+        return Err(ERROR_SELECT_COLOR_RANGE_PARAMS.to_owned());
+    }
+    let rendered: Rgba32FImage = state.render_all();
+    let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
+    let target_lab: [f32; 3] = ColorMath::linear_to_oklab(target_rgb);
+    let inner: f32 = fuzziness * 0.35;
+    let span: f32 = (fuzziness - inner).max(1.0e-5);
+    let cov: Vec<f32> = px
+        .par_iter()
+        .map(|&p: &[f32; 4]| {
+            let a: f32 = if p[3].is_finite() {
+                p[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if a <= 0.0 {
+                return 0.0;
+            }
+            let lab: [f32; 3] = ColorMath::linear_to_oklab(sanitize_mask_rgb(p));
+            let d: f32 = ((lab[0] - target_lab[0]).powi(2)
+                + (lab[1] - target_lab[1]).powi(2)
+                + (lab[2] - target_lab[2]).powi(2))
+            .sqrt();
+            if d >= fuzziness {
+                return 0.0;
+            }
+            if d <= inner {
+                return a;
+            }
+            let u: f32 = ((fuzziness - d) / span).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u) * a
+        })
+        .collect();
+    let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), cov, op)?;
+    state.set_selection(Some(Arc::from(merged)));
+    Ok(())
+}
+
+/// Generates a smooth trapezoidal shadow/midtone/highlight luminosity ramp selection mask.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `f32` - Rising ramp start luminance in `0..=1`.
+/// - `f32` - Rising ramp plateau luminance in `0..=1`.
+/// - `f32` - Falling ramp plateau end luminance in `0..=1`.
+/// - `f32` - Falling ramp zero cutoff luminance in `0..=1`.
+/// - `SelectionOp` - Combination mode against any existing selection.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_select_luminosity_range(
+    state: &mut State,
+    low_in: f32,
+    low_out: f32,
+    high_in: f32,
+    high_out: f32,
+    op: SelectionOp,
+) -> Result<(), String> {
+    let stops: [f32; 4] = [low_in, low_out, high_in, high_out];
+    let finite_ok: bool = stops
+        .iter()
+        .all(|s: &f32| s.is_finite() && (0.0..=1.0).contains(s));
+    let ordered_ok: bool = low_in <= low_out && low_out <= high_in && high_in <= high_out;
+    if !finite_ok || !ordered_ok {
+        return Err(ERROR_SELECT_LUMINOSITY_RANGE_PARAMS.to_owned());
+    }
+    let rendered: Rgba32FImage = state.render_all();
+    let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
+    let cov: Vec<f32> = px
+        .par_iter()
+        .map(|&p: &[f32; 4]| {
+            let a: f32 = if p[3].is_finite() {
+                p[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if a <= 0.0 {
+                return 0.0;
+            }
+            let lum: f32 = ColorMath::luminance(sanitize_mask_rgb(p)).clamp(0.0, 1.0);
+            let rise: f32 = if low_out <= low_in {
+                if lum >= low_in { 1.0 } else { 0.0 }
+            } else {
+                let t: f32 = ((lum - low_in) / (low_out - low_in)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let fall: f32 = if high_out <= high_in {
+                if lum <= high_in { 1.0 } else { 0.0 }
+            } else {
+                let t: f32 = ((high_out - lum) / (high_out - high_in)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            (rise * fall * a).clamp(0.0, 1.0)
+        })
+        .collect();
+    let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), cov, op)?;
+    state.set_selection(Some(Arc::from(merged)));
+    Ok(())
+}
+
+/// Selects sharp in-focus image regions using multi-scale Laplacian + gradient energy and guided edge refinement.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `f32` - Normalized sharpness cutoff in `0..=1`.
+/// - `f32` - Soft transition width in `0..=1`.
+/// - `SelectionOp` - Combination mode against any existing selection.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_select_focus_area(
+    state: &mut State,
+    threshold: f32,
+    softness: f32,
+    op: SelectionOp,
+) -> Result<(), String> {
+    let thresh_ok: bool = threshold.is_finite() && (0.0..=1.0).contains(&threshold);
+    let soft_ok: bool = softness.is_finite() && (0.0..=1.0).contains(&softness);
+    if !thresh_ok || !soft_ok {
+        return Err(ERROR_SELECT_FOCUS_AREA_PARAMS.to_owned());
+    }
+    let (w_u32, h_u32): (u32, u32) = state.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let rendered: Rgba32FImage = state.render_all();
+    let px: &[[f32; 4]] = rendered.as_raw().as_chunks::<4>().0;
+    let luma: Vec<f32> = px
+        .par_iter()
+        .map(|&p: &[f32; 4]| {
+            let l: f32 = ColorMath::luminance(sanitize_mask_rgb(p));
+            l / (1.0 + l.max(0.0))
+        })
+        .collect();
+    let mut energy: Vec<f32> = vec![0.0; w * h];
+    energy
+        .par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let ym: usize = y.saturating_sub(1);
+            let yp: usize = (y + 1).min(h - 1);
+            let row_c: &[f32] = &luma[y * w..(y + 1) * w];
+            let row_u: &[f32] = &luma[ym * w..(ym + 1) * w];
+            let row_d: &[f32] = &luma[yp * w..(yp + 1) * w];
+            for (x, slot) in row.iter_mut().enumerate() {
+                let xm: usize = x.saturating_sub(1);
+                let xp: usize = (x + 1).min(w - 1);
+                let c: f32 = row_c[x];
+                let lap: f32 = (4.0 * c - row_c[xm] - row_c[xp] - row_u[x] - row_d[x]).abs();
+                let gx: f32 = row_c[xp] - row_c[xm];
+                let gy: f32 = row_d[x] - row_u[x];
+                *slot = lap + 0.5 * (gx * gx + gy * gy).sqrt();
+            }
+        });
+    let r_fine: usize = 3.min(w.max(h));
+    let r_broad: usize = 8.min(w.max(h));
+    let e_fine: Vec<f32> = box_mean_plane(&energy, w, h, r_fine);
+    let e_broad: Vec<f32> = box_mean_plane(&energy, w, h, r_broad);
+    let combined: Vec<f32> = e_fine
+        .par_iter()
+        .zip(e_broad.par_iter())
+        .map(|(&a, &b): (&f32, &f32)| 0.5 * a + 0.5 * b)
+        .collect();
+    let max_e: f32 = combined.par_iter().copied().reduce(|| 0.0_f32, f32::max);
+    let raw_sel: Vec<f32> = if max_e <= 1.0e-6 {
+        vec![0.0; w * h]
+    } else {
+        let inv_max: f32 = 1.0 / max_e;
+        let lo: f32 = (threshold - softness * 0.5).clamp(0.0, 1.0);
+        let hi: f32 = (threshold + softness * 0.5).clamp(0.0, 1.0);
+        let span: f32 = hi - lo;
+        combined
+            .par_iter()
+            .map(|&val: &f32| {
+                let norm: f32 = (val * inv_max).clamp(0.0, 1.0);
+                if span <= 1.0e-6 {
+                    if norm >= threshold { 1.0 } else { 0.0 }
+                } else {
+                    let t: f32 = ((norm - lo) / span).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                }
+            })
+            .collect()
+    };
+    let refined: Vec<f32> = guided_filter_pass(&luma, &raw_sel, w, h, 3, 0.01);
+    let final_sel: Vec<f32> = refined
+        .par_iter()
+        .map(|&v: &f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), final_sel, op)?;
+    state.set_selection(Some(Arc::from(merged)));
+    Ok(())
+}

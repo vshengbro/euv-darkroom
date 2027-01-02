@@ -8,16 +8,21 @@ mod roundtrip;
 mod ser;
 mod wave1;
 mod wave2;
+mod wave3;
 
 use darkroom_formats::{
-    AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, IccProfileInfo,
-    MediaMetadata, PngSpeed, PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions,
-    RawHighlightMode, RawWhiteBalance, SerWindow, WorkingColorSpace, XmpSidecar,
+    AnimationFrame, BigTiffIfdInfo, BigTiffInfo, DemosaicAlgorithm, DngEncodeOptions,
+    ExportBitDepth, ExportOptions, Formats, IccProfileInfo, IsobmffInfo, MediaMetadata, PngSpeed,
+    PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
+    SerWindow, TiffCompression, WorkingColorSpace, XmpSidecar,
 };
 use flate2::read::ZlibDecoder;
 use image::{
-    AnimationDecoder, DynamicImage, ImageFormat, Rgba, Rgba32FImage, RgbaImage,
-    codecs::png::{ApngDecoder, PngDecoder},
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, Rgba, Rgba32FImage, RgbaImage,
+    codecs::{
+        png::{ApngDecoder, PngDecoder},
+        tiff::TiffDecoder,
+    },
     metadata::LoopCount,
 };
 #[cfg(all(feature = "rawler", not(target_arch = "wasm32")))]

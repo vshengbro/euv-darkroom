@@ -21,13 +21,17 @@ pub(crate) struct RenderRect {
 pub(crate) struct PreparedLayer {
     /// Precomputed tone curves (`None` when identity).
     pub(crate) curves: Option<[Tone; 4]>,
-    /// Region-cropped feathered mask when `mask_feather > 0`, empty otherwise.
-    pub(crate) feathered_mask: Option<Vec<f32>>,
-    /// Region-cropped rasterized vector mask when an enabled [`VectorMask`] exists.
-    pub(crate) vector_mask: Option<Vec<f32>>,
+    /// Cached full-frame feathered mask plane indexed by global `doc_idx`.
+    pub(crate) feathered_mask_full: Option<Arc<[f32]>>,
+    /// Region-cropped feathered mask plane indexed by local tile index when no full-frame cache exists.
+    pub(crate) feathered_mask_local: Option<Vec<f32>>,
+    /// Cached full-frame rasterized vector mask plane indexed by global `doc_idx`.
+    pub(crate) vector_mask_full: Option<Arc<[f32]>>,
+    /// Region-cropped rasterized vector mask plane indexed by local tile index when no full-frame cache exists.
+    pub(crate) vector_mask_local: Option<Vec<f32>>,
     /// Resolved Blend-If configuration (`None` when identity/absent).
     pub(crate) blend_if: Option<BlendIfConfig>,
-    /// Precomputed whether this layer's style is active.
+    /// Precomputed whether this layer's style is active and visible.
     pub(crate) has_style: bool,
 }
 
@@ -340,6 +344,16 @@ pub struct Layer {
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) style: Option<LayerStyle>,
+    /// Whether attached layer styles are rendered (non-destructive visibility toggle for Layer Comps).
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) style_visible: bool,
+    /// Cumulative layer translation offset `(x, y)` in pixels tracked for Layer Comps.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) position: (i32, i32),
     /// Optional non-destructive vector shape metadata.
     #[get(skip)]
     #[get_mut(skip)]
@@ -493,6 +507,11 @@ pub(crate) struct State {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) slices: Vec<Slice>,
+    /// Named Photoshop Layer Comps capturing visibility, position, and appearance snapshots.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) layer_comps: Vec<LayerComp>,
 }
 
 /// Bounded undo and redo state snapshots.

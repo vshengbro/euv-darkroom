@@ -850,8 +850,9 @@ impl VideoClip {
     /// # Returns
     /// - `f32` - Effective opacity clamped to `0..=1`.
     pub fn effective_opacity_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Opacity, time_sec)
-            .clamp(0.0, 1.0)
+        let v: f32 = self.evaluate_param(AnimParam::Opacity, time_sec);
+        let fallback: f32 = sanitize_finite_f32(self.get_opacity(), 1.0);
+        sanitize_finite_f32(v, fallback).clamp(0.0, 1.0)
     }
 
     /// Evaluates effective clip 2D affine transform at `time_sec`.
@@ -860,17 +861,27 @@ impl VideoClip {
     /// - `f64` - Timeline timestamp in seconds.
     ///
     /// # Returns
-    /// - `ClipTransform` - Evaluated transform state.
+    /// - `ClipTransform` - Evaluated transform state with finite parameters.
     pub fn effective_transform_at(&self, time_sec: f64) -> ClipTransform {
+        let base: ClipTransform = self.get_transform();
         if self.get_keyframes().is_empty() {
-            return self.get_transform();
+            return ClipTransform {
+                tx: sanitize_finite_f32(base.get_tx(), 0.0),
+                ty: sanitize_finite_f32(base.get_ty(), 0.0),
+                scale_x: sanitize_finite_f32(base.get_scale_x(), 1.0),
+                scale_y: sanitize_finite_f32(base.get_scale_y(), 1.0),
+                rotation_deg: sanitize_finite_f32(base.get_rotation_deg(), 0.0),
+            };
         }
         ClipTransform {
-            tx: self.evaluate_param(AnimParam::Tx, time_sec),
-            ty: self.evaluate_param(AnimParam::Ty, time_sec),
-            scale_x: self.evaluate_param(AnimParam::ScaleX, time_sec),
-            scale_y: self.evaluate_param(AnimParam::ScaleY, time_sec),
-            rotation_deg: self.evaluate_param(AnimParam::RotationDeg, time_sec),
+            tx: sanitize_finite_f32(self.evaluate_param(AnimParam::Tx, time_sec), 0.0),
+            ty: sanitize_finite_f32(self.evaluate_param(AnimParam::Ty, time_sec), 0.0),
+            scale_x: sanitize_finite_f32(self.evaluate_param(AnimParam::ScaleX, time_sec), 1.0),
+            scale_y: sanitize_finite_f32(self.evaluate_param(AnimParam::ScaleY, time_sec), 1.0),
+            rotation_deg: sanitize_finite_f32(
+                self.evaluate_param(AnimParam::RotationDeg, time_sec),
+                0.0,
+            ),
         }
     }
 
@@ -882,23 +893,28 @@ impl VideoClip {
     /// # Returns
     /// - `CropRect` - Evaluated crop rectangle.
     pub fn effective_crop_at(&self, time_sec: f64) -> CropRect {
-        if self.get_keyframes().is_empty() {
-            return self.get_crop();
-        }
+        let base: CropRect = self.get_crop();
+        let (cx, cy, cw, ch): (f32, f32, f32, f32) = if self.get_keyframes().is_empty() {
+            (
+                base.get_x(),
+                base.get_y(),
+                base.get_width(),
+                base.get_height(),
+            )
+        } else {
+            (
+                self.evaluate_param(AnimParam::CropX, time_sec),
+                self.evaluate_param(AnimParam::CropY, time_sec),
+                self.evaluate_param(AnimParam::CropWidth, time_sec),
+                self.evaluate_param(AnimParam::CropHeight, time_sec),
+            )
+        };
         CropRect {
-            x: self
-                .evaluate_param(AnimParam::CropX, time_sec)
-                .clamp(0.0, 0.99),
-            y: self
-                .evaluate_param(AnimParam::CropY, time_sec)
-                .clamp(0.0, 0.99),
-            width: self
-                .evaluate_param(AnimParam::CropWidth, time_sec)
-                .clamp(0.01, 1.0),
-            height: self
-                .evaluate_param(AnimParam::CropHeight, time_sec)
-                .clamp(0.01, 1.0),
-            aspect: self.get_crop().get_aspect(),
+            x: sanitize_finite_f32(cx, 0.0).clamp(0.0, 0.99),
+            y: sanitize_finite_f32(cy, 0.0).clamp(0.0, 0.99),
+            width: sanitize_finite_f32(cw, 1.0).clamp(0.01, 1.0),
+            height: sanitize_finite_f32(ch, 1.0).clamp(0.01, 1.0),
+            aspect: base.get_aspect(),
         }
     }
 
@@ -912,20 +928,20 @@ impl VideoClip {
     pub fn effective_grade_at(&self, time_sec: f64) -> VideoPsGrade {
         let mut grade: VideoPsGrade = self.get_grade().clone();
         if self.get_keyframes().contains_key(&AnimParam::Exposure) {
-            grade
-                .get_mut_adjustments()
-                .set_exposure(self.evaluate_param(AnimParam::Exposure, time_sec));
+            let exp: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::Exposure, time_sec), 0.0);
+            grade.get_mut_adjustments().set_exposure(exp);
         }
         if self.get_keyframes().contains_key(&AnimParam::Saturation) {
-            grade
-                .get_mut_adjustments()
-                .set_saturation(self.evaluate_param(AnimParam::Saturation, time_sec));
+            let sat: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::Saturation, time_sec), 0.0);
+            grade.get_mut_adjustments().set_saturation(sat);
         }
         if self.get_keyframes().contains_key(&AnimParam::BlurRadius) {
-            grade.set_blur_radius(
-                self.evaluate_param(AnimParam::BlurRadius, time_sec)
-                    .max(0.0),
-            );
+            let blur: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::BlurRadius, time_sec), 0.0)
+                    .max(0.0);
+            grade.set_blur_radius(blur);
         }
         grade
     }
@@ -938,7 +954,7 @@ impl VideoClip {
     /// # Returns
     /// - `f32` - Effective linear audio volume (`>= 0.0`).
     pub fn effective_volume_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Volume, time_sec), 1.0).max(0.0)
     }
 
     /// Returns the timeline duration of this clip in seconds accounting for constant speed or [`SpeedRamp`].
@@ -1130,6 +1146,33 @@ impl TimelineProject {
     /// - `Result<Self, String>` - Converted timeline project or parse error.
     pub fn from_legacy_dcut(text: &str) -> Result<Self, String> {
         parse_legacy_dcut(text)
+    }
+
+    /// Exports this timeline project as a CMX 3600 EDL interchange text document.
+    ///
+    /// # Returns
+    /// - `String` - CMX 3600 EDL text interoperable with Premiere, DaVinci Resolve and Avid.
+    pub fn to_edl(&self) -> String {
+        export_project_edl(self)
+    }
+
+    /// Imports a CMX 3600 EDL text document into a multi-track [`TimelineProject`].
+    ///
+    /// # Arguments
+    /// - `&str` - Raw UTF-8 CMX 3600 EDL text.
+    ///
+    /// # Returns
+    /// - `Result<Self, String>` - Parsed timeline project or format error.
+    pub fn from_edl(text: &str) -> Result<Self, String> {
+        import_project_edl(text)
+    }
+
+    /// Exports this timeline project as a well-formed Final Cut Pro FCPXML 1.9 document.
+    ///
+    /// # Returns
+    /// - `String` - Well-formed FCPXML 1.9 XML string.
+    pub fn to_fcpxml(&self) -> String {
+        export_project_fcpxml(self)
     }
 }
 
@@ -2515,6 +2558,202 @@ impl VideoSession {
         });
         Ok(assigned)
     }
+
+    /// Splits a single video clip at multiple timeline timestamps inside one atomic undo snapshot.
+    ///
+    /// # Arguments
+    /// - `u64` - Target clip identifier to partition.
+    /// - `&[f64]` - Sorted or unsorted timeline split timestamps in seconds.
+    ///
+    /// # Returns
+    /// - `Result<Vec<u64>, String>` - Chronological list of resulting clip IDs (including `clip_id`).
+    pub fn split_at_timestamps(
+        &mut self,
+        clip_id: u64,
+        timestamps: &[f64],
+    ) -> Result<Vec<u64>, String> {
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        let orig: VideoClip = self.get_project().get_video_tracks()[ti].get_clips()[ci].clone();
+        let start: f64 = orig.get_timeline_start_sec();
+        let end: f64 = orig.timeline_end_sec();
+        let mut cuts: Vec<f64> = timestamps
+            .iter()
+            .copied()
+            .filter(|t: &f64| t.is_finite() && *t > start + 1.0e-4 && *t < end - 1.0e-4)
+            .collect();
+        cuts.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+        let mut deduped: Vec<f64> = Vec::with_capacity(cuts.len());
+        for t in cuts {
+            if deduped
+                .last()
+                .is_none_or(|prev: &f64| (t - *prev).abs() > 1.0e-4)
+            {
+                deduped.push(t);
+            }
+        }
+        if deduped.is_empty() {
+            return Ok(vec![clip_id]);
+        }
+        self.push_undo(UNDO_LABEL_MULTI_SPLIT);
+        let mut result_ids: Vec<u64> = Vec::with_capacity(deduped.len() + 1);
+        result_ids.push(clip_id);
+        let mut cur_clip: VideoClip = orig;
+        let mut pieces: Vec<VideoClip> = Vec::with_capacity(deduped.len() + 1);
+        for split_sec in deduped {
+            let right_id: u64 = self.get_mut_project().allocate_id();
+            let local_split: f64 = split_sec - cur_clip.get_timeline_start_sec();
+            let delta_src: f64 = if cur_clip.get_speed_ramp().is_empty() {
+                local_split * cur_clip.get_speed().clamp(0.1, 16.0)
+            } else {
+                cur_clip
+                    .get_speed_ramp()
+                    .integrate_source_offset(local_split, cur_clip.get_speed())
+            };
+            let mut left_clip: VideoClip = cur_clip.clone();
+            let mut right_clip: VideoClip = cur_clip.clone();
+            left_clip
+                .set_transition_out(ClipTransition::default())
+                .set_fade_out_sec(0.0);
+            right_clip
+                .set_id(right_id)
+                .set_timeline_start_sec(split_sec)
+                .set_transition_in(ClipTransition::default())
+                .set_fade_in_sec(0.0);
+            if cur_clip.get_reversed() {
+                let cut_src: f64 =
+                    (cur_clip.get_source_out_sec() - delta_src).max(cur_clip.get_source_in_sec());
+                left_clip.set_source_in_sec(cut_src);
+                right_clip.set_source_out_sec(cut_src);
+            } else {
+                let cut_src: f64 =
+                    (cur_clip.get_source_in_sec() + delta_src).min(cur_clip.get_source_out_sec());
+                left_clip.set_source_out_sec(cut_src);
+                right_clip.set_source_in_sec(cut_src);
+            }
+            if !cur_clip.get_speed_ramp().is_empty() {
+                let (l_ramp, r_ramp): (SpeedRamp, SpeedRamp) = cur_clip
+                    .get_speed_ramp()
+                    .split_at(local_split, cur_clip.get_speed());
+                left_clip.set_speed_ramp(l_ramp);
+                right_clip.set_speed_ramp(r_ramp);
+            }
+            Self::split_mask_keyframes(&mut left_clip, &mut right_clip, split_sec);
+            Self::split_param_keyframes(
+                left_clip.get_mut_keyframes(),
+                right_clip.get_mut_keyframes(),
+                split_sec,
+            );
+            pieces.push(left_clip);
+            result_ids.push(right_id);
+            cur_clip = right_clip;
+        }
+        pieces.push(cur_clip);
+        let clips: &mut Vec<VideoClip> =
+            self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+        clips.splice(ci..=ci, pieces);
+        Ok(result_ids)
+    }
+
+    /// Applies a commercial split-screen or Picture-in-Picture [`SplitLayout`] transform preset across `clip_ids` atomically.
+    ///
+    /// # Arguments
+    /// - `&[u64]` - Ordered target clip identifiers to position.
+    /// - `SplitLayout` - Desired multi-clip screen layout preset.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or missing/locked clip error.
+    pub fn apply_layout_preset(
+        &mut self,
+        clip_ids: &[u64],
+        layout: SplitLayout,
+    ) -> Result<(), String> {
+        if clip_ids.is_empty() {
+            return Err(ERR_CLIP_NOT_FOUND.to_string());
+        }
+        let mut locations: Vec<(usize, usize)> = Vec::with_capacity(clip_ids.len());
+        for &cid in clip_ids {
+            let mut loc: Option<(usize, usize)> = None;
+            for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+                if let Some(ci) = track
+                    .get_clips()
+                    .iter()
+                    .position(|c: &VideoClip| c.get_id() == cid)
+                {
+                    if track.get_locked() {
+                        return Err(ERR_TRACK_LOCKED.to_string());
+                    }
+                    loc = Some((ti, ci));
+                    break;
+                }
+            }
+            locations.push(loc.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?);
+        }
+        self.push_undo(UNDO_LABEL_LAYOUT);
+        let tracks: &mut Vec<VideoTrack> = self.get_mut_project().get_mut_video_tracks();
+        for (idx, &(ti, ci)) in locations.iter().enumerate() {
+            let tf: ClipTransform = match layout {
+                SplitLayout::SideBySide => {
+                    let tx: f32 = if idx.is_multiple_of(2) { -0.25 } else { 0.25 };
+                    ClipTransform {
+                        tx,
+                        ty: 0.0,
+                        scale_x: 0.5,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    }
+                }
+                SplitLayout::TopBottom => {
+                    let ty: f32 = if idx.is_multiple_of(2) { -0.25 } else { 0.25 };
+                    ClipTransform {
+                        tx: 0.0,
+                        ty,
+                        scale_x: 1.0,
+                        scale_y: 0.5,
+                        rotation_deg: 0.0,
+                    }
+                }
+                SplitLayout::Grid2x2 => {
+                    let slot: usize = idx % 4;
+                    let tx: f32 = if slot.is_multiple_of(2) { -0.25 } else { 0.25 };
+                    let ty: f32 = if slot < 2 { -0.25 } else { 0.25 };
+                    ClipTransform {
+                        tx,
+                        ty,
+                        scale_x: 0.5,
+                        scale_y: 0.5,
+                        rotation_deg: 0.0,
+                    }
+                }
+                SplitLayout::PipBottomRight => {
+                    if idx == 0 {
+                        ClipTransform::default()
+                    } else {
+                        ClipTransform {
+                            tx: 0.31,
+                            ty: 0.31,
+                            scale_x: 0.30,
+                            scale_y: 0.30,
+                            rotation_deg: 0.0,
+                        }
+                    }
+                }
+            };
+            tracks[ti].get_mut_clips()[ci].set_transform(tf);
+        }
+        Ok(())
+    }
 }
 
 /// Inherent implementation of [`MultiCamAngle`].
@@ -2670,7 +2909,7 @@ impl AudioClip {
     /// # Returns
     /// - `f32` - Effective gain (`>= 0.0`).
     pub fn effective_gain_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Volume, time_sec), 1.0).max(0.0)
     }
 
     /// Evaluates effective stereo pan position at `time_sec`.
@@ -2681,7 +2920,6 @@ impl AudioClip {
     /// # Returns
     /// - `f32` - Effective stereo pan in `-1.0..=1.0`.
     pub fn effective_pan_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Pan, time_sec)
-            .clamp(-1.0, 1.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Pan, time_sec), 0.0).clamp(-1.0, 1.0)
     }
 }

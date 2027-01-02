@@ -3,6 +3,9 @@
   <meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1,viewport-fit=cover"
+  /><meta name="theme-color" content="#14161a" /><link
+    rel="manifest"
+    href="./manifest.json"
   /><link rel="icon" href="data:," /><title>Darkroom · 摄影工作室</title>
   <style>
     body {
@@ -81,6 +84,27 @@
           }, nextMs);
         }
       }
+      window.darkroomDownload = (
+        filename,
+        bytes,
+        mime = 'application/octet-stream',
+      ) => {
+        const blob = new Blob([bytes], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      window.darkroomExport = (ext = 'png', filename = '') => {
+        const data = app.export_active_bytes(ext);
+        const outName = filename || `Darkroom.${ext}`;
+        window.darkroomDownload(outName, data);
+        return data.length;
+      };
       window.darkroomAgent = {
         schema: () => JSON.parse(app.agent_schema()),
         call: (req) => {
@@ -106,6 +130,9 @@
       }
       window.addEventListener('resize', resize);
       resize();
+      c.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+      });
       ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(
         (name, i) =>
           c.addEventListener(name, (e) => {
@@ -113,12 +140,19 @@
               c.focus();
               c.setPointerCapture(e.pointerId);
             }
-            app.pointer(
+            const mods =
+              (e.shiftKey ? 1 : 0) |
+              (e.ctrlKey ? 2 : 0) |
+              (e.altKey ? 4 : 0) |
+              (e.metaKey ? 8 : 0);
+            app.pointer_ex(
               i === 3 ? 4 : i,
               e.offsetX,
               e.offsetY,
               e.pointerId,
               e.pointerType === 'touch',
+              e.button | 0,
+              mods,
             );
             wake();
           }),
@@ -127,7 +161,12 @@
         'wheel',
         (e) => {
           e.preventDefault();
-          app.pointer(3, e.deltaX, e.deltaY, 0, false);
+          const mods =
+            (e.shiftKey ? 1 : 0) |
+            (e.ctrlKey ? 2 : 0) |
+            (e.altKey ? 4 : 0) |
+            (e.metaKey ? 8 : 0);
+          app.pointer_ex(3, e.deltaX, e.deltaY, 0, false, 0, mods);
           wake();
         },
         { passive: false },
@@ -147,12 +186,41 @@
         const browserNative =
           e.key === 'F5' ||
           e.key === 'F12' ||
-          (mod &&
-            ['r', 'w', 't', 'l', 'n', 'i', 'j', 'c', 'v', 'x'].includes(k));
+          (mod && ['w', 't', 'l', 'n', 'i', 'j', 'c', 'v', 'x'].includes(k));
         if (browserNative) return;
         e.preventDefault();
-        app.key(e.key, e.shiftKey, e.ctrlKey, e.metaKey);
+        app.key_event(e.key, true, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
         wake();
+      });
+      c.addEventListener('keyup', (e) => {
+        if (e.isComposing) return;
+        app.key_event(e.key, false, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
+        wake();
+      });
+      window.addEventListener('paste', async (e) => {
+        const dt = e.clipboardData;
+        if (!dt) return;
+        if (dt.files && dt.files.length) {
+          e.preventDefault();
+          for (const file of dt.files) {
+            try {
+              const buf = await file.arrayBuffer();
+              app.open_dropped_file(
+                file.name || 'clipboard.png',
+                new Uint8Array(buf),
+              );
+            } catch (err) {
+              console.error('Failed to paste file:', file.name, err);
+            }
+          }
+          wake();
+          return;
+        }
+        const text = dt.getData('text/plain');
+        if (text) {
+          app.paste_text(text);
+          wake();
+        }
       });
       let dragDepth = 0;
       c.addEventListener('dragenter', (e) => {

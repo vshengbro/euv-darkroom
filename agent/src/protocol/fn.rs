@@ -67,6 +67,7 @@ pub(crate) fn handle_mcp_line_with_notifications(
         METHOD_PROMPTS_LIST => handle_prompts_list(req_id),
         METHOD_PROMPTS_GET => handle_prompts_get(req_id, &params),
         METHOD_LOGGING_SET_LEVEL => handle_logging_set_level(engine, req_id, &params),
+        METHOD_COMPLETION_COMPLETE => handle_completion_complete(engine, req_id, &params),
         _ => rpc_error(req_id, ERR_RPC_METHOD_CODE, ERR_METHOD_UNKNOWN),
     };
     let notifs: Vec<String> = engine.drain_notifications();
@@ -125,6 +126,10 @@ fn handle_tools_list(req_id: Value) -> String {
                 Value::String(def.get_description().clone()),
             );
             obj.insert(KEY_INPUT_SCHEMA.to_string(), def.get_input_schema().clone());
+            obj.insert(
+                KEY_ANNOTATIONS.to_string(),
+                to_value(def.get_annotations()).unwrap_or(Value::Null),
+            );
             Value::Object(obj)
         })
         .collect();
@@ -651,6 +656,239 @@ fn handle_logging_set_level(engine: &mut AgentEngine, req_id: Value, params: &Va
     rpc_ok(req_id, Value::Object(Map::new()))
 }
 
+/// Handles MCP 2025 `completion/complete` for tools, recipes, live sessions, presets, macros and schema enums.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state providing live sessions, presets, macros and checkpoints.
+/// - `Value` - Request ID.
+/// - `&Value` - Completion params containing `ref` and `argument`.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response containing `completion: {values, total, hasMore}`.
+fn handle_completion_complete(engine: &AgentEngine, req_id: Value, params: &Value) -> String {
+    let Some(ref_obj) = params.get("ref").and_then(Value::as_object) else {
+        return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_INVALID_COMPLETION_PARAMS);
+    };
+    let Some(arg_obj) = params.get(KEY_ARGUMENT).and_then(Value::as_object) else {
+        return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_INVALID_COMPLETION_PARAMS);
+    };
+    let ref_type: &str = ref_obj.get(KEY_TYPE).and_then(Value::as_str).unwrap_or("");
+    let ref_name: &str = ref_obj.get(KEY_NAME).and_then(Value::as_str).unwrap_or("");
+    let arg_name: &str = arg_obj.get(KEY_NAME).and_then(Value::as_str).unwrap_or("");
+    let arg_val: &str = arg_obj.get(KEY_VALUE).and_then(Value::as_str).unwrap_or("");
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    match ref_type {
+        REF_RESOURCE => {
+            for sid in engine.session_ids() {
+                candidates.insert(sid);
+            }
+        }
+        REF_PROMPT => {
+            collect_prompt_completion_candidates(engine, arg_name, &mut candidates);
+        }
+        REF_TOOL => {
+            collect_tool_completion_candidates(engine, ref_name, arg_name, &mut candidates);
+        }
+        _ => {
+            collect_tool_completion_candidates(engine, ref_name, arg_name, &mut candidates);
+        }
+    }
+    let query_lower: String = arg_val.to_ascii_lowercase();
+    let mut prefix_matches: Vec<String> = Vec::new();
+    let mut substr_matches: Vec<String> = Vec::new();
+    for cand in candidates {
+        let lower: String = cand.to_ascii_lowercase();
+        if query_lower.is_empty() || lower.starts_with(&query_lower) {
+            prefix_matches.push(cand);
+        } else if lower.contains(&query_lower) {
+            substr_matches.push(cand);
+        }
+    }
+    prefix_matches.extend(substr_matches);
+    let total: usize = prefix_matches.len();
+    let has_more: bool = total > MAX_COMPLETION_VALUES;
+    let values: Vec<Value> = prefix_matches
+        .into_iter()
+        .take(MAX_COMPLETION_VALUES)
+        .map(Value::String)
+        .collect();
+    let mut comp: Map<String, Value> = Map::new();
+    comp.insert(KEY_VALUES.to_string(), Value::Array(values));
+    comp.insert(KEY_TOTAL.to_string(), Value::from(total));
+    comp.insert(KEY_HAS_MORE.to_string(), Value::Bool(has_more));
+    let mut res: Map<String, Value> = Map::new();
+    res.insert(KEY_COMPLETION.to_string(), Value::Object(comp));
+    rpc_ok(req_id, Value::Object(res))
+}
+
+/// Collects candidate completion strings for MCP `ref/prompt` arguments.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `&str` - Prompt argument name.
+/// - `&mut BTreeSet<String>` - Output deduplicated candidate set.
+fn collect_prompt_completion_candidates(
+    engine: &AgentEngine,
+    arg_name: &str,
+    out: &mut BTreeSet<String>,
+) {
+    if arg_name == KEY_SESSION_ID || arg_name == "id" {
+        for sid in engine.session_ids() {
+            out.insert(sid);
+        }
+    } else if arg_name == ARG_LOOK {
+        for &v in COMPLETION_LOOKS {
+            out.insert(v.to_string());
+        }
+    } else if arg_name == ARG_ASPECT {
+        for &v in COMPLETION_ASPECTS {
+            out.insert(v.to_string());
+        }
+    } else if arg_name == ARG_TONE_MAP {
+        for &v in COMPLETION_TONE_MAPS {
+            out.insert(v.to_string());
+        }
+    } else if arg_name == KEY_ARG_FORMAT {
+        for &v in COMPLETION_FORMATS {
+            out.insert(v.to_string());
+        }
+    } else {
+        for p in [
+            PROMPT_RAW_PORTRAIT,
+            PROMPT_ASTRO_STACK,
+            PROMPT_VIDEO_GRADE,
+            PROMPT_ECOMMERCE,
+            PROMPT_HDR_LANDSCAPE,
+        ] {
+            out.insert(p.to_string());
+        }
+    }
+}
+
+/// Collects candidate completion strings for MCP `ref/tool` arguments from engine state and JSON Schema enums.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `&str` - Target tool name from `ref.name`.
+/// - `&str` - Target argument name.
+/// - `&mut BTreeSet<String>` - Output deduplicated candidate set.
+fn collect_tool_completion_candidates(
+    engine: &AgentEngine,
+    tool_name: &str,
+    arg_name: &str,
+    out: &mut BTreeSet<String>,
+) {
+    let mut schema_enums: BTreeSet<String> = BTreeSet::new();
+    if let Some(def) = ToolCatalog::find(tool_name) {
+        collect_schema_enum_for_key(def.get_input_schema(), arg_name, &mut schema_enums);
+    }
+    let has_schema_enums: bool = !schema_enums.is_empty();
+    out.extend(schema_enums);
+    if matches!(
+        arg_name,
+        KEY_SESSION_ID | "id" | KEY_ARG_SRC_SESSION | KEY_ARG_DST_SESSION
+    ) {
+        for sid in engine.session_ids() {
+            out.insert(sid);
+        }
+    }
+    if !has_schema_enums && (arg_name == KEY_ARG_TOOL || arg_name == KEY_ARG_TOOL_NAME) {
+        for def in ToolCatalog::all() {
+            out.insert(def.get_name().clone());
+        }
+    }
+    if arg_name == KEY_ARG_GOAL || arg_name == KEY_ARG_RECIPE {
+        for &goal in COMPLETION_RECIPES {
+            out.insert(goal.to_string());
+        }
+    }
+    if arg_name == KEY_ARG_CATEGORY {
+        for def in ToolCatalog::all() {
+            out.insert(def.get_category().clone());
+        }
+    }
+    let is_preset_arg: bool = arg_name == KEY_ARG_PRESET
+        || arg_name == KEY_ARG_PRESET_NAME
+        || (arg_name == KEY_NAME && tool_name.starts_with(PREFIX_PRESET_DOT));
+    if is_preset_arg {
+        for k in engine.get_presets().keys() {
+            out.insert(k.clone());
+        }
+    }
+    let is_macro_arg: bool = arg_name == KEY_ARG_MACRO
+        || arg_name == KEY_ARG_MACRO_NAME
+        || (arg_name == KEY_NAME && tool_name.starts_with(PREFIX_MACRO_DOT));
+    if is_macro_arg {
+        for k in engine.get_macros().keys() {
+            out.insert(k.clone());
+        }
+    }
+    let is_cp_arg: bool = matches!(
+        arg_name,
+        KEY_ARG_CHECKPOINT
+            | KEY_ARG_SRC_CHECKPOINT
+            | KEY_ARG_DST_CHECKPOINT
+            | KEY_ARG_REF_CHECKPOINT
+    ) || (arg_name == KEY_NAME
+        && tool_name.starts_with(PREFIX_CHECKPOINT_DOT));
+    if is_cp_arg {
+        for entry in engine.get_sessions().values() {
+            for cp_name in entry.get_checkpoints().keys() {
+                out.insert(cp_name.clone());
+            }
+        }
+    }
+}
+
+/// Recursively collects string `enum` values for a matching property name from a Draft-07 JSON Schema.
+///
+/// # Arguments
+/// - `&Value` - JSON Schema node.
+/// - `&str` - Property key to match.
+/// - `&mut BTreeSet<String>` - Output set of enum string values.
+fn collect_schema_enum_for_key(schema: &Value, target_key: &str, out: &mut BTreeSet<String>) {
+    if let Some(props) = schema.get(KEY_SCHEMA_PROPS).and_then(Value::as_object) {
+        if let Some(prop_schema) = props.get(target_key) {
+            extract_enum_strings(prop_schema, out);
+        }
+        for sub in props.values() {
+            collect_schema_enum_for_key(sub, target_key, out);
+        }
+    }
+    if let Some(items) = schema.get(KEY_SCHEMA_ITEMS) {
+        collect_schema_enum_for_key(items, target_key, out);
+    }
+    for branch_key in [KEY_SCHEMA_ONE_OF, KEY_SCHEMA_ANY_OF] {
+        if let Some(variants) = schema.get(branch_key).and_then(Value::as_array) {
+            for v in variants {
+                collect_schema_enum_for_key(v, target_key, out);
+            }
+        }
+    }
+}
+
+/// Extracts string literals from an `enum` array on a JSON Schema node or its `oneOf`/`anyOf` branches.
+///
+/// # Arguments
+/// - `&Value` - Property JSON Schema node.
+/// - `&mut BTreeSet<String>` - Output set of enum strings.
+fn extract_enum_strings(schema: &Value, out: &mut BTreeSet<String>) {
+    if let Some(arr) = schema.get(KEY_SCHEMA_ENUM).and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.insert(s.to_string());
+            }
+        }
+    }
+    for branch_key in [KEY_SCHEMA_ONE_OF, KEY_SCHEMA_ANY_OF] {
+        if let Some(variants) = schema.get(branch_key).and_then(Value::as_array) {
+            for v in variants {
+                extract_enum_strings(v, out);
+            }
+        }
+    }
+}
+
 /// Converts a JSON-RPC request ID (`string` or `number`) into a canonical deduplication key.
 ///
 /// # Arguments
@@ -682,6 +920,7 @@ fn build_initialize_result() -> Value {
     caps.insert(KEY_RESOURCES.to_string(), Value::Object(res_cap));
     caps.insert(KEY_PROMPTS.to_string(), Value::Object(prompts_cap));
     caps.insert(KEY_LOGGING.to_string(), Value::Object(Map::new()));
+    caps.insert(KEY_COMPLETIONS.to_string(), Value::Object(Map::new()));
     let mut info: Map<String, Value> = Map::new();
     info.insert(
         KEY_NAME.to_string(),

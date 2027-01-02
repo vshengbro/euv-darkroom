@@ -1530,3 +1530,420 @@ fn parse_cfa_xtrans(
     }
     Some(shifted)
 }
+
+/// Parse an EXIF exposure string such as `"1/250s"` or `"2.5s"` into positive seconds.
+///
+/// # Arguments
+/// - `&str` - Human-readable exposure string.
+///
+/// # Returns
+/// `Option<f64>` - Parsed positive duration in seconds when valid.
+pub(crate) fn parse_exposure_seconds(text: &str) -> Option<f64> {
+    let trimmed: &str = text.trim().trim_end_matches('s').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.trim().parse::<f64>().ok()?;
+        let den: f64 = den_s.trim().parse::<f64>().ok()?;
+        if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
+            return Some(num / den);
+        }
+        return None;
+    }
+    let val: f64 = trimmed.parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Construct a null-terminated TIFF ASCII tag entry.
+///
+/// # Arguments
+/// - `u16` - TIFF tag identifier.
+/// - `&str` - UTF-8 text payload.
+///
+/// # Returns
+/// `DngIfdEntry` - Ready-to-serialize ASCII IFD tag entry.
+fn dng_ascii_entry(tag: u16, text: &str) -> DngIfdEntry {
+    let mut payload: Vec<u8> = text.as_bytes().to_vec();
+    payload.push(0);
+    let count: u32 = payload.len() as u32;
+    (tag, 2, count, payload)
+}
+
+/// Compute the serialized byte size of one little-endian TIFF IFD and its external payloads.
+///
+/// # Arguments
+/// - `&[DngIfdEntry]` - Entries belonging to the IFD.
+///
+/// # Returns
+/// `usize` - Total byte length (even-aligned) required by the IFD and external data.
+fn measure_ifd_le(entries: &[DngIfdEntry]) -> usize {
+    let mut total: usize = 2 + entries.len() * 12 + 4;
+    for (_, _, _, payload) in entries {
+        if payload.len() > 4 {
+            total += payload.len() + (payload.len() & 1);
+        }
+    }
+    total
+}
+
+/// Serialize one little-endian TIFF IFD and its external payloads at `base_offset`.
+///
+/// # Arguments
+/// - `&mut [DngIfdEntry]` - Tag entries (sorted ascending by tag ID in place).
+/// - `usize` - File byte offset where this IFD begins.
+/// - `u32` - Next IFD offset (`0` for terminal IFD).
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Serialized IFD plus external payloads or an offset-overflow error.
+fn serialize_ifd_le(
+    entries: &mut [DngIfdEntry],
+    base_offset: usize,
+    next_ifd: u32,
+) -> Result<Vec<u8>, String> {
+    entries.sort_by_key(|entry: &DngIfdEntry| entry.0);
+    let header_len: usize = 2 + entries.len() * 12 + 4;
+    let total_len: usize = measure_ifd_le(entries);
+    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let mut ext_cursor: usize = base_offset
+        .checked_add(header_len)
+        .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+    let mut ext_data: Vec<u8> = Vec::with_capacity(total_len.saturating_sub(header_len));
+    for (tag, ftype, count, payload) in entries.iter() {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ftype.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        if payload.len() <= 4 {
+            let mut inline: [u8; 4] = [0; 4];
+            inline[..payload.len()].copy_from_slice(payload);
+            out.extend_from_slice(&inline);
+        } else {
+            let off_u32: u32 =
+                u32::try_from(ext_cursor).map_err(|_| DNG_ERROR_ENCODE.to_string())?;
+            out.extend_from_slice(&off_u32.to_le_bytes());
+            ext_data.extend_from_slice(payload);
+            let padded: usize = payload.len() + (payload.len() & 1);
+            if payload.len() & 1 == 1 {
+                ext_data.push(0);
+            }
+            ext_cursor = ext_cursor
+                .checked_add(padded)
+                .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+        }
+    }
+    out.extend_from_slice(&next_ifd.to_le_bytes());
+    out.extend_from_slice(&ext_data);
+    Ok(out)
+}
+
+/// Convert positive seconds into a clean EXIF unsigned rational `(numerator, denominator)`.
+///
+/// # Arguments
+/// - `f64` - Positive duration in seconds.
+///
+/// # Returns
+/// `(u32, u32)` - Numerator and denominator for EXIF `ExposureTime`.
+fn exposure_to_rational(sec: f64) -> (u32, u32) {
+    if sec < 1.0 {
+        let inv: f64 = (1.0 / sec).round();
+        if (1.0..=1_000_000.0).contains(&inv) && ((1.0 / inv) - sec).abs() <= sec * 1.0e-3 {
+            return (1, inv as u32);
+        }
+        let num: u32 = (sec * 1_000_000.0).round().clamp(1.0, u32::MAX as f64) as u32;
+        return (num, 1_000_000);
+    }
+    let num: u32 = (sec * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32;
+    (num, 1000)
+}
+
+/// Encode a linear RGBA32F image as a spec-compliant 16-bit Linear Adobe DNG 1.4 TIFF-EP file.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear RGBA32F image in Linear sRGB working space.
+/// - `&DngEncodeOptions` - Camera calibration, orientation, EXIF, and XMP configuration.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Complete DNG 1.4 byte stream or a validation error.
+pub(crate) fn encode_dng_linear16(
+    image: &Rgba32FImage,
+    options: &DngEncodeOptions,
+) -> Result<Vec<u8>, String> {
+    validate_image(image)?;
+    let orient: u16 = options.get_orientation();
+    if !(1..=8).contains(&orient) {
+        return Err(DNG_ERROR_ENCODE.to_string());
+    }
+    let base_ev: f32 = options.get_baseline_exposure();
+    if !base_ev.is_finite() {
+        return Err(DNG_ERROR_ENCODE.to_string());
+    }
+    let neutral: [f32; 3] = options.get_as_shot_neutral();
+    if neutral.iter().any(|v: &f32| !v.is_finite() || *v <= 0.0) {
+        return Err(DNG_ERROR_ENCODE.to_string());
+    }
+    let matrix: [[f32; 3]; 3] = options.get_color_matrix_1();
+    if matrix.iter().flatten().any(|v: &f32| !v.is_finite()) {
+        return Err(DNG_ERROR_ENCODE.to_string());
+    }
+    let width: u32 = image.width();
+    let height: u32 = image.height();
+    let rows_per_strip: u32 = DNG_STRIP_ROWS.min(height).max(1);
+    let num_strips: usize = height.div_ceil(rows_per_strip) as usize;
+    let row_bytes: usize = (width as usize)
+        .checked_mul(6)
+        .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+    let total_pixel_bytes: usize = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+    let mut pixel_bytes: Vec<u8> = vec![0; total_pixel_bytes];
+    let src_pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    pixel_bytes
+        .par_chunks_exact_mut(row_bytes)
+        .zip(src_pixels.par_chunks_exact(width as usize))
+        .for_each(|(dst_row, src_row): (&mut [u8], &[[f32; 4]])| {
+            for (dst_px, src_px) in dst_row
+                .as_chunks_mut::<6>()
+                .0
+                .iter_mut()
+                .zip(src_row.iter())
+            {
+                let r: [u8; 2] =
+                    ((src_px[0].clamp(0.0, 1.0) * 65_535.0).round() as u16).to_le_bytes();
+                let g: [u8; 2] =
+                    ((src_px[1].clamp(0.0, 1.0) * 65_535.0).round() as u16).to_le_bytes();
+                let b: [u8; 2] =
+                    ((src_px[2].clamp(0.0, 1.0) * 65_535.0).round() as u16).to_le_bytes();
+                dst_px[0] = r[0];
+                dst_px[1] = r[1];
+                dst_px[2] = g[0];
+                dst_px[3] = g[1];
+                dst_px[4] = b[0];
+                dst_px[5] = b[1];
+            }
+        });
+    let mut exif_entries: Vec<DngIfdEntry> = Vec::with_capacity(8);
+    exif_entries.push((DNG_TAG_EXIF_VERSION, 7, 4, DNG_EXIF_VERSION.to_vec()));
+    let exp_sec: f64 = options.get_exposure_sec();
+    if exp_sec.is_finite() && exp_sec > 0.0 {
+        let (num, den): (u32, u32) = exposure_to_rational(exp_sec);
+        let mut buf: Vec<u8> = Vec::with_capacity(8);
+        buf.extend_from_slice(&num.to_le_bytes());
+        buf.extend_from_slice(&den.to_le_bytes());
+        exif_entries.push((DNG_TAG_EXIF_EXPOSURE_TIME, 5, 1, buf));
+    }
+    let fnum: f32 = options.get_f_number();
+    if fnum.is_finite() && fnum > 0.0 {
+        let mut buf: Vec<u8> = Vec::with_capacity(8);
+        buf.extend_from_slice(&((fnum * 100.0).round() as u32).to_le_bytes());
+        buf.extend_from_slice(&100_u32.to_le_bytes());
+        exif_entries.push((DNG_TAG_EXIF_FNUMBER, 5, 1, buf));
+    }
+    let iso: u32 = options.get_iso();
+    if iso > 0 {
+        let iso16: u16 = iso.min(u32::from(u16::MAX)) as u16;
+        exif_entries.push((DNG_TAG_EXIF_ISO, 3, 1, iso16.to_le_bytes().to_vec()));
+    }
+    if !options.get_datetime().trim().is_empty() {
+        exif_entries.push(dng_ascii_entry(
+            DNG_TAG_EXIF_DATETIME_ORIG,
+            options.get_datetime().trim(),
+        ));
+    }
+    let fl_mm: f32 = options.get_focal_length_mm();
+    if fl_mm.is_finite() && fl_mm > 0.0 {
+        let mut buf: Vec<u8> = Vec::with_capacity(8);
+        buf.extend_from_slice(&((fl_mm * 100.0).round() as u32).to_le_bytes());
+        buf.extend_from_slice(&100_u32.to_le_bytes());
+        exif_entries.push((DNG_TAG_EXIF_FOCAL_LENGTH, 5, 1, buf));
+    }
+    if !options.get_lens_model().trim().is_empty() {
+        exif_entries.push(dng_ascii_entry(
+            DNG_TAG_EXIF_LENS_MODEL,
+            options.get_lens_model().trim(),
+        ));
+    }
+    let make_text: &str = if options.get_camera_make().trim().is_empty() {
+        DNG_DEFAULT_MAKE
+    } else {
+        options.get_camera_make().trim()
+    };
+    let model_text: &str = if options.get_camera_model().trim().is_empty() {
+        DNG_DEFAULT_MODEL
+    } else {
+        options.get_camera_model().trim()
+    };
+    let unique_model: String = if model_text
+        .to_ascii_lowercase()
+        .starts_with(&make_text.to_ascii_lowercase())
+    {
+        model_text.to_string()
+    } else {
+        format!("{make_text} {model_text}")
+    };
+    let software_text: &str = if options.get_software().trim().is_empty() {
+        DNG_DEFAULT_SOFTWARE
+    } else {
+        options.get_software().trim()
+    };
+    let mut strip_counts: Vec<u8> = Vec::with_capacity(num_strips * 4);
+    let mut strip_rel_offsets: Vec<usize> = Vec::with_capacity(num_strips);
+    let mut rel_pos: usize = 0;
+    for s in 0..num_strips {
+        let y0: u32 = s as u32 * rows_per_strip;
+        let strip_h: usize = (height - y0).min(rows_per_strip) as usize;
+        let byte_count: usize = strip_h * row_bytes;
+        strip_rel_offsets.push(rel_pos);
+        strip_counts.extend_from_slice(&(byte_count as u32).to_le_bytes());
+        rel_pos += byte_count;
+    }
+    let mut bits_bytes: Vec<u8> = Vec::with_capacity(6);
+    for _ in 0..3 {
+        bits_bytes.extend_from_slice(&16_u16.to_le_bytes());
+    }
+    let mut black_bytes: Vec<u8> = Vec::with_capacity(6);
+    for _ in 0..3 {
+        black_bytes.extend_from_slice(&0_u16.to_le_bytes());
+    }
+    let mut white_bytes: Vec<u8> = Vec::with_capacity(12);
+    for _ in 0..3 {
+        white_bytes.extend_from_slice(&65_535_u32.to_le_bytes());
+    }
+    let mut crop_origin: Vec<u8> = Vec::with_capacity(8);
+    crop_origin.extend_from_slice(&0_u32.to_le_bytes());
+    crop_origin.extend_from_slice(&0_u32.to_le_bytes());
+    let mut crop_size: Vec<u8> = Vec::with_capacity(8);
+    crop_size.extend_from_slice(&width.to_le_bytes());
+    crop_size.extend_from_slice(&height.to_le_bytes());
+    let mut active_area: Vec<u8> = Vec::with_capacity(16);
+    active_area.extend_from_slice(&0_u32.to_le_bytes());
+    active_area.extend_from_slice(&0_u32.to_le_bytes());
+    active_area.extend_from_slice(&height.to_le_bytes());
+    active_area.extend_from_slice(&width.to_le_bytes());
+    let mut cm1_bytes: Vec<u8> = Vec::with_capacity(72);
+    for row in matrix {
+        for cell in row {
+            let num: i32 = (f64::from(cell) * 10_000.0).round() as i32;
+            cm1_bytes.extend_from_slice(&num.to_le_bytes());
+            cm1_bytes.extend_from_slice(&10_000_i32.to_le_bytes());
+        }
+    }
+    let mut neutral_bytes: Vec<u8> = Vec::with_capacity(24);
+    for v in neutral {
+        let num: u32 = (f64::from(v) * 10_000.0)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+        neutral_bytes.extend_from_slice(&num.to_le_bytes());
+        neutral_bytes.extend_from_slice(&10_000_u32.to_le_bytes());
+    }
+    let mut base_ev_bytes: Vec<u8> = Vec::with_capacity(8);
+    base_ev_bytes.extend_from_slice(&((f64::from(base_ev) * 1000.0).round() as i32).to_le_bytes());
+    base_ev_bytes.extend_from_slice(&1000_i32.to_le_bytes());
+    let mut root_entries: Vec<DngIfdEntry> = Vec::with_capacity(32);
+    root_entries.push((DNG_TAG_NEW_SUBFILE_TYPE, 4, 1, 0_u32.to_le_bytes().to_vec()));
+    root_entries.push((DNG_TAG_WIDTH, 4, 1, width.to_le_bytes().to_vec()));
+    root_entries.push((DNG_TAG_HEIGHT, 4, 1, height.to_le_bytes().to_vec()));
+    root_entries.push((DNG_TAG_BITS, 3, 3, bits_bytes));
+    root_entries.push((DNG_TAG_COMPRESSION, 3, 1, 1_u16.to_le_bytes().to_vec()));
+    root_entries.push((
+        DNG_TAG_PHOTOMETRIC,
+        3,
+        1,
+        (DNG_PHOTO_LINEAR_RAW as u16).to_le_bytes().to_vec(),
+    ));
+    root_entries.push(dng_ascii_entry(DNG_TAG_MAKE, make_text));
+    root_entries.push(dng_ascii_entry(DNG_TAG_MODEL, model_text));
+    root_entries.push((
+        DNG_TAG_STRIP_OFFSETS,
+        4,
+        num_strips as u32,
+        vec![0; num_strips * 4],
+    ));
+    root_entries.push((DNG_TAG_ORIENTATION, 3, 1, orient.to_le_bytes().to_vec()));
+    root_entries.push((
+        DNG_TAG_SAMPLES_PER_PIXEL,
+        3,
+        1,
+        3_u16.to_le_bytes().to_vec(),
+    ));
+    root_entries.push((
+        DNG_TAG_ROWS_PER_STRIP,
+        4,
+        1,
+        rows_per_strip.to_le_bytes().to_vec(),
+    ));
+    root_entries.push((DNG_TAG_STRIP_COUNTS, 4, num_strips as u32, strip_counts));
+    root_entries.push((DNG_TAG_PLANAR_CONFIG, 3, 1, 1_u16.to_le_bytes().to_vec()));
+    root_entries.push(dng_ascii_entry(DNG_TAG_SOFTWARE, software_text));
+    if !options.get_datetime().trim().is_empty() {
+        root_entries.push(dng_ascii_entry(
+            DNG_TAG_DATETIME,
+            options.get_datetime().trim(),
+        ));
+    }
+    if !options.get_xmp_xml().is_empty() {
+        let xmp_bytes: Vec<u8> = options.get_xmp_xml().as_bytes().to_vec();
+        let xmp_len: u32 =
+            u32::try_from(xmp_bytes.len()).map_err(|_| DNG_ERROR_ENCODE.to_string())?;
+        root_entries.push((DNG_TAG_XMP_PACKET, 1, xmp_len, xmp_bytes));
+    }
+    root_entries.push((DNG_TAG_EXIF_IFD, 4, 1, 0_u32.to_le_bytes().to_vec()));
+    root_entries.push((DNG_TAG_DNG_VERSION, 1, 4, DNG_VERSION_14.to_vec()));
+    root_entries.push((DNG_TAG_DNG_BACKWARD_VERSION, 1, 4, DNG_VERSION_14.to_vec()));
+    root_entries.push(dng_ascii_entry(DNG_TAG_UNIQUE_CAMERA_MODEL, &unique_model));
+    root_entries.push((DNG_TAG_BLACK_LEVEL, 3, 3, black_bytes));
+    root_entries.push((DNG_TAG_WHITE_LEVEL, 4, 3, white_bytes));
+    root_entries.push((DNG_TAG_DEFAULT_CROP_ORIGIN, 4, 2, crop_origin));
+    root_entries.push((DNG_TAG_DEFAULT_CROP_SIZE, 4, 2, crop_size));
+    root_entries.push((DNG_TAG_COLOR_MATRIX_1, 10, 9, cm1_bytes));
+    root_entries.push((DNG_TAG_AS_SHOT_NEUTRAL, 5, 3, neutral_bytes));
+    root_entries.push((DNG_TAG_BASELINE_EXPOSURE, 10, 1, base_ev_bytes));
+    root_entries.push((
+        DNG_TAG_CALIBRATION_ILLUM_1,
+        3,
+        1,
+        options
+            .get_calibration_illuminant_1()
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    root_entries.push((DNG_TAG_ACTIVE_AREA, 4, 4, active_area));
+    let root_ifd_size: usize = measure_ifd_le(&root_entries);
+    let exif_ifd_offset: usize = 8 + root_ifd_size;
+    let exif_ifd_size: usize = measure_ifd_le(&exif_entries);
+    let pixel_data_offset: usize = exif_ifd_offset + exif_ifd_size;
+    let exif_off_u32: u32 =
+        u32::try_from(exif_ifd_offset).map_err(|_| DNG_ERROR_ENCODE.to_string())?;
+    let mut strip_offsets_bytes: Vec<u8> = Vec::with_capacity(num_strips * 4);
+    for rel in strip_rel_offsets {
+        let abs_off: usize = pixel_data_offset
+            .checked_add(rel)
+            .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+        let off_u32: u32 = u32::try_from(abs_off).map_err(|_| DNG_ERROR_ENCODE.to_string())?;
+        strip_offsets_bytes.extend_from_slice(&off_u32.to_le_bytes());
+    }
+    for entry in &mut root_entries {
+        if entry.0 == DNG_TAG_EXIF_IFD {
+            entry.3 = exif_off_u32.to_le_bytes().to_vec();
+        } else if entry.0 == DNG_TAG_STRIP_OFFSETS {
+            entry.3 = strip_offsets_bytes.clone();
+        }
+    }
+    let root_ifd_bytes: Vec<u8> = serialize_ifd_le(&mut root_entries, 8, 0)?;
+    let exif_ifd_bytes: Vec<u8> = serialize_ifd_le(&mut exif_entries, exif_ifd_offset, 0)?;
+    let total_size: usize = pixel_data_offset
+        .checked_add(pixel_bytes.len())
+        .ok_or_else(|| DNG_ERROR_ENCODE.to_string())?;
+    let mut output: Vec<u8> = Vec::with_capacity(total_size);
+    output.extend_from_slice(TIFF_LITTLE);
+    output.extend_from_slice(&42_u16.to_le_bytes());
+    output.extend_from_slice(&8_u32.to_le_bytes());
+    output.extend_from_slice(&root_ifd_bytes);
+    output.extend_from_slice(&exif_ifd_bytes);
+    output.extend_from_slice(&pixel_bytes);
+    Ok(output)
+}

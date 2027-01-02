@@ -119,6 +119,8 @@ impl Document {
                         resample_filter: resample_filter_id(so.get_resample_filter()),
                         filters: so.get_filters().to_vec(),
                     }),
+                style_visible: layer.get_style_visible(),
+                position: layer.get_position(),
             };
             let meta_json: Vec<u8> =
                 serde_json::to_vec(&meta).map_err(|_| ERROR_V4_METADATA.to_owned())?;
@@ -213,6 +215,13 @@ impl Document {
             raw.extend_from_slice(V4_LAYOUT_MAGIC);
             push_u32(&mut raw, ljson.len() as u32);
             raw.extend_from_slice(&ljson);
+        }
+        if !state.get_layer_comps().is_empty() {
+            let cjson: Vec<u8> = serde_json::to_vec(state.get_layer_comps())
+                .map_err(|_| ERROR_V4_METADATA.to_owned())?;
+            raw.extend_from_slice(V4_COMPS_MAGIC);
+            push_u32(&mut raw, cjson.len() as u32);
+            raw.extend_from_slice(&cjson);
         }
         let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder
@@ -346,9 +355,22 @@ impl Document {
             }
             if let Some(sm) = meta.smart_object.as_ref() {
                 let _: ResampleFilter = resample_filter_from_id(sm.resample_filter)?;
+                if sm.filters.len() > MAX_SMART_FILTERS {
+                    return Err(ERROR_V4_METADATA.into());
+                }
                 for f in &sm.filters {
                     f.validate()?;
                 }
+            }
+            let bad_fill_op: bool =
+                !meta.fill_opacity.is_finite() || !(0.0..=1.0).contains(&meta.fill_opacity);
+            let bad_density: bool =
+                !meta.mask_density.is_finite() || !(0.0..=1.0).contains(&meta.mask_density);
+            let bad_feather: bool = !meta.mask_feather.is_finite()
+                || !(0.0..=MAX_FEATHER_RADIUS).contains(&meta.mask_feather);
+            let bad_op_den: bool = bad_fill_op || bad_density;
+            if bad_op_den || bad_feather {
+                return Err(ERROR_V4_METADATA.into());
             }
             if pixel_count > reader.remaining() / 16 {
                 return Err(ERROR_TRUNCATED.into());
@@ -383,6 +405,8 @@ impl Document {
                 group_id: meta.group_id,
                 adjustment: meta.adjustment,
                 style: meta.style,
+                style_visible: meta.style_visible,
+                position: meta.position,
                 shape: meta.shape,
                 vector_mask: meta.vector_mask,
                 text_layer: meta.text_layer,
@@ -414,9 +438,18 @@ impl Document {
         let mut grid: GridConfig = GridConfig::default();
         let mut artboards: Vec<Artboard> = Vec::new();
         let mut slices: Vec<Slice> = Vec::new();
+        let mut layer_comps: Vec<LayerComp> = Vec::new();
+        let mut seen_groups: bool = false;
+        let mut seen_smart: bool = false;
+        let mut seen_layout: bool = false;
+        let mut seen_comps: bool = false;
         while reader.remaining() >= 4 {
             let tag: &[u8] = &reader.get_bytes()[reader.get_offset()..reader.get_offset() + 4];
             if tag == V4_GROUPS_MAGIC {
+                if seen_groups {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                seen_groups = true;
                 let _: &[u8] = reader.take(V4_GROUPS_MAGIC.len())?;
                 let group_count: usize = reader.u32()? as usize;
                 if group_count > MAX_LAYERS {
@@ -428,6 +461,10 @@ impl Document {
                     let gmeta_bytes: &[u8] = reader.take(gmeta_len)?;
                     let gmeta: V4GroupMeta = serde_json::from_slice(gmeta_bytes)
                         .map_err(|_| ERROR_V4_METADATA.to_owned())?;
+                    validate_name(&gmeta.name)?;
+                    if !gmeta.opacity.is_finite() || !(0.0..=1.0).contains(&gmeta.opacity) {
+                        return Err(ERROR_LAYER_OPACITY.into());
+                    }
                     let gmask: Option<Arc<[f32]>> = if gmeta.has_mask {
                         Some(Arc::from(read_samples(
                             &mut reader,
@@ -452,6 +489,10 @@ impl Document {
                 }
                 validate_group_hierarchy(&groups)?;
             } else if tag == V4_SMART_MAGIC {
+                if seen_smart {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                seen_smart = true;
                 let _: &[u8] = reader.take(V4_SMART_MAGIC.len())?;
                 let sm_count: usize = reader.u32()? as usize;
                 if sm_count > layers.len() {
@@ -487,6 +528,10 @@ impl Document {
                     layers[layer_idx].set_smart_object(Some(smart));
                 }
             } else if tag == V4_LAYOUT_MAGIC {
+                if seen_layout {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                seen_layout = true;
                 let _: &[u8] = reader.take(V4_LAYOUT_MAGIC.len())?;
                 let ljson_len: usize = reader.u32()? as usize;
                 let ljson_bytes: &[u8] = reader.take(ljson_len)?;
@@ -512,6 +557,23 @@ impl Document {
                 grid = layout.grid;
                 artboards = layout.artboards;
                 slices = layout.slices;
+            } else if tag == V4_COMPS_MAGIC {
+                if seen_comps {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                seen_comps = true;
+                let _: &[u8] = reader.take(V4_COMPS_MAGIC.len())?;
+                let cjson_len: usize = reader.u32()? as usize;
+                let cjson_bytes: &[u8] = reader.take(cjson_len)?;
+                let comps: Vec<LayerComp> = serde_json::from_slice(cjson_bytes)
+                    .map_err(|_| ERROR_V4_METADATA.to_owned())?;
+                if comps.len() > MAX_LAYER_COMPS {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                for comp in &comps {
+                    comp.validate()?;
+                }
+                layer_comps = comps;
             } else {
                 break;
             }
@@ -535,6 +597,7 @@ impl Document {
             grid,
             artboards,
             slices,
+            layer_comps,
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -685,6 +748,8 @@ impl Document {
                 group_id: None,
                 adjustment: None,
                 style: None,
+                style_visible: true,
+                position: (0, 0),
                 shape: None,
                 vector_mask: None,
                 text_layer: None,
@@ -713,6 +778,7 @@ impl Document {
             grid: GridConfig::default(),
             artboards: Vec::new(),
             slices: Vec::new(),
+            layer_comps: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],

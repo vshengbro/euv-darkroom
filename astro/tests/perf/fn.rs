@@ -102,10 +102,43 @@ fn astro_core_release_perf_benchmark() {
     let pcc_out: Rgba32FImage =
         Astro::photometric_color_calibrate(&field_ref, &PccOptions::default()).unwrap();
     let ms_pcc: f64 = t_pcc.elapsed().as_secs_f64() * 1000.0;
+    let stack_frames: [&Rgba32FImage; 7] = [
+        &field_ref, &field_ref, &field_ref, &field_ref, &field_ref, &field_ref, &field_ref,
+    ];
+    let mut win_opts: StackOptions = StackOptions::default();
+    win_opts
+        .set_registration(Registration::None)
+        .set_combine(Combine::Winsorized)
+        .set_keep(1.0)
+        .set_local(false);
+    let _warm_win: StackResult = Astro::stack(&stack_frames, &win_opts).unwrap();
+    let t_win: Instant = Instant::now();
+    let win_out: StackResult = Astro::stack(&stack_frames, &win_opts).unwrap();
+    let ms_win: f64 = t_win.elapsed().as_secs_f64() * 1000.0;
+    let mut ks_opts: StackOptions = win_opts.clone();
+    ks_opts.set_combine(Combine::KappaSigma);
+    let t_ks: Instant = Instant::now();
+    let ks_out: StackResult = Astro::stack(&stack_frames, &ks_opts).unwrap();
+    let ms_ks: f64 = t_ks.elapsed().as_secs_f64() * 1000.0;
+    let t_arc: Instant = Instant::now();
+    let arc_out: Rgba32FImage = Astro::stretch_arcsinh(&sl, 50.0, 0.0).unwrap();
+    let ms_arc: f64 = t_arc.elapsed().as_secs_f64() * 1000.0;
+    let t_stf: Instant = Instant::now();
+    let stf_out: Rgba32FImage = Astro::auto_stf(&sl, &AutoStfOptions::default()).unwrap();
+    let ms_stf: f64 = t_stf.elapsed().as_secs_f64() * 1000.0;
+    let t_scnr: Instant = Instant::now();
+    let scnr_out: Rgba32FImage =
+        Astro::scnr(&sl, ScnrChannel::Green, ScnrMethod::AverageNeutral, 0.8).unwrap();
+    let ms_scnr: f64 = t_scnr.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(st.dimensions(), (512, 512));
     assert_eq!(ghs_out.dimensions(), (512, 512));
     assert_eq!(pcc_out.dimensions(), (512, 512));
+    assert_eq!(win_out.get_image().dimensions(), (512, 512));
+    assert_eq!(ks_out.get_image().dimensions(), (512, 512));
+    assert_eq!(arc_out.dimensions(), (512, 512));
+    assert_eq!(stf_out.dimensions(), (512, 512));
+    assert_eq!(scnr_out.dimensions(), (512, 512));
     println!(
-        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms star_reg_85={ms_reg:.2}ms starless={ms_sl:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms"
+        "BENCH_ASTRO_512: wavelets={ms_w:.2}ms luma_wavelets={ms_lw:.2}ms rl_rgb_15={ms_rl:.2}ms star_reg_85={ms_reg:.2}ms starless={ms_sl:.2}ms ghs={ms_ghs:.2}ms pcc={ms_pcc:.2}ms winsor7={ms_win:.2}ms kappasigma7={ms_ks:.2}ms arcsinh={ms_arc:.2}ms autostf={ms_stf:.2}ms scnr={ms_scnr:.2}ms"
     );
 }

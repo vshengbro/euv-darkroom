@@ -733,6 +733,46 @@ impl Astro {
     pub fn analyze_star_tilt(image: &Rgba32FImage, sigma: f32) -> Result<StarTiltReport, String> {
         tilt::analyze_star_tilt(image, sigma)
     }
+
+    /// Registers, quality-selects and combines frames while outputting low and high rejection maps.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Nonempty, equally sized linear straight-alpha frames.
+    /// - `&StackOptions` - Registration, retention and per-pixel rejection combiner settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(StackResult, Rgba32FImage, Rgba32FImage), String>` - Combined stack plus per-pixel low and high rejection fraction maps.
+    pub fn stack_with_rejection_maps(
+        frames: &[&Rgba32FImage],
+        options: &StackOptions,
+    ) -> Result<(StackResult, Rgba32FImage, Rgba32FImage), String> {
+        registration::stack_frames_with_rejection_maps(frames, options)
+    }
+
+    /// Combines narrowband Ha/OIII/SII channels or continuum-subtracted Ha into broadband RGB.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear Hydrogen-alpha channel image.
+    /// - `Option<&Rgba32FImage>` - Optional OIII image (required for `ShoHubble`, `HooBicolor` and `Foraxx`).
+    /// - `Option<&Rgba32FImage>` - Optional SII image (required for `ShoHubble` and `Foraxx`).
+    /// - `Option<&Rgba32FImage>` - Optional broadband RGB image (required for `HaRgbContinuum`, optional for star-color preservation).
+    /// - `&NarrowbandOptions` - Palette, channel weights, continuum scale, SCNR and star-color settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Blended linear straight-alpha narrowband image or validation error.
+    pub fn blend_narrowband(
+        ha: &Rgba32FImage,
+        oiii: Option<&Rgba32FImage>,
+        sii: Option<&Rgba32FImage>,
+        rgb: Option<&Rgba32FImage>,
+        options: &NarrowbandOptions,
+    ) -> Result<Rgba32FImage, String> {
+        narrowband::blend_narrowband(ha, oiii, sii, rgb, options)
+    }
 }
 
 /// Inherent implementation of [`StackResult`].
@@ -1100,6 +1140,26 @@ impl Default for OblateDerotationOptions {
             flattening: DEFAULT_OBLATE_FLATTENING,
             limb_softness: DEFAULT_LIMB_SOFTNESS,
             combine: Combine::Winsorized,
+        }
+    }
+}
+
+/// Default construction for [`NarrowbandOptions`].
+impl Default for NarrowbandOptions {
+    /// Creates unit-weight SHO Hubble palette defaults without SCNR or star replacement.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default narrowband blending configuration.
+    fn default() -> Self {
+        Self {
+            palette: NarrowbandPalette::ShoHubble,
+            ha_weight: 1.0,
+            oiii_weight: 1.0,
+            sii_weight: 1.0,
+            continuum_scale: 1.0,
+            scnr_amount: 0.0,
+            preserve_star_color: false,
         }
     }
 }

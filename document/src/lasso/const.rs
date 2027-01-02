@@ -23,3 +23,15 @@ pub(crate) const ERROR_QUICK_SELECT_PARAMS: &str =
     "quick select requires valid finite stroke points and radius";
 /// Maximum working resolution edge used during GrabCut subject segmentation.
 pub(crate) const SUBJECT_WORK_MAX_EDGE: usize = 192;
+/// Error reported when perceptual color-range selection parameters are invalid.
+pub(crate) const ERROR_SELECT_COLOR_RANGE_PARAMS: &str =
+    "select color range requires finite non-negative RGB and fuzziness in 0.001..=1.5";
+/// Error reported when smooth luminosity-range ramp stops are invalid.
+pub(crate) const ERROR_SELECT_LUMINOSITY_RANGE_PARAMS: &str =
+    "select luminosity range requires finite ordered stops in 0..=1";
+/// Error reported when focus-area sharpness selection parameters are invalid.
+pub(crate) const ERROR_SELECT_FOCUS_AREA_PARAMS: &str =
+    "select focus area requires finite threshold and softness in 0..=1";
+pub(crate) const HISTORY_SELECT_COLOR_RANGE: &str = "Select Color Range";
+pub(crate) const HISTORY_SELECT_LUMINOSITY_RANGE: &str = "Select Luminosity Range";
+pub(crate) const HISTORY_SELECT_FOCUS_AREA: &str = "Select Focus Area";

@@ -15,8 +15,13 @@ impl Develop {
     /// - `Rgba32FImage` - A star-reduced image with unchanged alpha and no upper HDR clip.
     pub fn reduce_stars(image: &Rgba32FImage, amount: f32, threshold: f32) -> Rgba32FImage {
         let strength: f32 = bounded(amount, 0.0, UNIT_MAX);
-        if strength == 0.0 || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if strength == 0.0 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let cutoff: f32 = bounded(threshold, 0.0, UNIT_MAX);
         let plane: Vec<f32> = luma_plane(image);

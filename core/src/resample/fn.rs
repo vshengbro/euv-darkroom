@@ -835,7 +835,12 @@ pub(crate) fn sample_bilinear_opaque_unit(
     sx: f32,
     sy: f32,
 ) -> [f32; 4] {
-    if sx < -0.5 || sx > w as f32 - 0.5 || sy < -0.5 || sy > h as f32 - 0.5 {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let out_x: bool = sx < -0.5 || sx > w as f32 - 0.5;
+    let out_y: bool = sy < -0.5 || sy > h as f32 - 0.5;
+    if out_x || out_y {
         return [0.0; 4];
     }
     let ix0: i32 = sx.floor() as i32;
@@ -885,7 +890,12 @@ pub(crate) fn sample_bilinear_premul_unit(
     sx: f32,
     sy: f32,
 ) -> [f32; 4] {
-    if sx < -0.5 || sx > w as f32 - 0.5 || sy < -0.5 || sy > h as f32 - 0.5 {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let out_x: bool = sx < -0.5 || sx > w as f32 - 0.5;
+    let out_y: bool = sy < -0.5 || sy > h as f32 - 0.5;
+    if out_x || out_y {
         return [0.0; 4];
     }
     let ix0: i32 = sx.floor() as i32;
@@ -991,7 +1001,12 @@ pub(crate) fn sample_bicubic_opaque_unit(
     sx: f32,
     sy: f32,
 ) -> [f32; 4] {
-    if sx < -0.5 || sx > w as f32 - 0.5 || sy < -0.5 || sy > h as f32 - 0.5 {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let out_x: bool = sx < -0.5 || sx > w as f32 - 0.5;
+    let out_y: bool = sy < -0.5 || sy > h as f32 - 0.5;
+    if out_x || out_y {
         return [0.0; 4];
     }
     let ix0: i32 = sx.floor() as i32;
@@ -1050,7 +1065,12 @@ pub(crate) fn sample_bicubic_premul_unit(
     sx: f32,
     sy: f32,
 ) -> [f32; 4] {
-    if sx < -0.5 || sx > w as f32 - 0.5 || sy < -0.5 || sy > h as f32 - 0.5 {
+    if !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let out_x: bool = sx < -0.5 || sx > w as f32 - 0.5;
+    let out_y: bool = sy < -0.5 || sy > h as f32 - 0.5;
+    if out_x || out_y {
         return [0.0; 4];
     }
     let ix0: i32 = sx.floor() as i32;
@@ -1127,6 +1147,9 @@ pub(crate) fn sample_pixel_scaled_fast(
 ) -> [f32; 4] {
     let w: i32 = image.width() as i32;
     let h: i32 = image.height() as i32;
+    if w == 0 || h == 0 || !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
     if !clamp_edge {
         let out_x: bool = sx < -0.5 || sx > w as f32 - 0.5;
         let out_y: bool = sy < -0.5 || sy > h as f32 - 0.5;
@@ -1152,6 +1175,16 @@ pub(crate) fn sample_pixel_scaled_fast(
     let base_radius: f32 = kernel_radius(filter);
     let rx: f32 = base_radius * scale_x;
     let ry: f32 = base_radius * scale_y;
+    let sx: f32 = if clamp_edge {
+        sx.clamp(-(rx + 1.0), (w - 1) as f32 + rx + 1.0)
+    } else {
+        sx
+    };
+    let sy: f32 = if clamp_edge {
+        sy.clamp(-(ry + 1.0), (h - 1) as f32 + ry + 1.0)
+    } else {
+        sy
+    };
     let x0: i32 = (sx - rx).floor() as i32;
     let x1: i32 = (sx + rx).ceil() as i32;
     let y0: i32 = (sy - ry).floor() as i32;

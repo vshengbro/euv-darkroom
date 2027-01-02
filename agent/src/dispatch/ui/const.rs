@@ -1,0 +1,16 @@
+pub(crate) const K_UI_STATE: &str = "state";
+pub(crate) const K_UI_EVENTS: &str = "events";
+pub(crate) const K_UI_PENDING_EVENT_COUNT: &str = "pending_event_count";
+pub(crate) const K_UI_DRAIN_EVENTS: &str = "drain_events";
+pub(crate) const K_UI_ZOOM: &str = "zoom";
+pub(crate) const K_UI_PAN_X: &str = "pan_x";
+pub(crate) const K_UI_PAN_Y: &str = "pan_y";
+pub(crate) const K_UI_FIT_MODE: &str = "fit_mode";
+pub(crate) const K_UI_PANEL: &str = "panel";
+pub(crate) const K_UI_EXPANDED: &str = "expanded";
+pub(crate) const K_UI_BRUSH_SIZE: &str = "brush_size";
+pub(crate) const K_UI_BRUSH_HARDNESS: &str = "brush_hardness";
+pub(crate) const K_UI_SPLIT_POSITION: &str = "split_position";
+pub(crate) const K_UI_REF_CHECKPOINT: &str = "reference_checkpoint";
+pub(crate) const K_UI_REF_SESSION: &str = "reference_session_id";
+pub(crate) const ERR_UI_SERIALIZE: &str = "failed to serialize Studio UI bridge state";

@@ -13,7 +13,13 @@ pub(crate) fn luma_plane(image: &Rgba32FImage) -> Vec<f32> {
     image
         .as_raw()
         .par_chunks_exact(4)
-        .map(|pixel: &[f32]| luminance([pixel[0], pixel[1], pixel[2]]))
+        .map(|pixel: &[f32]| {
+            luminance([
+                sanitize_finite(pixel[0]),
+                sanitize_finite(pixel[1]),
+                sanitize_finite(pixel[2]),
+            ])
+        })
         .collect()
 }
 
@@ -253,7 +259,7 @@ pub(crate) fn extreme_filter_plane(
                 let src_row: &[f32] = &plane[row * w..(row + 1) * w];
                 for vcol in 0..w + r {
                     let col: usize = vcol.min(w - 1);
-                    let val: f32 = src_row[col];
+                    let val: f32 = sanitize_finite(src_row[col]);
                     while let Some(&(_, last)) = queue.back() {
                         if (maximum && last <= val) || (!maximum && last >= val) {
                             queue.pop_back();
@@ -287,7 +293,7 @@ pub(crate) fn extreme_filter_plane(
                 let src_col: &[f32] = &transposed[col * h..(col + 1) * h];
                 for vrow in 0..h + r {
                     let row: usize = vrow.min(h - 1);
-                    let val: f32 = src_col[row];
+                    let val: f32 = sanitize_finite(src_col[row]);
                     while let Some(&(_, last)) = queue.back() {
                         if (maximum && last <= val) || (!maximum && last >= val) {
                             queue.pop_back();
@@ -567,13 +573,14 @@ pub(crate) fn multiband_blend_frames(
                     let wt: f32 = norm_weights[f_idx][i];
                     let raw: &[f32] = frame.as_raw();
                     let base: usize = i * 4;
-                    acc[0] += raw[base] * wt;
-                    acc[1] += raw[base + 1] * wt;
-                    acc[2] += raw[base + 2] * wt;
+                    acc[0] += sanitize_finite(raw[base]) * wt;
+                    acc[1] += sanitize_finite(raw[base + 1]) * wt;
+                    acc[2] += sanitize_finite(raw[base + 2]) * wt;
                 }
                 dst[0] = finite_nonnegative(acc[0]);
                 dst[1] = finite_nonnegative(acc[1]);
                 dst[2] = finite_nonnegative(acc[2]);
+                dst[3] = sanitize_finite(dst[3]);
             },
         );
         return out;

@@ -27,33 +27,63 @@ pub(crate) fn scnr(
     }
     let count: usize = width as usize * height as usize;
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
-    let mut output: Rgba32FImage = image.clone();
-    if amount == 0.0 {
-        return Ok(output);
-    }
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+    let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    let chunk: usize = (count / 32).clamp(2048, 16_384);
     let (target, other_a, other_b): (usize, usize, usize) = match channel {
         ScnrChannel::Red => (0, 1, 2),
         ScnrChannel::Green => (1, 0, 2),
         ScnrChannel::Blue => (2, 0, 1),
     };
-    let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
-    dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
-        |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                return;
+    let inv_amt: f32 = 1.0 - amount;
+    dst_px
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+            let start: usize = ci * chunk;
+            let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
+            match method {
+                ScnrMethod::AverageNeutral => {
+                    for i in 0..dst_blk.len() {
+                        let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                        let mut out: [f32; 4] = s;
+                        if s[3] > 0.0 && amount > 0.0 {
+                            let bound: f32 = 0.5 * s[other_a] + 0.5 * s[other_b];
+                            let cur: f32 = s[target];
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
+                        }
+                        dst_blk[i] = out;
+                    }
+                }
+                ScnrMethod::MaximumNeutral => {
+                    for i in 0..dst_blk.len() {
+                        let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                        let mut out: [f32; 4] = s;
+                        if s[3] > 0.0 && amount > 0.0 {
+                            let bound: f32 = s[other_a].max(s[other_b]);
+                            let cur: f32 = s[target];
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
+                        }
+                        dst_blk[i] = out;
+                    }
+                }
+                ScnrMethod::MinimumNeutral => {
+                    for i in 0..dst_blk.len() {
+                        let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                        let mut out: [f32; 4] = s;
+                        if s[3] > 0.0 && amount > 0.0 {
+                            let bound: f32 = s[other_a].min(s[other_b]);
+                            let cur: f32 = s[target];
+                            out[target] = (cur * inv_amt + cur.min(bound) * amount)
+                                .clamp(-f32::MAX, f32::MAX);
+                        }
+                        dst_blk[i] = out;
+                    }
+                }
             }
-            let a: f32 = src[other_a];
-            let b: f32 = src[other_b];
-            let bound: f32 = match method {
-                ScnrMethod::AverageNeutral => 0.5 * (a + b),
-                ScnrMethod::MaximumNeutral => a.max(b),
-                ScnrMethod::MinimumNeutral => a.min(b),
-            };
-            let current: f32 = src[target];
-            let protected: f32 = current.min(bound);
-            dst[target] = current * (1.0 - amount) + protected * amount;
-        },
-    );
+        });
     Ok(output)
 }
 
@@ -82,10 +112,12 @@ pub(crate) fn stretch_mtf(
     if !shadows.is_finite() || !(0.0..1.0).contains(&shadows) {
         return Err(String::from(MTF_SHADOWS_ERROR));
     }
-    if !highlights.is_finite() || highlights <= shadows || highlights > 1.0 {
+    let hi_bad: bool = !highlights.is_finite() || highlights <= shadows;
+    if hi_bad || highlights > 1.0 {
         return Err(String::from(MTF_HIGHLIGHTS_ERROR));
     }
-    if !midtones.is_finite() || midtones <= 0.0 || midtones >= 1.0 {
+    let mid_bad: bool = !midtones.is_finite() || midtones <= 0.0;
+    if mid_bad || midtones >= 1.0 {
         return Err(String::from(MTF_MIDTONES_ERROR));
     }
     let s: [f64; 3] = [f64::from(shadows); 3];
@@ -173,50 +205,68 @@ pub(crate) fn stretch_arcsinh(
     }
     let count: usize = width as usize * height as usize;
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
-    let mut output: Rgba32FImage = image.clone();
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    let chunk: usize = (count / 32).clamp(2048, 16_384);
     let bp: f64 = f64::from(black_point);
     let inv_span: f64 = 1.0 / (1.0 - bp);
     let beta: f64 = f64::from(stretch_factor);
-    let norm: f64 = if beta > 1.0e-6 { beta.asinh() } else { 1.0 };
-    dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
-        |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                return;
+    let inv_norm: f64 = if beta > 1.0e-6 {
+        1.0 / beta.asinh()
+    } else {
+        1.0
+    };
+    let linear_only: bool = beta <= 1.0e-6;
+    let max_f32: f64 = f64::from(f32::MAX);
+    dst_px
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+            let start: usize = ci * chunk;
+            let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
+            for i in 0..dst_blk.len() {
+                let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                if s[3] <= 0.0 {
+                    dst_blk[i] = s;
+                    continue;
+                }
+                let r0: f64 = ((f64::from(s[0]) - bp) * inv_span).max(0.0);
+                let g0: f64 = ((f64::from(s[1]) - bp) * inv_span).max(0.0);
+                let b0: f64 = ((f64::from(s[2]) - bp) * inv_span).max(0.0);
+                if linear_only {
+                    dst_blk[i] = [
+                        r0.min(max_f32) as f32,
+                        g0.min(max_f32) as f32,
+                        b0.min(max_f32) as f32,
+                        s[3],
+                    ];
+                    continue;
+                }
+                let y: f64 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+                if y <= 1.0e-12 {
+                    dst_blk[i] = [0.0, 0.0, 0.0, s[3]];
+                    continue;
+                }
+                let scale: f64 = (beta * y).asinh() * inv_norm / y;
+                let mut r: f64 = r0 * scale;
+                let mut g: f64 = g0 * scale;
+                let mut b: f64 = b0 * scale;
+                let max_in: f64 = r0.max(g0).max(b0);
+                let max_out: f64 = r.max(g).max(b);
+                if max_in <= 1.0 && max_out > 1.0 {
+                    let s_clamp: f64 = 1.0 / max_out;
+                    r *= s_clamp;
+                    g *= s_clamp;
+                    b *= s_clamp;
+                }
+                dst_blk[i] = [
+                    r.clamp(0.0, max_f32) as f32,
+                    g.clamp(0.0, max_f32) as f32,
+                    b.clamp(0.0, max_f32) as f32,
+                    s[3],
+                ];
             }
-            let r0: f64 = ((f64::from(src[0]) - bp) * inv_span).max(0.0);
-            let g0: f64 = ((f64::from(src[1]) - bp) * inv_span).max(0.0);
-            let b0: f64 = ((f64::from(src[2]) - bp) * inv_span).max(0.0);
-            if beta <= 1.0e-6 {
-                dst[0] = r0 as f32;
-                dst[1] = g0 as f32;
-                dst[2] = b0 as f32;
-                return;
-            }
-            let y: f64 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
-            if y <= 1.0e-12 {
-                dst[0] = 0.0;
-                dst[1] = 0.0;
-                dst[2] = 0.0;
-                return;
-            }
-            let scale: f64 = (beta * y).asinh() / (y * norm);
-            let mut r: f64 = r0 * scale;
-            let mut g: f64 = g0 * scale;
-            let mut b: f64 = b0 * scale;
-            let max_in: f64 = r0.max(g0).max(b0);
-            let max_out: f64 = r.max(g).max(b);
-            if max_in <= 1.0 && max_out > 1.0 {
-                let s: f64 = 1.0 / max_out;
-                r *= s;
-                g *= s;
-                b *= s;
-            }
-            dst[0] = r as f32;
-            dst[1] = g as f32;
-            dst[2] = b as f32;
-        },
-    );
+        });
     Ok(output)
 }
 
@@ -249,69 +299,149 @@ pub(crate) fn stretch_ghs(
     let sp: f64 = f64::from(options.get_symmetry_point());
     let hp: f64 = f64::from(options.get_highlight_protect());
     let lp: f64 = f64::from(options.get_shadow_protect());
-    if !sp.is_finite()
-        || !hp.is_finite()
-        || !lp.is_finite()
-        || lp < 0.0
-        || lp > sp
-        || sp > hp
-        || hp > 1.0
-    {
+    let pts_finite: bool = sp.is_finite() && hp.is_finite() && lp.is_finite();
+    let pts_ordered: bool = lp >= 0.0 && lp <= sp && sp <= hp && hp <= 1.0;
+    if !pts_finite || !pts_ordered {
         return Err(String::from(GHS_POINTS_ERROR));
     }
-    let mut output: Rgba32FImage = image.clone();
-    if d <= EPSILON {
-        return Ok(output);
-    }
-    let q0: f64 = ghs_raw(0.0, d, b, sp, lp, hp);
-    let q1: f64 = ghs_raw(1.0, d, b, sp, lp, hp);
-    let inv_span: f64 = 1.0 / (q1 - q0).max(EPSILON);
-    let color_mode: bool = options.get_color_stretch();
     let count: usize = width as usize * height as usize;
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
-    dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
-        |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                return;
-            }
+    let chunk: usize = (count / 32).clamp(2048, 16_384);
+    if d <= EPSILON {
+        dst_px.par_chunks_mut(chunk).enumerate().for_each(
+            |(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+                let start: usize = ci * chunk;
+                let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
+                for i in 0..dst_blk.len() {
+                    dst_blk[i] = sanitize_passthrough(src_blk[i]);
+                }
+            },
+        );
+        return Ok(output);
+    }
+    let (h_lp, hp_lp): (f64, f64) = ghs_branch(sp - lp, d, b);
+    let (h_hp, hp_hp): (f64, f64) = ghs_branch(hp - sp, d, b);
+    let bounds: [f64; 7] = [sp, lp, hp, h_lp, hp_lp, h_hp, hp_hp];
+    let q0: f64 = ghs_eval_fast(0.0, d, b, &bounds);
+    let q1: f64 = ghs_eval_fast(1.0, d, b, &bounds);
+    let inv_span: f64 = 1.0 / (q1 - q0).max(EPSILON);
+    let color_mode: bool = options.get_color_stretch();
+    let unit_b: bool = (b - 1.0).abs() < 1.0e-6;
+    let max_f32: f64 = f64::from(f32::MAX);
+    dst_px
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+            let start: usize = ci * chunk;
+            let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
             if color_mode {
-                let r0: f64 = f64::from(src[0]).max(0.0);
-                let g0: f64 = f64::from(src[1]).max(0.0);
-                let b0: f64 = f64::from(src[2]).max(0.0);
-                let y: f64 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
-                if y <= 1.0e-12 {
-                    dst[0] = 0.0;
-                    dst[1] = 0.0;
-                    dst[2] = 0.0;
-                    return;
+                for i in 0..dst_blk.len() {
+                    let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                    if s[3] <= 0.0 {
+                        dst_blk[i] = s;
+                        continue;
+                    }
+                    let r0: f64 = f64::from(s[0]).max(0.0);
+                    let g0: f64 = f64::from(s[1]).max(0.0);
+                    let b0: f64 = f64::from(s[2]).max(0.0);
+                    let y: f64 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+                    if y <= 1.0e-12 {
+                        dst_blk[i] = [0.0, 0.0, 0.0, s[3]];
+                        continue;
+                    }
+                    let qv: f64 = if unit_b {
+                        ghs_eval_unit_b(y, d, &bounds)
+                    } else {
+                        ghs_eval_fast(y, d, b, &bounds)
+                    };
+                    let y_out: f64 = ((qv - q0) * inv_span).max(0.0);
+                    let scale: f64 = y_out / y;
+                    let mut r: f64 = r0 * scale;
+                    let mut g: f64 = g0 * scale;
+                    let mut b_v: f64 = b0 * scale;
+                    let max_in: f64 = r0.max(g0).max(b0);
+                    let max_out: f64 = r.max(g).max(b_v);
+                    if max_in <= 1.0 && max_out > 1.0 {
+                        let s_clamp: f64 = 1.0 / max_out;
+                        r *= s_clamp;
+                        g *= s_clamp;
+                        b_v *= s_clamp;
+                    }
+                    dst_blk[i] = [
+                        r.clamp(0.0, max_f32) as f32,
+                        g.clamp(0.0, max_f32) as f32,
+                        b_v.clamp(0.0, max_f32) as f32,
+                        s[3],
+                    ];
                 }
-                let y_out: f64 = ((ghs_raw(y, d, b, sp, lp, hp) - q0) * inv_span).max(0.0);
-                let scale: f64 = y_out / y;
-                let mut r: f64 = r0 * scale;
-                let mut g: f64 = g0 * scale;
-                let mut b_v: f64 = b0 * scale;
-                let max_in: f64 = r0.max(g0).max(b0);
-                let max_out: f64 = r.max(g).max(b_v);
-                if max_in <= 1.0 && max_out > 1.0 {
-                    let s: f64 = 1.0 / max_out;
-                    r *= s;
-                    g *= s;
-                    b_v *= s;
+            } else if unit_b {
+                for i in 0..dst_blk.len() {
+                    let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                    if s[3] <= 0.0 {
+                        dst_blk[i] = s;
+                        continue;
+                    }
+                    let r: f32 = ((ghs_eval_unit_b(f64::from(s[0]).max(0.0), d, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    let g: f32 = ((ghs_eval_unit_b(f64::from(s[1]).max(0.0), d, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    let bv: f32 = ((ghs_eval_unit_b(f64::from(s[2]).max(0.0), d, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    dst_blk[i] = [r, g, bv, s[3]];
                 }
-                dst[0] = r as f32;
-                dst[1] = g as f32;
-                dst[2] = b_v as f32;
             } else {
-                for ch in 0..3 {
-                    let x: f64 = f64::from(src[ch]).max(0.0);
-                    let y: f64 = ((ghs_raw(x, d, b, sp, lp, hp) - q0) * inv_span).max(0.0);
-                    dst[ch] = y as f32;
+                for i in 0..dst_blk.len() {
+                    let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                    if s[3] <= 0.0 {
+                        dst_blk[i] = s;
+                        continue;
+                    }
+                    let r: f32 = ((ghs_eval_fast(f64::from(s[0]).max(0.0), d, b, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    let g: f32 = ((ghs_eval_fast(f64::from(s[1]).max(0.0), d, b, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    let bv: f32 = ((ghs_eval_fast(f64::from(s[2]).max(0.0), d, b, &bounds) - q0)
+                        * inv_span)
+                        .clamp(0.0, max_f32) as f32;
+                    dst_blk[i] = [r, g, bv, s[3]];
                 }
             }
-        },
-    );
+        });
     Ok(output)
+}
+
+/// Replaces non-finite pixel components with zero while keeping finite pixels bit-identical.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Source RGBA pixel.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Finite RGBA pixel.
+fn sanitize_passthrough(p: [f32; 4]) -> [f32; 4] {
+    let ok: bool = p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite();
+    if ok {
+        p
+    } else {
+        [
+            if p[0].is_finite() { p[0] } else { 0.0 },
+            if p[1].is_finite() { p[1] } else { 0.0 },
+            if p[2].is_finite() { p[2] } else { 0.0 },
+            if p[3].is_finite() {
+                p[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ]
+    }
 }
 
 /// Evaluates the C1-continuous unnormalized GHS kernel `H(u)` and its slope `H'(u)`.
@@ -346,24 +476,52 @@ fn ghs_branch(u: f64, d: f64, b: f64) -> (f64, f64) {
     }
 }
 
-/// Evaluates the unnormalized piecewise C1 GHS curve `Q(x)` with linear protection zones.
+/// Evaluates the unnormalized piecewise C1 GHS curve for `b == 1.0` without transcendental calls.
+///
+/// # Arguments
+///
+/// - `f64` - Input intensity `x >= 0`.
+/// - `f64` - Stretch factor `D > 0`.
+/// - `&[f64; 7]` - Precomputed `[sp, lp, hp, h_lp, hp_lp, h_hp, hp_hp]`.
+///
+/// # Returns
+///
+/// - `f64` - Unnormalized curve value `Q(x)`.
+fn ghs_eval_unit_b(x: f64, d: f64, bounds: &[f64; 7]) -> f64 {
+    let sp: f64 = bounds[0];
+    let lp: f64 = bounds[1];
+    let hp: f64 = bounds[2];
+    if x < lp {
+        -bounds[3] - bounds[4] * (lp - x)
+    } else if x < sp {
+        let u: f64 = sp - x;
+        -(u / (1.0 + d * u))
+    } else if x <= hp {
+        let u: f64 = x - sp;
+        u / (1.0 + d * u)
+    } else {
+        bounds[5] + bounds[6] * (x - hp)
+    }
+}
+
+/// Evaluates the unnormalized piecewise C1 GHS curve using precomputed protection endpoints.
 ///
 /// # Arguments
 ///
 /// - `f64` - Input intensity `x >= 0`.
 /// - `f64` - Stretch factor `D > 0`.
 /// - `f64` - Local intensity parameter `b`.
-/// - `f64` - Symmetry point `SP`.
-/// - `f64` - Shadow protection point `LP`.
-/// - `f64` - Highlight protection point `HP`.
+/// - `&[f64; 7]` - Precomputed `[sp, lp, hp, h_lp, hp_lp, h_hp, hp_hp]`.
 ///
 /// # Returns
 ///
 /// - `f64` - Unnormalized curve value `Q(x)`.
-fn ghs_raw(x: f64, d: f64, b: f64, sp: f64, lp: f64, hp: f64) -> f64 {
+fn ghs_eval_fast(x: f64, d: f64, b: f64, bounds: &[f64; 7]) -> f64 {
+    let sp: f64 = bounds[0];
+    let lp: f64 = bounds[1];
+    let hp: f64 = bounds[2];
     if x < lp {
-        let (h_lp, hp_lp): (f64, f64) = ghs_branch(sp - lp, d, b);
-        -h_lp - hp_lp * (lp - x)
+        -bounds[3] - bounds[4] * (lp - x)
     } else if x < sp {
         let (h_v, _): (f64, f64) = ghs_branch(sp - x, d, b);
         -h_v
@@ -371,8 +529,7 @@ fn ghs_raw(x: f64, d: f64, b: f64, sp: f64, lp: f64, hp: f64) -> f64 {
         let (h_v, _): (f64, f64) = ghs_branch(x - sp, d, b);
         h_v
     } else {
-        let (h_hp, hp_hp): (f64, f64) = ghs_branch(hp - sp, d, b);
-        h_hp + hp_hp * (x - hp)
+        bounds[5] + bounds[6] * (x - hp)
     }
 }
 
@@ -401,7 +558,7 @@ fn mtf_eval(m: f64, u: f64) -> f64 {
     (num / den).clamp(0.0, 1.0)
 }
 
-/// Applies per-channel MTF parameters in parallel while preserving alpha and hidden pixels.
+/// Applies per-channel MTF parameters in coarse parallel chunks while preserving alpha.
 ///
 /// # Arguments
 ///
@@ -419,26 +576,40 @@ fn apply_mtf_channels(
     midtones: [f64; 3],
     highlights: [f64; 3],
 ) -> Rgba32FImage {
-    let count: usize = image.width() as usize * image.height() as usize;
+    let (width, height): (u32, u32) = image.dimensions();
+    let count: usize = width as usize * height as usize;
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
-    let mut output: Rgba32FImage = image.clone();
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    let chunk: usize = (count / 32).clamp(2048, 16_384);
     let inv_spans: [f64; 3] = [
         1.0 / (highlights[0] - shadows[0]).max(EPSILON),
         1.0 / (highlights[1] - shadows[1]).max(EPSILON),
         1.0 / (highlights[2] - shadows[2]).max(EPSILON),
     ];
-    dst_px.par_iter_mut().zip(src_px.par_iter()).for_each(
-        |(dst, src): (&mut [f32; 4], &[f32; 4])| {
-            if src[3] <= 0.0 || !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                return;
+    dst_px
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, dst_blk): (usize, &mut [[f32; 4]])| {
+            let start: usize = ci * chunk;
+            let src_blk: &[[f32; 4]] = &src_px[start..start + dst_blk.len()];
+            for i in 0..dst_blk.len() {
+                let s: [f32; 4] = sanitize_passthrough(src_blk[i]);
+                if s[3] <= 0.0 {
+                    dst_blk[i] = s;
+                    continue;
+                }
+                let u0: f64 = (f64::from(s[0]) - shadows[0]) * inv_spans[0];
+                let u1: f64 = (f64::from(s[1]) - shadows[1]) * inv_spans[1];
+                let u2: f64 = (f64::from(s[2]) - shadows[2]) * inv_spans[2];
+                dst_blk[i] = [
+                    mtf_eval(midtones[0], u0) as f32,
+                    mtf_eval(midtones[1], u1) as f32,
+                    mtf_eval(midtones[2], u2) as f32,
+                    s[3],
+                ];
             }
-            for ch in 0..3 {
-                let u: f64 = (f64::from(src[ch]) - shadows[ch]) * inv_spans[ch];
-                dst[ch] = mtf_eval(midtones[ch], u) as f32;
-            }
-        },
-    );
+        });
     output
 }
 

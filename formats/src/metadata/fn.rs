@@ -62,6 +62,40 @@ fn parse_tiff_metadata(bytes: &[u8]) -> TiffMetadataParsed {
 /// `MediaMetadata` - Populated multi-dimensional metadata snapshot.
 pub(crate) fn inspect_file_metadata(bytes: &[u8], extension: &str) -> MediaMetadata {
     let ext: String = normalized_extension(extension);
+    if ([EXT_AVIF, EXT_HEIC, EXT_HEIF].contains(&ext.as_str()) || is_isobmff_image(bytes))
+        && let Ok((iso_info, _, exif_tiff, _)) = inspect_isobmff_detailed(bytes)
+    {
+        let mut iso_meta: MediaMetadata = exif_tiff
+            .as_deref()
+            .map(|tiff: &[u8]| inspect_file_metadata(tiff, EXT_TIFF))
+            .unwrap_or_default();
+        let fmt_name: String = if !iso_info.get_major_brand().is_empty() {
+            iso_info.get_major_brand().to_ascii_uppercase()
+        } else {
+            ext.to_ascii_uppercase()
+        };
+        iso_meta.set_format(fmt_name);
+        if iso_info.get_width() > 0 {
+            iso_meta.set_width(iso_info.get_width());
+        }
+        if iso_info.get_height() > 0 {
+            iso_meta.set_height(iso_info.get_height());
+        }
+        if let Some(&depth) = iso_info.get_bits_per_channel().first() {
+            iso_meta.set_bit_depth(u32::from(depth));
+        }
+        if iso_meta.get_orientation() == 0 && iso_info.get_rotation_ccw_deg() != 0 {
+            let mapped_orient: u16 = match iso_info.get_rotation_ccw_deg() {
+                90 => 8,
+                180 => 3,
+                270 => 6,
+                _ => 1,
+            };
+            iso_meta.set_orientation(mapped_orient);
+        }
+        iso_meta.set_frame_count(1);
+        return iso_meta;
+    }
     let mut meta: MediaMetadata = MediaMetadata::default();
     meta.set_format(ext.to_ascii_uppercase());
     let is_tiff: bool = bytes.starts_with(TIFF_LITTLE) || bytes.starts_with(TIFF_BIG);

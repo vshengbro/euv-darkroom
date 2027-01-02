@@ -16,6 +16,7 @@ impl ToolCatalog {
                         category: category.to_string(),
                         description: description.to_string(),
                         input_schema: build_tool_schema(schema_json),
+                        annotations: classify_tool_annotations(name),
                     }
                 },
             )
@@ -40,9 +41,21 @@ impl ToolCatalog {
                         category: category.to_string(),
                         description: description.to_string(),
                         input_schema: build_tool_schema(schema_json),
+                        annotations: classify_tool_annotations(spec_name),
                     }
                 },
             )
+    }
+
+    /// Returns the MCP 2025 [`ToolAnnotations`] hints for a given dotted tool identifier.
+    ///
+    /// # Arguments
+    /// - `&str` - Dotted tool identifier.
+    ///
+    /// # Returns
+    /// `ToolAnnotations` - Behavioral hints for the named tool.
+    pub fn annotations_for(name: &str) -> ToolAnnotations {
+        classify_tool_annotations(name)
     }
 
     /// Validates a JSON argument object against a tool's nested JSON Schema.

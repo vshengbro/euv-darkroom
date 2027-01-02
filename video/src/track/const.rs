@@ -14,3 +14,9 @@ pub(crate) const STAB_MIN_SCALE: f32 = 0.5;
 pub(crate) const STAB_MAX_SCALE: f32 = 2.0;
 /// Maximum absolute inter-frame rotation in degrees accepted by 4-DOF motion estimation.
 pub(crate) const STAB_MAX_ROT_DEG: f32 = 45.0;
+/// Number of quantization bins per RGB/luma histogram channel during scene-cut detection.
+pub(crate) const SCENE_HIST_BINS: usize = 16;
+/// Spatial grid resolution per axis used alongside histograms for scene-cut detection.
+pub(crate) const SCENE_GRID_DIM: usize = 4;
+/// Default scene-cut threshold when caller passes a non-finite value.
+pub(crate) const DEFAULT_SCENE_THRESHOLD: f32 = 0.35;

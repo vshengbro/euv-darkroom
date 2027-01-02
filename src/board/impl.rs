@@ -71,6 +71,27 @@ impl Desk {
                 ctx_menu_open: Signal::new(false),
                 ctx_menu_sel: Signal::new(None),
                 shell_root: Signal::new(None),
+                compare_mode: Signal::new(CompareMode::Off),
+                split_wipe_x: Signal::new(0.5),
+                diag_overlay: Signal::new(DiagnosticOverlay::None),
+                diag_texture: Signal::new(None),
+                diag_epoch: Signal::new(0),
+                guide_mode: Signal::new(CanvasGuideMode::Off),
+                show_rulers: Signal::new(false),
+                quick_mask: Signal::new(false),
+                show_navigator: Signal::new(false),
+                hover_pos: Signal::new(None),
+                space_pan: Signal::new(false),
+                crop_box: Signal::new(None),
+                color_pins: Signal::new(Vec::new()),
+                pin_mode: Signal::new(false),
+                ab_snapshot: Signal::new(None),
+                ab_compare: Signal::new(false),
+                last_render_ms: Signal::new(initial.render_ms),
+                mobile_drawer: Signal::new(true),
+                timeline_zoom: Signal::new(1.0),
+                timeline_scroll: Signal::new(0.0),
+                video_shuttle: Signal::new(0.0),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]
@@ -245,10 +266,15 @@ impl Desk {
         self.get_rgb_offsets().set_if_changed([0.0; 4]);
         self.get_stretch().set(next.mapped.clone());
         let _: bool = self.get_replace_guard().set_if_changed(None);
+        let render_ms: f32 = next.render_ms;
         self.get_trail().set(Vec::new());
         self.get_dirty().set(!replace);
         self.publish(next);
+        let _: bool = self.get_extras().get_last_render_ms().set(render_ms);
         self.sync_active_tab();
+        if self.get_extras().get_diag_overlay().get_untracked() != DiagnosticOverlay::None {
+            scopes_ui::refresh_diagnostic_overlay(self);
+        }
         if self.get_extras().get_auto_scopes().get_untracked()
             && (self.get_extras().get_scopes_dock().get_untracked()
                 || self.get_extras().get_workspace().get_untracked() == WorkspaceMode::Scopes)

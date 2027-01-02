@@ -40,5 +40,11 @@ pub(crate) fn route_tool(
     if let Some(res) = planner::dispatch_planner(engine, tool, sid, args) {
         return res;
     }
+    if let Some(res) = macros::dispatch_macros(engine, tool, sid, args) {
+        return res;
+    }
+    if let Some(res) = ui::dispatch_ui(engine, tool, sid, args) {
+        return res;
+    }
     Err(format!("{ERR_UNKNOWN_TOOL}: {tool}"))
 }

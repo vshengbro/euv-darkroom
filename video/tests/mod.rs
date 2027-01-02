@@ -1,9 +1,12 @@
 mod audio;
 mod dcut_parity;
 mod effects;
+mod fuzz_hardening;
+mod interchange;
 mod keyframes;
 mod nle_pro;
 mod retiming;
+mod scene_audio;
 mod streaming;
 mod subtitles;
 mod timeline;

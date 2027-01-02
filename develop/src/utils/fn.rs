@@ -1,5 +1,47 @@
 use super::*;
 
+/// Replace a non-finite scalar (`NaN` or `±Inf`) with `0.0` while leaving finite values bit-identical.
+///
+/// # Arguments
+///
+/// - `f32` - Input scalar value.
+///
+/// # Returns
+///
+/// - `f32` - Original value if finite, otherwise `0.0`.
+pub(crate) fn sanitize_finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+/// Replace any non-finite RGB channel in a 4-element RGBA slice with `0.0` while keeping finite values bit-identical.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Mutable RGBA pixel slice of length at least 3.
+pub(crate) fn sanitize_rgb_nonfinite(pixel: &mut [f32]) {
+    for value in pixel.iter_mut().take(3) {
+        if !value.is_finite() {
+            *value = 0.0;
+        }
+    }
+}
+
+/// Sanitize any non-finite RGB channels across an image in place while leaving all finite pixels bit-identical.
+///
+/// # Arguments
+///
+/// - `&mut Rgba32FImage` - Linear RGBA32F image to sanitize in place.
+pub(crate) fn sanitize_image_rgb_nonfinite(image: &mut Rgba32FImage) {
+    image
+        .as_mut()
+        .par_chunks_mut(4096 * 4)
+        .for_each(|chunk: &mut [f32]| {
+            for px in chunk.as_chunks_mut::<4>().0 {
+                sanitize_rgb_nonfinite(px);
+            }
+        });
+}
+
 /// Body of the `finite_nonnegative` free function.
 ///
 /// # Arguments

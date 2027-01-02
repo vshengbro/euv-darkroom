@@ -49,7 +49,6 @@ pub(crate) const REDO: &str = "重做";
 pub(crate) const ZOOM_OUT: &str = "−";
 pub(crate) const ZOOM_IN: &str = "+";
 pub(crate) const FIT: &str = "适屏";
-pub(crate) const COMPARE: &str = "对比";
 pub(crate) const FILE_MENU: &str = "文件与工程";
 pub(crate) const NAME_BUTTON: &str = "重命名";
 pub(crate) const PARAMS: &str = "线性 RGB · 应用于活动层";

@@ -310,3 +310,9 @@ pub(crate) const SLOG3_DEC_MAX: f32 = 1.25;
 pub(crate) const LOGC3_DEC_MAX: f32 = 1.25;
 /// Upper encoded bound for ARRI LogC4 decode LUT.
 pub(crate) const LOGC4_DEC_MAX: f32 = 1.3;
+/// Number of uniform intervals in the OKLCh `(cos, sin)` lookup table over `[0, 360]`.
+pub(crate) const OKLCH_TRIG_BUCKETS: usize = 4096;
+/// Entry count (`4096 + 1`) for the OKLCh `(cos, sin)` lookup table.
+pub(crate) const OKLCH_TRIG_LEN: usize = 4097;
+/// Scale converting hue degrees `[0, 360]` to OKLCh trig LUT bucket index.
+pub(crate) const OKLCH_TRIG_SCALE: f32 = OKLCH_TRIG_BUCKETS as f32 / 360.0;

@@ -4,6 +4,7 @@
 
 mod audio;
 mod effect;
+mod interchange;
 mod io;
 mod mask;
 mod project;
@@ -14,6 +15,8 @@ mod track;
 pub use {audio::*, effect::*, io::*, mask::*, project::*, render::*, subtitle::*, track::*};
 
 pub use darkroom_core::BlendMode;
+
+use interchange::*;
 
 use darkroom_core::{ColorMath, ResampleFilter, Resampler, TransferFunction};
 use darkroom_develop::{
@@ -32,6 +35,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     f64::consts::PI,
     mem::size_of,
+    str::SplitWhitespace,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -43,7 +47,7 @@ use {
         io::{Error, Read, Write},
         path::{Path, PathBuf},
         process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
-        str::{Split, SplitWhitespace},
+        str::Split,
         time::Instant,
     },
 };

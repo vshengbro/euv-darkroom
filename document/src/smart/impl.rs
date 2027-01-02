@@ -8,9 +8,9 @@ impl SmartFilterKind {
     ///
     /// - `Result<(), String>` - `Ok(())` when valid or a validation error.
     pub fn validate(&self) -> Result<(), String> {
-        let valid: bool = match *self {
+        let valid: bool = match self {
             Self::GaussianBlur { radius } => {
-                radius.is_finite() && (0.0..=MAX_SMART_BLUR_RADIUS).contains(&radius)
+                radius.is_finite() && (0.0..=MAX_SMART_BLUR_RADIUS).contains(radius)
             }
             Self::UnsharpMask {
                 amount,
@@ -18,23 +18,23 @@ impl SmartFilterKind {
                 threshold,
             } => {
                 amount.is_finite()
-                    && (0.0..=MAX_SMART_USM_AMOUNT).contains(&amount)
+                    && (0.0..=MAX_SMART_USM_AMOUNT).contains(amount)
                     && radius.is_finite()
-                    && (0.1..=MAX_SMART_BLUR_RADIUS).contains(&radius)
+                    && (0.1..=MAX_SMART_BLUR_RADIUS).contains(radius)
                     && threshold.is_finite()
-                    && (0.0..=1.0).contains(&threshold)
+                    && (0.0..=1.0).contains(threshold)
             }
             Self::HighPass { radius } => {
-                radius.is_finite() && (0.1..=MAX_SMART_BLUR_RADIUS).contains(&radius)
+                radius.is_finite() && (0.1..=MAX_SMART_BLUR_RADIUS).contains(radius)
             }
             Self::MotionBlur {
                 angle_deg,
                 distance,
             } => {
                 angle_deg.is_finite()
-                    && (-360.0..=360.0).contains(&angle_deg)
+                    && (-360.0..=360.0).contains(angle_deg)
                     && distance.is_finite()
-                    && (0.0..=MAX_SMART_MOTION_DIST).contains(&distance)
+                    && (0.0..=MAX_SMART_MOTION_DIST).contains(distance)
             }
             Self::RadialBlur {
                 center,
@@ -46,22 +46,48 @@ impl SmartFilterKind {
                     && (-1.0..=2.0).contains(&center.0)
                     && (-1.0..=2.0).contains(&center.1)
                     && amount.is_finite()
-                    && (0.0..=MAX_SMART_RADIAL_AMOUNT).contains(&amount)
+                    && (0.0..=MAX_SMART_RADIAL_AMOUNT).contains(amount)
             }
             Self::AddNoise { amount, .. } => {
-                amount.is_finite() && (0.0..=MAX_SMART_NOISE_AMOUNT).contains(&amount)
+                amount.is_finite() && (0.0..=MAX_SMART_NOISE_AMOUNT).contains(amount)
             }
-            Self::Median { radius } => (1..=MAX_SMART_MEDIAN_RADIUS).contains(&radius),
+            Self::Median { radius } => (1..=MAX_SMART_MEDIAN_RADIUS).contains(radius),
             Self::Emboss {
                 angle_deg,
                 height,
                 amount,
             } => {
                 angle_deg.is_finite()
-                    && (-360.0..=360.0).contains(&angle_deg)
-                    && (1..=MAX_SMART_EMBOSS_HEIGHT).contains(&height)
+                    && (-360.0..=360.0).contains(angle_deg)
+                    && (1..=MAX_SMART_EMBOSS_HEIGHT).contains(height)
                     && amount.is_finite()
-                    && (0.0..=10.0).contains(&amount)
+                    && (0.0..=10.0).contains(amount)
+            }
+            Self::DisplacementMap {
+                scale_x,
+                scale_y,
+                wrap: _,
+                map_width,
+                map_height,
+                map_rg,
+            } => {
+                let pixels: u64 = u64::from(*map_width).saturating_mul(u64::from(*map_height));
+                let scales_ok: bool = scale_x.is_finite()
+                    && (-MAX_DISPLACEMENT_SCALE..=MAX_DISPLACEMENT_SCALE).contains(scale_x)
+                    && scale_y.is_finite()
+                    && (-MAX_DISPLACEMENT_SCALE..=MAX_DISPLACEMENT_SCALE).contains(scale_y);
+                let dims_ok: bool = *map_width > 0
+                    && *map_height > 0
+                    && pixels <= MAX_DISPLACEMENT_PIXELS
+                    && map_rg.len() as u64 == pixels;
+                let samples_ok: bool = dims_ok
+                    && map_rg.iter().all(|v: &[f32; 2]| {
+                        v[0].is_finite()
+                            && v[1].is_finite()
+                            && (0.0..=1.0).contains(&v[0])
+                            && (0.0..=1.0).contains(&v[1])
+                    });
+                scales_ok && samples_ok
             }
         };
         if !valid {
@@ -184,6 +210,6 @@ impl SmartObject {
     ///
     /// - `Result<Rgba32FImage, String>` - Rendered canvas-sized image or transform error.
     pub fn render_to_canvas(&self, dims: (u32, u32)) -> Result<Rgba32FImage, String> {
-        render_smart_object(self, dims)
+        cached_smart_raster(self, dims)
     }
 }

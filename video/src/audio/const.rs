@@ -52,3 +52,9 @@ pub(crate) const BS1770_HP_F0: f64 = 38.135_470_876_024_44;
 pub(crate) const BS1770_HP_Q: f64 = 0.500_327_037_323_877_3;
 /// Number of taps per polyphase branch in the 4x oversampling True-Peak FIR filter.
 pub(crate) const TRUE_PEAK_TAPS: usize = 12;
+/// Window subdivisions per second (10 ms analysis hop) used for silence detection.
+pub(crate) const SILENCE_WINDOWS_PER_SEC: u32 = 100;
+/// Default dBFS threshold when silence detection receives a non-finite threshold.
+pub(crate) const DEFAULT_SILENCE_THRESHOLD_DB: f32 = -40.0;
+/// Default minimum silence region duration in seconds when caller passes a non-finite bound.
+pub(crate) const DEFAULT_SILENCE_MIN_DUR_SEC: f64 = 0.25;

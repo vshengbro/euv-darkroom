@@ -981,3 +981,330 @@ fn color_wave2_perf_benchmark() {
         pq_scalar_ms / pq_fast_ms.max(1.0e-6),
     );
 }
+
+#[test]
+fn cie_1931_xy_slice_blackbody_rgb_and_batch_oklch_match_oracles() {
+    let count: usize = 20_000;
+    let mut rgb: Vec<[f32; 3]> = Vec::with_capacity(count);
+    rgb.push([0.0, 0.0, 0.0]);
+    rgb.push([1.0, 0.0, 0.0]);
+    rgb.push([0.0, 1.0, 0.0]);
+    rgb.push([0.0, 0.0, 1.0]);
+    rgb.push([1.0, 1.0, 1.0]);
+    rgb.push([f32::NAN, 0.2, 0.5]);
+    while rgb.len() < count {
+        let i: usize = rgb.len();
+        rgb.push([
+            ((i * 37) % 1009) as f32 / 500.0 - 0.1,
+            ((i * 73) % 1009) as f32 / 500.0 - 0.1,
+            ((i * 109) % 1009) as f32 / 500.0 - 0.1,
+        ]);
+    }
+    let mut xy_out: Vec<[f32; 2]> = vec![[0.0; 2]; count];
+    ColorMath::cie_1931_xy_slice(&rgb, &mut xy_out);
+    for i in 0..count {
+        let expected: [f32; 2] = ColorMath::cie_1931_xy(rgb[i]);
+        assert!((xy_out[i][0] - expected[0]).abs() < 1.0e-6);
+        assert!((xy_out[i][1] - expected[1]).abs() < 1.0e-6);
+    }
+    let d65_bb: [f32; 3] = ColorMath::blackbody_rgb(6504.0);
+    assert!((d65_bb[0] - 1.0).abs() < 0.02);
+    assert!((d65_bb[1] - 1.0).abs() < 0.02);
+    assert!((d65_bb[2] - 1.0).abs() < 0.02);
+    let warm: [f32; 3] = ColorMath::blackbody_rgb(2000.0);
+    assert!((warm[0] - 1.0).abs() < 1.0e-6 && warm[0] > warm[1] && warm[1] > warm[2]);
+    let cool: [f32; 3] = ColorMath::blackbody_rgb(12_000.0);
+    assert!((cool[2] - 1.0).abs() < 1.0e-6 && cool[2] > cool[1] && cool[1] > cool[0]);
+    let mut prev_ratio: f32 = -1.0;
+    for kelvin in [
+        1700.0_f32, 2500.0, 3500.0, 5000.0, 6504.0, 9000.0, 15_000.0, 25_000.0,
+    ] {
+        let bb: [f32; 3] = ColorMath::blackbody_rgb(kelvin);
+        assert!(
+            bb.iter()
+                .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        let peak: f32 = bb[0].max(bb[1]).max(bb[2]);
+        assert!((peak - 1.0).abs() < 1.0e-6);
+        let ratio: f32 = bb[2] / bb[0].max(1.0e-6);
+        assert!(ratio > prev_ratio);
+        prev_ratio = ratio;
+    }
+    for edge_k in [
+        0.0_f32,
+        -500.0,
+        1.0e9,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let bb: [f32; 3] = ColorMath::blackbody_rgb(edge_k);
+        assert!(
+            bb.iter()
+                .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert!((bb[0].max(bb[1]).max(bb[2]) - 1.0).abs() < 1.0e-6);
+    }
+    let valid_rgb: Vec<[f32; 3]> = (0..count)
+        .map(|i: usize| {
+            if i == 0 {
+                [0.5, 0.5, 0.5]
+            } else {
+                [
+                    ((i * 23) % 1000) as f32 / 400.0,
+                    ((i * 59) % 1000) as f32 / 400.0,
+                    ((i * 97) % 1000) as f32 / 400.0,
+                ]
+            }
+        })
+        .collect();
+    let mut lch_batch: Vec<[f32; 3]> = vec![[0.0; 3]; count];
+    ColorMath::linear_to_oklch_batch(&valid_rgb, &mut lch_batch);
+    for i in 0..count {
+        let expected: [f32; 3] = ColorMath::linear_to_oklch(valid_rgb[i]);
+        assert!((lch_batch[i][0] - expected[0]).abs() < 1.0e-4);
+        assert!((lch_batch[i][1] - expected[1]).abs() < 1.0e-4);
+        if expected[1] > 1.0e-4 {
+            let dh_raw: f32 = (lch_batch[i][2] - expected[2]).abs();
+            let dh: f32 = dh_raw.min(360.0 - dh_raw);
+            assert!(
+                dh < 1.0e-2,
+                "oklch hue mismatch at {i}: got={} exp={}",
+                lch_batch[i][2],
+                expected[2]
+            );
+        }
+    }
+    let mut back_batch: Vec<[f32; 3]> = vec![[0.0; 3]; count];
+    ColorMath::oklch_to_linear_batch(&lch_batch, &mut back_batch);
+    for i in 0..count {
+        for c in 0..3 {
+            assert!(
+                (back_batch[i][c] - valid_rgb[i][c]).abs() < 1.0e-4,
+                "oklch roundtrip mismatch at {i}[{c}]: got={} exp={}",
+                back_batch[i][c],
+                valid_rgb[i][c]
+            );
+        }
+    }
+}
+
+#[test]
+fn color_wave3_perf_benchmark() {
+    let n: usize = if cfg!(debug_assertions) {
+        16_384
+    } else {
+        1_048_576
+    };
+    let rgb: Vec<[f32; 3]> = (0..n)
+        .map(|i: usize| {
+            [
+                ((i * 37) % 1000) as f32 / 1000.0,
+                ((i * 73) % 1000) as f32 / 1000.0,
+                ((i * 109) % 1000) as f32 / 1000.0,
+            ]
+        })
+        .collect();
+    let mut xy: Vec<[f32; 2]> = vec![[0.0; 2]; n];
+    let mut lch: Vec<[f32; 3]> = vec![[0.0; 3]; n];
+    let mut back: Vec<[f32; 3]> = vec![[0.0; 3]; n];
+    ColorMath::cie_1931_xy_slice(&rgb, &mut xy);
+    ColorMath::linear_to_oklch_batch(&rgb, &mut lch);
+    ColorMath::oklch_to_linear_batch(&lch, &mut back);
+    let t0: Instant = Instant::now();
+    ColorMath::cie_1931_xy_slice(black_box(&rgb), &mut xy);
+    let xy_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1: Instant = Instant::now();
+    ColorMath::linear_to_oklch_batch(black_box(&rgb), &mut lch);
+    let fwd_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    let t2: Instant = Instant::now();
+    ColorMath::oklch_to_linear_batch(black_box(&lch), &mut back);
+    let inv_ms: f64 = t2.elapsed().as_secs_f64() * 1000.0;
+    assert!(xy[0][0].is_finite() && (back[10][0] - rgb[10][0]).abs() < 1.0e-4);
+    println!(
+        "[bench:color-w3] n={} cie_xy: {:.2}ms | oklch_fwd: {:.2}ms | oklch_inv: {:.2}ms",
+        n, xy_ms, fwd_ms, inv_ms,
+    );
+}
+
+#[test]
+fn apply_matrix_3x3_rgba_slice_and_tone_lut_1d_match_scalar_oracles() {
+    let count: usize = 20_003;
+    let matrix: [[f32; 3]; 3] = [
+        [1.15, -0.10, 0.05],
+        [-0.08, 1.05, 0.03],
+        [0.02, -0.12, 1.18],
+    ];
+    let orig: Vec<[f32; 4]> = (0..count)
+        .map(|i: usize| {
+            [
+                ((i * 37) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 73) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 109) % 1009) as f32 / 300.0 - 0.5,
+                ((i * 19) % 256) as f32 / 255.0,
+            ]
+        })
+        .collect();
+    let mut got_mat: Vec<[f32; 4]> = orig.clone();
+    ColorMath::apply_matrix_3x3_rgba_slice(&mut got_mat, matrix);
+    for i in 0..count {
+        let p: [f32; 4] = orig[i];
+        let er: f32 = matrix[0][0] * p[0] + matrix[0][1] * p[1] + matrix[0][2] * p[2];
+        let eg: f32 = matrix[1][0] * p[0] + matrix[1][1] * p[1] + matrix[1][2] * p[2];
+        let eb: f32 = matrix[2][0] * p[0] + matrix[2][1] * p[1] + matrix[2][2] * p[2];
+        assert!((got_mat[i][0] - er).abs() < 1.0e-5);
+        assert!((got_mat[i][1] - eg).abs() < 1.0e-5);
+        assert!((got_mat[i][2] - eb).abs() < 1.0e-5);
+        assert_eq!(got_mat[i][3].to_bits(), p[3].to_bits());
+    }
+    let lut_r: Vec<f32> = (0..17)
+        .map(|i: usize| (i as f32 / 16.0).powf(0.8))
+        .collect();
+    let lut_g: Vec<f32> = (0..65)
+        .map(|i: usize| (i as f32 / 64.0).powf(1.1))
+        .collect();
+    let lut_b: Vec<f32> = (0..257)
+        .map(|i: usize| (i as f32 / 256.0).powf(1.3))
+        .collect();
+    let dmin: f32 = -0.25;
+    let dmax: f32 = 2.75;
+    let mut got_lut: Vec<[f32; 4]> = orig.clone();
+    got_lut[0] = [dmin - 1.0, dmax + 1.0, f32::NAN, 0.37];
+    got_lut[1] = [f32::NEG_INFINITY, f32::INFINITY, dmin, 0.81];
+    let lut_in: Vec<[f32; 4]> = got_lut.clone();
+    ColorMath::apply_tone_lut_1d_rgba_slice(&mut got_lut, &lut_r, &lut_g, &lut_b, dmin, dmax);
+    for i in 0..count {
+        assert_eq!(got_lut[i][3].to_bits(), lut_in[i][3].to_bits());
+        let luts: [&[f32]; 3] = [&lut_r, &lut_g, &lut_b];
+        for c in 0..3 {
+            let v: f32 = lut_in[i][c];
+            let l: &[f32] = luts[c];
+            let exp: f32 = if !v.is_finite() {
+                if v.is_infinite() && v > 0.0 {
+                    l[l.len() - 1]
+                } else {
+                    l[0]
+                }
+            } else if v <= dmin {
+                l[0]
+            } else if v >= dmax {
+                l[l.len() - 1]
+            } else {
+                let pos: f64 = (f64::from(v) - f64::from(dmin))
+                    / (f64::from(dmax) - f64::from(dmin))
+                    * (l.len() - 1) as f64;
+                let idx: usize = (pos as usize).min(l.len() - 2);
+                let frac: f64 = pos - idx as f64;
+                (f64::from(l[idx]) * (1.0 - frac) + f64::from(l[idx + 1]) * frac) as f32
+            };
+            assert!(
+                (got_lut[i][c] - exp).abs() < 1.0e-5,
+                "tone lut mismatch at {i}[{c}]: got={} exp={}",
+                got_lut[i][c],
+                exp
+            );
+        }
+    }
+    let mut noop: Vec<[f32; 4]> = vec![[0.2, 0.4, 0.6, 0.9]];
+    ColorMath::apply_tone_lut_1d_rgba_slice(&mut noop, &lut_r, &lut_g, &lut_b, 1.0, 1.0);
+    assert_eq!(noop[0], [0.2, 0.4, 0.6, 0.9]);
+    let mut single_lut: Vec<[f32; 4]> = vec![[0.2, 0.4, 0.6, 0.9]];
+    ColorMath::apply_tone_lut_1d_rgba_slice(&mut single_lut, &[0.75], &[], &[0.1, 0.9], 0.0, 1.0);
+    assert_eq!(single_lut[0][0], 0.75);
+    assert_eq!(single_lut[0][1], 0.4);
+    assert!((single_lut[0][2] - 0.58).abs() < 1.0e-5);
+    assert_eq!(single_lut[0][3], 0.9);
+    let gamma_lut: Vec<f32> = (0..1024)
+        .map(|i: usize| (i as f32 / 1023.0).powf(2.2))
+        .collect();
+    let flat_lut: Vec<f32> = vec![0.5; 1024];
+    let mut tiny_dom: Vec<[f32; 4]> = vec![[0.5e-37, 0.25e-37, 0.75e-37, 1.0]; 5];
+    ColorMath::apply_tone_lut_1d_rgba_slice(
+        &mut tiny_dom,
+        &gamma_lut,
+        &flat_lut,
+        &gamma_lut,
+        0.0,
+        1.0e-37,
+    );
+    let exp_r: f32 = 0.5_f32.powf(2.2);
+    let exp_b: f32 = 0.75_f32.powf(2.2);
+    for (idx, px) in tiny_dom.iter().enumerate() {
+        assert!(
+            px.iter().all(|c: &f32| c.is_finite()),
+            "tiny domain non-finite at {idx}: {px:?}"
+        );
+        assert!(
+            (px[0] - exp_r).abs() < 1.0e-4,
+            "tiny dom R at {idx}: {}",
+            px[0]
+        );
+        assert!(
+            (px[1] - 0.5).abs() < 1.0e-6,
+            "tiny dom G at {idx}: {}",
+            px[1]
+        );
+        assert!(
+            (px[2] - exp_b).abs() < 1.0e-4,
+            "tiny dom B at {idx}: {}",
+            px[2]
+        );
+        assert_eq!(px[3], 1.0);
+    }
+    let mut subnorm_dom: Vec<[f32; 4]> =
+        vec![[f32::MIN_POSITIVE * 0.5, 0.0, f32::MIN_POSITIVE, 0.5]; 5];
+    ColorMath::apply_tone_lut_1d_rgba_slice(
+        &mut subnorm_dom,
+        &gamma_lut,
+        &flat_lut,
+        &gamma_lut,
+        0.0,
+        f32::MIN_POSITIVE,
+    );
+    for px in subnorm_dom.iter() {
+        assert!(px.iter().all(|c: &f32| c.is_finite()));
+        assert!((px[0] - exp_r).abs() < 1.0e-4);
+        assert!((px[1] - 0.5).abs() < 1.0e-6);
+        assert!((px[2] - 1.0).abs() < 1.0e-6);
+        assert_eq!(px[3], 0.5);
+    }
+}
+
+#[test]
+fn color_wave4_perf_benchmark() {
+    let n: usize = if cfg!(debug_assertions) {
+        16_384
+    } else {
+        3840 * 2160
+    };
+    let mut px_mat: Vec<[f32; 4]> = (0..n)
+        .map(|i: usize| {
+            [
+                ((i * 37) % 1000) as f32 / 1000.0,
+                ((i * 73) % 1000) as f32 / 1000.0,
+                ((i * 109) % 1000) as f32 / 1000.0,
+                1.0,
+            ]
+        })
+        .collect();
+    let mut px_lut: Vec<[f32; 4]> = px_mat.clone();
+    let matrix: [[f32; 3]; 3] = [
+        [1.1, -0.05, -0.05],
+        [-0.04, 1.08, -0.04],
+        [-0.02, -0.08, 1.1],
+    ];
+    let lut: Vec<f32> = (0..1024)
+        .map(|i: usize| (i as f32 / 1023.0).powf(0.85))
+        .collect();
+    let t0: Instant = Instant::now();
+    ColorMath::apply_matrix_3x3_rgba_slice(black_box(&mut px_mat), matrix);
+    let mat_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1: Instant = Instant::now();
+    ColorMath::apply_tone_lut_1d_rgba_slice(black_box(&mut px_lut), &lut, &lut, &lut, 0.0, 1.0);
+    let lut_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    assert!(px_mat[0][0].is_finite() && px_lut[0][0].is_finite());
+    println!(
+        "[bench:color-w4] n={} mat3x3_rgba: {:.2}ms | tone_lut1d_rgba: {:.2}ms",
+        n, mat_ms, lut_ms,
+    );
+}
