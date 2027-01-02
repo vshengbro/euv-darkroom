@@ -119,3 +119,36 @@ fn fcpxml_export_produces_well_formed_xml_with_lanes_markers_and_escaping() {
     assert!(xml.contains("Note &apos;quoted&apos;"));
     assert!(xml.trim_end().ends_with("</fcpxml>"));
 }
+
+#[test]
+fn edl_routes_audio_only_events_to_audio_track_and_roundtrips_mixed_av() {
+    let mixed_edl: &str = "TITLE: Mixed AV\nFCM: NON-DROP FRAME\n* VIDEO FPS: 30.000\n001  REELA    V     C        00:00:00:00 00:00:03:00 00:00:00:00 00:00:03:00\n* FROM CLIP NAME: Main Shot\n* SOURCE FILE: /media/a.mp4\n002  REELA    A     C        00:00:00:00 00:00:03:00 00:00:00:00 00:00:03:00\n* FROM CLIP NAME: Dialog A1\n* SOURCE FILE: /media/a_dialog.wav\n003  REELB    A2    C        00:00:01:00 00:00:04:00 00:00:03:00 00:00:06:00\n* FROM CLIP NAME: Room Tone\n004  REELC    AA    C        00:00:00:00 00:00:02:00 00:00:06:00 00:00:08:00\n* FROM CLIP NAME: Stereo Mix\n005  REELD    B     C        00:00:00:00 00:00:02:00 00:00:03:00 00:00:05:00\n* FROM CLIP NAME: Both AV\n006  REELE    AA/V  C        00:00:00:00 00:00:02:00 00:00:05:00 00:00:07:00\n* FROM CLIP NAME: Synced AV\n";
+    let parsed: TimelineProject = TimelineProject::from_edl(mixed_edl).unwrap();
+    let vclips: &[VideoClip] = parsed.get_video_tracks()[0].get_clips();
+    let aclips: &[AudioClip] = parsed.get_audio_tracks()[0].get_clips();
+    assert_eq!(vclips.len(), 3);
+    assert_eq!(aclips.len(), 3);
+    assert_eq!(vclips[0].get_name(), "Main Shot");
+    assert_eq!(vclips[1].get_name(), "Both AV");
+    assert_eq!(vclips[2].get_name(), "Synced AV");
+    assert_eq!(aclips[0].get_name(), "Dialog A1");
+    assert_eq!(aclips[0].get_source_path(), "/media/a_dialog.wav");
+    assert_eq!(aclips[1].get_name(), "Room Tone");
+    assert_eq!(aclips[2].get_name(), "Stereo Mix");
+    let audio_only_edl: &str = "TITLE: Audio Only\n001  REELX    A     C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00\n* FROM CLIP NAME: Voiceover\n* SOURCE FILE: /media/vo.wav\n";
+    let audio_only: TimelineProject = TimelineProject::from_edl(audio_only_edl).unwrap();
+    assert_eq!(audio_only.get_video_tracks()[0].get_clips().len(), 0);
+    assert_eq!(audio_only.get_audio_tracks()[0].get_clips().len(), 1);
+    assert_eq!(
+        audio_only.get_audio_tracks()[0].get_clips()[0].get_name(),
+        "Voiceover"
+    );
+    let exported: String = parsed.to_edl();
+    let reparsed: TimelineProject = TimelineProject::from_edl(&exported).unwrap();
+    assert_eq!(reparsed.get_video_tracks()[0].get_clips().len(), 3);
+    assert_eq!(reparsed.get_audio_tracks()[0].get_clips().len(), 3);
+    assert_eq!(
+        reparsed.get_audio_tracks()[0].get_clips()[0].get_source_path(),
+        "/media/a_dialog.wav"
+    );
+}

@@ -266,3 +266,36 @@ fn filmstrip_and_proxy_generation_work_fast_on_real_ride_mp4() {
     let _: Result<(), Error> = fs::remove_file(&src_short);
     let _: Result<(), Error> = fs::remove_file(&proxy_out);
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_env = "ohos"))]
+#[test]
+fn filmstrip_yields_distinct_frames_when_count_exceeds_keyframe_count() {
+    let media_path: &str = "/Users/vshengbro/Movies/euv-gta-ride-20261226/ride.mp4";
+    if !PathBuf::from(media_path).exists() {
+        return;
+    }
+    for count in [5_usize, 8_usize, 12_usize] {
+        let thumbs: Vec<Rgba32FImage> =
+            VideoIo::extract_filmstrip(media_path, count, 160, 90).unwrap();
+        assert_eq!(thumbs.len(), count);
+        let mut unique: usize = 0;
+        for i in 0..thumbs.len() {
+            let mut is_dup: bool = false;
+            for j in 0..i {
+                let mut diff: f32 = 0.0;
+                for (a, b) in thumbs[i].as_raw().iter().zip(thumbs[j].as_raw().iter()) {
+                    diff += (a - b).abs();
+                }
+                if diff < 1.0e-3 {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if !is_dup {
+                unique += 1;
+            }
+        }
+        assert_eq!(unique, count);
+    }
+}

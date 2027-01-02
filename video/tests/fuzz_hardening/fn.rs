@@ -151,3 +151,61 @@ fn exhaustive_fuzz_malformed_parsers_and_extreme_nle_inputs_never_panic() {
     let _: Vec<(f64, f64)> = AudioIo::detect_silence_regions(&nan_pcm, 8000, 1, f32::NAN, f64::NAN);
     let _: Result<LoudnessReport, String> = AudioIo::measure_loudness_pcm(&nan_pcm, 1, 8000);
 }
+
+#[test]
+fn non_finite_opacity_crop_and_audio_params_with_empty_keyframes_render_finitely() {
+    let mut session: VideoSession = VideoSession::new(TimelineProject::new(
+        "EmptyKfFuzz".to_string(),
+        32,
+        32,
+        30.0,
+    ));
+    let vt: u64 = session.get_project().get_video_tracks()[0].get_id();
+    let mut clip: VideoClip = VideoClip::with_kind(
+        0,
+        "PoisonedEmptyKf".to_string(),
+        ClipKind::SolidColor {
+            rgba: [0.6, 0.3, 0.2, 1.0],
+        },
+        0.0,
+        0.0,
+        2.0,
+    );
+    clip.set_opacity(f32::NAN);
+    assert!(clip.effective_opacity_at(0.5).is_finite());
+    assert!((clip.effective_opacity_at(0.5) - 1.0).abs() < 1.0e-5);
+    clip.set_opacity(f32::INFINITY);
+    assert!(clip.effective_opacity_at(0.5).is_finite());
+    clip.set_opacity(f32::NEG_INFINITY);
+    assert!(clip.effective_opacity_at(0.5).is_finite());
+    clip.set_opacity(f32::NAN);
+    let mut bad_crop: CropRect = CropRect::default();
+    bad_crop
+        .set_x(f32::NAN)
+        .set_y(f32::INFINITY)
+        .set_width(f32::NAN)
+        .set_height(f32::NEG_INFINITY);
+    clip.set_crop(bad_crop);
+    let eff_crop: CropRect = clip.effective_crop_at(0.5);
+    assert!(eff_crop.get_x().is_finite() && (0.0..=0.99).contains(&eff_crop.get_x()));
+    assert!(eff_crop.get_y().is_finite() && (0.0..=0.99).contains(&eff_crop.get_y()));
+    assert!(eff_crop.get_width().is_finite() && (0.01..=1.0).contains(&eff_crop.get_width()));
+    assert!(eff_crop.get_height().is_finite() && (0.01..=1.0).contains(&eff_crop.get_height()));
+    clip.set_volume(f32::NAN);
+    assert!(clip.effective_volume_at(0.5).is_finite());
+    let mut aclip: AudioClip = AudioClip::from_file(
+        1,
+        "BadAudio".to_string(),
+        "/tmp/a.wav".to_string(),
+        0.0,
+        0.0,
+        1.0,
+    );
+    aclip.set_gain(f32::NAN).set_pan(f32::INFINITY);
+    assert!(aclip.effective_gain_at(0.5).is_finite());
+    assert!(aclip.effective_pan_at(0.5).is_finite());
+    session.add_video_clip(vt, clip).unwrap();
+    let rendered: Rgba32FImage = session.render_frame_at(0.5).unwrap();
+    assert_eq!(rendered.dimensions(), (32, 32));
+    assert!(rendered.as_raw().iter().all(|v: &f32| v.is_finite()));
+}

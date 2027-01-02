@@ -851,11 +851,8 @@ impl VideoClip {
     /// - `f32` - Effective opacity clamped to `0..=1`.
     pub fn effective_opacity_at(&self, time_sec: f64) -> f32 {
         let v: f32 = self.evaluate_param(AnimParam::Opacity, time_sec);
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            self.get_opacity().clamp(0.0, 1.0)
-        }
+        let fallback: f32 = sanitize_finite_f32(self.get_opacity(), 1.0);
+        sanitize_finite_f32(v, fallback).clamp(0.0, 1.0)
     }
 
     /// Evaluates effective clip 2D affine transform at `time_sec`.
@@ -896,35 +893,28 @@ impl VideoClip {
     /// # Returns
     /// - `CropRect` - Evaluated crop rectangle.
     pub fn effective_crop_at(&self, time_sec: f64) -> CropRect {
-        if self.get_keyframes().is_empty() {
-            return self.get_crop();
-        }
-        let cx: f32 = self.evaluate_param(AnimParam::CropX, time_sec);
-        let cy: f32 = self.evaluate_param(AnimParam::CropY, time_sec);
-        let cw: f32 = self.evaluate_param(AnimParam::CropWidth, time_sec);
-        let ch: f32 = self.evaluate_param(AnimParam::CropHeight, time_sec);
+        let base: CropRect = self.get_crop();
+        let (cx, cy, cw, ch): (f32, f32, f32, f32) = if self.get_keyframes().is_empty() {
+            (
+                base.get_x(),
+                base.get_y(),
+                base.get_width(),
+                base.get_height(),
+            )
+        } else {
+            (
+                self.evaluate_param(AnimParam::CropX, time_sec),
+                self.evaluate_param(AnimParam::CropY, time_sec),
+                self.evaluate_param(AnimParam::CropWidth, time_sec),
+                self.evaluate_param(AnimParam::CropHeight, time_sec),
+            )
+        };
         CropRect {
-            x: if cx.is_finite() {
-                cx.clamp(0.0, 0.99)
-            } else {
-                0.0
-            },
-            y: if cy.is_finite() {
-                cy.clamp(0.0, 0.99)
-            } else {
-                0.0
-            },
-            width: if cw.is_finite() {
-                cw.clamp(0.01, 1.0)
-            } else {
-                1.0
-            },
-            height: if ch.is_finite() {
-                ch.clamp(0.01, 1.0)
-            } else {
-                1.0
-            },
-            aspect: self.get_crop().get_aspect(),
+            x: sanitize_finite_f32(cx, 0.0).clamp(0.0, 0.99),
+            y: sanitize_finite_f32(cy, 0.0).clamp(0.0, 0.99),
+            width: sanitize_finite_f32(cw, 1.0).clamp(0.01, 1.0),
+            height: sanitize_finite_f32(ch, 1.0).clamp(0.01, 1.0),
+            aspect: base.get_aspect(),
         }
     }
 
@@ -938,20 +928,20 @@ impl VideoClip {
     pub fn effective_grade_at(&self, time_sec: f64) -> VideoPsGrade {
         let mut grade: VideoPsGrade = self.get_grade().clone();
         if self.get_keyframes().contains_key(&AnimParam::Exposure) {
-            grade
-                .get_mut_adjustments()
-                .set_exposure(self.evaluate_param(AnimParam::Exposure, time_sec));
+            let exp: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::Exposure, time_sec), 0.0);
+            grade.get_mut_adjustments().set_exposure(exp);
         }
         if self.get_keyframes().contains_key(&AnimParam::Saturation) {
-            grade
-                .get_mut_adjustments()
-                .set_saturation(self.evaluate_param(AnimParam::Saturation, time_sec));
+            let sat: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::Saturation, time_sec), 0.0);
+            grade.get_mut_adjustments().set_saturation(sat);
         }
         if self.get_keyframes().contains_key(&AnimParam::BlurRadius) {
-            grade.set_blur_radius(
-                self.evaluate_param(AnimParam::BlurRadius, time_sec)
-                    .max(0.0),
-            );
+            let blur: f32 =
+                sanitize_finite_f32(self.evaluate_param(AnimParam::BlurRadius, time_sec), 0.0)
+                    .max(0.0);
+            grade.set_blur_radius(blur);
         }
         grade
     }
@@ -964,7 +954,7 @@ impl VideoClip {
     /// # Returns
     /// - `f32` - Effective linear audio volume (`>= 0.0`).
     pub fn effective_volume_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Volume, time_sec), 1.0).max(0.0)
     }
 
     /// Returns the timeline duration of this clip in seconds accounting for constant speed or [`SpeedRamp`].
@@ -2919,7 +2909,7 @@ impl AudioClip {
     /// # Returns
     /// - `f32` - Effective gain (`>= 0.0`).
     pub fn effective_gain_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Volume, time_sec).max(0.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Volume, time_sec), 1.0).max(0.0)
     }
 
     /// Evaluates effective stereo pan position at `time_sec`.
@@ -2930,7 +2920,6 @@ impl AudioClip {
     /// # Returns
     /// - `f32` - Effective stereo pan in `-1.0..=1.0`.
     pub fn effective_pan_at(&self, time_sec: f64) -> f32 {
-        self.evaluate_param(AnimParam::Pan, time_sec)
-            .clamp(-1.0, 1.0)
+        sanitize_finite_f32(self.evaluate_param(AnimParam::Pan, time_sec), 0.0).clamp(-1.0, 1.0)
     }
 }

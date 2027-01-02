@@ -57,6 +57,34 @@ fn parse_smpte_to_sec(token: &str, fps: f64) -> Option<f64> {
     Some((hh * 3600 + mm * 60 + ss) as f64 + ff as f64 / rate)
 }
 
+/// Extracts an uppercase CMX 3600 reel token (up to 8 ASCII alphanumeric chars) from a media path.
+///
+/// # Arguments
+/// - `&str` - Source media path or identifier.
+///
+/// # Returns
+/// - `String` - Uppercase CMX 3600 reel token.
+fn reel_name_from_path(path: &str) -> String {
+    let stem: &str = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(EDL_DEFAULT_REEL)
+        .split('.')
+        .next()
+        .unwrap_or(EDL_DEFAULT_REEL);
+    let cleaned: String = stem
+        .chars()
+        .filter(|c: &char| c.is_ascii_alphanumeric())
+        .take(8)
+        .map(|c: char| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
+        EDL_DEFAULT_REEL.to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Builds a sanitized uppercase CMX 3600 reel identifier (up to 8 ASCII alphanumeric chars).
 ///
 /// # Arguments
@@ -67,28 +95,21 @@ fn parse_smpte_to_sec(token: &str, fps: f64) -> Option<f64> {
 fn clip_reel_name(clip: &VideoClip) -> String {
     match clip.get_kind() {
         ClipKind::SolidColor { .. } | ClipKind::TextOverlay(_) => EDL_BLACK_REEL.to_string(),
-        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => {
-            let stem: &str = path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(EDL_DEFAULT_REEL)
-                .split('.')
-                .next()
-                .unwrap_or(EDL_DEFAULT_REEL);
-            let cleaned: String = stem
-                .chars()
-                .filter(|c: &char| c.is_ascii_alphanumeric())
-                .take(8)
-                .map(|c: char| c.to_ascii_uppercase())
-                .collect();
-            if cleaned.is_empty() {
-                EDL_DEFAULT_REEL.to_string()
-            } else {
-                cleaned
-            }
-        }
+        ClipKind::VideoFile { path } | ClipKind::ImageFile { path } => reel_name_from_path(path),
         _ => EDL_DEFAULT_REEL.to_string(),
     }
+}
+
+/// Reports whether a CMX 3600 channel token designates an audio-only track (`A`, `A2`, `AA`, etc.).
+///
+/// # Arguments
+/// - `&str` - Third-column CMX 3600 channel token.
+///
+/// # Returns
+/// - `bool` - True when the event targets audio tracks without video.
+fn is_audio_only_edl_channel(channel: &str) -> bool {
+    let upper: String = channel.to_ascii_uppercase();
+    upper.contains('A') && !upper.contains('V') && !upper.contains('B')
 }
 
 /// Exports a [`TimelineProject`] into a standard CMX 3600 EDL document.
@@ -147,6 +168,26 @@ pub(crate) fn export_project_edl(project: &TimelineProject) -> String {
             event_num += 1;
         }
     }
+    for atrack in project.get_audio_tracks() {
+        for aclip in atrack.get_clips() {
+            let reel: String = reel_name_from_path(aclip.get_source_path());
+            let src_in: String = sec_to_smpte(aclip.get_source_in_sec(), fps);
+            let src_out: String = sec_to_smpte(aclip.get_source_out_sec(), fps);
+            let rec_in: String = sec_to_smpte(aclip.get_timeline_start_sec(), fps);
+            let rec_out: String = sec_to_smpte(aclip.timeline_end_sec(), fps);
+            out.push_str(&format!(
+                "{event_num:03}  {reel:<8} A     {EDL_TRANS_CUT} {src_in} {src_out} {rec_in} {rec_out}\n"
+            ));
+            let safe_name: String = sanitize_edl_line(aclip.get_name());
+            let safe_path: String = sanitize_edl_line(aclip.get_source_path());
+            out.push_str(&format!("{EDL_PREFIX_CLIP_NAME} {safe_name}\n"));
+            if !safe_path.trim().is_empty() {
+                out.push_str(&format!("{EDL_PREFIX_SOURCE_FILE} {safe_path}\n"));
+            }
+            out.push('\n');
+            event_num += 1;
+        }
+    }
     for marker in project.get_markers() {
         let tc: String = sec_to_smpte(marker.get_time_sec(), fps);
         let safe_marker: String = sanitize_edl_line(marker.get_name());
@@ -196,6 +237,8 @@ pub(crate) fn import_project_edl(text: &str) -> Result<TimelineProject, String> 
     let mut project: TimelineProject =
         TimelineProject::new(title, DEFAULT_WIDTH, DEFAULT_HEIGHT, fps);
     let mut clips: Vec<VideoClip> = Vec::new();
+    let mut audio_clips: Vec<AudioClip> = Vec::new();
+    let mut last_is_audio: Option<bool> = None;
     for raw in text.lines() {
         let line: &str = raw.trim();
         if line.is_empty() {
@@ -203,21 +246,29 @@ pub(crate) fn import_project_edl(text: &str) -> Result<TimelineProject, String> 
         }
         if let Some(rest) = line.strip_prefix(EDL_PREFIX_CLIP_NAME) {
             let name: &str = rest.trim();
-            if !name.is_empty()
-                && let Some(last) = clips.last_mut()
-            {
-                last.set_name(name.to_string());
+            if !name.is_empty() {
+                if last_is_audio == Some(true) {
+                    if let Some(last) = audio_clips.last_mut() {
+                        last.set_name(name.to_string());
+                    }
+                } else if let Some(last) = clips.last_mut() {
+                    last.set_name(name.to_string());
+                }
             }
             continue;
         }
         if let Some(rest) = line.strip_prefix(EDL_PREFIX_SOURCE_FILE) {
             let path: &str = rest.trim();
-            if !path.is_empty()
-                && let Some(last) = clips.last_mut()
-            {
-                last.set_kind(ClipKind::VideoFile {
-                    path: path.to_string(),
-                });
+            if !path.is_empty() {
+                if last_is_audio == Some(true) {
+                    if let Some(last) = audio_clips.last_mut() {
+                        last.set_source_path(path.to_string());
+                    }
+                } else if let Some(last) = clips.last_mut() {
+                    last.set_kind(ClipKind::VideoFile {
+                        path: path.to_string(),
+                    });
+                }
             }
             continue;
         }
@@ -261,6 +312,21 @@ pub(crate) fn import_project_edl(text: &str) -> Result<TimelineProject, String> 
             continue;
         }
         let reel: &str = tokens[1];
+        let channel_tok: &str = tokens[2];
+        if is_audio_only_edl_channel(channel_tok) {
+            let cid: u64 = project.allocate_id();
+            let aclip: AudioClip = AudioClip::from_file(
+                cid,
+                reel.to_string(),
+                reel.to_string(),
+                rec_in,
+                src_in,
+                src_out,
+            );
+            audio_clips.push(aclip);
+            last_is_audio = Some(true);
+            continue;
+        }
         let trans_tok: &str = tokens[3];
         let dur_frames: f64 = if n >= 9 {
             tokens[4].parse::<f64>().unwrap_or(0.0).max(0.0)
@@ -295,15 +361,23 @@ pub(crate) fn import_project_edl(text: &str) -> Result<TimelineProject, String> 
         let speed: f64 = ((src_out - src_in) / (rec_out - rec_in)).clamp(0.1, 16.0);
         clip.set_speed(speed).set_transition_in(transition_in);
         clips.push(clip);
+        last_is_audio = Some(false);
     }
-    if clips.is_empty() {
+    if clips.is_empty() && audio_clips.is_empty() {
         return Err(ERR_EDL_FORMAT.to_string());
     }
     clips.sort_by(|a: &VideoClip, b: &VideoClip| {
         a.get_timeline_start_sec()
             .total_cmp(&b.get_timeline_start_sec())
     });
+    audio_clips.sort_by(|a: &AudioClip, b: &AudioClip| {
+        a.get_timeline_start_sec()
+            .total_cmp(&b.get_timeline_start_sec())
+    });
     project.get_mut_video_tracks()[0].set_clips(clips);
+    if !project.get_audio_tracks().is_empty() {
+        project.get_mut_audio_tracks()[0].set_clips(audio_clips);
+    }
     project
         .get_mut_markers()
         .sort_by(|a: &TimelineMarker, b: &TimelineMarker| {

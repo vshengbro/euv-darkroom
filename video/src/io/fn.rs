@@ -2069,13 +2069,13 @@ pub(crate) fn extract_filmstrip_impl(
         .map_err(|_| ERR_FFMPEG_EXEC.to_string())?;
     if kf_out.status.success() {
         let kf_frames: Vec<Rgba32FImage> = decode_raw_rgba_stream(&kf_out.stdout, tw, th);
-        if kf_frames.len() >= 2 || (n == 1 && !kf_frames.is_empty()) {
+        if kf_frames.len() >= n {
             return Ok(sample_filmstrip_count(&kf_frames, n));
         }
     }
     let probe: MediaProbe = probe_file_impl(path)?;
     let dur: f64 = probe.duration_sec().unwrap_or(1.0).max(0.1);
-    let sample_fps: f64 = (n as f64 / dur).clamp(0.05, 60.0);
+    let sample_fps: f64 = ((n as f64 + 0.5) / dur).clamp(0.05, 60.0);
     let vf: String = format!("fps={sample_fps:.4},{scale_expr}");
     let n_str: String = n.to_string();
     let out: Output = Command::new(resolve_ffmpeg_bin())
