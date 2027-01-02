@@ -625,12 +625,12 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
             }),
         ]));
         for (fi, sf) in smart.get_filters().iter().enumerate() {
-            let sf_copy: SmartFilter = *sf;
+            let sf_copy: SmartFilter = sf.clone();
             let tag: &str = smart_filter_label(sf.get_kind());
             let chip: String = format!("{} {tag}", if sf.get_enabled() { "●" } else { "○" });
             nodes.push(equal_row(vec![
                 button(&chip, sf.get_enabled(), move || {
-                    let mut toggled: SmartFilter = sf_copy;
+                    let mut toggled: SmartFilter = sf_copy.clone();
                     toggled.set_enabled(!sf_copy.get_enabled());
                     d.edit(Edit::UpdateSmartFilter(fi, toggled));
                 }),
@@ -964,12 +964,12 @@ pub(crate) fn pro_layer_extras(d: Desk, doc: &Document, layer: &Layer) -> Vec<No
 ///
 /// # Arguments
 ///
-/// - `SmartFilterKind` - Filter algorithm variant.
+/// - `&SmartFilterKind` - Filter algorithm variant.
 ///
 /// # Returns
 ///
 /// - `&'static str`: Concise filter display tag.
-fn smart_filter_label(kind: SmartFilterKind) -> &'static str {
+fn smart_filter_label(kind: &SmartFilterKind) -> &'static str {
     match kind {
         SmartFilterKind::GaussianBlur { .. } => PRO_SF_GAUSS,
         SmartFilterKind::UnsharpMask { .. } => PRO_SF_USM,
@@ -979,6 +979,7 @@ fn smart_filter_label(kind: SmartFilterKind) -> &'static str {
         SmartFilterKind::AddNoise { .. } => PRO_SF_NOISE,
         SmartFilterKind::Median { .. } => PRO_SF_MEDIAN,
         SmartFilterKind::Emboss { .. } => PRO_SF_EMBOSS,
+        SmartFilterKind::DisplacementMap { .. } => PRO_SF_DISPLACE,
     }
 }
 

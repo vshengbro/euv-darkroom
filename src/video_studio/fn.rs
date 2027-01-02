@@ -2258,7 +2258,7 @@ fn set_clip_transition(d: Desk, kind: TransitionKind, duration_sec: f64) {
     });
 }
 
-/// Short readable label for a [`VideoEffect`] stack entry.
+/// Short readable bilingual label for a [`VideoEffect`] stack entry.
 ///
 /// # Arguments
 ///
@@ -2266,20 +2266,24 @@ fn set_clip_transition(d: Desk, kind: TransitionKind, duration_sec: f64) {
 ///
 /// # Returns
 ///
-/// - `&'static str`: Concise effect chip caption.
-fn video_effect_label(fx: &VideoEffect) -> &'static str {
+/// - `(&'static str, &'static str)`: Bilingual `(zh, en)` effect chip caption.
+fn video_effect_label(fx: &VideoEffect) -> (&'static str, &'static str) {
     match fx {
-        VideoEffect::GaussianBlur { .. } => VS_FX_GAUSS,
-        VideoEffect::MotionBlur { .. } => VS_FX_MOTION,
-        VideoEffect::RadialBlur { spin: false, .. } => VS_FX_RADIAL_Z,
-        VideoEffect::RadialBlur { spin: true, .. } => VS_FX_RADIAL_S,
-        VideoEffect::Bloom { .. } => VS_FX_BLOOM,
-        VideoEffect::Halation { .. } => VS_FX_HALATION,
-        VideoEffect::Vignette { .. } => VS_FX_VIGNETTE,
-        VideoEffect::ChromaticAberration { .. } => VS_FX_CA,
-        VideoEffect::LensDistortion { .. } => VS_FX_LENS,
-        VideoEffect::DropShadow { .. } => VS_FX_SHADOW,
-        VideoEffect::CornerPin { .. } => VS_FX_CORNER,
+        VideoEffect::GaussianBlur { .. } => VS_FX_GAUSS_PAIR,
+        VideoEffect::MotionBlur { .. } => VS_FX_MOTION_PAIR,
+        VideoEffect::RadialBlur { spin: false, .. } => VS_FX_RADIAL_Z_PAIR,
+        VideoEffect::RadialBlur { spin: true, .. } => VS_FX_RADIAL_S_PAIR,
+        VideoEffect::Bloom { .. } => VS_FX_BLOOM_PAIR,
+        VideoEffect::Halation { .. } => VS_FX_HALATION_PAIR,
+        VideoEffect::Vignette { .. } => VS_FX_VIGNETTE_PAIR,
+        VideoEffect::ChromaticAberration { .. } => VS_FX_CA_PAIR,
+        VideoEffect::LensDistortion { .. } => VS_FX_LENS_PAIR,
+        VideoEffect::DropShadow { .. } => VS_FX_SHADOW_PAIR,
+        VideoEffect::CornerPin { .. } => VS_FX_CORNER_PAIR,
+        VideoEffect::TemporalDenoise { .. } => VS_FX_TDN_PAIR,
+        VideoEffect::TimecodeBurnIn { .. } => VS_FX_TC_PAIR,
+        VideoEffect::ChromaKey { .. } => VS_FX_CKEY_PAIR,
+        VideoEffect::AnamorphicStreak { .. } => VS_FX_STREAK_PAIR,
     }
 }
 
@@ -2290,7 +2294,7 @@ fn video_effect_label(fx: &VideoEffect) -> &'static str {
 /// - `Desk` - Active editor signals.
 /// - `VideoEffect` - Effect preset to toggle.
 fn toggle_video_effect(d: Desk, effect: VideoEffect) {
-    let target_lbl: &str = video_effect_label(&effect);
+    let target_lbl: (&'static str, &'static str) = video_effect_label(&effect);
     mutate_selected_clip(d, move |c: &mut VideoClip| {
         let list: &mut Vec<VideoEffect> = c.get_mut_effects();
         if let Some(pos) = list
@@ -2316,6 +2320,7 @@ fn toggle_video_effect(d: Desk, effect: VideoEffect) {
 /// - `Vec<NodeId>`: Effect chip controls, active stack chips, and stabilizer action.
 fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
     let active_stack: NodeId = dynamic(move || {
+        let cur_loc: StudioLocale = d.extras.locale.get();
         let vs: VideoSession = d.extras.video.get();
         let cid: u64 = resolve_selected_clip(d);
         let Some(clip) = vs.find_clip(cid) else {
@@ -2323,7 +2328,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
         };
         let mut nodes: Vec<NodeId> = Vec::new();
         for (idx, fx) in clip.get_effects().iter().enumerate() {
-            let tag: String = format!("● {}", video_effect_label(fx));
+            let tag: String = format!("● {}", i18n::tr(cur_loc, video_effect_label(fx)));
             nodes.push(equal_row(vec![
                 label(&tag),
                 button("×", false, move || {

@@ -176,5 +176,6 @@ pub(crate) const PRO_SF_RADIAL: &str = "RadialBlur";
 pub(crate) const PRO_SF_NOISE: &str = "AddNoise";
 pub(crate) const PRO_SF_MEDIAN: &str = "Median";
 pub(crate) const PRO_SF_EMBOSS: &str = "Emboss";
+pub(crate) const PRO_SF_DISPLACE: &str = "DisplacementMap";
 pub(crate) const PRO_TILT_CURV_LBL: &str = "Tilt / Curvature";
 pub(crate) const PRO_TILT_HFR_LBL: &str = "HFR ΔX / ΔY";
