@@ -255,6 +255,57 @@ pub struct VideoClip {
     #[get(type(copy))]
     #[serde(default)]
     pub(crate) retiming: RetimingMode,
+    /// Composable stack of linear RGBA32F video effects applied after grading.
+    #[serde(default)]
+    pub(crate) effects: Vec<VideoEffect>,
+    /// Optional low-resolution proxy media path used when project proxy mode is enabled.
+    #[get(skip)]
+    #[serde(default)]
+    pub(crate) proxy_path: Option<String>,
+}
+
+/// One synchronized camera angle inside a [`ClipKind::MultiCam`] clip.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct MultiCamAngle {
+    /// Human-readable camera angle label (e.g. `CamA`).
+    pub(crate) name: String,
+    /// Media payload backing this camera angle.
+    pub(crate) kind: ClipKind,
+    /// Synchronization offset in seconds added when evaluating this angle's source timestamp.
+    #[get(type(copy))]
+    pub(crate) sync_offset_sec: f64,
+}
+
+/// One non-destructive angle switch event on a [`ClipKind::MultiCam`] clip.
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct MultiCamCut {
+    /// Local clip timestamp in seconds where playback switches to `angle_index`.
+    #[get(type(copy))]
+    pub(crate) time_sec: f64,
+    /// Zero-based index into the multicam clip's `angles` list.
+    #[get(type(copy))]
+    pub(crate) angle_index: usize,
+}
+
+/// Editorial timeline marker with optional span duration, comment and color tag.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TimelineMarker {
+    /// Stable marker identifier unique within the project.
+    #[get(type(copy))]
+    pub(crate) id: u64,
+    /// Timeline start timestamp in seconds.
+    #[get(type(copy))]
+    pub(crate) time_sec: f64,
+    /// Optional marker span duration in seconds (`0.0` for point markers).
+    #[get(type(copy))]
+    pub(crate) duration_sec: f64,
+    /// Short marker title or chapter label.
+    pub(crate) name: String,
+    /// Detailed editorial comment or note.
+    pub(crate) comment: String,
+    /// Display RGBA color tag.
+    #[get(type(copy))]
+    pub(crate) color: [f32; 4],
 }
 
 /// One video or adjustment track in bottom-to-top compositing order.
@@ -385,6 +436,13 @@ pub struct TimelineProject {
     /// Ordered subtitle tracks burned onto rendered timeline frames.
     #[serde(default)]
     pub(crate) subtitle_tracks: Vec<SubtitleTrack>,
+    /// Time-sorted editorial timeline markers and chapter spans.
+    #[serde(default)]
+    pub(crate) markers: Vec<TimelineMarker>,
+    /// When true, video clips with a configured `proxy_path` decode from proxy media instead of master files.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) use_proxies: bool,
 }
 
 /// Stateful editing session wrapping a [`TimelineProject`] with Undo/Redo history, media bank, streaming pipes and LRU frame cache.

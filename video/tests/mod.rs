@@ -1,9 +1,13 @@
 mod audio;
+mod dcut_parity;
+mod effects;
 mod keyframes;
+mod nle_pro;
 mod retiming;
 mod streaming;
 mod subtitles;
 mod timeline;
+mod transitions;
 
 use darkroom_core::ColorMath;
 use darkroom_develop::{DenoiseMethod, DenoiseProfile, ImageScopes};

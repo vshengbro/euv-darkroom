@@ -1,32 +1,122 @@
+/// Default name for newly created timeline projects.
 pub(crate) const DEFAULT_PROJECT_NAME: &str = "Untitled Video";
+/// Default name for newly created video tracks.
 pub(crate) const DEFAULT_TRACK_VIDEO: &str = "Video 1";
+/// Default name for newly created audio tracks.
 pub(crate) const DEFAULT_TRACK_AUDIO: &str = "Audio 1";
+/// Default name for newly created video clips.
 pub(crate) const DEFAULT_CLIP_NAME: &str = "Clip";
+/// Default name for legacy imported masks.
+pub(crate) const DEFAULT_DCUT_MASK_NAME: &str = "Legacy Mask";
+/// Undo label for marker mutations.
+pub(crate) const UNDO_LABEL_MARKER: &str = "Marker";
+/// Undo label for multicam angle switches.
+pub(crate) const UNDO_LABEL_MULTICAM: &str = "MultiCam";
+/// Undo label for NLE trim operations (slip, slide, roll, ripple insert).
+pub(crate) const UNDO_LABEL_TRIM: &str = "Trim";
+/// Default canvas width in pixels.
 pub(crate) const DEFAULT_WIDTH: u32 = 1920;
+/// Default canvas height in pixels.
 pub(crate) const DEFAULT_HEIGHT: u32 = 1080;
+/// Default timeline frame rate in frames per second.
 pub(crate) const DEFAULT_FPS: f64 = 30.0;
+/// Maximum retained undo snapshots per session.
 pub(crate) const MAX_UNDO_DEPTH: usize = 64;
+/// Error returned when a target track ID is missing.
 pub(crate) const ERR_TRACK_NOT_FOUND: &str = "video or audio track not found";
+/// Error returned when mutating clips on a locked video track.
 pub(crate) const ERR_TRACK_LOCKED: &str = "video track is locked";
+/// Error returned when a target clip ID is missing.
 pub(crate) const ERR_CLIP_NOT_FOUND: &str = "clip not found in timeline";
+/// Error returned when a target marker ID is missing.
+pub(crate) const ERR_MARKER_NOT_FOUND: &str = "timeline marker not found";
+/// Error returned when a multicam clip or angle index is invalid.
+pub(crate) const ERR_INVALID_MULTICAM: &str = "invalid multicam clip or angle index";
+/// Error returned when clip time ranges, speeds, or trim bounds are invalid.
 pub(crate) const ERR_INVALID_RANGE: &str = "invalid clip time range or speed";
+/// Error returned when a split timestamp does not fall strictly inside a clip.
 pub(crate) const ERR_INVALID_SPLIT: &str = "split time must lie strictly inside clip bounds";
+/// Error returned when undo or redo history is empty.
 pub(crate) const ERR_EMPTY_HISTORY: &str = "nothing to undo or redo";
+/// Error returned when `.dvid` JSON serialization or deserialization fails.
 pub(crate) const ERR_PROJECT_JSON: &str = "invalid timeline project JSON";
+/// Error returned when legacy `.dcut` text cannot be parsed.
 pub(crate) const ERR_DCUT_FORMAT: &str = "invalid legacy dcut project format";
+/// Header marker identifying the 11-line legacy `DARKROOM-CUT 1` record format.
+pub(crate) const DCUT_RECORD_HEADER: &str = "DARKROOM-CUT 1";
+/// Key prefix for legacy `.dcut` source file path.
 pub(crate) const DCUT_PREFIX_SOURCE: &str = "source=";
+/// Key prefix for legacy `.dcut` canvas width.
+pub(crate) const DCUT_PREFIX_WIDTH: &str = "width=";
+/// Key prefix for legacy `.dcut` canvas height.
+pub(crate) const DCUT_PREFIX_HEIGHT: &str = "height=";
+/// Key prefix for legacy `.dcut` frame rate.
+pub(crate) const DCUT_PREFIX_FPS: &str = "fps=";
+/// Key prefix for legacy `.dcut` clip start timestamp.
 pub(crate) const DCUT_PREFIX_START: &str = "start=";
+/// Key prefix for legacy `.dcut` clip end timestamp.
 pub(crate) const DCUT_PREFIX_END: &str = "end=";
+/// Key prefix for legacy `.dcut` playhead timestamp.
 pub(crate) const DCUT_PREFIX_PLAYHEAD: &str = "playhead=";
+/// Key prefix for legacy `.dcut` mute flag.
 pub(crate) const DCUT_PREFIX_MUTE: &str = "mute=";
+/// Key prefix for legacy `.dcut` volume percentage.
 pub(crate) const DCUT_PREFIX_VOLUME: &str = "volume=";
+/// Key prefix for legacy `.dcut` fade-in duration in milliseconds.
 pub(crate) const DCUT_PREFIX_FADE_IN: &str = "fade_in=";
+/// Key prefix for legacy `.dcut` fade-out duration in milliseconds.
 pub(crate) const DCUT_PREFIX_FADE_OUT: &str = "fade_out=";
+/// Key prefix for legacy `.dcut` compact audio directive.
+pub(crate) const DCUT_PREFIX_AUDIO: &str = "audio=";
+/// Key prefix for legacy `.dcut` crop rectangle directive.
+pub(crate) const DCUT_PREFIX_CROP: &str = "crop=";
+/// Key prefix for legacy `.dcut` mask rectangle and motion directive.
+pub(crate) const DCUT_PREFIX_MASK: &str = "mask=";
+/// Key prefix for legacy `.dcut` mask feather radius in pixels.
+pub(crate) const DCUT_PREFIX_MASK_FEATHER: &str = "mask_feather=";
+/// Key prefix for legacy `.dcut` mask inversion boolean.
+pub(crate) const DCUT_PREFIX_MASK_INVERT: &str = "mask_invert=";
+/// Key prefix for legacy `.dcut` outside-mask alias boolean.
+pub(crate) const DCUT_PREFIX_MASK_OUTSIDE: &str = "mask_outside=";
+/// Key prefix for legacy `.dcut` mask motion trajectory directive.
+pub(crate) const DCUT_PREFIX_MOTION: &str = "motion=";
+/// Key prefix for legacy `.dcut` effect name and optional strength or keyframes.
 pub(crate) const DCUT_PREFIX_EFFECT: &str = "effect=";
+/// Key prefix for legacy `.dcut` scalar effect strength percentage.
 pub(crate) const DCUT_PREFIX_STRENGTH: &str = "strength=";
+/// Legacy `.dcut` true boolean literal.
+pub(crate) const DCUT_LITERAL_TRUE: &str = "true";
+/// Legacy `.dcut` compact audio mute keyword.
+pub(crate) const DCUT_AUDIO_MUTE: &str = "mute";
+/// Legacy `.dcut` compact audio mute prefix with gain/fade parameters.
+pub(crate) const DCUT_AUDIO_MUTE_PREFIX: &str = "mute:";
+/// Legacy `.dcut` compact audio active prefix with gain/fade parameters.
+pub(crate) const DCUT_AUDIO_PREFIX: &str = "audio:";
+/// Legacy `.dcut` inverted outside-mask prefix.
+pub(crate) const DCUT_MASK_OUT_PREFIX: &str = "out:";
+/// Legacy `.dcut` smooth mask motion interpolation prefix.
+pub(crate) const DCUT_MOTION_SMOOTH: &str = "smooth:";
+/// Legacy `.dcut` hold mask motion interpolation prefix.
+pub(crate) const DCUT_MOTION_HOLD: &str = "hold:";
+/// Legacy `.dcut` no-op effect keyword.
+pub(crate) const DCUT_EFFECT_NONE: &str = "none";
+/// Legacy `.dcut` monochrome effect keyword.
 pub(crate) const DCUT_EFFECT_MONO: &str = "mono";
+/// Legacy `.dcut` warm temperature effect keyword.
 pub(crate) const DCUT_EFFECT_WARM: &str = "warm";
+/// Legacy `.dcut` cool temperature effect keyword.
 pub(crate) const DCUT_EFFECT_COOL: &str = "cool";
+/// Legacy `.dcut` vivid vibrance effect keyword.
 pub(crate) const DCUT_EFFECT_VIVID: &str = "vivid";
+/// Legacy `.dcut` blur effect keyword.
 pub(crate) const DCUT_EFFECT_BLUR: &str = "blur";
+/// Legacy `.dcut` negative inversion effect keyword.
+pub(crate) const DCUT_EFFECT_NEGATIVE: &str = "negative";
+/// Legacy `.dcut` light spatial denoise effect keyword.
+pub(crate) const DCUT_EFFECT_DENOISE_LIGHT: &str = "denoise-light";
+/// Legacy `.dcut` standard denoise effect keyword.
 pub(crate) const DCUT_EFFECT_DENOISE: &str = "denoise";
+/// Legacy `.dcut` strong spatial denoise effect keyword.
+pub(crate) const DCUT_EFFECT_DENOISE_STRONG: &str = "denoise-strong";
+/// Legacy `.dcut` temporal denoise effect keyword.
+pub(crate) const DCUT_EFFECT_DENOISE_TEMPORAL: &str = "denoise-temporal";

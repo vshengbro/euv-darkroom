@@ -45,6 +45,20 @@ pub enum ClipKind {
     },
     /// Procedural text title / lower-third overlay clip.
     TextOverlay(TextStyle),
+    /// Compound clip encapsulating an embedded multi-track [`TimelineProject`].
+    NestedTimeline {
+        /// Embedded timeline sequence rendered recursively at clip source time.
+        project: Box<TimelineProject>,
+    },
+    /// Synchronized multi-camera container supporting live non-destructive angle switching.
+    MultiCam {
+        /// Ordered camera angles available inside this multicam clip.
+        angles: Vec<MultiCamAngle>,
+        /// Default camera angle index used prior to the first scheduled cut.
+        active_angle: usize,
+        /// Time-sorted non-destructive angle cut switches.
+        cuts: Vec<MultiCamCut>,
+    },
 }
 
 /// Horizontal text alignment for timeline titles.
@@ -59,7 +73,7 @@ pub enum TextAlign {
     Right,
 }
 
-/// Built-in video clip transition styles.
+/// Built-in video clip transition styles for solo and true overlapping A-to-B compositing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransitionKind {
     /// Hard cut without transition.
@@ -67,22 +81,46 @@ pub enum TransitionKind {
     None,
     /// Alpha cross-dissolve.
     Crossfade,
-    /// Dip through black.
+    /// Smooth film cross-dissolve between outgoing clip A and incoming clip B.
+    Dissolve,
+    /// Dip through black on solo clip transitions.
     FadeBlack,
-    /// Dip through white.
+    /// Dip through white on solo clip transitions.
     FadeWhite,
-    /// Directional left-to-right wipe.
+    /// True A-to-B dip through pure black (A fades out in first half, B fades in during second half).
+    DipBlack,
+    /// True A-to-B dip through pure white (A rises to white in first half, B descends from white).
+    DipWhite,
+    /// Directional left-to-right hard wipe.
     WipeLeft,
-    /// Directional right-to-left wipe.
+    /// Directional right-to-left hard wipe.
     WipeRight,
-    /// Directional top-to-bottom wipe.
+    /// Directional top-to-bottom hard wipe.
     WipeDown,
-    /// Directional bottom-to-top wipe.
+    /// Directional bottom-to-top hard wipe.
     WipeUp,
+    /// Soft feathered left-to-right wipe revealing incoming clip B smoothly over outgoing clip A.
+    FeatheredWipe,
+    /// Expanding circular iris wipe revealing incoming clip B from canvas center.
+    IrisCircle,
+    /// Clockwise 360-degree radial sweep wipe starting at 12 o'clock.
+    ClockWipe,
+    /// Luminance-driven matte transition revealing B first through dark regions of A.
+    LumaMatte,
     /// Horizontal slide reveal from left.
     SlideLeft,
     /// Horizontal slide reveal from right.
     SlideRight,
+    /// True A-to-B push moving A left off-screen while B pushes in from the right.
+    PushLeft,
+    /// True A-to-B push moving A right off-screen while B pushes in from the left.
+    PushRight,
+    /// True A-to-B push moving A upward off-screen while B pushes in from the bottom.
+    PushUp,
+    /// True A-to-B push moving A downward off-screen while B pushes in from the top.
+    PushDown,
+    /// High-velocity whip-pan horizontal push with directional motion blur streak.
+    WhipPan,
     /// Scale zoom-in reveal.
     ZoomIn,
     /// Scale zoom-out reveal.

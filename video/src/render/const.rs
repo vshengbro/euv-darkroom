@@ -24,3 +24,15 @@ pub(crate) const TEXT_SUPERSAMPLE: usize = 2;
 pub(crate) const FLOW_MOTION_EPS: f32 = 0.75;
 /// Luminance mismatch threshold triggering occlusion-aware optical flow disambiguation.
 pub(crate) const FLOW_OCCLUSION_DIFF: f32 = 0.25;
+/// Maximum allowed recursion depth for nested compound timelines and multicam clips.
+pub(crate) const MAX_NESTED_DEPTH: u8 = 8;
+/// Error returned when nested timeline evaluation exceeds the maximum recursion depth.
+pub(crate) const ERR_NESTED_DEPTH: &str = "nested timeline recursion depth exceeded";
+/// Half-width of the soft edge feather band used by [`TransitionKind::FeatheredWipe`].
+pub(crate) const WIPE_FEATHER_HALF: f32 = 0.12;
+/// Half-width of the smooth anti-aliased edge used by [`TransitionKind::IrisCircle`].
+pub(crate) const IRIS_FEATHER_HALF: f32 = 0.03;
+/// Half-width of the smooth sweep edge used by [`TransitionKind::ClockWipe`].
+pub(crate) const CLOCK_FEATHER_HALF: f32 = 0.02;
+/// Half-width of the luminance band used by [`TransitionKind::LumaMatte`].
+pub(crate) const LUMA_MATTE_FEATHER_HALF: f32 = 0.08;

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Renders the composited multi-track RGBA32F timeline frame at `time_sec`, including animated keyframes, retiming and subtitles.
+/// Renders the composited multi-track RGBA32F timeline frame at `time_sec`, including animated keyframes, video effects, overlapping A-to-B transitions, nested timelines, multicam, retiming and subtitles.
 ///
 /// # Arguments
 /// - `&mut VideoSession` - Session holding timeline project, memory bank, streaming pipes and LRU cache.
@@ -12,35 +12,64 @@ pub(crate) fn render_timeline_frame(
     session: &mut VideoSession,
     time_sec: f64,
 ) -> Result<Rgba32FImage, String> {
+    render_timeline_frame_depth(session, time_sec, 0)
+}
+
+/// Renders a multi-track timeline frame with an explicit recursion depth bound for nested compound clips.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `f64` - Timeline timestamp in seconds.
+/// - `u8` - Current compound/multicam nesting depth.
+///
+/// # Returns
+/// - `Result<Rgba32FImage, String>` - Rendered linear straight-alpha RGBA32F frame.
+fn render_timeline_frame_depth(
+    session: &mut VideoSession,
+    time_sec: f64,
+    depth: u8,
+) -> Result<Rgba32FImage, String> {
     if !time_sec.is_finite() || time_sec < 0.0 {
         return Err(ERR_RENDER_TIME.to_string());
+    }
+    if depth > MAX_NESTED_DEPTH {
+        return Err(ERR_NESTED_DEPTH.to_string());
     }
     let width: u32 = session.get_project().get_width();
     let height: u32 = session.get_project().get_height();
     let fps: f64 = session.get_project().get_fps();
     let tracks: Vec<VideoTrack> = session.get_project().get_video_tracks().clone();
     let subtitle_tracks: Vec<SubtitleTrack> = session.get_project().get_subtitle_tracks().clone();
-    let mut canvas: Rgba32FImage =
-        Rgba32FImage::from_pixel(width, height, Rgba([0.0, 0.0, 0.0, 1.0]));
+    let mut canvas_opt: Option<Rgba32FImage> = None;
     for track in &tracks {
         if !track.get_visible() || track.get_opacity() <= 0.0 {
             continue;
         }
         let track_opacity: f32 = track.get_opacity().clamp(0.0, 1.0);
         if track.get_adjustment_track() {
+            let canvas: &mut Rgba32FImage =
+                canvas_opt.get_or_insert_with(|| new_opaque_black_canvas(width, height));
             for clip in track.get_clips() {
                 if clip.source_time_at(time_sec).is_some() {
                     let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
-                    if !eff_grade.is_neutral() {
+                    let has_fx: bool = !eff_grade.is_neutral() || !clip.get_effects().is_empty();
+                    if has_fx {
                         let cached_lut: Option<Arc<CubeLut>> =
                             resolve_cached_lut(session, eff_grade.lut_cube());
-                        let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
-                            &canvas,
-                            &eff_grade,
-                            None,
-                            None,
-                            cached_lut.as_deref(),
-                        );
+                        let mut graded: Rgba32FImage = if !eff_grade.is_neutral() {
+                            apply_video_ps_grade_with_lut(
+                                canvas,
+                                &eff_grade,
+                                None,
+                                None,
+                                cached_lut.as_deref(),
+                            )
+                        } else {
+                            canvas.clone()
+                        };
+                        if !clip.get_effects().is_empty() {
+                            graded = apply_video_effects(&graded, clip.get_effects());
+                        }
                         let mask_weights: Option<Vec<f32>> =
                             combine_masks(clip.get_masks(), &mut graded, time_sec, false);
                         let eff_op: f32 =
@@ -51,7 +80,7 @@ pub(crate) fn render_timeline_frame(
                             track.get_blend()
                         };
                         blend_masked_grade(
-                            &mut canvas,
+                            canvas,
                             &graded,
                             mask_weights.as_deref(),
                             eff_op,
@@ -62,67 +91,42 @@ pub(crate) fn render_timeline_frame(
             }
             continue;
         }
-        for clip in track.get_clips() {
-            let Some(src_time) = clip.source_time_at(time_sec) else {
-                continue;
-            };
-            let eff_crop: CropRect = clip.effective_crop_at(time_sec);
-            let eff_transform: ClipTransform = clip.effective_transform_at(time_sec);
-            let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
-            let raw_frame: Arc<Rgba32FImage> =
-                fetch_retimed_clip_frame(session, clip, src_time, width, height)?;
-            let mut placed: Rgba32FImage =
-                crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform);
-            let temporal_strength: f32 = eff_grade.get_temporal_denoise();
-            let (prev_frame, next_frame): (Option<Rgba32FImage>, Option<Rgba32FImage>) =
-                if temporal_strength > 0.0 {
-                    let step: f64 = 1.0 / fps.max(1.0);
-                    let prev_t: f64 = (src_time - step).max(clip.get_source_in_sec());
-                    let next_t: f64 = (src_time + step).min(clip.get_source_out_sec());
-                    let p: Option<Rgba32FImage> =
-                        fetch_clip_frame(session, clip, prev_t, width, height)
-                            .ok()
-                            .map(|f: Arc<Rgba32FImage>| {
-                                crop_and_transform(&f, width, height, eff_crop, eff_transform)
-                            });
-                    let n: Option<Rgba32FImage> =
-                        fetch_clip_frame(session, clip, next_t, width, height)
-                            .ok()
-                            .map(|f: Arc<Rgba32FImage>| {
-                                crop_and_transform(&f, width, height, eff_crop, eff_transform)
-                            });
-                    (p, n)
+        let active: Vec<&VideoClip> = track
+            .get_clips()
+            .iter()
+            .filter(|c: &&VideoClip| c.source_time_at(time_sec).is_some())
+            .collect();
+        let mut idx: usize = 0;
+        while idx < active.len() {
+            if idx + 1 < active.len()
+                && let Some((kind, p)) =
+                    detect_ab_transition(active[idx], active[idx + 1], time_sec)
+            {
+                let clip_a: &VideoClip = active[idx];
+                let clip_b: &VideoClip = active[idx + 1];
+                let frame_a: Rgba32FImage =
+                    render_clip_prepared(session, clip_a, time_sec, (width, height, fps, depth))?;
+                let frame_b: Rgba32FImage =
+                    render_clip_prepared(session, clip_b, time_sec, (width, height, fps, depth))?;
+                let merged: Rgba32FImage = apply_ab_transition(&frame_a, &frame_b, kind, p);
+                let op_a: f32 = clip_a.effective_opacity_at(time_sec);
+                let op_b: f32 = clip_b.effective_opacity_at(time_sec);
+                let final_opacity: f32 =
+                    ((op_a * (1.0 - p) + op_b * p) * track_opacity).clamp(0.0, 1.0);
+                let blend: BlendMode = if clip_b.get_blend() != BlendMode::Normal {
+                    clip_b.get_blend()
+                } else if clip_a.get_blend() != BlendMode::Normal {
+                    clip_a.get_blend()
                 } else {
-                    (None, None)
+                    track.get_blend()
                 };
-            if !eff_grade.is_neutral() {
-                let cached_lut: Option<Arc<CubeLut>> =
-                    resolve_cached_lut(session, eff_grade.lut_cube());
-                let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
-                    &placed,
-                    &eff_grade,
-                    prev_frame.as_ref(),
-                    next_frame.as_ref(),
-                    cached_lut.as_deref(),
-                );
-                let fx_mask: Option<Vec<f32>> =
-                    combine_masks(clip.get_masks(), &mut graded, time_sec, false);
-                blend_masked_grade(
-                    &mut placed,
-                    &graded,
-                    fx_mask.as_deref(),
-                    1.0,
-                    BlendMode::Normal,
-                );
+                composite_into_canvas(&mut canvas_opt, merged, final_opacity, blend, width, height);
+                idx += 2;
+                continue;
             }
-            if let Some(alpha_mask) = combine_masks(clip.get_masks(), &mut placed, time_sec, true) {
-                let px: &mut [[f32; 4]] = placed.as_mut().as_chunks_mut::<4>().0;
-                px.par_iter_mut().zip(alpha_mask.par_iter()).for_each(
-                    |(p, &m): (&mut [f32; 4], &f32)| {
-                        p[3] *= m.clamp(0.0, 1.0);
-                    },
-                );
-            }
+            let clip: &VideoClip = active[idx];
+            let placed: Rgba32FImage =
+                render_clip_prepared(session, clip, time_sec, (width, height, fps, depth))?;
             let (trans_frame, trans_opacity): (Rgba32FImage, f32) =
                 apply_clip_transitions(placed, clip, time_sec);
             let final_opacity: f32 =
@@ -133,9 +137,19 @@ pub(crate) fn render_timeline_frame(
             } else {
                 track.get_blend()
             };
-            composite_over(&mut canvas, &trans_frame, final_opacity, blend);
+            composite_into_canvas(
+                &mut canvas_opt,
+                trans_frame,
+                final_opacity,
+                blend,
+                width,
+                height,
+            );
+            idx += 1;
         }
     }
+    let mut canvas: Rgba32FImage =
+        canvas_opt.unwrap_or_else(|| new_opaque_black_canvas(width, height));
     for sub_track in &subtitle_tracks {
         if !sub_track.get_visible() {
             continue;
@@ -153,7 +167,221 @@ pub(crate) fn render_timeline_frame(
     Ok(canvas)
 }
 
-/// Renders a single isolated clip at `time_sec` (cropped, transformed and graded) for motion tracking.
+/// Allocates an opaque black linear RGBA32F timeline canvas in parallel.
+///
+/// # Arguments
+/// - `u32` - Canvas width in pixels.
+/// - `u32` - Canvas height in pixels.
+///
+/// # Returns
+/// - `Rgba32FImage` - Opaque black canvas `[0.0, 0.0, 0.0, 1.0]`.
+fn new_opaque_black_canvas(width: u32, height: u32) -> Rgba32FImage {
+    let mut img: Rgba32FImage = Rgba32FImage::new(width, height);
+    let px: &mut [[f32; 4]] = img.as_mut().as_chunks_mut::<4>().0;
+    px.par_chunks_mut((width as usize).max(1))
+        .for_each(|row: &mut [[f32; 4]]| {
+            for slot in row.iter_mut() {
+                slot[3] = 1.0;
+            }
+        });
+    img
+}
+
+/// Composites a layer into the lazily initialized timeline canvas, fast-pathing the first Normal-blended clip in place over opaque black.
+///
+/// # Arguments
+/// - `&mut Option<Rgba32FImage>` - Lazily allocated destination canvas.
+/// - `Rgba32FImage` - Source layer frame.
+/// - `f32` - Effective compositing opacity in `0..=1`.
+/// - `BlendMode` - Photoshop blend mode.
+/// - `u32` - Timeline canvas width.
+/// - `u32` - Timeline canvas height.
+fn composite_into_canvas(
+    canvas_opt: &mut Option<Rgba32FImage>,
+    mut layer: Rgba32FImage,
+    opacity: f32,
+    blend: BlendMode,
+    width: u32,
+    height: u32,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    if canvas_opt.is_none() && blend == BlendMode::Normal && layer.dimensions() == (width, height) {
+        let px: &mut [[f32; 4]] = layer.as_mut().as_chunks_mut::<4>().0;
+        let row_len: usize = (width as usize).max(1);
+        px.par_chunks_mut(row_len).for_each(|row: &mut [[f32; 4]]| {
+            for p in row.iter_mut() {
+                let sa: f32 = (p[3] * opacity).clamp(0.0, 1.0);
+                if sa < 1.0 - 1.0e-6 {
+                    p[0] *= sa;
+                    p[1] *= sa;
+                    p[2] *= sa;
+                }
+                p[3] = 1.0;
+            }
+        });
+        *canvas_opt = Some(layer);
+        return;
+    }
+    let canvas: &mut Rgba32FImage =
+        canvas_opt.get_or_insert_with(|| new_opaque_black_canvas(width, height));
+    composite_over(canvas, &layer, opacity, blend);
+}
+
+/// Renders one active clip through source fetch, crop/transform, Video PS grade, video effects and masks.
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `&VideoClip` - Active clip covering `time_sec`.
+/// - `f64` - Timeline timestamp in seconds.
+/// - `(u32, u32, f64, u8)` - Render context `(width, height, fps, depth)`.
+///
+/// # Returns
+/// - `Result<Rgba32FImage, String>` - Placed, graded, effected and masked linear frame.
+fn render_clip_prepared(
+    session: &mut VideoSession,
+    clip: &VideoClip,
+    time_sec: f64,
+    ctx: (u32, u32, f64, u8),
+) -> Result<Rgba32FImage, String> {
+    let (width, height, fps, depth): (u32, u32, f64, u8) = ctx;
+    let src_time: f64 = clip
+        .source_time_at(time_sec)
+        .unwrap_or_else(|| clip.get_source_in_sec());
+    let local_t: f64 = (time_sec - clip.get_timeline_start_sec()).max(0.0);
+    let eff_crop: CropRect = clip.effective_crop_at(time_sec);
+    let eff_transform: ClipTransform = clip.effective_transform_at(time_sec);
+    let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
+    let mut placed: Rgba32FImage = if clip.get_retiming() == RetimingMode::Nearest
+        && let ClipKind::MemoryFrames {
+            source_id,
+            fps: src_fps,
+        } = clip.get_kind()
+    {
+        let frames: Arc<Vec<Rgba32FImage>> =
+            session
+                .get_memory_sources()
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| ERR_MEMORY_SOURCE_MISSING.to_string())?;
+        if frames.is_empty() {
+            return Err(ERR_MEMORY_SOURCE_MISSING.to_string());
+        }
+        let rate: f64 = if src_fps.is_finite() && *src_fps > 0.0 {
+            *src_fps
+        } else {
+            DEFAULT_FPS
+        };
+        let idx: usize = ((src_time * rate).round().max(0.0) as usize).min(frames.len() - 1);
+        crop_and_transform(&frames[idx], width, height, eff_crop, eff_transform)
+    } else {
+        let raw_frame: Arc<Rgba32FImage> =
+            fetch_retimed_clip_frame(session, clip, src_time, local_t, (width, height, depth))?;
+        crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform)
+    };
+    let temporal_strength: f32 = eff_grade.get_temporal_denoise();
+    let (prev_frame, next_frame): (Option<Rgba32FImage>, Option<Rgba32FImage>) =
+        if temporal_strength > 0.0 {
+            let step: f64 = 1.0 / fps.max(1.0);
+            let prev_t: f64 = (src_time - step).max(clip.get_source_in_sec());
+            let next_t: f64 = (src_time + step).min(clip.get_source_out_sec());
+            let p: Option<Rgba32FImage> =
+                fetch_clip_frame_depth(session, clip, prev_t, local_t, (width, height, depth))
+                    .ok()
+                    .map(|f: Arc<Rgba32FImage>| {
+                        crop_and_transform(&f, width, height, eff_crop, eff_transform)
+                    });
+            let n: Option<Rgba32FImage> =
+                fetch_clip_frame_depth(session, clip, next_t, local_t, (width, height, depth))
+                    .ok()
+                    .map(|f: Arc<Rgba32FImage>| {
+                        crop_and_transform(&f, width, height, eff_crop, eff_transform)
+                    });
+            (p, n)
+        } else {
+            (None, None)
+        };
+    if !eff_grade.is_neutral() {
+        let cached_lut: Option<Arc<CubeLut>> = resolve_cached_lut(session, eff_grade.lut_cube());
+        let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
+            &placed,
+            &eff_grade,
+            prev_frame.as_ref(),
+            next_frame.as_ref(),
+            cached_lut.as_deref(),
+        );
+        let fx_mask: Option<Vec<f32>> =
+            combine_masks(clip.get_masks(), &mut graded, time_sec, false);
+        blend_masked_grade(
+            &mut placed,
+            &graded,
+            fx_mask.as_deref(),
+            1.0,
+            BlendMode::Normal,
+        );
+    }
+    if !clip.get_effects().is_empty() {
+        let mut effected: Rgba32FImage = apply_video_effects(&placed, clip.get_effects());
+        let fx_mask: Option<Vec<f32>> =
+            combine_masks(clip.get_masks(), &mut effected, time_sec, false);
+        if fx_mask.is_some() {
+            blend_masked_grade(
+                &mut placed,
+                &effected,
+                fx_mask.as_deref(),
+                1.0,
+                BlendMode::Normal,
+            );
+        } else {
+            placed = effected;
+        }
+    }
+    if let Some(alpha_mask) = combine_masks(clip.get_masks(), &mut placed, time_sec, true) {
+        let px: &mut [[f32; 4]] = placed.as_mut().as_chunks_mut::<4>().0;
+        px.par_iter_mut()
+            .zip(alpha_mask.par_iter())
+            .for_each(|(p, &m): (&mut [f32; 4], &f32)| {
+                p[3] *= m.clamp(0.0, 1.0);
+            });
+    }
+    Ok(placed)
+}
+
+/// Detects whether two overlapping clips on the same track are in an active A-to-B transition at `time_sec`.
+///
+/// # Arguments
+/// - `&VideoClip` - Outgoing clip A (earlier timeline start).
+/// - `&VideoClip` - Incoming clip B (overlapping clip A).
+/// - `f64` - Current timeline timestamp in seconds.
+///
+/// # Returns
+/// - `Option<(TransitionKind, f32)>` - Active transition kind and progress `p` in `0..=1`.
+fn detect_ab_transition(
+    clip_a: &VideoClip,
+    clip_b: &VideoClip,
+    time_sec: f64,
+) -> Option<(TransitionKind, f32)> {
+    let tr_b: ClipTransition = clip_b.get_transition_in();
+    if tr_b.get_kind() != TransitionKind::None && tr_b.get_duration_sec() > 0.0 {
+        let elapsed_b: f64 = time_sec - clip_b.get_timeline_start_sec();
+        if elapsed_b >= 0.0 && elapsed_b < tr_b.get_duration_sec() {
+            let p: f32 = (elapsed_b / tr_b.get_duration_sec()).clamp(0.0, 1.0) as f32;
+            return Some((tr_b.get_kind(), p));
+        }
+    }
+    let tr_a: ClipTransition = clip_a.get_transition_out();
+    if tr_a.get_kind() != TransitionKind::None && tr_a.get_duration_sec() > 0.0 {
+        let rem_a: f64 = clip_a.timeline_end_sec() - time_sec;
+        if rem_a > 0.0 && rem_a <= tr_a.get_duration_sec() {
+            let p: f32 = (1.0 - rem_a / tr_a.get_duration_sec()).clamp(0.0, 1.0) as f32;
+            return Some((tr_a.get_kind(), p));
+        }
+    }
+    None
+}
+
+/// Renders a single isolated clip at `time_sec` (cropped, transformed, graded and effected) for motion tracking.
 ///
 /// # Arguments
 /// - `&mut VideoSession` - Active timeline session.
@@ -183,17 +411,21 @@ pub(crate) fn render_single_clip_frame(
     let src_time: f64 = clip
         .source_time_at(clamped_t)
         .unwrap_or_else(|| clip.get_source_in_sec());
+    let local_t: f64 = (clamped_t - clip.get_timeline_start_sec()).max(0.0);
     let eff_crop: CropRect = clip.effective_crop_at(clamped_t);
     let eff_transform: ClipTransform = clip.effective_transform_at(clamped_t);
     let eff_grade: VideoPsGrade = clip.effective_grade_at(clamped_t);
     let raw_frame: Arc<Rgba32FImage> =
-        fetch_retimed_clip_frame(session, &clip, src_time, width, height)?;
+        fetch_retimed_clip_frame(session, &clip, src_time, local_t, (width, height, 0))?;
     let mut placed: Rgba32FImage =
         crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform);
     if !eff_grade.is_neutral() {
         let cached_lut: Option<Arc<CubeLut>> = resolve_cached_lut(session, eff_grade.lut_cube());
         placed =
             apply_video_ps_grade_with_lut(&placed, &eff_grade, None, None, cached_lut.as_deref());
+    }
+    if !clip.get_effects().is_empty() {
+        placed = apply_video_effects(&placed, clip.get_effects());
     }
     Ok(placed)
 }
@@ -228,8 +460,8 @@ fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Op
 /// - `&mut VideoSession` - Active timeline session.
 /// - `&VideoClip` - Clip being evaluated.
 /// - `f64` - Continuous source media timestamp in seconds.
-/// - `u32` - Timeline canvas width.
-/// - `u32` - Timeline canvas height.
+/// - `f64` - Local elapsed clip timestamp in seconds for multicam switching.
+/// - `(u32, u32, u8)` - Render context `(canvas_w, canvas_h, depth)`.
 ///
 /// # Returns
 /// - `Result<Arc<Rgba32FImage>, String>` - Raw or temporally interpolated source frame.
@@ -237,12 +469,12 @@ fn fetch_retimed_clip_frame(
     session: &mut VideoSession,
     clip: &VideoClip,
     src_time: f64,
-    canvas_w: u32,
-    canvas_h: u32,
+    local_t: f64,
+    ctx: (u32, u32, u8),
 ) -> Result<Arc<Rgba32FImage>, String> {
     let mode: RetimingMode = clip.get_retiming();
     if mode == RetimingMode::Nearest {
-        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
     }
     let src_fps: Option<f64> = match clip.get_kind() {
         ClipKind::MemoryFrames { fps, .. } => Some(if fps.is_finite() && *fps > 0.0 {
@@ -254,18 +486,18 @@ fn fetch_retimed_clip_frame(
         _ => None,
     };
     let Some(rate) = src_fps else {
-        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
     };
     let exact: f64 = src_time.max(0.0) * rate;
     let f0: f64 = exact.floor();
     let frac: f32 = (exact - f0).clamp(0.0, 1.0) as f32;
     if frac <= 1.0e-3 || frac >= 1.0 - 1.0e-3 {
-        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+        return fetch_clip_frame_depth(session, clip, src_time, local_t, ctx);
     }
     let t0: f64 = (f0 / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
     let t1: f64 = ((f0 + 1.0) / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
-    let frame_a: Arc<Rgba32FImage> = fetch_clip_frame(session, clip, t0, canvas_w, canvas_h)?;
-    let frame_b: Arc<Rgba32FImage> = fetch_clip_frame(session, clip, t1, canvas_w, canvas_h)?;
+    let frame_a: Arc<Rgba32FImage> = fetch_clip_frame_depth(session, clip, t0, local_t, ctx)?;
+    let frame_b: Arc<Rgba32FImage> = fetch_clip_frame_depth(session, clip, t1, local_t, ctx)?;
     if frame_a.dimensions() != frame_b.dimensions() {
         return Ok(frame_a);
     }
@@ -595,24 +827,28 @@ fn interpolate_optical_flow(a: &Rgba32FImage, b: &Rgba32FImage, alpha: f32) -> R
     out
 }
 
-/// Fetches a raw linear source frame for one clip using the LRU cache and persistent [`StreamingDecoderPool`].
+/// Fetches a raw linear source frame for one clip using proxy routing, nested timelines, multicam, LRU cache and persistent [`StreamingDecoderPool`].
 ///
 /// # Arguments
 /// - `&mut VideoSession` - Active editing session.
 /// - `&VideoClip` - Clip being rendered.
 /// - `f64` - Source media timestamp in seconds.
-/// - `u32` - Timeline canvas width.
-/// - `u32` - Timeline canvas height.
+/// - `f64` - Local elapsed clip time in seconds for multicam switching.
+/// - `(u32, u32, u8)` - Render context `(canvas_w, canvas_h, depth)`.
 ///
 /// # Returns
 /// - `Result<Arc<Rgba32FImage>, String>` - Shared source RGBA32F frame.
-fn fetch_clip_frame(
+fn fetch_clip_frame_depth(
     session: &mut VideoSession,
     clip: &VideoClip,
     src_time: f64,
-    canvas_w: u32,
-    canvas_h: u32,
+    local_t: f64,
+    ctx: (u32, u32, u8),
 ) -> Result<Arc<Rgba32FImage>, String> {
+    let (canvas_w, canvas_h, depth): (u32, u32, u8) = ctx;
+    if depth > MAX_NESTED_DEPTH {
+        return Err(ERR_NESTED_DEPTH.to_string());
+    }
     match clip.get_kind() {
         ClipKind::SolidColor { rgba } => Ok(Arc::new(Rgba32FImage::from_pixel(
             canvas_w,
@@ -649,11 +885,17 @@ fn fetch_clip_frame(
             Ok(img)
         }
         ClipKind::VideoFile { path } => {
+            let effective_path: String = if session.get_project().get_use_proxies() {
+                clip.proxy_path().unwrap_or(path.as_str()).to_string()
+            } else {
+                path.clone()
+            };
             let fps: f64 = session.get_project().get_fps().max(1.0);
             let frame_idx: i64 = (src_time * fps).round() as i64;
-            if let Some(cached) = session
-                .get_mut_frame_cache()
-                .get(path, frame_idx, canvas_w, canvas_h)
+            if let Some(cached) =
+                session
+                    .get_mut_frame_cache()
+                    .get(&effective_path, frame_idx, canvas_w, canvas_h)
             {
                 return Ok(cached);
             }
@@ -662,12 +904,54 @@ fn fetch_clip_frame(
                     session.get_stream_pool().lock().unwrap_or_else(
                         |e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner(),
                     );
-                pool.decode_frame(path, src_time, fps, canvas_w, canvas_h)?
+                pool.decode_frame(&effective_path, src_time, fps, canvas_w, canvas_h)?
             };
             session
                 .get_mut_frame_cache()
-                .insert(path.clone(), frame_idx, Arc::clone(&frame));
+                .insert(effective_path, frame_idx, Arc::clone(&frame));
             Ok(frame)
+        }
+        ClipKind::NestedTimeline { project } => {
+            let mut nested_session: VideoSession = VideoSession {
+                project: (**project).clone(),
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
+                revision: 0,
+                saved_revision: 0,
+                memory_sources: session.get_memory_sources().clone(),
+                frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
+                lut_cache: session.get_lut_cache().clone(),
+                stream_pool: Arc::clone(session.get_stream_pool()),
+            };
+            let nested_frame: Rgba32FImage =
+                render_timeline_frame_depth(&mut nested_session, src_time.max(0.0), depth + 1)?;
+            Ok(Arc::new(nested_frame))
+        }
+        ClipKind::MultiCam {
+            angles,
+            active_angle,
+            cuts,
+        } => {
+            if angles.is_empty() {
+                return Ok(Arc::new(Rgba32FImage::new(canvas_w, canvas_h)));
+            }
+            let mut chosen: usize = (*active_angle).min(angles.len() - 1);
+            for cut in cuts {
+                if cut.get_time_sec() <= local_t + 1.0e-6 {
+                    chosen = cut.get_angle_index().min(angles.len() - 1);
+                }
+            }
+            let angle: &MultiCamAngle = &angles[chosen];
+            let mut temp_clip: VideoClip = clip.clone();
+            temp_clip.set_kind(angle.get_kind().clone());
+            let angle_src_time: f64 = (src_time + angle.get_sync_offset_sec()).max(0.0);
+            fetch_clip_frame_depth(
+                session,
+                &temp_clip,
+                angle_src_time,
+                local_t,
+                (canvas_w, canvas_h, depth + 1),
+            )
         }
     }
 }
@@ -697,7 +981,7 @@ fn load_image_clip(path: &str) -> Result<Rgba32FImage, String> {
     }
 }
 
-/// Crops and affinely transforms a source frame onto the output canvas dimensions.
+/// Crops and affinely transforms a source frame onto the output canvas dimensions using hoisted Jacobian steps and inline bilinear sampling.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Source clip frame.
@@ -723,7 +1007,14 @@ fn crop_and_transform(
     if is_full_crop && is_identity && src.dimensions() == (out_w, out_h) {
         return src.clone();
     }
-    let (sw, sh): (u32, u32) = src.dimensions();
+    let (sw_u32, sh_u32): (u32, u32) = src.dimensions();
+    let sw: usize = sw_u32 as usize;
+    let sh: usize = sh_u32 as usize;
+    let ow: usize = out_w as usize;
+    let oh: usize = out_h as usize;
+    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
+        return Rgba32FImage::new(out_w, out_h);
+    }
     let cx_out: f32 = out_w as f32 * 0.5;
     let cy_out: f32 = out_h as f32 * 0.5;
     let crop_x: f32 = crop.get_x().clamp(0.0, 0.99) * sw as f32;
@@ -734,33 +1025,165 @@ fn crop_and_transform(
     let ty_px: f32 = transform.get_ty() * out_h as f32;
     let inv_sx: f32 = 1.0 / transform.get_scale_x().abs().max(0.01);
     let inv_sy: f32 = 1.0 / transform.get_scale_y().abs().max(0.01);
-    let (sin_r, cos_r): (f32, f32) = (-transform.get_rotation_deg()).to_radians().sin_cos();
+    let scale_u: f32 = crop_w / out_w as f32;
+    let scale_v: f32 = crop_h / out_h as f32;
+    let src_px: &[[f32; 4]] = src.as_raw().as_chunks::<4>().0;
     let mut out: Rgba32FImage = Rgba32FImage::new(out_w, out_h);
-    let stride: usize = out_w as usize * 4;
-    out.as_mut()
-        .par_chunks_mut(stride)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let dy: f32 = y as f32 + 0.5 - cy_out - ty_px;
-            for x in 0..out_w as usize {
+    let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+    if transform.get_rotation_deg().abs() < 1.0e-5 {
+        let max_sx: f32 = (sw - 1) as f32;
+        let max_sy: f32 = (sh - 1) as f32;
+        let x_lut: Vec<Option<(usize, usize, f32)>> = (0..ow)
+            .map(|x: usize| {
                 let dx: f32 = x as f32 + 0.5 - cx_out - tx_px;
-                let rx: f32 = (cos_r * dx - sin_r * dy) * inv_sx + cx_out;
-                let ry: f32 = (sin_r * dx + cos_r * dy) * inv_sy + cy_out;
-                let out_x: bool = rx < 0.0 || rx >= out_w as f32;
-                let out_y: bool = ry < 0.0 || ry >= out_h as f32;
-                if out_x || out_y {
-                    continue;
+                let rx: f32 = dx * inv_sx + cx_out;
+                if rx < 0.0 || rx >= out_w as f32 {
+                    None
+                } else {
+                    let sx: f32 = (crop_x + rx * scale_u - 0.5).clamp(0.0, max_sx);
+                    let x0: usize = sx.floor() as usize;
+                    let x1: usize = (x0 + 1).min(sw - 1);
+                    Some((x0, x1, sx - x0 as f32))
                 }
-                let u: f32 = rx / out_w as f32;
-                let v: f32 = ry / out_h as f32;
-                let sx: f32 = crop_x + u * crop_w - 0.5;
-                let sy: f32 = crop_y + v * crop_h - 0.5;
-                let sample: [f32; 4] =
-                    Resampler::sample(src, sx, sy, ResampleFilter::Bilinear, true);
-                row[x * 4..x * 4 + 4].copy_from_slice(&sample);
+            })
+            .collect();
+        out_px
+            .par_chunks_mut(ow)
+            .enumerate()
+            .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+                let dy: f32 = y as f32 + 0.5 - cy_out - ty_px;
+                let ry: f32 = dy * inv_sy + cy_out;
+                if ry < 0.0 || ry >= out_h as f32 {
+                    return;
+                }
+                let sy: f32 = (crop_y + ry * scale_v - 0.5).clamp(0.0, max_sy);
+                let y0: usize = sy.floor() as usize;
+                let y1: usize = (y0 + 1).min(sh - 1);
+                let fy: f32 = sy - y0 as f32;
+                let ify: f32 = 1.0 - fy;
+                let r0: &[[f32; 4]] = &src_px[y0 * sw..(y0 + 1) * sw];
+                let r1: &[[f32; 4]] = &src_px[y1 * sw..(y1 + 1) * sw];
+                for (slot, entry) in row.iter_mut().zip(x_lut.iter()) {
+                    if let Some((x0, x1, fx)) = *entry {
+                        let ifx: f32 = 1.0 - fx;
+                        let w00: f32 = ifx * ify;
+                        let w10: f32 = fx * ify;
+                        let w01: f32 = ifx * fy;
+                        let w11: f32 = fx * fy;
+                        let p00: [f32; 4] = r0[x0];
+                        let p10: [f32; 4] = r0[x1];
+                        let p01: [f32; 4] = r1[x0];
+                        let p11: [f32; 4] = r1[x1];
+                        *slot = [
+                            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                            p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+                        ];
+                    }
+                }
+            });
+        return out;
+    }
+    let max_sx: f32 = (sw - 1) as f32;
+    let max_sy: f32 = (sh - 1) as f32;
+    let (sin_r, cos_r): (f32, f32) = (-transform.get_rotation_deg()).to_radians().sin_cos();
+    let d_rx_dx: f32 = cos_r * inv_sx;
+    let d_ry_dx: f32 = sin_r * inv_sy;
+    let d_sx_dx: f32 = d_rx_dx * scale_u;
+    let d_sy_dx: f32 = d_ry_dx * scale_v;
+    let x0_off: f32 = 0.5 - cx_out - tx_px;
+    let ow_f: f32 = out_w as f32;
+    let oh_f: f32 = out_h as f32;
+    out_px
+        .par_chunks_mut(ow)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+            let dy: f32 = y as f32 + 0.5 - cy_out - ty_px;
+            let rx0: f32 = (cos_r * x0_off - sin_r * dy) * inv_sx + cx_out;
+            let ry0: f32 = (sin_r * x0_off + cos_r * dy) * inv_sy + cy_out;
+            let (x_lo, x_hi): (usize, usize) =
+                affine_row_span(rx0, d_rx_dx, ow_f, ry0, d_ry_dx, oh_f, ow);
+            if x_lo >= x_hi {
+                return;
+            }
+            let x_lo_f: f32 = x_lo as f32;
+            let mut sx: f32 = crop_x + (rx0 + d_rx_dx * x_lo_f) * scale_u - 0.5;
+            let mut sy: f32 = crop_y + (ry0 + d_ry_dx * x_lo_f) * scale_v - 0.5;
+            for slot in &mut row[x_lo..x_hi] {
+                let cx: f32 = sx.clamp(0.0, max_sx);
+                let cy: f32 = sy.clamp(0.0, max_sy);
+                let x0: usize = cx as usize;
+                let y0: usize = cy as usize;
+                let x1: usize = (x0 + 1).min(sw - 1);
+                let y1: usize = (y0 + 1).min(sh - 1);
+                let fx: f32 = cx - x0 as f32;
+                let fy: f32 = cy - y0 as f32;
+                let ifx: f32 = 1.0 - fx;
+                let ify: f32 = 1.0 - fy;
+                let w00: f32 = ifx * ify;
+                let w10: f32 = fx * ify;
+                let w01: f32 = ifx * fy;
+                let w11: f32 = fx * fy;
+                let r0: usize = y0 * sw;
+                let r1: usize = y1 * sw;
+                let p00: [f32; 4] = src_px[r0 + x0];
+                let p10: [f32; 4] = src_px[r0 + x1];
+                let p01: [f32; 4] = src_px[r1 + x0];
+                let p11: [f32; 4] = src_px[r1 + x1];
+                *slot = [
+                    p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                    p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                    p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                    p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+                ];
+                sx += d_sx_dx;
+                sy += d_sy_dx;
             }
         });
     out
+}
+
+/// Computes the inclusive-start exclusive-end horizontal span `[x_lo, x_hi)` where both `0 <= rx0 + x * d_rx < ow_f` and `0 <= ry0 + x * d_ry < oh_f`.
+///
+/// # Arguments
+/// - `f32` - Initial `rx` at `x = 0`.
+/// - `f32` - Per-pixel derivative `d_rx / dx`.
+/// - `f32` - Exclusive upper bound for `rx`.
+/// - `f32` - Initial `ry` at `x = 0`.
+/// - `f32` - Per-pixel derivative `d_ry / dx`.
+/// - `f32` - Exclusive upper bound for `ry`.
+/// - `usize` - Total output row width in pixels.
+///
+/// # Returns
+/// - `(usize, usize)` - Tight in-bounds `[x_lo, x_hi)` pixel range.
+fn affine_row_span(
+    rx0: f32,
+    d_rx: f32,
+    ow_f: f32,
+    ry0: f32,
+    d_ry: f32,
+    oh_f: f32,
+    ow: usize,
+) -> (usize, usize) {
+    let mut lo: f32 = 0.0;
+    let mut hi: f32 = ow as f32;
+    for &(v0, dv, lim) in &[(rx0, d_rx, ow_f), (ry0, d_ry, oh_f)] {
+        if dv.abs() < 1.0e-9 {
+            if v0 < 0.0 || v0 >= lim {
+                return (0, 0);
+            }
+        } else {
+            let t0: f32 = -v0 / dv;
+            let t1: f32 = (lim - v0) / dv;
+            let (seg_lo, seg_hi): (f32, f32) = if dv > 0.0 { (t0, t1) } else { (t1, t0) };
+            lo = lo.max(seg_lo);
+            hi = hi.min(seg_hi);
+        }
+    }
+    let start: usize = (lo.ceil().max(0.0) as usize).min(ow);
+    let end: usize = (hi.ceil().max(0.0) as usize).min(ow);
+    (start, end)
 }
 
 /// Executes the complete Video PS grading, LUT, denoising, optics and FX pipeline on one frame.
@@ -877,7 +1300,7 @@ fn apply_temporal_denoise(
     out
 }
 
-/// Applies separable box blur to RGBA channels.
+/// Applies separable O(1) tiled box blur to RGBA channels.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Input image.
@@ -886,62 +1309,7 @@ fn apply_temporal_denoise(
 /// # Returns
 /// - `Rgba32FImage` - Blurred image.
 fn apply_rgba_box_blur(src: &Rgba32FImage, radius: usize) -> Rgba32FImage {
-    let (w_u32, h_u32): (u32, u32) = src.dimensions();
-    let w: usize = w_u32 as usize;
-    let h: usize = h_u32 as usize;
-    let mut horiz: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
-    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
-    let src_px: &[[f32; 4]] = src.as_raw().as_chunks::<4>().0;
-    let win: f64 = (radius * 2 + 1) as f64;
-    let r: isize = radius as isize;
-    horiz
-        .as_mut()
-        .as_chunks_mut::<4>()
-        .0
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
-            let srow: &[[f32; 4]] = &src_px[y * w..(y + 1) * w];
-            let mut acc: [f64; 4] = [0.0; 4];
-            for dx in -r..=r {
-                let sx: usize = dx.clamp(0, w as isize - 1) as usize;
-                for c in 0..4 {
-                    acc[c] += f64::from(srow[sx][c]);
-                }
-            }
-            for (x, slot) in row.iter_mut().enumerate() {
-                for c in 0..4 {
-                    slot[c] = (acc[c] / win) as f32;
-                }
-                let leave: usize = (x as isize - r).clamp(0, w as isize - 1) as usize;
-                let enter: usize = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
-                for c in 0..4 {
-                    acc[c] += f64::from(srow[enter][c]) - f64::from(srow[leave][c]);
-                }
-            }
-        });
-    let h_px: &[[f32; 4]] = horiz.as_raw().as_chunks::<4>().0;
-    let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
-    for x in 0..w {
-        let mut acc: [f64; 4] = [0.0; 4];
-        for dy in -r..=r {
-            let sy: usize = dy.clamp(0, h as isize - 1) as usize;
-            for c in 0..4 {
-                acc[c] += f64::from(h_px[sy * w + x][c]);
-            }
-        }
-        for y in 0..h {
-            for c in 0..4 {
-                out_px[y * w + x][c] = (acc[c] / win) as f32;
-            }
-            let leave: usize = (y as isize - r).clamp(0, h as isize - 1) as usize;
-            let enter: usize = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
-            for c in 0..4 {
-                acc[c] += f64::from(h_px[enter * w + x][c]) - f64::from(h_px[leave * w + x][c]);
-            }
-        }
-    }
-    out
+    apply_fast_box_blur(src, radius)
 }
 
 /// Applies mosaic block pixelation to an image.
@@ -1118,7 +1486,311 @@ fn apply_clip_transitions(
     (frame, alpha_scale)
 }
 
-/// Evaluates one transition at progress `p` in `0..=1` (`0` = fully hidden, `1` = fully visible).
+/// Evaluates a smooth cubic Hermite step in `0..=1` across `[edge0, edge1]`.
+///
+/// # Arguments
+/// - `f32` - Lower threshold.
+/// - `f32` - Upper threshold.
+/// - `f32` - Input scalar value.
+///
+/// # Returns
+/// - `f32` - Smoothstepped weight in `0..=1`.
+fn transition_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t: f32 = ((x - edge0) / (edge1 - edge0).max(1.0e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates a true overlapping A-to-B transition between outgoing frame `a` and incoming frame `b` at progress `p` in `0..=1`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Outgoing clip A frame (`p = 0`).
+/// - `&Rgba32FImage` - Incoming clip B frame (`p = 1`).
+/// - `TransitionKind` - Transition style.
+/// - `f32` - Progress fraction in `0..=1`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Seamlessly transitioned composite frame.
+fn apply_ab_transition(
+    a: &Rgba32FImage,
+    b: &Rgba32FImage,
+    kind: TransitionKind,
+    p_raw: f32,
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = a.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let p: f32 = if p_raw.is_finite() {
+        p_raw.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    if w == 0 || h == 0 || b.dimensions() != (w_u32, h_u32) {
+        return b.clone();
+    }
+    let a_px: &[[f32; 4]] = a.as_raw().as_chunks::<4>().0;
+    let b_px: &[[f32; 4]] = b.as_raw().as_chunks::<4>().0;
+    match kind {
+        TransitionKind::None => b.clone(),
+        TransitionKind::Crossfade | TransitionKind::Dissolve => blend_frames_linear(a, b, p),
+        TransitionKind::FadeBlack | TransitionKind::DipBlack => {
+            let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+            let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+            if p < 0.5 {
+                let gain: f32 = 1.0 - 2.0 * p;
+                out_px.par_iter_mut().zip(a_px.par_iter()).for_each(
+                    |(dst, &pa): (&mut [f32; 4], &[f32; 4])| {
+                        *dst = [pa[0] * gain, pa[1] * gain, pa[2] * gain, pa[3]];
+                    },
+                );
+            } else {
+                let gain: f32 = 2.0 * (p - 0.5);
+                out_px.par_iter_mut().zip(b_px.par_iter()).for_each(
+                    |(dst, &pb): (&mut [f32; 4], &[f32; 4])| {
+                        *dst = [pb[0] * gain, pb[1] * gain, pb[2] * gain, pb[3]];
+                    },
+                );
+            }
+            out
+        }
+        TransitionKind::FadeWhite | TransitionKind::DipWhite => {
+            let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+            let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+            if p < 0.5 {
+                let t: f32 = 2.0 * p;
+                let inv: f32 = 1.0 - t;
+                out_px.par_iter_mut().zip(a_px.par_iter()).for_each(
+                    |(dst, &pa): (&mut [f32; 4], &[f32; 4])| {
+                        *dst = [pa[0] * inv + t, pa[1] * inv + t, pa[2] * inv + t, pa[3]];
+                    },
+                );
+            } else {
+                let t: f32 = 2.0 * (p - 0.5);
+                let inv: f32 = 1.0 - t;
+                out_px.par_iter_mut().zip(b_px.par_iter()).for_each(
+                    |(dst, &pb): (&mut [f32; 4], &[f32; 4])| {
+                        *dst = [pb[0] * t + inv, pb[1] * t + inv, pb[2] * t + inv, pb[3]];
+                    },
+                );
+            }
+            out
+        }
+        TransitionKind::PushLeft
+        | TransitionKind::PushRight
+        | TransitionKind::PushUp
+        | TransitionKind::PushDown => {
+            let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+            let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+            let wf: f32 = w as f32;
+            let hf: f32 = h as f32;
+            out_px
+                .par_chunks_mut(w)
+                .enumerate()
+                .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+                    let fy: f32 = y as f32;
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        let fx: f32 = x as f32;
+                        *slot = match kind {
+                            TransitionKind::PushLeft => {
+                                let split: f32 = (1.0 - p) * wf;
+                                if fx < split {
+                                    sample_bilinear_clamped(a_px, w, h, fx + p * wf, fy)
+                                } else {
+                                    sample_bilinear_clamped(b_px, w, h, fx - split, fy)
+                                }
+                            }
+                            TransitionKind::PushRight => {
+                                let split: f32 = p * wf;
+                                if fx < split {
+                                    sample_bilinear_clamped(b_px, w, h, fx + (1.0 - p) * wf, fy)
+                                } else {
+                                    sample_bilinear_clamped(a_px, w, h, fx - split, fy)
+                                }
+                            }
+                            TransitionKind::PushUp => {
+                                let split: f32 = (1.0 - p) * hf;
+                                if fy < split {
+                                    sample_bilinear_clamped(a_px, w, h, fx, fy + p * hf)
+                                } else {
+                                    sample_bilinear_clamped(b_px, w, h, fx, fy - split)
+                                }
+                            }
+                            _ => {
+                                let split: f32 = p * hf;
+                                if fy < split {
+                                    sample_bilinear_clamped(b_px, w, h, fx, fy + (1.0 - p) * hf)
+                                } else {
+                                    sample_bilinear_clamped(a_px, w, h, fx, fy - split)
+                                }
+                            }
+                        };
+                    }
+                });
+            out
+        }
+        TransitionKind::WhipPan => {
+            let eased: f32 = p * p * (3.0 - 2.0 * p);
+            let pushed: Rgba32FImage = apply_ab_transition(a, b, TransitionKind::PushLeft, eased);
+            let vel: f32 = 4.0 * p * (1.0 - p);
+            let dist: f32 = vel * (w as f32 * 0.25).max(4.0);
+            VideoEffect::MotionBlur {
+                angle_deg: 0.0,
+                distance_px: dist,
+                samples: 9,
+            }
+            .apply(&pushed)
+        }
+        TransitionKind::WipeLeft
+        | TransitionKind::WipeRight
+        | TransitionKind::WipeDown
+        | TransitionKind::WipeUp
+        | TransitionKind::FeatheredWipe
+        | TransitionKind::IrisCircle
+        | TransitionKind::ClockWipe
+        | TransitionKind::LumaMatte => {
+            let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+            let out_px: &mut [[f32; 4]] = out.as_mut().as_chunks_mut::<4>().0;
+            let inv_w: f32 = 1.0 / w.max(1) as f32;
+            let inv_h: f32 = 1.0 / h.max(1) as f32;
+            let tau: f32 = (2.0 * PI) as f32;
+            out_px
+                .par_chunks_mut(w)
+                .enumerate()
+                .for_each(|(y, row): (usize, &mut [[f32; 4]])| {
+                    let ny: f32 = (y as f32 + 0.5) * inv_h;
+                    let a_row: &[[f32; 4]] = &a_px[y * w..(y + 1) * w];
+                    let b_row: &[[f32; 4]] = &b_px[y * w..(y + 1) * w];
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        let nx: f32 = (x as f32 + 0.5) * inv_w;
+                        let pa: [f32; 4] = a_row[x];
+                        let pb: [f32; 4] = b_row[x];
+                        let wb: f32 = match kind {
+                            TransitionKind::WipeLeft => {
+                                if nx <= p {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            TransitionKind::WipeRight => {
+                                if nx >= 1.0 - p {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            TransitionKind::WipeDown => {
+                                if ny <= p {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            TransitionKind::WipeUp => {
+                                if ny >= 1.0 - p {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            TransitionKind::FeatheredWipe => {
+                                let edge: f32 =
+                                    p * (1.0 + 2.0 * WIPE_FEATHER_HALF) - WIPE_FEATHER_HALF;
+                                1.0 - transition_smoothstep(
+                                    edge - WIPE_FEATHER_HALF,
+                                    edge + WIPE_FEATHER_HALF,
+                                    nx,
+                                )
+                            }
+                            TransitionKind::IrisCircle => {
+                                let dx: f32 = 2.0 * nx - 1.0;
+                                let dy: f32 = 2.0 * ny - 1.0;
+                                let dist: f32 = dx.hypot(dy) * INV_SQRT_2;
+                                let rad: f32 =
+                                    p * (1.0 + 2.0 * IRIS_FEATHER_HALF) - IRIS_FEATHER_HALF;
+                                1.0 - transition_smoothstep(
+                                    rad - IRIS_FEATHER_HALF,
+                                    rad + IRIS_FEATHER_HALF,
+                                    dist,
+                                )
+                            }
+                            TransitionKind::ClockWipe => {
+                                let dx: f32 = nx - 0.5;
+                                let dy: f32 = ny - 0.5;
+                                let ang: f32 = dx.atan2(-dy);
+                                let frac: f32 = if ang < 0.0 {
+                                    ang / tau + 1.0
+                                } else {
+                                    ang / tau
+                                };
+                                let edge: f32 =
+                                    p * (1.0 + 2.0 * CLOCK_FEATHER_HALF) - CLOCK_FEATHER_HALF;
+                                1.0 - transition_smoothstep(
+                                    edge - CLOCK_FEATHER_HALF,
+                                    edge + CLOCK_FEATHER_HALF,
+                                    frac,
+                                )
+                            }
+                            _ => {
+                                let luma: f32 =
+                                    ColorMath::luminance([pa[0], pa[1], pa[2]]).clamp(0.0, 1.0);
+                                let thresh: f32 = p * (1.0 + 2.0 * LUMA_MATTE_FEATHER_HALF)
+                                    - LUMA_MATTE_FEATHER_HALF;
+                                1.0 - transition_smoothstep(
+                                    thresh - LUMA_MATTE_FEATHER_HALF,
+                                    thresh + LUMA_MATTE_FEATHER_HALF,
+                                    luma,
+                                )
+                            }
+                        };
+                        let wa: f32 = 1.0 - wb;
+                        *slot = [
+                            pa[0] * wa + pb[0] * wb,
+                            pa[1] * wa + pb[1] * wb,
+                            pa[2] * wa + pb[2] * wb,
+                            pa[3] * wa + pb[3] * wb,
+                        ];
+                    }
+                });
+            out
+        }
+        TransitionKind::SlideLeft | TransitionKind::SlideRight => {
+            let dir: f32 = if kind == TransitionKind::SlideLeft {
+                -1.0
+            } else {
+                1.0
+            };
+            let t: ClipTransform = ClipTransform {
+                tx: dir * (1.0 - p),
+                ty: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            };
+            let slid_b: Rgba32FImage = crop_and_transform(b, w_u32, h_u32, CropRect::full(), t);
+            let mut out: Rgba32FImage = a.clone();
+            composite_over(&mut out, &slid_b, 1.0, BlendMode::Normal);
+            out
+        }
+        TransitionKind::ZoomIn | TransitionKind::ZoomOut => {
+            let scale: f32 = if kind == TransitionKind::ZoomIn {
+                0.2 + 0.8 * p
+            } else {
+                1.8 - 0.8 * p
+            };
+            let t: ClipTransform = ClipTransform {
+                tx: 0.0,
+                ty: 0.0,
+                scale_x: scale,
+                scale_y: scale,
+                rotation_deg: 0.0,
+            };
+            let zoomed_b: Rgba32FImage = crop_and_transform(b, w_u32, h_u32, CropRect::full(), t);
+            blend_frames_linear(a, &zoomed_b, p)
+        }
+    }
+}
+
+/// Evaluates one solo transition at progress `p` in `0..=1` (`0` = fully hidden, `1` = fully visible).
 ///
 /// # Arguments
 /// - `Rgba32FImage` - Clip frame.
@@ -1135,8 +1807,8 @@ fn apply_single_transition(
     let (w, h): (u32, u32) = frame.dimensions();
     match kind {
         TransitionKind::None => (frame, 1.0),
-        TransitionKind::Crossfade => (frame, p),
-        TransitionKind::FadeBlack => {
+        TransitionKind::Crossfade | TransitionKind::Dissolve => (frame, p),
+        TransitionKind::FadeBlack | TransitionKind::DipBlack => {
             for px in frame.as_mut().as_chunks_mut::<4>().0 {
                 px[0] *= p;
                 px[1] *= p;
@@ -1144,7 +1816,7 @@ fn apply_single_transition(
             }
             (frame, 1.0)
         }
-        TransitionKind::FadeWhite => {
+        TransitionKind::FadeWhite | TransitionKind::DipWhite => {
             let inv: f32 = 1.0 - p;
             for px in frame.as_mut().as_chunks_mut::<4>().0 {
                 if px[3] > 0.0 {
@@ -1158,37 +1830,32 @@ fn apply_single_transition(
         TransitionKind::WipeLeft
         | TransitionKind::WipeRight
         | TransitionKind::WipeDown
-        | TransitionKind::WipeUp => {
-            let stride: usize = w as usize * 4;
-            frame.as_mut().par_chunks_mut(stride).enumerate().for_each(
-                |(y, row): (usize, &mut [f32])| {
-                    let ny: f32 = (y as f32 + 0.5) / h.max(1) as f32;
-                    for x in 0..w as usize {
-                        let nx: f32 = (x as f32 + 0.5) / w.max(1) as f32;
-                        let keep: bool = match kind {
-                            TransitionKind::WipeLeft => nx <= p,
-                            TransitionKind::WipeRight => nx >= 1.0 - p,
-                            TransitionKind::WipeDown => ny <= p,
-                            TransitionKind::WipeUp => ny >= 1.0 - p,
-                            _ => true,
-                        };
-                        if !keep {
-                            row[x * 4 + 3] = 0.0;
-                        }
-                    }
-                },
-            );
-            (frame, 1.0)
+        | TransitionKind::WipeUp
+        | TransitionKind::FeatheredWipe
+        | TransitionKind::IrisCircle
+        | TransitionKind::ClockWipe
+        | TransitionKind::LumaMatte => {
+            let transparent: Rgba32FImage = Rgba32FImage::new(w, h);
+            (apply_ab_transition(&transparent, &frame, kind, p), 1.0)
         }
-        TransitionKind::SlideLeft | TransitionKind::SlideRight => {
-            let dir: f32 = if kind == TransitionKind::SlideLeft {
-                -1.0
-            } else {
-                1.0
+        TransitionKind::SlideLeft
+        | TransitionKind::SlideRight
+        | TransitionKind::PushLeft
+        | TransitionKind::PushRight
+        | TransitionKind::PushUp
+        | TransitionKind::PushDown
+        | TransitionKind::WhipPan => {
+            let (tx, ty): (f32, f32) = match kind {
+                TransitionKind::SlideLeft | TransitionKind::PushRight => (-(1.0 - p), 0.0),
+                TransitionKind::SlideRight | TransitionKind::PushLeft | TransitionKind::WhipPan => {
+                    (1.0 - p, 0.0)
+                }
+                TransitionKind::PushUp => (0.0, 1.0 - p),
+                _ => (0.0, -(1.0 - p)),
             };
             let t: ClipTransform = ClipTransform {
-                tx: dir * (1.0 - p),
-                ty: 0.0,
+                tx,
+                ty,
                 scale_x: 1.0,
                 scale_y: 1.0,
                 rotation_deg: 0.0,
