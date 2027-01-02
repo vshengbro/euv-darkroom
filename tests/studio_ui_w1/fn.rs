@@ -284,6 +284,11 @@ fn r66_r68_modals_command_palette_shortcuts_and_bilingual_i18n() -> Result<(), S
         click_label(&mut ui, "EN")?;
         assert!(ui.exists(&UiSelector::ByText("Video".into())));
         assert!(ui.exists(&UiSelector::ByText("Export".into())));
+        click_label(&mut ui, "⌘K")?;
+        assert!(ui.exists(&UiSelector::ByText("Command Palette".into())));
+        assert!(ui.exists(&UiSelector::ByText("New Document…".into())));
+        click_label(&mut ui, "Close")?;
+        ui.step_frames(18).map_err(map_auto)?;
         click_label(&mut ui, "中")?;
         assert!(ui.exists(&UiSelector::ByText("多轨视频".into())));
         click_label(&mut ui, "⌘K")?;
@@ -426,6 +431,9 @@ fn r69_r70_unified_open_dvid_and_19_rule_anomaly_audit_zero_anomalies() -> Resul
         click_label(&mut ui, "示波坞")?;
         wait_for_text(&mut ui, "示波器已更新")?;
         ui.step_frames(5).map_err(map_auto)?;
+        ui.click(&UiSelector::ByTextContains("已开启实时示波坞".into()))
+            .map_err(map_auto)?;
+        ui.step_frames(18).map_err(map_auto)?;
         save_png(&ui, "studio_dark_1440x900_dock_scopes.png")?;
         click_label(&mut ui, "浅色")?;
         ui.step_frames(5).map_err(map_auto)?;

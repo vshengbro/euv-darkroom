@@ -55,6 +55,16 @@ pub(crate) fn mount(d: Desk) -> NodeId {
             move || scopes_ui::dockable_scopes_drawer(d),
         )]
     });
+    Context::current().bind_style(scopes_drawer, move || {
+        let open: bool = d.extras.scopes_dock.get();
+        style! {
+            Flex::Direction(FlexDirection::Column)
+            Flex::AlignItems(AlignItems::Stretch)
+            Width::Size(Length::Percent(100.0))
+            Flex::Shrink(FlexFactor::Number(0.0))
+            Layout::Display(if open { Display::Flex } else { Display::None })
+        }
+    });
     let actions: NodeId = dynamic(move || {
         if let Some(action) = d.replace_guard.get() {
             return vec![confirm_bar(d, action)];
@@ -80,6 +90,13 @@ pub(crate) fn mount(d: Desk) -> NodeId {
     };
     let primary_pane: NodeId =
         view! { column{style:image_style {stage_row} {scopes_drawer} {actions}} };
+    Context::current().bind_style(primary_pane, move || {
+        let compact_h: bool = size.get().get_height() < 420.0;
+        style! {
+            image_style
+            Space::Gap(Length::Number(if compact_h { 4.0 } else { 6.0 }))
+        }
+    });
     let inspector_host_style: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::AlignItems(AlignItems::Stretch)
@@ -116,8 +133,11 @@ pub(crate) fn mount(d: Desk) -> NodeId {
     Context::current().bind_style(root, move || {
         let preset: StudioTheme = d.extras.studio_theme.get();
         let tok: ThemeTokens = live_theme();
+        let compact_h: bool = size.get().get_height() < 420.0;
         style! {
             frame
+            Space::Padding(Edges::all(if compact_h { 4.0 } else { 8.0 }))
+            Space::Gap(Length::Number(if compact_h { 4.0 } else { 6.0 }))
             Paint::Background(shell_bg(preset, tok))
         }
     });
@@ -217,6 +237,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
         if tablet_wide {
             if ws != WorkspaceMode::Photo {
                 items.push(button(i18n::tr(loc, i18n::L_PHOTO), false, move || {
+                    dismiss_toast(d);
                     d.extras.video_playing.set(false);
                     d.extras.workspace.set(WorkspaceMode::Photo);
                 }));
@@ -229,6 +250,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 },
                 ws == WorkspaceMode::VideoStudio,
                 move || {
+                    dismiss_toast(d);
                     d.extras.workspace.set(WorkspaceMode::VideoStudio);
                     video_studio::refresh_video_frame(d);
                 },
@@ -241,6 +263,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 },
                 ws == WorkspaceMode::Scopes,
                 move || {
+                    dismiss_toast(d);
                     d.extras.workspace.set(WorkspaceMode::Scopes);
                     scopes_ui::refresh_scopes(d);
                 },
@@ -253,6 +276,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
                 },
                 ws == WorkspaceMode::Agent,
                 move || {
+                    dismiss_toast(d);
                     d.extras.workspace.set(WorkspaceMode::Agent);
                 },
             ));
@@ -350,7 +374,7 @@ fn top_context_bar(d: Desk, size: Signal<Size>) -> NodeId {
 ///
 /// - `NodeId`: Document tab strip host.
 fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
-    dynamic(move || {
+    let host: NodeId = dynamic(move || {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();
         let loc: StudioLocale = d.extras.locale.get();
@@ -387,7 +411,21 @@ fn multi_doc_tab_bar(d: Desk, size: Signal<Size>) -> NodeId {
         }));
         items.push(spacer());
         vec![row(items)]
-    })
+    });
+    Context::current().bind_style(host, move || {
+        let w: f32 = size.get().get_width();
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        let count: usize = d.extras.tabs.with_ref(Vec::len);
+        let visible: bool = ws == WorkspaceMode::Photo && (w >= 1040.0 || count > 1);
+        style! {
+            Flex::Direction(FlexDirection::Column)
+            Flex::AlignItems(AlignItems::Stretch)
+            Width::Size(Length::Percent(100.0))
+            Flex::Shrink(FlexFactor::Number(0.0))
+            Layout::Display(if visible { Display::Flex } else { Display::None })
+        }
+    });
+    host
 }
 
 /// Mount the live `EuvProgress` + Cancel strip shown only during active background work.
@@ -459,6 +497,15 @@ fn left_tool_dock(d: Desk, size: Signal<Size>) -> NodeId {
         Flex::Shrink(FlexFactor::Number(0.0))
     };
     let dock: NodeId = view! { column{style:host_style} };
+    Context::current().bind_style(dock, move || {
+        let w: f32 = size.get().get_width();
+        let ws: WorkspaceMode = d.extras.workspace.get();
+        let visible: bool = w >= 1040.0 && ws == WorkspaceMode::Photo && d.extras.tool_dock.get();
+        style! {
+            host_style
+            Layout::Display(if visible { Display::Flex } else { Display::None })
+        }
+    });
     Context::current().bind_children(dock, move || {
         let w: f32 = size.get().get_width();
         let ws: WorkspaceMode = d.extras.workspace.get();

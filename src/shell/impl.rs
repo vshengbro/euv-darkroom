@@ -143,6 +143,9 @@ impl Darkroom {
             AppMode::Windowed
         });
         let mut app: App = App::new(cfg).map_err(|e: PlatformError| format!("{e:?}"))?;
+        app.get_mut_renderer()
+            .get_mut_software()
+            .set_font_provider(NativeSystemFont::system());
         let initial: Arc<Snapshot> = compose(document);
         let mut editor: Option<Desk> = None;
         let _: NodeId = app.mount(|| {

@@ -605,13 +605,13 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
                     &format!("{} / {} px", lr.get_shadows(), lr.get_highlights()),
                 ),
                 title(WAVEFORM_TITLE),
-                waveform_canvas(d, 96.0),
+                waveform_canvas(d, 72.0),
                 title(PARADE_TITLE),
-                parade_canvas(d, 96.0),
+                parade_canvas(d, 72.0),
                 title(VECTORSCOPE_TITLE),
-                vectorscope_canvas(d, 128.0),
+                vectorscope_canvas(d, 108.0),
                 title(ZONES_TITLE),
-                zones_canvas(d, 56.0),
+                zones_canvas(d, 44.0),
             ]);
         } else {
             nodes.push(label(SCOPES_EMPTY));
@@ -660,7 +660,7 @@ pub(crate) fn scopes_workspace_panel(d: Desk) -> Vec<NodeId> {
             button(SCOPES_REFRESH, true, move || refresh_scopes(d)),
             button(SCOPES_MEASURE_STARS, false, move || run_star_diagnostics(d)),
         ]),
-        graph(d),
+        histogram_canvas(d, 64.0),
         body,
     ]
 }
@@ -728,12 +728,13 @@ pub(crate) fn dockable_scopes_drawer(d: Desk) -> NodeId {
 ///
 /// - `Desk` - Active editor signals.
 /// - `f32` - Logical canvas height.
+/// - `bool` - True to center a 1:1 square viewport inside the canvas bounds.
 /// - `F` - Texture selector closure.
 ///
 /// # Returns
 ///
 /// - `NodeId`: Single-image retained canvas node.
-fn texture_scope_canvas<F>(d: Desk, height: f32, select: F) -> NodeId
+fn texture_scope_canvas<F>(d: Desk, height: f32, preserve_square: bool, select: F) -> NodeId
 where
     F: Fn(&ScopeTextures) -> ImageBuffer + 'static,
 {
@@ -743,9 +744,20 @@ where
         }
         if let Some(textures) = d.extras.scope_textures.get_untracked() {
             let buffer: ImageBuffer = select(&textures);
+            let target: Rect = if preserve_square {
+                let side: f32 = b.get_width().min(b.get_height());
+                Rect::new(
+                    b.get_x() + (b.get_width() - side) * 0.5,
+                    b.get_y() + (b.get_height() - side) * 0.5,
+                    side,
+                    side,
+                )
+            } else {
+                b
+            };
             list.push(DrawCommand::PushClip(b));
             list.push(DrawCommand::Image {
-                rect: b,
+                rect: target,
                 buffer,
                 radius: CornerRadius::all(3.0),
                 opacity: 1.0,
@@ -817,7 +829,9 @@ pub(crate) fn histogram_canvas(d: Desk, height: f32) -> NodeId {
 ///
 /// - `NodeId`: Retained canvas node.
 pub(crate) fn waveform_canvas(d: Desk, height: f32) -> NodeId {
-    texture_scope_canvas(d, height, |t: &ScopeTextures| t.get_waveform().clone())
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| {
+        t.get_waveform().clone()
+    })
 }
 
 /// Renders the texture-backed 3-column RGB Parade scope canvas (1 `DrawCommand::Image`).
@@ -831,7 +845,7 @@ pub(crate) fn waveform_canvas(d: Desk, height: f32) -> NodeId {
 ///
 /// - `NodeId`: Retained canvas node.
 pub(crate) fn parade_canvas(d: Desk, height: f32) -> NodeId {
-    texture_scope_canvas(d, height, |t: &ScopeTextures| t.get_parade().clone())
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| t.get_parade().clone())
 }
 
 /// Renders the texture-backed circular Cb/Cr Vectorscope canvas (1 `DrawCommand::Image`).
@@ -845,7 +859,9 @@ pub(crate) fn parade_canvas(d: Desk, height: f32) -> NodeId {
 ///
 /// - `NodeId`: Retained canvas node.
 pub(crate) fn vectorscope_canvas(d: Desk, height: f32) -> NodeId {
-    texture_scope_canvas(d, height, |t: &ScopeTextures| t.get_vectorscope().clone())
+    texture_scope_canvas(d, height, true, |t: &ScopeTextures| {
+        t.get_vectorscope().clone()
+    })
 }
 
 /// Renders the texture-backed 11-Zone Exposure Distribution Bar (1 `DrawCommand::Image`).
@@ -859,7 +875,7 @@ pub(crate) fn vectorscope_canvas(d: Desk, height: f32) -> NodeId {
 ///
 /// - `NodeId`: Retained canvas node.
 pub(crate) fn zones_canvas(d: Desk, height: f32) -> NodeId {
-    texture_scope_canvas(d, height, |t: &ScopeTextures| t.get_zones().clone())
+    texture_scope_canvas(d, height, false, |t: &ScopeTextures| t.get_zones().clone())
 }
 
 /// Builds consistent flat-bordered dark canvas styling for scope widgets.

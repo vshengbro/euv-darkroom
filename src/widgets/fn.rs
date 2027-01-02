@@ -357,7 +357,11 @@ pub(crate) fn control(name: &str, signal: Signal<f32>, minimum: f32, maximum: f3
         (),
     );
     let line: NodeId = row(vec![label(name), spacer(), number]);
-    let track: NodeId = EuvSlider::new(signal, minimum, maximum, theme()).mount();
+    let slider_parts: EuvPartStyles =
+        EuvPartStyles::new().with(EuvUiPart::Text, style! { Layout::Display(Display::None) });
+    let track: NodeId = EuvSlider::new(signal, minimum, maximum, theme())
+        .parts(slider_parts)
+        .mount();
     let style: Style = style! {
         Flex::Direction(FlexDirection::Column)
         Flex::Shrink(FlexFactor::Number(0.0))
@@ -565,6 +569,16 @@ where
         .style(host_style)
         .content(build)
         .mount()
+}
+
+/// Dismiss any active floating toast notification immediately.
+///
+/// # Arguments
+///
+/// - `Desk` - Active editor signals.
+pub(crate) fn dismiss_toast(d: Desk) {
+    let _: bool = d.extras.toast_open.set_if_changed(false);
+    let _: bool = d.extras.toast_msg.set_if_changed(String::new());
 }
 
 /// Show a transient floating `EuvToast` notification with auto-dismissal.
