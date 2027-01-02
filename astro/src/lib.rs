@@ -8,6 +8,7 @@ mod channel_shift;
 mod color_cal;
 mod combine;
 mod comet;
+mod dbe;
 mod deconvolution;
 mod derotation;
 mod dispersion;
@@ -21,10 +22,12 @@ mod narrowband;
 mod psf_deconv;
 mod registration;
 mod selection;
+mod star_ops;
 mod starless;
 mod stretch;
 mod tilt;
 mod wavelets;
+mod wcs;
 
 pub use api::*;
 pub use darkroom_core::ResampleFilter;
@@ -36,4 +39,8 @@ use image::{Rgba, Rgba32FImage};
 use lombok_macros::Data;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, f32::consts::TAU, mem::swap};
+use std::{
+    collections::HashMap,
+    f32::consts::{SQRT_2, TAU},
+    mem::swap,
+};

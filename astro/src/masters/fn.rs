@@ -149,16 +149,24 @@ pub(crate) fn measure_stars(image: &Rgba32FImage, sigma: f32) -> Result<StarFiel
     let h: usize = height as usize;
     let total: usize = w * h;
     let src: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..total];
-    let luma: Vec<f64> = src
-        .par_iter()
-        .map(|p: &[f32; 4]| {
-            if p[3] > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                f64::from(p[0]) * 0.2126 + f64::from(p[1]) * 0.7152 + f64::from(p[2]) * 0.0722
-            } else {
-                f64::NAN
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
+    let mut luma: Vec<f64> = vec![f64::NAN; total];
+    luma.par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(si, blk): (usize, &mut [f64])| {
+            let start: usize = si * chunk;
+            let src_blk: &[[f32; 4]] = &src[start..start + blk.len()];
+            for i in 0..blk.len() {
+                let p: [f32; 4] = src_blk[i];
+                let rgb_ok: bool = p[0].is_finite() && p[1].is_finite() && p[2].is_finite();
+                if p[3] > 0.0 && p[3].is_finite() && rgb_ok {
+                    blk[i] = f64::from(p[0]) * 0.2126
+                        + f64::from(p[1]) * 0.7152
+                        + f64::from(p[2]) * 0.0722;
+                }
             }
-        })
-        .collect();
+        });
     let (sky_bg, sky_noise): (f64, f64) = estimate_sky_stats(&luma);
     if w < 15 || h < 15 {
         return Ok(StarFieldReport {
@@ -172,18 +180,44 @@ pub(crate) fn measure_stars(image: &Rgba32FImage, sigma: f32) -> Result<StarFiel
         });
     }
     let threshold: f64 = (f64::from(sigma) * sky_noise).max(1.0e-5);
-    let mut stars: Vec<StarMetric> = (7..(h - 7))
+    let y_start: usize = 7;
+    let y_end: usize = h - 7;
+    let scan_rows: usize = y_end - y_start;
+    let row_strip: usize = (scan_rows / 16).clamp(8, 64);
+    let strip_count: usize = scan_rows.div_ceil(row_strip);
+    let mut stars: Vec<StarMetric> = (0..strip_count)
         .into_par_iter()
-        .flat_map(|y: usize| {
+        .map(|si: usize| {
             let mut found: Vec<StarMetric> = Vec::new();
-            for x in 7..(w - 7) {
-                if let Some(metric) = inspect_star(&luma, w, x, y, threshold, sky_noise) {
-                    found.push(metric);
+            let r0: usize = y_start + si * row_strip;
+            let r1: usize = (r0 + row_strip).min(y_end);
+            for y in r0..r1 {
+                let row: usize = y * w;
+                for x in 7..(w - 7) {
+                    let c: usize = row + x;
+                    let v: f64 = luma[c];
+                    let horiz_fail: bool = !v.is_finite() || v <= luma[c - 1] || v < luma[c + 1];
+                    if horiz_fail {
+                        continue;
+                    }
+                    let vert_fail: bool = v <= luma[c - w] || v < luma[c + w];
+                    if vert_fail {
+                        continue;
+                    }
+                    if let Some(metric) = inspect_star(&luma, w, x, y, threshold, sky_noise) {
+                        found.push(metric);
+                    }
                 }
             }
             found
         })
-        .collect();
+        .reduce(
+            Vec::new,
+            |mut acc: Vec<StarMetric>, mut part: Vec<StarMetric>| {
+                acc.append(&mut part);
+                acc
+            },
+        );
     stars.sort_by(|a: &StarMetric, b: &StarMetric| {
         b.get_flux()
             .total_cmp(&a.get_flux())

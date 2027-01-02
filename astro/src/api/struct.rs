@@ -652,3 +652,131 @@ pub struct NarrowbandOptions {
     #[get(type(copy))]
     pub(crate) preserve_star_color: bool,
 }
+
+/// User-specified sky background sample point for [`Astro::extract_background_dbe`].
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DbeSamplePoint {
+    /// Horizontal sample center coordinate in pixels.
+    #[get(type(copy))]
+    pub(crate) x: f32,
+    /// Vertical sample center coordinate in pixels.
+    #[get(type(copy))]
+    pub(crate) y: f32,
+    /// Relative sample fitting weight in `0.01..=10.0`.
+    #[get(type(copy))]
+    pub(crate) weight: f32,
+}
+
+/// Controls Dynamic Background Extraction (DBE) sky modeling and gradient removal.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct DbeOptions {
+    /// Correction operation (`Subtraction` for light pollution or `Division` for vignetting).
+    #[get(type(copy))]
+    pub(crate) mode: DbeMode,
+    /// Automatic sample grid columns in `2..=32` when `samples` is empty.
+    #[get(type(copy))]
+    pub(crate) grid_cols: u32,
+    /// Automatic sample grid rows in `2..=32` when `samples` is empty.
+    #[get(type(copy))]
+    pub(crate) grid_rows: u32,
+    /// Half-width in pixels of each square background sampling box, in `2..=64`.
+    #[get(type(copy))]
+    pub(crate) sample_radius: u32,
+    /// Sigma-rejection tolerance excluding stars and bright nebula from samples, in `0.5..=10.0`.
+    #[get(type(copy))]
+    pub(crate) tolerance: f32,
+    /// Thin-plate spline RBF regularization smoothing factor in `0.0..=10.0`.
+    #[get(type(copy))]
+    pub(crate) smoothing: f32,
+    /// Preserves median sky pedestal on subtraction and median flux scale on division.
+    #[get(type(copy))]
+    pub(crate) normalize: bool,
+    /// Optional explicit sample coordinates overriding automatic grid placement when non-empty.
+    pub(crate) samples: Vec<DbeSamplePoint>,
+}
+
+/// Controls non-destructive morphological star size reduction.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct StarReduceOptions {
+    /// Blending strength between original and eroded star footprints, in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) amount: f32,
+    /// Circular morphological structuring element radius in pixels, in `1..=6`.
+    #[get(type(copy))]
+    pub(crate) radius: u32,
+    /// Star detection threshold in sky noise sigmas, in `2.0..=12.0`.
+    #[get(type(copy))]
+    pub(crate) sigma: f32,
+    /// Restricts morphological erosion strictly to detected compact star footprints.
+    #[get(type(copy))]
+    pub(crate) preserve_nebula: bool,
+}
+
+/// Controls saturated star-core chromatic restoration and elongation circularization.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct StarRepairOptions {
+    /// Linear channel clip threshold identifying saturated cores, in `0.5..=1.0e6`.
+    #[get(type(copy))]
+    pub(crate) clip_threshold: f32,
+    /// Chromatic halo-to-core restoration blend strength in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) chroma_strength: f32,
+    /// Anisotropic elongation circularization strength in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) roundness_strength: f32,
+    /// Minimum star eccentricity in `0.0..=0.95` above which circularization applies.
+    #[get(type(copy))]
+    pub(crate) max_eccentricity: f32,
+    /// Star detection threshold in sky noise sigmas, in `2.0..=12.0`.
+    #[get(type(copy))]
+    pub(crate) sigma: f32,
+}
+
+/// FITS WCS gnomonic (`TAN`) plate solution with optional SIP polynomial distortion.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WcsSolution {
+    /// Reference Right Ascension (`CRVAL1`) in degrees.
+    #[get(type(copy))]
+    pub(crate) crval1: f64,
+    /// Reference Declination (`CRVAL2`) in degrees, in `-90.0..=90.0`.
+    #[get(type(copy))]
+    pub(crate) crval2: f64,
+    /// Reference pixel horizontal coordinate (`CRPIX1`).
+    #[get(type(copy))]
+    pub(crate) crpix1: f64,
+    /// Reference pixel vertical coordinate (`CRPIX2`).
+    #[get(type(copy))]
+    pub(crate) crpix2: f64,
+    /// Linear plate matrix element `CD1_1` in degrees per pixel.
+    #[get(type(copy))]
+    pub(crate) cd1_1: f64,
+    /// Linear plate matrix element `CD1_2` in degrees per pixel.
+    #[get(type(copy))]
+    pub(crate) cd1_2: f64,
+    /// Linear plate matrix element `CD2_1` in degrees per pixel.
+    #[get(type(copy))]
+    pub(crate) cd2_1: f64,
+    /// Linear plate matrix element `CD2_2` in degrees per pixel.
+    #[get(type(copy))]
+    pub(crate) cd2_2: f64,
+    /// Forward SIP X polynomial maximum order (`A_ORDER`), in `0..=9`.
+    #[get(type(copy))]
+    pub(crate) a_order: u32,
+    /// Forward SIP Y polynomial maximum order (`B_ORDER`), in `0..=9`.
+    #[get(type(copy))]
+    pub(crate) b_order: u32,
+    /// Sparse forward SIP `A_p_q` polynomial terms as `(p, q, coeff)`.
+    pub(crate) a_coeffs: Vec<(u32, u32, f64)>,
+    /// Sparse forward SIP `B_p_q` polynomial terms as `(p, q, coeff)`.
+    pub(crate) b_coeffs: Vec<(u32, u32, f64)>,
+    /// Inverse SIP X polynomial maximum order (`AP_ORDER`), in `0..=9`.
+    #[get(type(copy))]
+    pub(crate) ap_order: u32,
+    /// Inverse SIP Y polynomial maximum order (`BP_ORDER`), in `0..=9`.
+    #[get(type(copy))]
+    pub(crate) bp_order: u32,
+    /// Sparse inverse SIP `AP_p_q` polynomial terms as `(p, q, coeff)`.
+    pub(crate) ap_coeffs: Vec<(u32, u32, f64)>,
+    /// Sparse inverse SIP `BP_p_q` polynomial terms as `(p, q, coeff)`.
+    pub(crate) bp_coeffs: Vec<(u32, u32, f64)>,
+}

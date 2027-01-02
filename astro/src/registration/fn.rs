@@ -1851,23 +1851,27 @@ pub(crate) fn detect_stars_limit(image: &Rgba32FImage, limit: usize) -> Vec<Star
         return Vec::new();
     }
     let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..total];
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
     let mut luma_plane: Vec<f32> = vec![0.0; total];
-    luma_plane
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, out_row): (usize, &mut [f32])| {
-            let base: usize = y * w;
-            for (x, slot) in out_row.iter_mut().enumerate() {
-                let p: [f32; 4] = pixels[base + x];
-                *slot = p[3] * (p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722);
-            }
-        });
     let (sum, sum_sq): (f64, f64) = luma_plane
-        .par_chunks(4096)
-        .map(|chunk: &[f32]| {
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .map(|(si, out_blk): (usize, &mut [f32])| {
+            let start: usize = si * chunk;
+            let src_blk: &[[f32; 4]] = &pixels[start..start + out_blk.len()];
             let mut s: f64 = 0.0;
             let mut s2: f64 = 0.0;
-            for &v in chunk {
+            for i in 0..out_blk.len() {
+                let p: [f32; 4] = src_blk[i];
+                let ok: bool =
+                    p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite();
+                let v: f32 = if ok && p[3] > 0.0 {
+                    p[3] * (p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722)
+                } else {
+                    0.0
+                };
+                out_blk[i] = v;
                 let vf: f64 = f64::from(v);
                 s += vf;
                 s2 += vf * vf;
@@ -1883,70 +1887,61 @@ pub(crate) fn detect_stars_limit(image: &Rgba32FImage, limit: usize) -> Vec<Star
     let variance: f64 = (sum_sq / total_f64 - mean_f64 * mean_f64).max(0.0);
     let mean: f32 = mean_f64 as f32;
     let threshold: f32 = (mean_f64 + 5.0 * variance.sqrt()) as f32;
+    if !threshold.is_finite() {
+        return Vec::new();
+    }
+    let y_start: usize = 1;
+    let y_end: usize = h - 1;
+    let scan_rows: usize = y_end - y_start;
+    let row_strip: usize = (scan_rows / 16).clamp(8, 64);
+    let strip_count: usize = scan_rows.div_ceil(row_strip);
     let w_i32: i32 = w as i32;
     let h_i32: i32 = h as i32;
-    let mut stars: Vec<Star> = (1..h - 1)
+    let mut stars: Vec<Star> = (0..strip_count)
         .into_par_iter()
-        .flat_map(|y: usize| {
-            let mut row_stars: Vec<Star> = Vec::new();
-            let row_base: usize = y * w;
-            for x in 1..w - 1 {
-                let idx: usize = row_base + x;
-                let value: f32 = luma_plane[idx];
-                if value < threshold {
-                    continue;
-                }
-                if value <= luma_plane[idx - 1]
-                    || value < luma_plane[idx + 1]
-                    || value <= luma_plane[idx - w]
-                    || value < luma_plane[idx + w]
-                {
-                    continue;
-                }
-                let mut maximum: bool = true;
-                let y0: i32 = (y as i32 - 2).max(0);
-                let y1: i32 = (y as i32 + 2).min(h_i32 - 1);
-                let x0: i32 = (x as i32 - 2).max(0);
-                let x1: i32 = (x as i32 + 2).min(w_i32 - 1);
-                'window: for py in y0..=y1 {
-                    let pbase: usize = py as usize * w;
-                    for px in x0..=x1 {
-                        let pidx: usize = pbase + px as usize;
-                        if pidx == idx {
-                            continue;
+        .map(|si: usize| {
+            let mut local_stars: Vec<Star> = Vec::new();
+            let r0: usize = y_start + si * row_strip;
+            let r1: usize = (r0 + row_strip).min(y_end);
+            let x_limit: usize = w - 1;
+            for y in r0..r1 {
+                let row_base: usize = y * w;
+                let row: &[f32] = &luma_plane[row_base..row_base + w];
+                let mut x: usize = 1;
+                while x + 4 <= x_limit {
+                    let hit_a: bool = row[x] >= threshold || row[x + 1] >= threshold;
+                    let hit_b: bool = row[x + 2] >= threshold || row[x + 3] >= threshold;
+                    if !hit_a && !hit_b {
+                        x += 4;
+                        continue;
+                    }
+                    let end_x: usize = x + 4;
+                    while x < end_x {
+                        if row[x] >= threshold
+                            && let Some(star) =
+                                try_star_peak(&luma_plane, (w, h_i32, w_i32), (x, y), mean)
+                        {
+                            local_stars.push(star);
                         }
-                        let neighbor: f32 = luma_plane[pidx];
-                        if neighbor > value || (neighbor == value && pidx < idx) {
-                            maximum = false;
-                            break 'window;
-                        }
+                        x += 1;
                     }
                 }
-                if maximum {
-                    let mut sx: f32 = 0.0;
-                    let mut sy: f32 = 0.0;
-                    let mut weight: f32 = 0.0;
-                    for py in y0..=y1 {
-                        let pbase: usize = py as usize * w;
-                        for px in x0..=x1 {
-                            let val: f32 = (luma_plane[pbase + px as usize] - mean).max(0.0);
-                            sx += val * (px as f32 + 0.5);
-                            sy += val * (py as f32 + 0.5);
-                            weight += val;
-                        }
+                while x < x_limit {
+                    if row[x] >= threshold
+                        && let Some(star) =
+                            try_star_peak(&luma_plane, (w, h_i32, w_i32), (x, y), mean)
+                    {
+                        local_stars.push(star);
                     }
-                    if weight > EPSILON {
-                        row_stars.push(Star {
-                            x: sx / weight,
-                            y: sy / weight,
-                            brightness: value - mean,
-                        });
-                    }
+                    x += 1;
                 }
             }
-            row_stars
+            local_stars
         })
-        .collect();
+        .reduce(Vec::new, |mut acc: Vec<Star>, mut part: Vec<Star>| {
+            acc.append(&mut part);
+            acc
+        });
     stars.sort_by(|a: &Star, b: &Star| {
         b.brightness
             .total_cmp(&a.brightness)
@@ -1955,6 +1950,73 @@ pub(crate) fn detect_stars_limit(image: &Rgba32FImage, limit: usize) -> Vec<Star
     });
     stars.truncate(limit);
     stars
+}
+
+/// Verifies a 5x5 local peak at `(x, y)` and returns its zero-alloc sky-subtracted flux centroid.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Dense luminance plane.
+/// - `(usize, i32, i32)` - Tuple `(width, height_i32, width_i32)`.
+/// - `(usize, usize)` - Candidate pixel `(x, y)`.
+/// - `f32` - Global mean background luminance.
+///
+/// # Returns
+///
+/// - `Option<Star>` - Measured subpixel star centroid if `(x, y)` is a strict 5x5 peak.
+fn try_star_peak(
+    luma_plane: &[f32],
+    dims: (usize, i32, i32),
+    pos: (usize, usize),
+    mean: f32,
+) -> Option<Star> {
+    let (w, h_i32, w_i32): (usize, i32, i32) = dims;
+    let (x, y): (usize, usize) = pos;
+    let idx: usize = y * w + x;
+    let value: f32 = luma_plane[idx];
+    let horiz_fail: bool = value <= luma_plane[idx - 1] || value < luma_plane[idx + 1];
+    let vert_fail: bool = value <= luma_plane[idx - w] || value < luma_plane[idx + w];
+    if horiz_fail || vert_fail {
+        return None;
+    }
+    let y0: i32 = (y as i32 - 2).max(0);
+    let y1: i32 = (y as i32 + 2).min(h_i32 - 1);
+    let x0: i32 = (x as i32 - 2).max(0);
+    let x1: i32 = (x as i32 + 2).min(w_i32 - 1);
+    for py in y0..=y1 {
+        let pbase: usize = py as usize * w;
+        for px in x0..=x1 {
+            let pidx: usize = pbase + px as usize;
+            if pidx == idx {
+                continue;
+            }
+            let neighbor: f32 = luma_plane[pidx];
+            if neighbor > value || (neighbor == value && pidx < idx) {
+                return None;
+            }
+        }
+    }
+    let mut sx: f32 = 0.0;
+    let mut sy: f32 = 0.0;
+    let mut weight: f32 = 0.0;
+    for py in y0..=y1 {
+        let pbase: usize = py as usize * w;
+        for px in x0..=x1 {
+            let val: f32 = (luma_plane[pbase + px as usize] - mean).max(0.0);
+            sx += val * (px as f32 + 0.5);
+            sy += val * (py as f32 + 0.5);
+            weight += val;
+        }
+    }
+    if weight > EPSILON {
+        Some(Star {
+            x: sx / weight,
+            y: sy / weight,
+            brightness: value - mean,
+        })
+    } else {
+        None
+    }
 }
 
 /// Builds translation- and rotation-invariant k-nearest-neighbor triangles sorted by max side.
