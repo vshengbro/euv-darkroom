@@ -420,3 +420,74 @@ fn release_bench_wave4_4k_hot_paths() {
         "BENCH W4 4K: apply_lut_33={lut_ms:.2}ms scopes={scopes_ms:.2}ms develop_global={dev_ms:.2}ms"
     );
 }
+
+#[test]
+fn compute_scopes_fast128_matches_standard_hue_and_excludes_nonfinite_alpha() {
+    let multi_hue: Rgba32FImage = Rgba32FImage::from_fn(300, 240, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / 299.0;
+        let fy: f32 = y as f32 / 239.0;
+        let r: f32 = (0.1 + 0.8 * fx * (1.0 - 0.5 * fy)).clamp(0.0, 1.0);
+        let g: f32 = (0.08 + 0.75 * fy * (1.0 - 0.6 * fx)).clamp(0.0, 1.0);
+        let b: f32 = (0.15 + 0.8 * (1.0 - fx) * (0.4 + 0.6 * fy)).clamp(0.0, 1.0);
+        Rgba([r, g, b, 1.0])
+    });
+    let sc_fast: ImageScopes = Develop::compute_scopes(&multi_hue, 256, 128, 128);
+    let sc_std: ImageScopes = Develop::compute_scopes(&multi_hue, 256, 128, 64);
+    assert_eq!(sc_fast.get_histograms(), sc_std.get_histograms());
+    assert_eq!(sc_fast.get_waveform(), sc_std.get_waveform());
+    let hue_fast: f32 = sc_fast.get_dominant_hue_deg();
+    let hue_std: f32 = sc_std.get_dominant_hue_deg();
+    let mut hue_diff: f32 = (hue_fast - hue_std).abs();
+    if hue_diff > 180.0 {
+        hue_diff = 360.0 - hue_diff;
+    }
+    assert!(
+        hue_diff < 2.0,
+        "Fast128 dominant hue drifted from standard path: fast={hue_fast} std={hue_std} diff={hue_diff}"
+    );
+    close(sc_fast.get_mean_chroma(), sc_std.get_mean_chroma(), 0.01);
+    let balanced: Rgba32FImage = Rgba32FImage::from_fn(256, 256, |x: u32, _y: u32| {
+        if x < 120 {
+            Rgba([0.7, 0.2, 0.2, 1.0])
+        } else {
+            Rgba([0.2, 0.7, 0.7, 1.0])
+        }
+    });
+    let bal_fast: ImageScopes = Develop::compute_scopes(&balanced, 256, 128, 128);
+    let bal_std: ImageScopes = Develop::compute_scopes(&balanced, 256, 128, 64);
+    let mut bal_diff: f32 =
+        (bal_fast.get_dominant_hue_deg() - bal_std.get_dominant_hue_deg()).abs();
+    if bal_diff > 180.0 {
+        bal_diff = 360.0 - bal_diff;
+    }
+    assert!(
+        bal_diff < 2.0,
+        "balanced complementary hues drifted: fast={} std={}",
+        bal_fast.get_dominant_hue_deg(),
+        bal_std.get_dominant_hue_deg()
+    );
+    let neutral_big: Rgba32FImage = solid(256, 256, [0.3, 0.3, 0.3], 1.0);
+    let neu_sc: ImageScopes = Develop::compute_scopes(&neutral_big, 256, 128, 128);
+    close(neu_sc.get_mean_chroma(), 0.0, 1.0e-5);
+    let mut alpha_img: Rgba32FImage = solid(256, 256, [0.25, 0.4, 0.55], 1.0);
+    for i in 0..100_u32 {
+        alpha_img.put_pixel(i, 0, Rgba([0.9, 0.1, 0.1, f32::NAN]));
+        alpha_img.put_pixel(i, 1, Rgba([0.9, 0.1, 0.1, f32::INFINITY]));
+        alpha_img.put_pixel(i, 2, Rgba([0.9, 0.1, 0.1, f32::NEG_INFINITY]));
+        alpha_img.put_pixel(i, 3, Rgba([0.9, 0.1, 0.1, 0.0]));
+    }
+    let expected_vis: u64 = 256 * 256 - 400;
+    let a_fast128: ImageScopes = Develop::compute_scopes(&alpha_img, 256, 128, 128);
+    let a_std128: ImageScopes = Develop::compute_scopes(&alpha_img, 256, 128, 64);
+    let a_stdgen: ImageScopes = Develop::compute_scopes(&alpha_img, 256, 129, 128);
+    assert_eq!(a_fast128.get_linear_range().get_visible(), expected_vis);
+    assert_eq!(a_std128.get_linear_range().get_visible(), expected_vis);
+    assert_eq!(a_stdgen.get_linear_range().get_visible(), expected_vis);
+    let mut alpha_small: Rgba32FImage = solid(64, 64, [0.25, 0.4, 0.55], 1.0);
+    for i in 0..16_u32 {
+        alpha_small.put_pixel(i, 0, Rgba([0.9, 0.1, 0.1, f32::NAN]));
+        alpha_small.put_pixel(i, 1, Rgba([0.9, 0.1, 0.1, f32::INFINITY]));
+    }
+    let a_small128: ImageScopes = Develop::compute_scopes(&alpha_small, 256, 128, 128);
+    assert_eq!(a_small128.get_linear_range().get_visible(), 64 * 64 - 32);
+}

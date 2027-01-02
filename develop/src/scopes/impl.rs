@@ -91,7 +91,8 @@ impl Develop {
                                         let mut sx_p: usize = 0;
                                         while sx_p < wu {
                                             let p0: [f32; 4] = row_px[sx_p];
-                                            if p0[3] > 0.0
+                                            if p0[3].is_finite()
+                                                && p0[3] > 0.0
                                                 && p0[0].is_finite()
                                                 && p0[1].is_finite()
                                                 && p0[2].is_finite()
@@ -217,7 +218,8 @@ impl Develop {
                                                 }
                                             } else {
                                                 for &[r_lin, g_lin, b_lin, a] in sq {
-                                                    if a <= 0.0
+                                                    if !a.is_finite()
+                                                        || a <= 0.0
                                                         || !r_lin.is_finite()
                                                         || !g_lin.is_finite()
                                                         || !b_lin.is_finite()
@@ -307,7 +309,8 @@ impl Develop {
                                         }
                                         for &[r_lin, g_lin, b_lin, a] in &span[q_end..] {
                                             let (pr_v, pg_v, pb_v): (usize, usize, usize) = if a
-                                                > 0.0
+                                                .is_finite()
+                                                && a > 0.0
                                                 && (0.0..=1.0).contains(&r_lin)
                                                 && (0.0..=1.0).contains(&g_lin)
                                                 && (0.0..=1.0).contains(&b_lin)
@@ -321,7 +324,8 @@ impl Develop {
                                                         as usize,
                                                 )
                                             } else {
-                                                if a <= 0.0
+                                                if !a.is_finite()
+                                                    || a <= 0.0
                                                     || !r_lin.is_finite()
                                                     || !g_lin.is_finite()
                                                     || !b_lin.is_finite()
@@ -554,7 +558,8 @@ impl Develop {
                                     let mut sx_p: usize = band_x0.div_ceil(x_step) * x_step;
                                     while sx_p < band_x1 {
                                         let p0: [f32; 4] = row_px[sx_p];
-                                        if p0[3] > 0.0
+                                        if p0[3].is_finite()
+                                            && p0[3] > 0.0
                                             && p0[0].is_finite()
                                             && p0[1].is_finite()
                                             && p0[2].is_finite()
@@ -586,7 +591,9 @@ impl Develop {
                                     let pg_col: &mut [u32; 128] = &mut g_head[0];
                                     let pb_col: &mut [u32; 128] = &mut b_head[0];
                                     for &[r_lin, g_lin, b_lin, a] in &row_px[x0..x1] {
-                                        let (pr_v, pg_v, pb_v): (usize, usize, usize) = if a > 0.0
+                                        let (pr_v, pg_v, pb_v): (usize, usize, usize) = if a
+                                            .is_finite()
+                                            && a > 0.0
                                             && (0.0..=1.0).contains(&r_lin)
                                             && (0.0..=1.0).contains(&g_lin)
                                             && (0.0..=1.0).contains(&b_lin)
@@ -600,7 +607,8 @@ impl Develop {
                                                     as usize,
                                             )
                                         } else {
-                                            if a <= 0.0
+                                            if !a.is_finite()
+                                                || a <= 0.0
                                                 || !r_lin.is_finite()
                                                 || !g_lin.is_finite()
                                                 || !b_lin.is_finite()
@@ -690,7 +698,8 @@ impl Develop {
                                     let mut sx_p: usize = band_x0.div_ceil(x_step) * x_step;
                                     while sx_p < band_x1 {
                                         let p0: [f32; 4] = row_px[sx_p];
-                                        if p0[3] > 0.0
+                                        if p0[3].is_finite()
+                                            && p0[3] > 0.0
                                             && p0[0].is_finite()
                                             && p0[1].is_finite()
                                             && p0[2].is_finite()
@@ -720,7 +729,9 @@ impl Develop {
                                     let (pg_col, pb_col): (&mut [u32], &mut [u32]) =
                                         rest_gb.split_at_mut(sh_pad);
                                     for &[r_lin, g_lin, b_lin, a] in &row_px[x0..x1] {
-                                        let (pr_v, pg_v, pb_v): (usize, usize, usize) = if a > 0.0
+                                        let (pr_v, pg_v, pb_v): (usize, usize, usize) = if a
+                                            .is_finite()
+                                            && a > 0.0
                                             && (0.0..=1.0).contains(&r_lin)
                                             && (0.0..=1.0).contains(&g_lin)
                                             && (0.0..=1.0).contains(&b_lin)
@@ -734,7 +745,8 @@ impl Develop {
                                                     as usize,
                                             )
                                         } else {
-                                            if a <= 0.0
+                                            if !a.is_finite()
+                                                || a <= 0.0
                                                 || !r_lin.is_finite()
                                                 || !g_lin.is_finite()
                                                 || !b_lin.is_finite()

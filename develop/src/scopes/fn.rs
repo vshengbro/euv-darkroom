@@ -84,8 +84,8 @@ pub(crate) fn chroma_and_hue_from_vectorscope(
         return (0.0, 0.0);
     }
     let inv_span: f64 = 1.0 / (vs - 1) as f64;
-    let mid_x: f64 = mid_vx as f64;
-    let mid_y: f64 = mid_vy as f64;
+    let mid_x: f64 = 0.5 * (vs - 1) as f64;
+    let mid_y: f64 = mid_x;
     let mut chroma_sum: f64 = 0.0;
     let mut hue_cos: f64 = 0.0;
     let mut hue_sin: f64 = 0.0;
