@@ -162,7 +162,11 @@ impl Develop {
         layers: &[LocalAdjustment],
     ) -> Rgba32FImage {
         let mut current: Rgba32FImage = image.clone();
-        if layers.is_empty() || current.width() == 0 || current.height() == 0 {
+        if current.width() == 0 || current.height() == 0 {
+            return current;
+        }
+        sanitize_image_rgb_nonfinite(&mut current);
+        if layers.is_empty() {
             return current;
         }
         let default_adj: Adjustments = Adjustments::default();
@@ -201,15 +205,18 @@ impl Develop {
                         return;
                     }
                     let base: usize = i * 4;
+                    let e0: f32 = sanitize_finite(edited_raw[base]);
+                    let e1: f32 = sanitize_finite(edited_raw[base + 1]);
+                    let e2: f32 = sanitize_finite(edited_raw[base + 2]);
                     if w >= 1.0 {
-                        dst[0] = edited_raw[base];
-                        dst[1] = edited_raw[base + 1];
-                        dst[2] = edited_raw[base + 2];
+                        dst[0] = e0;
+                        dst[1] = e1;
+                        dst[2] = e2;
                     } else {
                         let inv_w: f32 = 1.0 - w;
-                        dst[0] = dst[0] * inv_w + edited_raw[base] * w;
-                        dst[1] = dst[1] * inv_w + edited_raw[base + 1] * w;
-                        dst[2] = dst[2] * inv_w + edited_raw[base + 2] * w;
+                        dst[0] = sanitize_finite(dst[0] * inv_w + e0 * w);
+                        dst[1] = sanitize_finite(dst[1] * inv_w + e1 * w);
+                        dst[2] = sanitize_finite(dst[2] * inv_w + e2 * w);
                     }
                 });
         }

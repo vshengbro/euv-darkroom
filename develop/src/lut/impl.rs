@@ -463,8 +463,13 @@ impl Develop {
             0.0
         };
         let (w, h): (u32, u32) = image.dimensions();
-        if amount <= 0.0 || w == 0 || h == 0 {
+        if w == 0 || h == 0 {
             return image.clone();
+        }
+        if amount <= 0.0 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let hdr_mode: bool = lut.is_hdr_domain();
         let dmin: [f32; 3] = lut.get_domain_min();

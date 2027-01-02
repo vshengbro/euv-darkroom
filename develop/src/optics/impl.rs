@@ -80,8 +80,19 @@ impl Develop {
             || pv.abs() > 1.0e-6
             || ph.abs() > 1.0e-6;
         if !geom_active && vig_ev.abs() <= 1.0e-6 && !defringe_active {
-            return image.clone();
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
+        let sanitized_src: Option<Rgba32FImage> =
+            if geom_active && image.as_raw().iter().any(|v: &f32| !v.is_finite()) {
+                let mut copy: Rgba32FImage = image.clone();
+                sanitize_image_rgb_nonfinite(&mut copy);
+                Some(copy)
+            } else {
+                None
+            };
+        let sample_img: &Rgba32FImage = sanitized_src.as_ref().unwrap_or(image);
         let mut out: Rgba32FImage = if geom_active || vig_ev.abs() > 1.0e-6 {
             let cx: f32 = (w as f32 - 1.0) * 0.5;
             let cy: f32 = (h as f32 - 1.0) * 0.5;
@@ -106,7 +117,7 @@ impl Develop {
                             let sx_g: f32 = cx + rx * dist * norm_r;
                             let sy_g: f32 = cy + ry * dist * norm_r;
                             let g_sample: [f32; 4] = Resampler::sample(
-                                image,
+                                sample_img,
                                 sx_g,
                                 sy_g,
                                 ResampleFilter::Bicubic,
@@ -118,14 +129,14 @@ impl Develop {
                                 let sx_b: f32 = cx + rx * dist * ca_b * norm_r;
                                 let sy_b: f32 = cy + ry * dist * ca_b * norm_r;
                                 let r_s: [f32; 4] = Resampler::sample(
-                                    image,
+                                    sample_img,
                                     sx_r,
                                     sy_r,
                                     ResampleFilter::Bicubic,
                                     false,
                                 );
                                 let b_s: [f32; 4] = Resampler::sample(
-                                    image,
+                                    sample_img,
                                     sx_b,
                                     sy_b,
                                     ResampleFilter::Bicubic,
@@ -136,17 +147,21 @@ impl Develop {
                                 g_sample
                             }
                         } else {
-                            image.get_pixel(x as u32, y as u32).0
+                            sample_img.get_pixel(x as u32, y as u32).0
                         };
+                        px[0] = sanitize_finite(px[0]);
+                        px[1] = sanitize_finite(px[1]);
+                        px[2] = sanitize_finite(px[2]);
+                        px[3] = sanitize_finite(px[3]);
                         if vig_ev.abs() > 1.0e-6 {
                             let t: f32 = ((r_len - vig_mid * 0.5)
                                 / (1.0 - vig_mid * 0.5).max(0.05))
                             .clamp(0.0, 1.0);
                             let falloff: f32 = t * t * (3.0 - 2.0 * t);
                             let gain: f32 = 2.0_f32.powf(vig_ev * falloff);
-                            px[0] *= gain;
-                            px[1] *= gain;
-                            px[2] *= gain;
+                            px[0] = sanitize_finite(px[0].clamp(-1.0e12, 1.0e12) * gain);
+                            px[1] = sanitize_finite(px[1].clamp(-1.0e12, 1.0e12) * gain);
+                            px[2] = sanitize_finite(px[2].clamp(-1.0e12, 1.0e12) * gain);
                         }
                         let base: usize = x * 4;
                         row[base..base + 4].copy_from_slice(&px);
@@ -155,7 +170,9 @@ impl Develop {
             );
             Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| image.clone())
         } else {
-            image.clone()
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            clean
         };
         if defringe_active {
             apply_axial_defringe(&mut out, lens);
@@ -179,8 +196,13 @@ impl Develop {
     ) -> Rgba32FImage {
         let amt: f32 = bounded(vignette.get_amount(), MIN_SIGNED, MAX_SIGNED);
         let (w, h): (u32, u32) = image.dimensions();
-        if amt.abs() <= 1.0e-6 || w == 0 || h == 0 {
+        if w == 0 || h == 0 {
             return image.clone();
+        }
+        if amt.abs() <= 1.0e-6 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let wu: usize = w as usize;
         let wf: f32 = w as f32;
@@ -210,6 +232,7 @@ impl Develop {
                 for x in 0..wu {
                     let base: usize = x * 4;
                     if row[base + 3] <= 0.0 {
+                        sanitize_rgb_nonfinite(&mut row[base..base + 4]);
                         continue;
                     }
                     let nx: f32 = (x as f32 + 0.5) / wf * 2.0 - 1.0;
@@ -227,23 +250,26 @@ impl Develop {
                         smoothstep((mid - half_f).max(0.0), mid + half_f, d)
                     };
                     if t <= 1.0e-6 {
+                        sanitize_rgb_nonfinite(&mut row[base..base + 4]);
                         continue;
                     }
+                    let r0: f32 = finite_nonnegative(row[base]).min(1.0e12);
+                    let g0: f32 = finite_nonnegative(row[base + 1]).min(1.0e12);
+                    let b0: f32 = finite_nonnegative(row[base + 2]).min(1.0e12);
                     if amt < 0.0 {
-                        let luma: f32 =
-                            luminance([row[base], row[base + 1], row[base + 2]]).max(0.0);
+                        let luma: f32 = luminance([r0, g0, b0]).max(0.0);
                         let prot: f32 = hi_prot * smoothstep(0.35, 1.2, luma);
                         let ev_drop: f32 = amt * 3.0 * t * (1.0 - prot * 0.85);
                         let gain: f32 = ev_drop.exp2();
-                        row[base] = finite_nonnegative(row[base] * gain);
-                        row[base + 1] = finite_nonnegative(row[base + 1] * gain);
-                        row[base + 2] = finite_nonnegative(row[base + 2] * gain);
+                        row[base] = finite_nonnegative(r0 * gain);
+                        row[base + 1] = finite_nonnegative(g0 * gain);
+                        row[base + 2] = finite_nonnegative(b0 * gain);
                     } else {
                         let gain: f32 = (amt * 2.0 * t).exp2();
                         let lift: f32 = amt * 0.15 * t;
-                        row[base] = finite_nonnegative(row[base] * gain + lift);
-                        row[base + 1] = finite_nonnegative(row[base + 1] * gain + lift);
-                        row[base + 2] = finite_nonnegative(row[base + 2] * gain + lift);
+                        row[base] = finite_nonnegative(r0 * gain + lift);
+                        row[base + 1] = finite_nonnegative(g0 * gain + lift);
+                        row[base + 2] = finite_nonnegative(b0 * gain + lift);
                     }
                 }
             });
@@ -288,7 +314,9 @@ impl Develop {
         }
         let (w, h): (u32, u32) = image.dimensions();
         if w < 4 || h < 4 {
-            return Ok(image.clone());
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return Ok(clean);
         }
         let wu: usize = w as usize;
         let hu: usize = h as usize;
@@ -359,7 +387,9 @@ impl Develop {
             .flatten()
             .collect();
         if samples.len() < terms {
-            return Ok(image.clone());
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return Ok(clean);
         }
         let mut coeffs: [[f64; 10]; 3] = [[0.0; 10]; 3];
         let mut target_floor: [f64; 3] = [0.0; 3];
@@ -422,18 +452,20 @@ impl Develop {
                 for x in 0..wu {
                     let base: usize = x * 4;
                     if row[base + 3] <= 0.0 {
+                        sanitize_rgb_nonfinite(&mut row[base..base + 4]);
                         continue;
                     }
                     let nx: f64 = (x as f64 + 0.5) * inv_w - 1.0;
                     for c in 0..3 {
+                        let src_v: f64 = f64::from(sanitize_finite(row[base + c]));
                         let bg: f64 = k0[c] + nx * (k1[c] + nx * (k2[c] + nx * k3[c]));
                         let adjusted: f64 = if subtract {
-                            f64::from(row[base + c]) - (bg - target_floor[c])
+                            src_v - (bg - target_floor[c])
                         } else {
                             let denom: f64 = bg.max(1.0e-5);
-                            f64::from(row[base + c]) * (target_floor[c].max(1.0e-5) / denom)
+                            src_v * (target_floor[c].max(1.0e-5) / denom)
                         };
-                        row[base + c] = adjusted as f32;
+                        row[base + c] = sanitize_finite(adjusted as f32);
                     }
                 }
             });
@@ -488,13 +520,13 @@ impl Develop {
                     let raw: &[f32] = frame.as_raw();
                     let base: usize = i * 4;
                     for c in 0..4 {
-                        acc[c] += raw[base + c] * weight;
+                        acc[c] += sanitize_finite(raw[base + c]) * weight;
                     }
                     w_sum += weight;
                 }
                 let inv: f32 = 1.0 / w_sum.max(1.0e-9);
                 for c in 0..4 {
-                    dst[c] = acc[c] * inv;
+                    dst[c] = sanitize_finite(acc[c] * inv);
                 }
             });
         Rgba32FImage::from_raw(dims.0, dims.1, out_raw).ok_or_else(|| ERROR_NEED_FRAMES.to_owned())
@@ -543,6 +575,9 @@ impl Develop {
                     let base: usize = i * 4;
                     let raw: &[f32] = frame.as_raw();
                     let px: [f32; 4] = [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+                    if !px.iter().all(|v: &f32| v.is_finite()) {
+                        continue;
+                    }
                     let peak: f32 = px[0].max(px[1]).max(px[2]);
                     let luma: f32 = ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
                     let srgb_l: f32 = ColorMath::linear_to_srgb(luma);
@@ -561,10 +596,10 @@ impl Develop {
                     w_sum += weight;
                 }
                 if w_sum > 1.0e-9 {
-                    dst[0] = (acc[0] / w_sum) as f32;
-                    dst[1] = (acc[1] / w_sum) as f32;
-                    dst[2] = (acc[2] / w_sum) as f32;
-                    dst[3] = (alpha_acc / w_sum).clamp(0.0, 1.0) as f32;
+                    dst[0] = sanitize_finite((acc[0] / w_sum) as f32);
+                    dst[1] = sanitize_finite((acc[1] / w_sum) as f32);
+                    dst[2] = sanitize_finite((acc[2] / w_sum) as f32);
+                    dst[3] = sanitize_finite((alpha_acc / w_sum).clamp(0.0, 1.0) as f32);
                 }
             });
         Rgba32FImage::from_raw(dims.0, dims.1, out_raw).ok_or_else(|| ERROR_NEED_FRAMES.to_owned())

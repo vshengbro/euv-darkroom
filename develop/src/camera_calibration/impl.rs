@@ -40,8 +40,13 @@ impl Develop {
     ///
     /// - `Rgba32FImage` - Calibrated linear RGBA32F image preserving alpha and neutral grays.
     pub fn apply_camera_calibration(image: &Rgba32FImage, cal: &CameraCalibration) -> Rgba32FImage {
-        if cal.is_neutral() || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if cal.is_neutral() {
+            let mut out: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut out);
+            return out;
         }
         let mat: [[f32; 3]; 3] = build_calibration_matrix(cal);
         let sh_tint: f32 = bounded(cal.get_shadow_tint(), MIN_SIGNED, MAX_SIGNED);
@@ -50,11 +55,12 @@ impl Develop {
             .par_chunks_exact_mut(4)
             .for_each(|px: &mut [f32]| {
                 if px[3] <= 0.0 {
+                    sanitize_rgb_nonfinite(px);
                     return;
                 }
-                let r0: f32 = finite_nonnegative(px[0]);
-                let g0: f32 = finite_nonnegative(px[1]);
-                let b0: f32 = finite_nonnegative(px[2]);
+                let r0: f32 = finite_nonnegative(px[0]).min(1.0e12);
+                let g0: f32 = finite_nonnegative(px[1]).min(1.0e12);
+                let b0: f32 = finite_nonnegative(px[2]).min(1.0e12);
                 let mut rgb: [f32; 3] = [
                     finite_nonnegative(mat[0][0] * r0 + mat[0][1] * g0 + mat[0][2] * b0),
                     finite_nonnegative(mat[1][0] * r0 + mat[1][1] * g0 + mat[1][2] * b0),
@@ -71,9 +77,9 @@ impl Develop {
                         rgb[2] = finite_nonnegative(rgb[2] * mag);
                     }
                 }
-                px[0] = rgb[0];
-                px[1] = rgb[1];
-                px[2] = rgb[2];
+                px[0] = sanitize_finite(rgb[0]);
+                px[1] = sanitize_finite(rgb[1]);
+                px[2] = sanitize_finite(rgb[2]);
             });
         out
     }

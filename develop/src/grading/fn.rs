@@ -263,7 +263,11 @@ pub(crate) fn apply_tone_map_pixel(rgb: [f32; 3], op: ToneMapOperator) -> [f32; 
     match op {
         ToneMapOperator::None => rgb,
         ToneMapOperator::Aces => {
-            let pos: [f32; 3] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+            let pos: [f32; 3] = [
+                sanitize_finite(rgb[0]).clamp(0.0, 1.0e6),
+                sanitize_finite(rgb[1]).clamp(0.0, 1.0e6),
+                sanitize_finite(rgb[2]).clamp(0.0, 1.0e6),
+            ];
             let ap1: [f32; 3] = mat3_mul_rgb(ACES_INPUT_MATRIX, pos);
             let mut fit: [f32; 3] = [0.0; 3];
             for c in 0..3 {
@@ -280,7 +284,11 @@ pub(crate) fn apply_tone_map_pixel(rgb: [f32; 3], op: ToneMapOperator) -> [f32; 
             ]
         }
         ToneMapOperator::AgX => {
-            let pos: [f32; 3] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+            let pos: [f32; 3] = [
+                sanitize_finite(rgb[0]).clamp(0.0, 1.0e12),
+                sanitize_finite(rgb[1]).clamp(0.0, 1.0e12),
+                sanitize_finite(rgb[2]).clamp(0.0, 1.0e12),
+            ];
             let inset: [f32; 3] = mat3_mul_rgb(AGX_INSET_MATRIX, pos);
             let inv_span: f32 = 1.0 / (AGX_MAX_EV - AGX_MIN_EV);
             let mut sig: [f32; 3] = [0.0; 3];
@@ -306,19 +314,27 @@ pub(crate) fn apply_tone_map_pixel(rgb: [f32; 3], op: ToneMapOperator) -> [f32; 
             };
             let white_scale: f32 = 1.0 / curve(11.2).max(1.0e-5);
             [
-                (curve(rgb[0].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
-                (curve(rgb[1].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
-                (curve(rgb[2].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
+                (curve(sanitize_finite(rgb[0]).clamp(0.0, 1.0e6) * 2.0) * white_scale)
+                    .clamp(0.0, 1.0),
+                (curve(sanitize_finite(rgb[1]).clamp(0.0, 1.0e6) * 2.0) * white_scale)
+                    .clamp(0.0, 1.0),
+                (curve(sanitize_finite(rgb[2]).clamp(0.0, 1.0e6) * 2.0) * white_scale)
+                    .clamp(0.0, 1.0),
             ]
         }
         ToneMapOperator::Reinhard => {
-            let luma: f32 = ColorMath::luminance(rgb);
+            let clean: [f32; 3] = [
+                sanitize_finite(rgb[0]),
+                sanitize_finite(rgb[1]),
+                sanitize_finite(rgb[2]),
+            ];
+            let luma: f32 = ColorMath::luminance(clean);
             if luma <= 1.0e-6 {
-                return rgb;
+                return clean;
             }
             let mapped: f32 = luma / (1.0 + luma);
             let ratio: f32 = mapped / luma;
-            [rgb[0] * ratio, rgb[1] * ratio, rgb[2] * ratio]
+            [clean[0] * ratio, clean[1] * ratio, clean[2] * ratio]
         }
     }
 }

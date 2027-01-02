@@ -21,6 +21,7 @@ impl Develop {
             .for_each(|chunk: &mut [f32]| {
                 for px in chunk.as_chunks_mut::<4>().0 {
                     if px[3] <= 0.0 {
+                        sanitize_rgb_nonfinite(px);
                         continue;
                     }
                     let fc: [f32; 3] = false_color_ire_pixel([px[0], px[1], px[2]]);
@@ -62,6 +63,7 @@ impl Develop {
                 for x in 0..wu {
                     let base: usize = x * 4;
                     if row[base + 3] <= 0.0 {
+                        sanitize_rgb_nonfinite(&mut row[base..base + 4]);
                         continue;
                     }
                     let r: f32 = row[base];
@@ -150,6 +152,7 @@ impl Develop {
                 for x in 0..wu {
                     let base: usize = x * 4;
                     if row[base + 3] <= 0.0 {
+                        sanitize_rgb_nonfinite(&mut row[base..base + 4]);
                         continue;
                     }
                     let r: f32 = if row[base].is_finite() {
@@ -218,6 +221,7 @@ impl Develop {
             .for_each(|chunk: &mut [f32]| {
                 for px in chunk.as_chunks_mut::<4>().0 {
                     if px[3] <= 0.0 {
+                        sanitize_rgb_nonfinite(px);
                         continue;
                     }
                     let rgb: [f32; 3] = [px[0], px[1], px[2]];
@@ -273,6 +277,7 @@ impl Develop {
             .for_each(|chunk: &mut [f32]| {
                 for px in chunk.as_chunks_mut::<4>().0 {
                     if px[3] <= 0.0 {
+                        sanitize_rgb_nonfinite(px);
                         continue;
                     }
                     let src: [f32; 3] = [

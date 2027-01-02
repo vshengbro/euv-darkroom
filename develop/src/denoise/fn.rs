@@ -109,9 +109,9 @@ pub(crate) fn oklab_planes_to_image(
             let l: f32 = l_ * l_ * l_;
             let m: f32 = m_ * m_ * m_;
             let s: f32 = s_ * s_ * s_;
-            px[0] = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s;
-            px[1] = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
-            px[2] = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+            px[0] = sanitize_finite(4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s);
+            px[1] = sanitize_finite(-1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s);
+            px[2] = sanitize_finite(-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s);
             px[3] = src_px[i][3];
         });
     Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| reference.clone())
@@ -622,22 +622,34 @@ pub(crate) fn gaussian_bilateral_plane(
     let wu: usize = w as usize;
     let hu: usize = h as usize;
     let r: u32 = radius.clamp(1, MAX_DENOISE_RADIUS);
-    let (min_v, max_v): (f32, f32) = plane
-        .par_iter()
-        .fold(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(lo, hi): (f32, f32), &v: &f32| {
-                if v.is_finite() {
-                    (lo.min(v), hi.max(v))
-                } else {
-                    (lo, hi)
-                }
-            },
-        )
-        .reduce(
-            || (f32::INFINITY, f32::NEG_INFINITY),
-            |(l1, h1): (f32, f32), (l2, h2): (f32, f32)| (l1.min(l2), h1.max(h2)),
-        );
+    let (min_v, max_v): (f32, f32) = if plane.len() < 262_144 {
+        let mut lo: f32 = f32::INFINITY;
+        let mut hi: f32 = f32::NEG_INFINITY;
+        for &v in plane {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        (lo, hi)
+    } else {
+        plane
+            .par_iter()
+            .fold(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |(lo, hi): (f32, f32), &v: &f32| {
+                    if v.is_finite() {
+                        (lo.min(v), hi.max(v))
+                    } else {
+                        (lo, hi)
+                    }
+                },
+            )
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |(l1, h1): (f32, f32), (l2, h2): (f32, f32)| (l1.min(l2), h1.max(h2)),
+            )
+    };
     let span: f32 = max_v - min_v;
     if !span.is_finite() || span <= 1.0e-7 {
         return plane
@@ -710,11 +722,10 @@ pub(crate) fn gaussian_bilateral_plane(
     let k0: f32 = GAUSS_5_TAP[0];
     let k1: f32 = GAUSS_5_TAP[1];
     let k2: f32 = GAUSS_5_TAP[2];
-    blur_z
-        .par_chunks_exact_mut(row_stride)
-        .enumerate()
-        .for_each(|(gy, dst_row): (usize, &mut [[f32; 2]])| {
+    if grid.len() < 262_144 {
+        for gy in 0..gh {
             let src_row: &[[f32; 2]] = &grid[gy * row_stride..(gy + 1) * row_stride];
+            let dst_row: &mut [[f32; 2]] = &mut blur_z[gy * row_stride..(gy + 1) * row_stride];
             for gx in 0..gw {
                 let base: usize = gx * gd;
                 for gz in 2..gd - 2 {
@@ -729,10 +740,10 @@ pub(crate) fn gaussian_bilateral_plane(
                     ];
                 }
             }
-        });
-    grid.par_chunks_exact_mut(row_stride).enumerate().for_each(
-        |(gy, dst_row): (usize, &mut [[f32; 2]])| {
+        }
+        for gy in 0..gh {
             let src_row: &[[f32; 2]] = &blur_z[gy * row_stride..(gy + 1) * row_stride];
+            let dst_row: &mut [[f32; 2]] = &mut grid[gy * row_stride..(gy + 1) * row_stride];
             for gx in 2..gw - 2 {
                 let b0: usize = (gx - 2) * gd;
                 let b1: usize = (gx - 1) * gd;
@@ -750,15 +761,12 @@ pub(crate) fn gaussian_bilateral_plane(
                     ];
                 }
             }
-        },
-    );
-    blur_z
-        .par_chunks_exact_mut(row_stride)
-        .enumerate()
-        .for_each(|(gy, dst_row): (usize, &mut [[f32; 2]])| {
+        }
+        for gy in 0..gh {
+            let dst_row: &mut [[f32; 2]] = &mut blur_z[gy * row_stride..(gy + 1) * row_stride];
             if gy < 2 || gy >= gh - 2 {
                 dst_row.fill([0.0; 2]);
-                return;
+                continue;
             }
             let r0: &[[f32; 2]] = &grid[(gy - 2) * row_stride..(gy - 1) * row_stride];
             let r1: &[[f32; 2]] = &grid[(gy - 1) * row_stride..gy * row_stride];
@@ -775,7 +783,75 @@ pub(crate) fn gaussian_bilateral_plane(
                         + k2 * r2[idx][1],
                 ];
             }
-        });
+        }
+    } else {
+        blur_z
+            .par_chunks_exact_mut(row_stride)
+            .enumerate()
+            .for_each(|(gy, dst_row): (usize, &mut [[f32; 2]])| {
+                let src_row: &[[f32; 2]] = &grid[gy * row_stride..(gy + 1) * row_stride];
+                for gx in 0..gw {
+                    let base: usize = gx * gd;
+                    for gz in 2..gd - 2 {
+                        let s0: [f32; 2] = src_row[base + gz - 2];
+                        let s1: [f32; 2] = src_row[base + gz - 1];
+                        let s2: [f32; 2] = src_row[base + gz];
+                        let s3: [f32; 2] = src_row[base + gz + 1];
+                        let s4: [f32; 2] = src_row[base + gz + 2];
+                        dst_row[base + gz] = [
+                            k0 * (s0[0] + s4[0]) + k1 * (s1[0] + s3[0]) + k2 * s2[0],
+                            k0 * (s0[1] + s4[1]) + k1 * (s1[1] + s3[1]) + k2 * s2[1],
+                        ];
+                    }
+                }
+            });
+        grid.par_chunks_exact_mut(row_stride).enumerate().for_each(
+            |(gy, dst_row): (usize, &mut [[f32; 2]])| {
+                let src_row: &[[f32; 2]] = &blur_z[gy * row_stride..(gy + 1) * row_stride];
+                for gx in 2..gw - 2 {
+                    let b0: usize = (gx - 2) * gd;
+                    let b1: usize = (gx - 1) * gd;
+                    let b2: usize = gx * gd;
+                    let b3: usize = (gx + 1) * gd;
+                    let b4: usize = (gx + 2) * gd;
+                    for gz in 0..gd {
+                        dst_row[b2 + gz] = [
+                            k0 * (src_row[b0 + gz][0] + src_row[b4 + gz][0])
+                                + k1 * (src_row[b1 + gz][0] + src_row[b3 + gz][0])
+                                + k2 * src_row[b2 + gz][0],
+                            k0 * (src_row[b0 + gz][1] + src_row[b4 + gz][1])
+                                + k1 * (src_row[b1 + gz][1] + src_row[b3 + gz][1])
+                                + k2 * src_row[b2 + gz][1],
+                        ];
+                    }
+                }
+            },
+        );
+        blur_z
+            .par_chunks_exact_mut(row_stride)
+            .enumerate()
+            .for_each(|(gy, dst_row): (usize, &mut [[f32; 2]])| {
+                if gy < 2 || gy >= gh - 2 {
+                    dst_row.fill([0.0; 2]);
+                    return;
+                }
+                let r0: &[[f32; 2]] = &grid[(gy - 2) * row_stride..(gy - 1) * row_stride];
+                let r1: &[[f32; 2]] = &grid[(gy - 1) * row_stride..gy * row_stride];
+                let r2: &[[f32; 2]] = &grid[gy * row_stride..(gy + 1) * row_stride];
+                let r3: &[[f32; 2]] = &grid[(gy + 1) * row_stride..(gy + 2) * row_stride];
+                let r4: &[[f32; 2]] = &grid[(gy + 2) * row_stride..(gy + 3) * row_stride];
+                for idx in 0..row_stride {
+                    dst_row[idx] = [
+                        k0 * (r0[idx][0] + r4[idx][0])
+                            + k1 * (r1[idx][0] + r3[idx][0])
+                            + k2 * r2[idx][0],
+                        k0 * (r0[idx][1] + r4[idx][1])
+                            + k1 * (r1[idx][1] + r3[idx][1])
+                            + k2 * r2[idx][1],
+                    ];
+                }
+            });
+    }
     let mut out: Vec<f32> = vec![0.0; plane.len()];
     let max_gx: f32 = (gw - 2) as f32;
     let max_gy: f32 = (gh - 2) as f32;

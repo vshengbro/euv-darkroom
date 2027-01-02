@@ -111,10 +111,17 @@ impl Develop {
                 let fy: f32 = y as f32;
                 for x in 0..w {
                     let base: usize = x * 4;
-                    let mut rgb: [f32; 3] = [row[base], row[base + 1], row[base + 2]];
+                    let mut rgb: [f32; 3] = [
+                        sanitize_finite(row[base]),
+                        sanitize_finite(row[base + 1]),
+                        sanitize_finite(row[base + 2]),
+                    ];
                     if mixer_active {
+                        let c0: f32 = rgb[0].clamp(-1.0e12, 1.0e12);
+                        let c1: f32 = rgb[1].clamp(-1.0e12, 1.0e12);
+                        let c2: f32 = rgb[2].clamp(-1.0e12, 1.0e12);
                         let mr: [f32; 3] = mixer.get_red();
-                        let r: f32 = mr[0] * rgb[0] + mr[1] * rgb[1] + mr[2] * rgb[2];
+                        let r: f32 = mr[0] * c0 + mr[1] * c1 + mr[2] * c2;
                         if mixer.get_monochrome() {
                             rgb = [r, r, r];
                         } else {
@@ -122,8 +129,8 @@ impl Develop {
                             let mb: [f32; 3] = mixer.get_blue();
                             rgb = [
                                 r,
-                                mg[0] * rgb[0] + mg[1] * rgb[1] + mg[2] * rgb[2],
-                                mb[0] * rgb[0] + mb[1] * rgb[1] + mb[2] * rgb[2],
+                                mg[0] * c0 + mg[1] * c1 + mg[2] * c2,
+                                mb[0] * c0 + mb[1] * c1 + mb[2] * c2,
                             ];
                         }
                     }
@@ -142,9 +149,9 @@ impl Develop {
                             *channel = (*channel + delta).max(0.0);
                         }
                     }
-                    row[base] = rgb[0];
-                    row[base + 1] = rgb[1];
-                    row[base + 2] = rgb[2];
+                    row[base] = sanitize_finite(rgb[0]);
+                    row[base + 1] = sanitize_finite(rgb[1]);
+                    row[base + 2] = sanitize_finite(rgb[2]);
                 }
             });
         out

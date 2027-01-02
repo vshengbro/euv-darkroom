@@ -154,3 +154,50 @@ pub(crate) fn parametric_knots(curve: &ParametricCurve) -> [[f32; 2]; 6] {
         [1.0, 1.0],
     ]
 }
+
+/// Pre-bake 4096-entry linear-light tone curve LUTs and HDR linear extrapolation parameters for `[R, G, B]`.
+///
+/// # Arguments
+///
+/// - `&ParametricCurve` - Parametric and per-channel tone curve specification.
+///
+/// # Returns
+///
+/// - `([Vec<f32>; 3], [f32; 3], [f32; 3])` - Per-channel LUTs, `[1.0]` top values, and HDR extension slopes.
+pub(crate) fn build_curve_tables(curve: &ParametricCurve) -> ([Vec<f32>; 3], [f32; 3], [f32; 3]) {
+    let p_knots: [[f32; 2]; 6] = parametric_knots(curve);
+    let p_tan: Vec<f64> = fritsch_carlson_tangents(&p_knots);
+    let rgb_pts: &Vec<[f32; 2]> = curve.get_rgb_curve().get_points();
+    let rgb_tan: Vec<f64> = fritsch_carlson_tangents(rgb_pts);
+    let ch_curves: [&PointCurve; 3] = [
+        curve.get_red_curve(),
+        curve.get_green_curve(),
+        curve.get_blue_curve(),
+    ];
+    let mut luts: [Vec<f32>; 3] = [
+        vec![0.0; CURVE_LUT_LEN],
+        vec![0.0; CURVE_LUT_LEN],
+        vec![0.0; CURVE_LUT_LEN],
+    ];
+    let mut hdr_slopes: [f32; 3] = [1.0; 3];
+    let mut hdr_tops: [f32; 3] = [1.0; 3];
+    let max_idx: f32 = (CURVE_LUT_LEN - 1) as f32;
+    for c in 0..3 {
+        let c_pts: &Vec<[f32; 2]> = ch_curves[c].get_points();
+        let c_tan: Vec<f64> = fritsch_carlson_tangents(c_pts);
+        for (i, slot) in luts[c].iter_mut().enumerate() {
+            let lin_in: f32 = i as f32 / max_idx;
+            let s_in: f32 = ColorMath::linear_to_srgb(lin_in);
+            let s_param: f32 = evaluate_hermite(&p_knots, &p_tan, s_in);
+            let s_rgb: f32 = evaluate_hermite(rgb_pts, &rgb_tan, s_param);
+            let s_ch: f32 = evaluate_hermite(c_pts, &c_tan, s_rgb);
+            *slot = ColorMath::srgb_to_linear(clamp01(s_ch));
+        }
+        let top: f32 = luts[c][CURVE_LUT_LEN - 1];
+        let near: f32 = luts[c][CURVE_LUT_LEN - 41];
+        let dx: f32 = 40.0 / max_idx;
+        hdr_tops[c] = top;
+        hdr_slopes[c] = ((top - near) / dx).clamp(0.15, 4.0);
+    }
+    (luts, hdr_tops, hdr_slopes)
+}

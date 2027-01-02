@@ -95,8 +95,13 @@ impl Develop {
         } else {
             0.0
         };
-        if (luma_s <= 1.0e-5 && chroma_s <= 1.0e-5) || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if luma_s <= 1.0e-5 && chroma_s <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let dims: (u32, u32) = image.dimensions();
         let (orig_l, orig_a, orig_b): (Vec<f32>, Vec<f32>, Vec<f32>) = image_to_oklab_planes(image);
@@ -165,8 +170,13 @@ impl Develop {
     /// - `Rgba32FImage` - Sharpened image preserving alpha and hue.
     pub fn unsharp_mask(image: &Rgba32FImage, settings: &UnsharpMask) -> Rgba32FImage {
         let amount: f32 = settings.get_amount().clamp(0.0, 5.0);
-        if amount <= 1.0e-5 || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if amount <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let (w, h): (u32, u32) = image.dimensions();
         let radius: u32 = settings.get_radius().clamp(1, 32);
@@ -181,9 +191,11 @@ impl Develop {
                     let excess: f32 = diff.signum() * (diff.abs() - threshold);
                     let target: f32 = (luma[i] + excess * amount).max(0.0);
                     let scale: f32 = (target / luma[i]).clamp(0.0, 4.0);
-                    px[0] *= scale;
-                    px[1] *= scale;
-                    px[2] *= scale;
+                    px[0] = sanitize_finite(sanitize_finite(px[0]).clamp(-1.0e12, 1.0e12) * scale);
+                    px[1] = sanitize_finite(sanitize_finite(px[1]).clamp(-1.0e12, 1.0e12) * scale);
+                    px[2] = sanitize_finite(sanitize_finite(px[2]).clamp(-1.0e12, 1.0e12) * scale);
+                } else {
+                    sanitize_rgb_nonfinite(px);
                 }
             },
         );
@@ -203,8 +215,13 @@ impl Develop {
     /// - `Rgba32FImage` - Detail-enhanced image preserving alpha.
     pub fn high_pass_sharpen(image: &Rgba32FImage, radius: u32, strength: f32) -> Rgba32FImage {
         let amt: f32 = strength.clamp(0.0, 2.0);
-        if amt <= 1.0e-5 || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if amt <= 1.0e-5 {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let (w, h): (u32, u32) = image.dimensions();
         let r: u32 = radius.clamp(1, 32);
@@ -214,9 +231,9 @@ impl Develop {
         out.as_mut().par_chunks_exact_mut(4).enumerate().for_each(
             |(i, px): (usize, &mut [f32])| {
                 let hp: f32 = (luma[i] - low[i]) * amt;
-                px[0] = (px[0] + hp).max(0.0);
-                px[1] = (px[1] + hp).max(0.0);
-                px[2] = (px[2] + hp).max(0.0);
+                px[0] = sanitize_finite((sanitize_finite(px[0]) + hp).max(0.0));
+                px[1] = sanitize_finite((sanitize_finite(px[1]) + hp).max(0.0));
+                px[2] = sanitize_finite((sanitize_finite(px[2]) + hp).max(0.0));
             },
         );
         out

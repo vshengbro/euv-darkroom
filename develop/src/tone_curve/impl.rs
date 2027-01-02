@@ -178,8 +178,13 @@ impl Develop {
     ///
     /// - `Rgba32FImage` - Tone-curved linear RGBA32F image.
     pub fn apply_tone_curve(image: &Rgba32FImage, curve: &ParametricCurve) -> Rgba32FImage {
-        if curve.is_identity() || image.width() == 0 || image.height() == 0 {
+        if image.width() == 0 || image.height() == 0 {
             return image.clone();
+        }
+        if curve.is_identity() {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_rgb_nonfinite(&mut clean);
+            return clean;
         }
         let p_knots: [[f32; 2]; 6] = parametric_knots(curve);
         let p_tan: Vec<f64> = fritsch_carlson_tangents(&p_knots);
@@ -220,10 +225,11 @@ impl Develop {
             .par_chunks_exact_mut(4)
             .for_each(|px: &mut [f32]| {
                 if px[3] <= 0.0 {
+                    sanitize_rgb_nonfinite(px);
                     return;
                 }
                 for c in 0..3 {
-                    let v: f32 = finite_nonnegative(px[c]);
+                    let v: f32 = finite_nonnegative(px[c]).min(1.0e12);
                     if v <= 1.0 {
                         let f_idx: f32 = v * max_idx;
                         let i0: usize = (f_idx as usize).min(CURVE_LUT_LEN - 2);

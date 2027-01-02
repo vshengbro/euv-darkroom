@@ -175,16 +175,18 @@ pub(crate) fn apply_axial_defringe(image: &mut Rgba32FImage, lens: &LensCorrecti
         .enumerate()
         .for_each(|(i, px): (usize, &mut [f32])| {
             if px[3] <= 0.0 {
+                sanitize_rgb_nonfinite(px);
                 return;
             }
             let contrast: f32 = local_max[i] - local_min[i];
             let edge_w: f32 = smoothstep(DEFRINGE_EDGE_LOW, DEFRINGE_EDGE_HIGH, contrast);
             if edge_w <= 1.0e-4 {
+                sanitize_rgb_nonfinite(px);
                 return;
             }
-            let r: f32 = finite_nonnegative(px[0]);
-            let g: f32 = finite_nonnegative(px[1]);
-            let b: f32 = finite_nonnegative(px[2]);
+            let r: f32 = finite_nonnegative(px[0]).min(1.0e12);
+            let g: f32 = finite_nonnegative(px[1]).min(1.0e12);
+            let b: f32 = finite_nonnegative(px[2]).min(1.0e12);
             let scale: f32 = r.max(g).max(b).max(1.0);
             let srgb: [f32; 3] = [
                 ColorMath::linear_to_srgb(r / scale),
@@ -193,6 +195,7 @@ pub(crate) fn apply_axial_defringe(image: &mut Rgba32FImage, lens: &LensCorrecti
             ];
             let [hue, sat, _]: [f32; 3] = ColorMath::rgb_to_hsl(srgb);
             if sat <= 0.08 {
+                sanitize_rgb_nonfinite(px);
                 return;
             }
             let w_p: f32 = if purple_amt > 1.0e-5 {
@@ -207,12 +210,13 @@ pub(crate) fn apply_axial_defringe(image: &mut Rgba32FImage, lens: &LensCorrecti
             };
             let strength: f32 = clamp01(w_p.max(w_g) * edge_w);
             if strength <= 1.0e-5 {
+                sanitize_rgb_nonfinite(px);
                 return;
             }
             let lum: f32 = luma[i].max(0.0);
             let keep: f32 = 1.0 - strength;
-            px[0] = r * keep + lum * strength;
-            px[1] = g * keep + lum * strength;
-            px[2] = b * keep + lum * strength;
+            px[0] = sanitize_finite(r * keep + lum * strength);
+            px[1] = sanitize_finite(g * keep + lum * strength);
+            px[2] = sanitize_finite(b * keep + lum * strength);
         });
 }

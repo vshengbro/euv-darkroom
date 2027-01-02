@@ -266,7 +266,7 @@ pub(crate) fn build_global_params(settings: &Adjustments) -> GlobalDevelopParams
 /// # Returns
 ///
 /// - `f32` - Accurate `2.0^x` result.
-fn fast_exp2_clamped(x: f32) -> f32 {
+pub(crate) fn fast_exp2_clamped(x: f32) -> f32 {
     let xc: f32 = x.clamp(-30.0, 30.0);
     let n: f32 = xc.floor();
     let f: f32 = xc - n;
@@ -501,7 +501,12 @@ pub(crate) fn apply_dehaze(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
     let minima: Vec<f32> = image
         .as_raw()
         .par_chunks_exact(4)
-        .map(|pixel: &[f32]| pixel[0].min(pixel[1]).min(pixel[2]))
+        .map(|pixel: &[f32]| {
+            finite_nonnegative(pixel[0])
+                .min(finite_nonnegative(pixel[1]))
+                .min(finite_nonnegative(pixel[2]))
+                .min(1.0e12)
+        })
         .collect();
     let radius: u32 = local_radius(width, height);
     let dark_raw: Vec<f32> = extreme_filter_plane(&minima, width, height, radius, false);
@@ -538,9 +543,10 @@ pub(crate) fn apply_dehaze(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
             .for_each(|(index, pixel): (usize, &mut [f32])| {
                 let transmission: f32 = refined_trans[index].clamp(DEHAZE_MIN_TRANSMISSION, 1.0);
                 for (c, value) in pixel.iter_mut().take(3).enumerate() {
+                    let src_v: f32 = finite_nonnegative(*value).min(1.0e12);
                     let atm: f32 = airlight[c];
-                    let restored: f32 = finite_nonnegative((*value - atm) / transmission + atm);
-                    *value = finite_nonnegative(*value * (1.0 - amount) + restored * amount);
+                    let restored: f32 = finite_nonnegative((src_v - atm) / transmission + atm);
+                    *value = finite_nonnegative(src_v * (1.0 - amount) + restored * amount);
                 }
             });
         output
@@ -549,7 +555,12 @@ pub(crate) fn apply_dehaze(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
         let maxima: Vec<f32> = image
             .as_raw()
             .par_chunks_exact(4)
-            .map(|pixel: &[f32]| pixel[0].max(pixel[1]).max(pixel[2]))
+            .map(|pixel: &[f32]| {
+                finite_nonnegative(pixel[0])
+                    .max(finite_nonnegative(pixel[1]))
+                    .max(finite_nonnegative(pixel[2]))
+                    .min(1.0e12)
+            })
             .collect();
         let air_local: Vec<f32> = box_blur_plane(&maxima, width, height, radius.saturating_mul(3));
         let depth_cue: Vec<f32> = guided_filter_with_guide(
@@ -611,6 +622,7 @@ pub(crate) fn apply_denoise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
             if pixel[3] <= 0.0 {
                 return;
             }
+            sanitize_rgb_nonfinite(pixel);
             let column: usize = index % width;
             let row: usize = index / width;
             let luma: f32 = luminance([pixel[0], pixel[1], pixel[2]]);
@@ -631,6 +643,13 @@ pub(crate) fn apply_denoise(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
                     }
                     let neighbor: usize = neighbor_y as usize * width + neighbor_x as usize;
                     let source: &[f32] = &image.as_raw()[neighbor * 4..neighbor * 4 + 4];
+                    if source[3] <= 0.0
+                        || !source[0].is_finite()
+                        || !source[1].is_finite()
+                        || !source[2].is_finite()
+                    {
+                        continue;
+                    }
                     let neighbor_luma: f32 = luminance([source[0], source[1], source[2]]);
                     neighborhood[count] = (neighbor, neighbor_luma);
                     count += 1;
@@ -692,6 +711,7 @@ pub(crate) fn apply_chroma_noise(image: &Rgba32FImage, amount: f32) -> Rgba32FIm
             if pixel[3] <= 0.0 {
                 return;
             }
+            sanitize_rgb_nonfinite(pixel);
             let column: usize = index % width;
             let row: usize = index / width;
             let mut lumas: [f32; 9] = [0.0; 9];
@@ -710,7 +730,11 @@ pub(crate) fn apply_chroma_noise(image: &Rgba32FImage, amount: f32) -> Rgba32FIm
                     }
                     let neighbor: usize = neighbor_y as usize * width + neighbor_x as usize;
                     let source: &[f32] = &image.as_raw()[neighbor * 4..neighbor * 4 + 4];
-                    if source[3] <= 0.0 {
+                    if source[3] <= 0.0
+                        || !source[0].is_finite()
+                        || !source[1].is_finite()
+                        || !source[2].is_finite()
+                    {
                         continue;
                     }
                     let luma: f32 = luminance([source[0], source[1], source[2]]);
