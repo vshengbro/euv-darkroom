@@ -641,6 +641,160 @@ fn apply_dcut_effect(clip: &mut VideoClip, spec: &str, default_strength: f32, cl
         });
         return;
     }
+    if name == DCUT_EFFECT_CHROMA_KEY {
+        let mut key_color: [f32; 3] = [0.0, 1.0, 0.0];
+        let mut tolerance: f32 = 0.18;
+        let mut softness: f32 = 0.12;
+        let mut spill_suppress: f32 = 0.85;
+        let mut choke_px: f32 = 0.0;
+        let mut feather_px: f32 = 0.0;
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(rgb_s) = parts.first() {
+                let comps: Vec<&str> = rgb_s.split(',').collect();
+                if comps.len() == 3
+                    && let (Ok(r), Ok(g), Ok(b)) = (
+                        comps[0].trim().parse::<f32>(),
+                        comps[1].trim().parse::<f32>(),
+                        comps[2].trim().parse::<f32>(),
+                    )
+                    && r.is_finite()
+                    && g.is_finite()
+                    && b.is_finite()
+                {
+                    key_color = [r.max(0.0), g.max(0.0), b.max(0.0)];
+                }
+            }
+            if let Some(s) = parts.get(1)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                tolerance = v.clamp(0.0, 1.0);
+            }
+            if let Some(s) = parts.get(2)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                softness = v.clamp(0.0, 1.0);
+            }
+            if let Some(s) = parts.get(3)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                spill_suppress = v.clamp(0.0, 1.0);
+            }
+            if let Some(s) = parts.get(4)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                choke_px = v.clamp(-8.0, 8.0);
+            }
+            if let Some(s) = parts.get(5)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                feather_px = v.clamp(0.0, 16.0);
+            }
+        }
+        clip.add_effect(VideoEffect::ChromaKey {
+            key_color,
+            tolerance,
+            softness,
+            spill_suppress,
+            choke_px,
+            feather_px,
+        });
+        return;
+    }
+    if name == DCUT_EFFECT_HALATION {
+        let mut threshold: f32 = 0.8;
+        let mut radius: f32 = 12.0;
+        let mut intensity: f32 = 0.5;
+        let mut warmth: f32 = 0.85;
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(s) = parts.first()
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                threshold = v.max(0.0);
+            }
+            if let Some(s) = parts.get(1)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                radius = v.clamp(0.0, 128.0);
+            }
+            if let Some(s) = parts.get(2)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                intensity = v.clamp(0.0, 10.0);
+            }
+            if let Some(s) = parts.get(3)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                warmth = v.clamp(0.0, 1.0);
+            }
+        }
+        clip.add_effect(VideoEffect::Halation {
+            threshold,
+            radius,
+            intensity,
+            warmth,
+        });
+        return;
+    }
+    if name == DCUT_EFFECT_ANAMORPHIC_STREAK {
+        let mut threshold: f32 = 0.8;
+        let mut length_px: f32 = 64.0;
+        let mut intensity: f32 = 0.6;
+        let mut tint: [f32; 3] = [0.25, 0.55, 1.0];
+        if let Some(p_str) = param_opt {
+            let parts: Vec<&str> = p_str.split(':').collect();
+            if let Some(s) = parts.first()
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                threshold = v.max(0.0);
+            }
+            if let Some(s) = parts.get(1)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                length_px = v.clamp(1.0, 512.0);
+            }
+            if let Some(s) = parts.get(2)
+                && let Ok(v) = s.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                intensity = v.clamp(0.0, 10.0);
+            }
+            if let Some(rgb_s) = parts.get(3) {
+                let comps: Vec<&str> = rgb_s.split(',').collect();
+                if comps.len() == 3
+                    && let (Ok(r), Ok(g), Ok(b)) = (
+                        comps[0].trim().parse::<f32>(),
+                        comps[1].trim().parse::<f32>(),
+                        comps[2].trim().parse::<f32>(),
+                    )
+                    && r.is_finite()
+                    && g.is_finite()
+                    && b.is_finite()
+                {
+                    tint = [r.clamp(0.0, 4.0), g.clamp(0.0, 4.0), b.clamp(0.0, 4.0)];
+                }
+            }
+        }
+        clip.add_effect(VideoEffect::AnamorphicStreak {
+            threshold,
+            length_px,
+            intensity,
+            tint,
+        });
+        return;
+    }
     let mut scalar_strength: f32 = default_strength.clamp(0.0, 1.0);
     let mut curve: Vec<(f64, f32)> = Vec::new();
     if let Some(p_str) = param_opt {
@@ -927,6 +1081,40 @@ pub(crate) fn serialize_legacy_dcut(project: &TimelineProject) -> String {
                         } => {
                             out.push_str(&format!(
                                 "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_TIMECODE_BURNIN}@{tc_fps:.4}:{start_offset_sec:.4}:{font_scale:.4}:{opacity:.4}\n"
+                            ));
+                        }
+                        VideoEffect::ChromaKey {
+                            key_color,
+                            tolerance,
+                            softness,
+                            spill_suppress,
+                            choke_px,
+                            feather_px,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_CHROMA_KEY}@{:.4},{:.4},{:.4}:{tolerance:.4}:{softness:.4}:{spill_suppress:.4}:{choke_px:.4}:{feather_px:.4}\n",
+                                key_color[0], key_color[1], key_color[2]
+                            ));
+                        }
+                        VideoEffect::Halation {
+                            threshold,
+                            radius,
+                            intensity,
+                            warmth,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_HALATION}@{threshold:.4}:{radius:.4}:{intensity:.4}:{warmth:.4}\n"
+                            ));
+                        }
+                        VideoEffect::AnamorphicStreak {
+                            threshold,
+                            length_px,
+                            intensity,
+                            tint,
+                        } => {
+                            out.push_str(&format!(
+                                "{DCUT_PREFIX_EFFECT}{DCUT_EFFECT_ANAMORPHIC_STREAK}@{threshold:.4}:{length_px:.4}:{intensity:.4}:{:.4},{:.4},{:.4}\n",
+                                tint[0], tint[1], tint[2]
                             ));
                         }
                         _ => {}

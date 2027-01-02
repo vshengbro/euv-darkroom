@@ -13,6 +13,8 @@ mod timeline;
 mod transitions;
 mod wave4_audio_fuzz;
 mod wave4_cache_fx;
+mod wave5_audio_beats;
+mod wave5_cinema_delivery;
 
 use darkroom_core::ColorMath;
 use darkroom_develop::{Adjustments, DenoiseMethod, DenoiseProfile, Develop, ImageScopes};

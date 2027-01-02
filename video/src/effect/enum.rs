@@ -119,4 +119,30 @@ pub enum VideoEffect {
         /// Burn-in overlay opacity in `0.0..=1.0`.
         opacity: f32,
     },
+    /// Commercial arbitrary-color OKLab chroma keyer with despill, matte choke and edge feathering.
+    ChromaKey {
+        /// Linear RGB screen color to key out (e.g. `[0.0, 1.0, 0.0]` green or `[0.0, 0.0, 1.0]` blue).
+        key_color: [f32; 3],
+        /// Core matte rejection radius in OKLab space (`0.0..=1.0`).
+        tolerance: f32,
+        /// Smooth alpha edge transition ramp width beyond `tolerance` (`0.0..=1.0`).
+        softness: f32,
+        /// Screen color spill suppression strength on foreground edges (`0.0..=1.0`).
+        spill_suppress: f32,
+        /// Matte edge choke (`> 0` shrinks foreground) or expand (`< 0`), in pixels (`-8.0..=8.0`).
+        choke_px: f32,
+        /// Matte alpha Gaussian feather blur radius in pixels (`0.0..=16.0`).
+        feather_px: f32,
+    },
+    /// Cinema horizontal anamorphic lens flare streak glare radiating from bright specular highlights.
+    AnamorphicStreak {
+        /// Linear luminance threshold above which specular highlights emit streaks.
+        threshold: f32,
+        /// Horizontal optical decay length in pixels (`1.0..=512.0`).
+        length_px: f32,
+        /// Additive streak brightness multiplier (`0.0..=10.0`).
+        intensity: f32,
+        /// Linear RGB optical streak color tint (e.g. `[0.25, 0.55, 1.0]` cinema blue).
+        tint: [f32; 3],
+    },
 }

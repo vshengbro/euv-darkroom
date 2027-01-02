@@ -411,6 +411,40 @@ impl AudioIo {
     ) -> Result<Vec<f32>, String> {
         mixdown_audio_impl(tracks, channels, sample_rate, master_limiter)
     }
+
+    /// Detects musical beat onset timestamps in seconds for beat-synchronized editing (`split_at_timestamps`).
+    ///
+    /// # Arguments
+    /// - `&[f32]` - Interleaved linear PCM audio samples.
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    /// - `u16` - Channel count (`>= 1`).
+    /// - `f32` - Minimum allowed tempo in BPM (e.g. `60.0`).
+    /// - `f32` - Maximum allowed tempo in BPM (e.g. `180.0`).
+    ///
+    /// # Returns
+    /// - `Vec<f64>` - Chronologically sorted beat onset timestamps in seconds.
+    pub fn detect_beats(
+        samples: &[f32],
+        sample_rate: u32,
+        channels: u16,
+        min_bpm: f32,
+        max_bpm: f32,
+    ) -> Vec<f64> {
+        detect_beats_impl(samples, sample_rate, channels, min_bpm, max_bpm)
+    }
+}
+
+/// Inherent implementation of [`AudioFilter`].
+impl AudioFilter {
+    /// Applies this mastering DSP filter in place onto interleaved linear PCM audio.
+    ///
+    /// # Arguments
+    /// - `&mut [f32]` - Interleaved PCM sample buffer modified in place.
+    /// - `usize` - Channel count (`>= 1`).
+    /// - `u32` - Sample rate in Hertz (`>= 8000`).
+    pub fn process_interleaved(&self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        apply_audio_filter_impl(samples, channels, sample_rate, *self);
+    }
 }
 
 /// Default broadcast True-Peak limiter (`-1.0 dBTP`, 5 ms lookahead, 60 ms release).

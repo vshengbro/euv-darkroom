@@ -586,3 +586,116 @@ pub(crate) fn export_project_fcpxml(project: &TimelineProject) -> String {
     out.push_str(FCPXML_FOOTER);
     out
 }
+
+/// Formats a non-negative chapter timestamp as `MM:SS` (or `HH:MM:SS` when `>= 1 hour` or `use_hours`).
+///
+/// # Arguments
+/// - `f64` - Timestamp in seconds.
+/// - `bool` - Whether to force `HH:MM:SS` formatting.
+///
+/// # Returns
+/// - `String` - YouTube-compatible chapter timestamp string.
+fn format_chapter_timestamp(sec: f64, use_hours: bool) -> String {
+    let total: u64 = if sec.is_finite() && sec > 0.0 {
+        sec.floor().min(359_999.0) as u64
+    } else {
+        0
+    };
+    let hh: u64 = total / 3600;
+    let mm: u64 = (total / 60) % 60;
+    let ss: u64 = total % 60;
+    if use_hours || hh > 0 {
+        format!("{hh:02}:{mm:02}:{ss:02}")
+    } else {
+        format!("{mm:02}:{ss:02}")
+    }
+}
+
+/// Escapes reserved FFmpeg metadata characters (`=`, `;`, `#`, `\`, `\n`, `\r`).
+///
+/// # Arguments
+/// - `&str` - Raw chapter title text.
+///
+/// # Returns
+/// - `String` - Escaped FFmpeg metadata value.
+fn escape_ffmetadata(raw: &str) -> String {
+    let mut out: String = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '=' | ';' | '#' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Exports timeline [`TimelineMarker`]s as YouTube / podcast chapter text (`MM:SS Title` per line).
+///
+/// # Arguments
+/// - `&TimelineProject` - Source timeline project holding editorial markers.
+///
+/// # Returns
+/// - `String` - Chronological chapter description text.
+pub(crate) fn export_project_chapters_text(project: &TimelineProject) -> String {
+    let mut markers: Vec<&TimelineMarker> = project.get_markers().iter().collect();
+    if markers.is_empty() {
+        return String::new();
+    }
+    markers.sort_by(|a: &&TimelineMarker, b: &&TimelineMarker| {
+        a.get_time_sec().total_cmp(&b.get_time_sec())
+    });
+    let use_hours: bool = markers
+        .iter()
+        .any(|m: &&TimelineMarker| m.get_time_sec() >= 3600.0);
+    let mut out: String = String::new();
+    for marker in markers {
+        let ts: String = format_chapter_timestamp(marker.get_time_sec(), use_hours);
+        let title: String = sanitize_edl_line(marker.get_name());
+        let label: &str = if title.trim().is_empty() {
+            EDL_DEFAULT_MARKER_NAME
+        } else {
+            title.trim()
+        };
+        out.push_str(&format!("{ts} {label}\n"));
+    }
+    out
+}
+
+/// Exports timeline [`TimelineMarker`]s as an FFmpeg `;FFMETADATA1` chapters document.
+///
+/// # Arguments
+/// - `&TimelineProject` - Source timeline project holding editorial markers.
+///
+/// # Returns
+/// - `String` - FFmpeg `;FFMETADATA1` text ready for `-map_metadata` chapter muxing.
+pub(crate) fn export_project_ffmpeg_chapters(project: &TimelineProject) -> String {
+    let mut markers: Vec<&TimelineMarker> = project.get_markers().iter().collect();
+    markers.sort_by(|a: &&TimelineMarker, b: &&TimelineMarker| {
+        a.get_time_sec().total_cmp(&b.get_time_sec())
+    });
+    let mut out: String = String::from(FFMETADATA_HEADER);
+    let proj_end_ms: u64 = (project.duration_sec().max(0.0) * 1000.0).round() as u64;
+    for (idx, marker) in markers.iter().enumerate() {
+        let start_ms: u64 = (marker.get_time_sec().max(0.0) * 1000.0).round() as u64;
+        let end_ms: u64 = if marker.get_duration_sec() > 0.0 {
+            start_ms.saturating_add((marker.get_duration_sec() * 1000.0).round() as u64)
+        } else if let Some(next_m) = markers.get(idx + 1) {
+            ((next_m.get_time_sec().max(0.0) * 1000.0).round() as u64).max(start_ms)
+        } else {
+            proj_end_ms.max(start_ms + 1000)
+        };
+        let escaped: String = escape_ffmetadata(marker.get_name());
+        let title: &str = if escaped.trim().is_empty() {
+            EDL_DEFAULT_MARKER_NAME
+        } else {
+            escaped.trim()
+        };
+        out.push_str(FFMETADATA_CHAPTER);
+        out.push_str(&format!("START={start_ms}\nEND={end_ms}\ntitle={title}\n"));
+    }
+    out
+}

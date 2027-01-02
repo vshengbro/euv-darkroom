@@ -1365,6 +1365,22 @@ impl TimelineProject {
     pub fn to_fcpxml(&self) -> String {
         export_project_fcpxml(self)
     }
+
+    /// Exports timeline [`TimelineMarker`]s as YouTube / social description chapter timestamps (`MM:SS Title`).
+    ///
+    /// # Returns
+    /// - `String` - Chronological multi-line chapter list text.
+    pub fn export_chapters_text(&self) -> String {
+        export_project_chapters_text(self)
+    }
+
+    /// Exports timeline [`TimelineMarker`]s as an FFmpeg `;FFMETADATA1` chapters metadata document.
+    ///
+    /// # Returns
+    /// - `String` - FFmpeg metadata text with `[CHAPTER]` sections.
+    pub fn export_ffmpeg_chapters_metadata(&self) -> String {
+        export_project_ffmpeg_chapters(self)
+    }
 }
 
 /// Default empty video editing session.

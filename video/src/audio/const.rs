@@ -72,3 +72,17 @@ pub(crate) const NORMALIZE_MAX_ITERS: usize = 6;
 pub(crate) const NORMALIZE_TOLERANCE_LU: f64 = 0.08;
 /// Error returned when loudness normalization receives invalid target LUFS or ceiling parameters.
 pub(crate) const ERR_NORMALIZE_PARAMS: &str = "invalid loudness normalization parameters";
+/// Default sibilance crossover frequency in Hertz for [`AudioFilter::DeEsser`].
+pub(crate) const DEFAULT_DEESSER_FREQ_HZ: f32 = 6000.0;
+/// Default sibilance detection threshold in dBFS for [`AudioFilter::DeEsser`].
+pub(crate) const DEFAULT_DEESSER_THRESHOLD_DB: f32 = -24.0;
+/// Default sibilance compression ratio for [`AudioFilter::DeEsser`].
+pub(crate) const DEFAULT_DEESSER_RATIO: f32 = 4.0;
+/// Default maximum sibilance attenuation in dB for [`AudioFilter::DeEsser`].
+pub(crate) const DEFAULT_DEESSER_MAX_REDUCTION_DB: f32 = 12.0;
+/// Default minimum tempo bound in BPM for [`AudioIo::detect_beats`].
+pub(crate) const DEFAULT_BEAT_MIN_BPM: f32 = 60.0;
+/// Default maximum tempo bound in BPM for [`AudioIo::detect_beats`].
+pub(crate) const DEFAULT_BEAT_MAX_BPM: f32 = 180.0;
+/// Analysis hop rate in frames per second (`200 Hz` = `5 ms` resolution) for beat detection.
+pub(crate) const BEAT_HOPS_PER_SEC: u32 = 200;

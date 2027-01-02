@@ -24,3 +24,11 @@ pub(crate) const TIMECODE_BG_RGBA: [f32; 4] = [0.03, 0.03, 0.04, 0.82];
 pub(crate) const TIMECODE_FG_RGBA: [f32; 4] = [0.98, 0.98, 0.98, 1.0];
 /// High-contrast outline stroke RGBA for [`VideoEffect::TimecodeBurnIn`].
 pub(crate) const TIMECODE_STROKE_RGBA: [f32; 4] = [0.0, 0.0, 0.0, 0.9];
+/// Default cinema cyan-blue optical streak tint for [`VideoEffect::AnamorphicStreak`].
+pub(crate) const DEFAULT_ANAMORPHIC_TINT: [f32; 3] = [0.25, 0.55, 1.0];
+/// Maximum horizontal streak decay length in pixels for [`VideoEffect::AnamorphicStreak`].
+pub(crate) const MAX_ANAMORPHIC_LENGTH_PX: f32 = 512.0;
+/// Maximum matte edge choke or expand radius in pixels for [`VideoEffect::ChromaKey`].
+pub(crate) const MAX_CHROMA_CHOKE_PX: f32 = 8.0;
+/// Maximum matte edge feather radius in pixels for [`VideoEffect::ChromaKey`].
+pub(crate) const MAX_CHROMA_FEATHER_PX: f32 = 16.0;

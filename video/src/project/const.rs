@@ -128,6 +128,12 @@ pub(crate) const DCUT_EFFECT_DENOISE_TEMPORAL: &str = "denoise-temporal";
 pub(crate) const DCUT_EFFECT_TEMPORAL_DENOISE: &str = "temporal_denoise";
 /// Extended `.dcut` SMPTE dailies [`VideoEffect::TimecodeBurnIn`] keyword.
 pub(crate) const DCUT_EFFECT_TIMECODE_BURNIN: &str = "timecode_burnin";
+/// Extended `.dcut` commercial [`VideoEffect::ChromaKey`] keyword.
+pub(crate) const DCUT_EFFECT_CHROMA_KEY: &str = "chroma_key";
+/// Extended `.dcut` cinema highlight [`VideoEffect::Halation`] keyword.
+pub(crate) const DCUT_EFFECT_HALATION: &str = "halation";
+/// Extended `.dcut` cinema [`VideoEffect::AnamorphicStreak`] keyword.
+pub(crate) const DCUT_EFFECT_ANAMORPHIC_STREAK: &str = "anamorphic_streak";
 /// Extended `.dcut` directive prefix for persisted motion-graphics [`TitlePreset`] overlays.
 pub(crate) const DCUT_PREFIX_TITLE_PRESET: &str = "title_preset=";
 /// Serialization key for [`TitlePreset::LowerThird`].

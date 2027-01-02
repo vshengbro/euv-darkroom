@@ -270,6 +270,25 @@ pub(crate) fn apply_video_effect_at_time(
             *font_scale,
             *opacity,
         ),
+        VideoEffect::ChromaKey {
+            key_color,
+            tolerance,
+            softness,
+            spill_suppress,
+            choke_px,
+            feather_px,
+        } => apply_chroma_key(
+            src,
+            *key_color,
+            (*tolerance, *softness, *spill_suppress),
+            (*choke_px, *feather_px),
+        ),
+        VideoEffect::AnamorphicStreak {
+            threshold,
+            length_px,
+            intensity,
+            tint,
+        } => apply_anamorphic_streak(src, *threshold, *length_px, *intensity, *tint),
     }
 }
 
@@ -1494,6 +1513,429 @@ fn apply_timecode_burnin(
             d[1] = s[1] * sa + d[1] * inv;
             d[2] = s[2] * sa + d[2] * inv;
             d[3] = (sa + d[3] * inv).clamp(0.0, 1.0);
+        });
+    out
+}
+
+/// Applies separable erosion (`erode = true`) or dilation (`erode = false`) in place using a reusable scratch buffer.
+///
+/// # Arguments
+/// - `&mut [f32]` - Matte plane of length `w * h` updated in place.
+/// - `&mut [f32]` - Scratch buffer of length `w * h`.
+/// - `(usize, usize)` - Plane dimensions `(width, height)`.
+/// - `usize` - Morphological half-radius in pixels (`>= 1`).
+/// - `(bool, f32)` - Tuple `(erode, blend_frac)` where `blend_frac` blends morphed values into `matte`.
+fn morph_matte_in_place(
+    matte: &mut [f32],
+    scratch: &mut [f32],
+    dims: (usize, usize),
+    radius: usize,
+    op: (bool, f32),
+) {
+    let (w, h): (usize, usize) = dims;
+    let (erode, frac): (bool, f32) = op;
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    scratch
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let in_row: &[f32] = &matte[y * w..(y + 1) * w];
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let x0: usize = x.saturating_sub(radius);
+                let x1: usize = (x + radius).min(w - 1);
+                let mut acc: f32 = in_row[x0];
+                for &v in &in_row[x0 + 1..=x1] {
+                    acc = if erode { acc.min(v) } else { acc.max(v) };
+                }
+                *slot = acc;
+            }
+        });
+    let inv: f32 = 1.0 - frac;
+    matte
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let y0: usize = y.saturating_sub(radius);
+            let y1: usize = (y + radius).min(h - 1);
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let mut acc: f32 = scratch[y0 * w + x];
+                for ny in y0 + 1..=y1 {
+                    let v: f32 = scratch[ny * w + x];
+                    acc = if erode { acc.min(v) } else { acc.max(v) };
+                }
+                *slot = if frac < 0.999 {
+                    (*slot * inv + acc * frac).clamp(0.0, 1.0)
+                } else {
+                    acc
+                };
+            }
+        });
+}
+
+/// Applies one horizontal O(1)-per-pixel sliding box blur pass from `src` into `dst`.
+///
+/// # Arguments
+/// - `&[f32]` - Input row-major scalar plane of length `w * h`.
+/// - `&mut [f32]` - Output row-major scalar plane of length `w * h`.
+/// - `usize` - Plane width.
+/// - `usize` - Box blur half-radius.
+fn box_blur_matte_horiz_into(src: &[f32], dst: &mut [f32], w: usize, radius: usize) {
+    let diam: f32 = (2 * radius + 1) as f32;
+    let inv_d: f32 = 1.0 / diam;
+    dst.par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let row: &[f32] = &src[y * w..(y + 1) * w];
+            let mut sum: f32 = row[0] * (radius as f32 + 1.0);
+            for k in 1..=radius {
+                sum += row[k.min(w - 1)];
+            }
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                *slot = (sum * inv_d).clamp(0.0, 1.0);
+                let add_x: usize = (x + radius + 1).min(w - 1);
+                let sub_x: usize = x.saturating_sub(radius);
+                sum += row[add_x] - row[sub_x];
+            }
+        });
+}
+
+/// Applies one vertical O(1)-per-pixel tiled sliding box blur pass from `src` into `dst` without transposition.
+///
+/// # Arguments
+/// - `&[f32]` - Input row-major scalar plane of length `w * h`.
+/// - `&mut [f32]` - Output row-major scalar plane of length `w * h`.
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Box blur half-radius.
+fn box_blur_matte_vert_into(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+    let diam: f32 = (2 * radius + 1) as f32;
+    let inv_d: f32 = 1.0 / diam;
+    let band_h: usize = h.clamp(1, 64);
+    let max_y: isize = (h - 1) as isize;
+    let r_isize: isize = radius as isize;
+    dst.par_chunks_mut(w * band_h).enumerate().for_each(
+        |(band_idx, out_band): (usize, &mut [f32])| {
+            let y0: usize = band_idx * band_h;
+            let rows_in_band: usize = out_band.len() / w;
+            let mut c0: usize = 0;
+            while c0 < w {
+                let c_len: usize = (w - c0).min(64);
+                let mut acc: [f32; 64] = [0.0; 64];
+                for dy in -r_isize..=r_isize {
+                    let sy: usize = (y0 as isize + dy).clamp(0, max_y) as usize;
+                    let s_row: &[f32] = &src[sy * w + c0..sy * w + c0 + c_len];
+                    for (a, &v) in acc[..c_len].iter_mut().zip(s_row.iter()) {
+                        *a += v;
+                    }
+                }
+                for local_y in 0..rows_in_band {
+                    let y: usize = y0 + local_y;
+                    let o_row: &mut [f32] =
+                        &mut out_band[local_y * w + c0..local_y * w + c0 + c_len];
+                    for (o, &a) in o_row.iter_mut().zip(acc[..c_len].iter()) {
+                        *o = (a * inv_d).clamp(0.0, 1.0);
+                    }
+                    if local_y + 1 < rows_in_band {
+                        let add_y: usize = (y + radius + 1).min(h - 1);
+                        let sub_y: usize = y.saturating_sub(radius);
+                        let add_row: &[f32] = &src[add_y * w + c0..add_y * w + c0 + c_len];
+                        let sub_row: &[f32] = &src[sub_y * w + c0..sub_y * w + c0 + c_len];
+                        for ((a, &av), &sv) in acc[..c_len]
+                            .iter_mut()
+                            .zip(add_row.iter())
+                            .zip(sub_row.iter())
+                        {
+                            *a += av - sv;
+                        }
+                    }
+                }
+                c0 += 64;
+            }
+        },
+    );
+}
+
+/// Applies two separable O(1)-per-pixel box blur passes in place onto `matte` reusing one scratch buffer.
+///
+/// # Arguments
+/// - `&mut [f32]` - Input and output row-major matte plane.
+/// - `&mut [f32]` - Reusable scratch buffer of equal length.
+/// - `usize` - Plane width in pixels.
+/// - `usize` - Plane height in pixels.
+/// - `usize` - Box blur half-radius in pixels.
+fn box_blur_matte_in_place(
+    matte: &mut [f32],
+    scratch: &mut [f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+) {
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    box_blur_matte_horiz_into(matte, scratch, w, radius);
+    box_blur_matte_horiz_into(scratch, matte, w, radius);
+    box_blur_matte_vert_into(matte, scratch, w, h, radius);
+    box_blur_matte_vert_into(scratch, matte, w, h, radius);
+}
+
+/// Applies arbitrary-color OKLab chroma keying with luminance-preserving screen despill, edge choke and matte feathering.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source linear RGBA32F frame.
+/// - `[f32; 3]` - Linear RGB screen color to key out.
+/// - `(f32, f32, f32)` - Keying parameters `(tolerance, softness, spill_suppress)`.
+/// - `(f32, f32)` - Matte refinement parameters `(choke_px, feather_px)`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Despilled RGBA32F frame with transparent keyed screen alpha.
+fn apply_chroma_key(
+    src: &Rgba32FImage,
+    key_color: [f32; 3],
+    key_params: (f32, f32, f32),
+    edge_params: (f32, f32),
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = src.dimensions();
+    if w_u32 == 0 || h_u32 == 0 {
+        return Rgba32FImage::new(w_u32, h_u32);
+    }
+    let (raw_tol, raw_soft, raw_spill): (f32, f32, f32) = key_params;
+    let (raw_choke, raw_feather): (f32, f32) = edge_params;
+    let tol: f32 = if raw_tol.is_finite() {
+        raw_tol.clamp(0.0, 1.0)
+    } else {
+        0.18
+    };
+    let soft: f32 = if raw_soft.is_finite() {
+        raw_soft.clamp(0.0, 1.0)
+    } else {
+        0.12
+    };
+    let spill: f32 = if raw_spill.is_finite() {
+        raw_spill.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let choke: f32 = if raw_choke.is_finite() {
+        raw_choke.clamp(-MAX_CHROMA_CHOKE_PX, MAX_CHROMA_CHOKE_PX)
+    } else {
+        0.0
+    };
+    let feather: f32 = if raw_feather.is_finite() {
+        raw_feather.clamp(0.0, MAX_CHROMA_FEATHER_PX)
+    } else {
+        0.0
+    };
+    let key_rgb: [f32; 3] = [
+        sanitize_channel(key_color[0]).max(0.0),
+        sanitize_channel(key_color[1]).max(0.0),
+        sanitize_channel(key_color[2]).max(0.0),
+    ];
+    let key_lab: [f32; 3] = ColorMath::linear_to_oklab(key_rgb);
+    let key_chroma: f32 = key_lab[1].hypot(key_lab[2]);
+    let (ua, ub): (f32, f32) = if key_chroma > 1.0e-5 {
+        (key_lab[1] / key_chroma, key_lab[2] / key_chroma)
+    } else {
+        (0.0, 0.0)
+    };
+    let dom_channel: Option<(usize, usize, usize)> =
+        if key_rgb[1] > key_rgb[0].max(key_rgb[2]) + 0.05 {
+            Some((1, 0, 2))
+        } else if key_rgb[2] > key_rgb[0].max(key_rgb[1]) + 0.05 {
+            Some((2, 0, 1))
+        } else if key_rgb[0] > key_rgb[1].max(key_rgb[2]) + 0.05 {
+            Some((0, 1, 2))
+        } else {
+            None
+        };
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let count: usize = w * h;
+    let src_px: &[[f32; 4]] = &src.as_raw().as_chunks::<4>().0[..count];
+    let mut matte: Vec<f32> = vec![0.0; count];
+    matte
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let in_row: &[[f32; 4]] = &src_px[y * w..(y + 1) * w];
+            for (slot, &raw) in out_row.iter_mut().zip(in_row.iter()) {
+                let p: [f32; 4] = sanitize_pixel(raw);
+                let lab: [f32; 3] =
+                    ColorMath::linear_to_oklab([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)]);
+                let da: f32 = lab[1] - key_lab[1];
+                let db: f32 = lab[2] - key_lab[2];
+                let dl: f32 = lab[0] - key_lab[0];
+                let dist: f32 = (da * da + db * db + 0.15 * dl * dl).sqrt() * 2.0;
+                *slot = if dist <= tol {
+                    0.0
+                } else if soft <= 1.0e-5 {
+                    1.0
+                } else {
+                    let t: f32 = ((dist - tol) / soft).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+            }
+        });
+    let need_choke: bool = choke.abs() >= 0.25;
+    let need_feather: bool = feather >= 0.25;
+    if need_choke || need_feather {
+        let mut scratch: Vec<f32> = vec![0.0; count];
+        if need_choke {
+            let erode: bool = choke > 0.0;
+            let rad: usize = choke.abs().ceil().max(1.0) as usize;
+            let frac: f32 = choke.abs().min(1.0);
+            morph_matte_in_place(&mut matte, &mut scratch, (w, h), rad, (erode, frac));
+        }
+        if need_feather {
+            let r_box: usize = (feather * 0.6).round().clamp(1.0, 16.0) as usize;
+            box_blur_matte_in_place(&mut matte, &mut scratch, w, h, r_box);
+        }
+    }
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let dst: &mut [[f32; 4]] = &mut out.as_mut().as_chunks_mut::<4>().0[..count];
+    dst.par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [[f32; 4]])| {
+            let row_off: usize = y * w;
+            let in_row: &[[f32; 4]] = &src_px[row_off..row_off + w];
+            let m_row: &[f32] = &matte[row_off..row_off + w];
+            for ((slot, &raw), &m_val) in out_row.iter_mut().zip(in_row.iter()).zip(m_row.iter()) {
+                let mut p: [f32; 4] = sanitize_pixel(raw);
+                let alpha: f32 = (p[3] * m_val).clamp(0.0, 1.0);
+                if spill > 0.0 && alpha > 0.0 {
+                    if let Some((dom, o1, o2)) = dom_channel {
+                        let limit: f32 = 0.5 * (p[o1].max(0.0) + p[o2].max(0.0));
+                        let excess: f32 = (p[dom] - limit).max(0.0);
+                        p[dom] = (p[dom] - excess * spill).max(0.0);
+                    } else if key_chroma > 1.0e-5 {
+                        let lab: [f32; 3] = ColorMath::linear_to_oklab([
+                            p[0].max(0.0),
+                            p[1].max(0.0),
+                            p[2].max(0.0),
+                        ]);
+                        let proj: f32 = (lab[1] * ua + lab[2] * ub).max(0.0);
+                        let adj_lab: [f32; 3] = [
+                            lab[0],
+                            lab[1] - proj * ua * spill,
+                            lab[2] - proj * ub * spill,
+                        ];
+                        let rgb: [f32; 3] = ColorMath::oklab_to_linear(adj_lab);
+                        p[0] = sanitize_channel(rgb[0]).max(0.0);
+                        p[1] = sanitize_channel(rgb[1]).max(0.0);
+                        p[2] = sanitize_channel(rgb[2]).max(0.0);
+                    }
+                }
+                *slot = [p[0], p[1], p[2], alpha];
+            }
+        });
+    out
+}
+
+/// Applies O(1)-per-pixel horizontal cinema anamorphic lens flare streak glare from bright specular highlights.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source linear RGBA32F frame.
+/// - `f32` - Linear luminance highlight threshold.
+/// - `f32` - Horizontal optical streak decay length in pixels (`1.0..=512.0`).
+/// - `f32` - Additive glare intensity multiplier (`0.0..=10.0`).
+/// - `[f32; 3]` - Linear RGB optical streak color tint.
+///
+/// # Returns
+/// - `Rgba32FImage` - Frame with horizontal anamorphic highlight streaks composited additively.
+fn apply_anamorphic_streak(
+    src: &Rgba32FImage,
+    threshold: f32,
+    length_px: f32,
+    intensity: f32,
+    tint: [f32; 3],
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = src.dimensions();
+    let inten: f32 = if intensity.is_finite() {
+        intensity.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    if w_u32 == 0 || h_u32 == 0 || inten <= 0.0 {
+        return sanitize_image(src);
+    }
+    let thresh: f32 = if threshold.is_finite() {
+        threshold.max(0.0)
+    } else {
+        0.8
+    };
+    let len: f32 = if length_px.is_finite() && length_px > 0.0 {
+        length_px.clamp(1.0, MAX_ANAMORPHIC_LENGTH_PX)
+    } else {
+        64.0
+    };
+    let clean_tint: [f32; 3] = [
+        if tint[0].is_finite() {
+            tint[0].clamp(0.0, 4.0)
+        } else {
+            DEFAULT_ANAMORPHIC_TINT[0]
+        },
+        if tint[1].is_finite() {
+            tint[1].clamp(0.0, 4.0)
+        } else {
+            DEFAULT_ANAMORPHIC_TINT[1]
+        },
+        if tint[2].is_finite() {
+            tint[2].clamp(0.0, 4.0)
+        } else {
+            DEFAULT_ANAMORPHIC_TINT[2]
+        },
+    ];
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let count: usize = w * h;
+    let src_px: &[[f32; 4]] = &src.as_raw().as_chunks::<4>().0[..count];
+    let decay: f32 = (-2.2 / len).exp();
+    let norm: f32 = ((1.0 - decay).sqrt() * 0.45).clamp(0.08, 0.85);
+    let mut streak: Vec<f32> = vec![0.0; count];
+    streak
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let row: &[[f32; 4]] = &src_px[y * w..(y + 1) * w];
+            let mut energy: Vec<f32> = Vec::with_capacity(w);
+            for &raw in row {
+                let p: [f32; 4] = sanitize_pixel(raw);
+                let luma: f32 = ColorMath::luminance([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)]);
+                energy.push((luma - thresh).clamp(0.0, 16.0));
+            }
+            let mut fwd: f32 = 0.0;
+            for x in 0..w {
+                fwd = energy[x] + decay * fwd;
+                out_row[x] = fwd;
+            }
+            let mut bwd: f32 = 0.0;
+            for x in (0..w).rev() {
+                bwd = energy[x] + decay * bwd;
+                out_row[x] = ((out_row[x] + bwd - energy[x]) * norm).clamp(0.0, 16.0);
+            }
+        });
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let dst: &mut [[f32; 4]] = &mut out.as_mut().as_chunks_mut::<4>().0[..count];
+    dst.par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [[f32; 4]])| {
+            let y_up: usize = y.saturating_sub(1) * w;
+            let y_mid: usize = y * w;
+            let y_dn: usize = (y + 1).min(h - 1) * w;
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let p: [f32; 4] = sanitize_pixel(src_px[y_mid + x]);
+                let s_val: f32 =
+                    (0.25 * streak[y_up + x] + 0.5 * streak[y_mid + x] + 0.25 * streak[y_dn + x])
+                        * inten;
+                *slot = [
+                    sanitize_channel(p[0] + s_val * clean_tint[0]),
+                    sanitize_channel(p[1] + s_val * clean_tint[1]),
+                    sanitize_channel(p[2] + s_val * clean_tint[2]),
+                    p[3],
+                ];
+            }
         });
     out
 }

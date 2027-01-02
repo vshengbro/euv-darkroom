@@ -788,6 +788,348 @@ pub(crate) fn mixdown_audio_impl(
     Ok(out)
 }
 
+/// Computes normalized 2nd-order Butterworth low-pass biquad coefficients `[b0, b1, b2, a1, a2]`.
+///
+/// # Arguments
+/// - `f64` - Cutoff frequency in Hertz.
+/// - `f64` - Sample rate in Hertz.
+///
+/// # Returns
+/// - `[f64; 5]` - Normalized Direct Form II Transposed biquad coefficients.
+fn butterworth_lowpass_coeffs(cutoff_hz: f64, sample_rate: f64) -> [f64; 5] {
+    let fc: f64 = cutoff_hz.clamp(10.0, sample_rate * 0.45);
+    let omega: f64 = 2.0 * PI * fc / sample_rate;
+    let cos_w: f64 = omega.cos();
+    let alpha: f64 = omega.sin() * (0.5_f64.sqrt());
+    let a0: f64 = 1.0 + alpha;
+    let b0: f64 = (1.0 - cos_w) * 0.5 / a0;
+    let b1: f64 = (1.0 - cos_w) / a0;
+    let b2: f64 = b0;
+    let a1: f64 = -2.0 * cos_w / a0;
+    let a2: f64 = (1.0 - alpha) / a0;
+    [b0, b1, b2, a1, a2]
+}
+
+/// Computes normalized 2nd-order Butterworth high-pass biquad coefficients `[b0, b1, b2, a1, a2]`.
+///
+/// # Arguments
+/// - `f64` - Cutoff frequency in Hertz.
+/// - `f64` - Sample rate in Hertz.
+///
+/// # Returns
+/// - `[f64; 5]` - Normalized Direct Form II Transposed biquad coefficients.
+fn butterworth_highpass_coeffs(cutoff_hz: f64, sample_rate: f64) -> [f64; 5] {
+    let fc: f64 = cutoff_hz.clamp(10.0, sample_rate * 0.45);
+    let omega: f64 = 2.0 * PI * fc / sample_rate;
+    let cos_w: f64 = omega.cos();
+    let alpha: f64 = omega.sin() * (0.5_f64.sqrt());
+    let a0: f64 = 1.0 + alpha;
+    let b0: f64 = (1.0 + cos_w) * 0.5 / a0;
+    let b1: f64 = -(1.0 + cos_w) / a0;
+    let b2: f64 = b0;
+    let a1: f64 = -2.0 * cos_w / a0;
+    let a2: f64 = (1.0 - alpha) / a0;
+    [b0, b1, b2, a1, a2]
+}
+
+/// Applies a pure-Rust [`AudioFilter`] (`DeEsser` or `StereoWidener`) in place onto interleaved PCM.
+///
+/// # Arguments
+/// - `&mut [f32]` - Interleaved linear PCM samples modified in place.
+/// - `usize` - Channel count (`>= 1`).
+/// - `u32` - Sample rate in Hertz (`>= 8000`).
+/// - `AudioFilter` - Mastering filter configuration.
+pub(crate) fn apply_audio_filter_impl(
+    samples: &mut [f32],
+    channels: usize,
+    sample_rate: u32,
+    filter: AudioFilter,
+) {
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+    let valid_in: bool = channels >= 1 && sample_rate >= 8000 && samples.len() >= channels;
+    if !valid_in {
+        return;
+    }
+    let frames: usize = samples.len() / channels;
+    let sr_f: f64 = f64::from(sample_rate);
+    match filter {
+        AudioFilter::DeEsser {
+            freq_hz,
+            threshold_db,
+            ratio,
+            max_reduction_db,
+        } => {
+            let fc: f64 = f64::from(if freq_hz.is_finite() {
+                freq_hz.clamp(2000.0, 12_000.0)
+            } else {
+                DEFAULT_DEESSER_FREQ_HZ
+            })
+            .min(sr_f * 0.45);
+            let thresh_db: f64 = f64::from(if threshold_db.is_finite() {
+                threshold_db.clamp(-60.0, 0.0)
+            } else {
+                DEFAULT_DEESSER_THRESHOLD_DB
+            });
+            let rat: f64 = f64::from(if ratio.is_finite() {
+                ratio.clamp(1.0, 20.0)
+            } else {
+                DEFAULT_DEESSER_RATIO
+            });
+            let max_red: f64 = f64::from(if max_reduction_db.is_finite() {
+                max_reduction_db.clamp(0.0, 24.0)
+            } else {
+                DEFAULT_DEESSER_MAX_REDUCTION_DB
+            });
+            if rat <= 1.001 || max_red <= 1.0e-3 {
+                return;
+            }
+            let lp: [f64; 5] = butterworth_lowpass_coeffs(fc, sr_f);
+            let hp: [f64; 5] = butterworth_highpass_coeffs(fc, sr_f);
+            let mut low_bands: Vec<Vec<f64>> = Vec::with_capacity(channels);
+            let mut high_bands: Vec<Vec<f64>> = Vec::with_capacity(channels);
+            for ch in 0..channels {
+                let mut lo_buf: Vec<f64> = Vec::with_capacity(frames);
+                let mut hi_buf: Vec<f64> = Vec::with_capacity(frames);
+                for f in 0..frames {
+                    let v: f64 = f64::from(samples[f * channels + ch]);
+                    lo_buf.push(v);
+                    hi_buf.push(v);
+                }
+                apply_biquad(&mut lo_buf, lp);
+                apply_biquad(&mut lo_buf, lp);
+                apply_biquad(&mut hi_buf, hp);
+                apply_biquad(&mut hi_buf, hp);
+                low_bands.push(lo_buf);
+                high_bands.push(hi_buf);
+            }
+            let atk_coeff: f64 = (-1.0 / (0.0015 * sr_f).max(1.0)).exp();
+            let rel_coeff: f64 = (-1.0 / (0.035 * sr_f).max(1.0)).exp();
+            let slope: f64 = 1.0 - 1.0 / rat;
+            let mut env: f64 = 0.0;
+            for f in 0..frames {
+                let mut peak_hi: f64 = 0.0;
+                for band in &high_bands {
+                    peak_hi = peak_hi.max(band[f].abs());
+                }
+                let coeff: f64 = if peak_hi > env { atk_coeff } else { rel_coeff };
+                env = peak_hi + (env - peak_hi) * coeff;
+                let env_db: f64 = linear_to_db(env);
+                let gain_lin: f64 = if env_db > thresh_db {
+                    let red_db: f64 = ((env_db - thresh_db) * slope).min(max_red);
+                    db_to_linear(-red_db)
+                } else {
+                    1.0
+                };
+                let base: usize = f * channels;
+                for ch in 0..channels {
+                    let out_v: f64 = low_bands[ch][f] + high_bands[ch][f] * gain_lin;
+                    samples[base + ch] = if out_v.is_finite() {
+                        out_v.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        AudioFilter::StereoWidener {
+            width,
+            mono_bass_hz,
+        } => {
+            if channels < 2 {
+                return;
+            }
+            let w_gain: f64 = f64::from(if width.is_finite() {
+                width.clamp(0.0, 2.0)
+            } else {
+                1.0
+            });
+            let bass_hz: f64 = f64::from(if mono_bass_hz.is_finite() {
+                mono_bass_hz.clamp(0.0, 500.0)
+            } else {
+                0.0
+            });
+            let mut mid_buf: Vec<f64> = Vec::with_capacity(frames);
+            let mut side_buf: Vec<f64> = Vec::with_capacity(frames);
+            for f in 0..frames {
+                let l: f64 = f64::from(samples[f * channels]);
+                let r: f64 = f64::from(samples[f * channels + 1]);
+                mid_buf.push(0.5 * (l + r));
+                side_buf.push(0.5 * (l - r));
+            }
+            if bass_hz > 10.0 {
+                let hp: [f64; 5] = butterworth_highpass_coeffs(bass_hz, sr_f);
+                apply_biquad(&mut side_buf, hp);
+            }
+            for f in 0..frames {
+                let m: f64 = mid_buf[f];
+                let s: f64 = side_buf[f] * w_gain;
+                let l_out: f64 = m + s;
+                let r_out: f64 = m - s;
+                let f32_lim: f64 = f64::from(f32::MAX);
+                samples[f * channels] = if l_out.is_finite() {
+                    l_out.clamp(-f32_lim, f32_lim) as f32
+                } else {
+                    0.0
+                };
+                samples[f * channels + 1] = if r_out.is_finite() {
+                    r_out.clamp(-f32_lim, f32_lim) as f32
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+}
+
+/// Detects musical beat onset timestamps in seconds using 5 ms Hann-windowed broadband and high-frequency spectral-flux onset strength.
+///
+/// # Arguments
+/// - `&[f32]` - Interleaved linear PCM audio samples.
+/// - `u32` - Sample rate in Hertz (`>= 8000`).
+/// - `u16` - Channel count (`>= 1`).
+/// - `f32` - Minimum expected tempo in BPM (`40..=240`).
+/// - `f32` - Maximum expected tempo in BPM (`41..=260`).
+///
+/// # Returns
+/// - `Vec<f64>` - Chronologically ordered beat onset timestamps in seconds.
+pub(crate) fn detect_beats_impl(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    min_bpm: f32,
+    max_bpm: f32,
+) -> Vec<f64> {
+    let ch: usize = usize::from(channels);
+    let valid_in: bool = ch >= 1 && sample_rate >= 8000 && samples.len() >= ch;
+    if !valid_in {
+        return Vec::new();
+    }
+    let lo_bpm: f64 = f64::from(if min_bpm.is_finite() {
+        min_bpm.clamp(40.0, 240.0)
+    } else {
+        DEFAULT_BEAT_MIN_BPM
+    });
+    let hi_bpm: f64 = f64::from(if max_bpm.is_finite() {
+        max_bpm.clamp(lo_bpm as f32 + 1.0, 260.0)
+    } else {
+        DEFAULT_BEAT_MAX_BPM.max(lo_bpm as f32 + 1.0)
+    });
+    let total_frames: usize = samples.len() / ch;
+    let inv_ch: f64 = 1.0 / ch as f64;
+    let mut mono: Vec<f64> = Vec::with_capacity(total_frames);
+    for f in 0..total_frames {
+        let base: usize = f * ch;
+        let mut sum: f64 = 0.0;
+        for c in 0..ch {
+            let s: f32 = samples[base + c];
+            if s.is_finite() {
+                sum += f64::from(s);
+            }
+        }
+        mono.push(sum * inv_ch);
+    }
+    let hop: usize = (sample_rate / BEAT_HOPS_PER_SEC).max(1) as usize;
+    let win: usize = (hop * 2).max(2);
+    let hop_count: usize = total_frames.div_ceil(hop);
+    if hop_count == 0 {
+        return Vec::new();
+    }
+    let mut hann: Vec<f64> = Vec::with_capacity(win);
+    let win_denom: f64 = (win - 1).max(1) as f64;
+    for k in 0..win {
+        hann.push(0.5 - 0.5 * (2.0 * PI * k as f64 / win_denom).cos());
+    }
+    let mut flux: Vec<f64> = Vec::with_capacity(hop_count);
+    let mut prev_e: f64 = 0.0;
+    let mut prev_hf: f64 = 0.0;
+    let mut max_flux: f64 = 0.0;
+    for h_idx in 0..hop_count {
+        let start: usize = h_idx * hop;
+        let end: usize = (start + win).min(total_frames);
+        let len: usize = end.saturating_sub(start).max(1);
+        let mut sum_sq: f64 = 0.0;
+        let mut sum_diff_sq: f64 = 0.0;
+        let mut w_sum: f64 = 0.0;
+        for (k, &wv) in hann.iter().enumerate().take(len) {
+            let idx: usize = start + k;
+            let cur: f64 = mono[idx];
+            let prev: f64 = if idx > 0 { mono[idx - 1] } else { 0.0 };
+            let diff: f64 = cur - prev;
+            sum_sq += wv * cur * cur;
+            sum_diff_sq += wv * diff * diff;
+            w_sum += wv;
+        }
+        let inv_w: f64 = 1.0 / w_sum.max(1.0e-6);
+        let e_log: f64 = (1.0 + 100.0 * sum_sq * inv_w).ln();
+        let hf_log: f64 = (1.0 + 100.0 * sum_diff_sq * inv_w).ln();
+        let osf: f64 = (e_log - prev_e).max(0.0) + 0.5 * (hf_log - prev_hf).max(0.0);
+        prev_e = e_log;
+        prev_hf = hf_log;
+        max_flux = max_flux.max(osf);
+        flux.push(osf);
+    }
+    if max_flux <= 1.0e-4 {
+        return Vec::new();
+    }
+    let half_local: usize = (BEAT_HOPS_PER_SEC as usize) / 4;
+    let floor_thresh: f64 = max_flux * 0.14;
+    let sr_f: f64 = f64::from(sample_rate);
+    let hop_sec: f64 = hop as f64 / sr_f;
+    let min_gap_sec: f64 = (60.0 / hi_bpm) * 0.82;
+    let mut beats: Vec<f64> = Vec::new();
+    for k in 0..hop_count {
+        let cur: f64 = flux[k];
+        if cur < floor_thresh {
+            continue;
+        }
+        let is_left_ok: bool = k == 0 || cur >= flux[k - 1];
+        let is_right_ok: bool = k + 1 >= hop_count || cur > flux[k + 1];
+        if !is_left_ok || !is_right_ok {
+            continue;
+        }
+        let lo_i: usize = k.saturating_sub(half_local);
+        let hi_i: usize = (k + half_local + 1).min(hop_count);
+        let cnt: f64 = (hi_i - lo_i).max(1) as f64;
+        let mean: f64 = flux[lo_i..hi_i].iter().sum::<f64>() / cnt;
+        let var: f64 = flux[lo_i..hi_i]
+            .iter()
+            .map(|&v: &f64| {
+                let d: f64 = v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / cnt;
+        let adaptive: f64 = mean + 1.35 * var.sqrt();
+        if cur < adaptive {
+            continue;
+        }
+        let offset: f64 = if k > 0 && k + 1 < hop_count {
+            let l: f64 = flux[k - 1];
+            let r: f64 = flux[k + 1];
+            let denom: f64 = l - 2.0 * cur + r;
+            if denom < -1.0e-9 {
+                (0.5 * (l - r) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let beat_sec: f64 = ((k as f64 + offset) * hop_sec).max(0.0);
+        if let Some(&last_t) = beats.last()
+            && beat_sec - last_t < min_gap_sec
+        {
+            continue;
+        }
+        beats.push(beat_sec);
+    }
+    beats
+}
+
 /// Decodes an audio/media file to interleaved 48 kHz stereo float32 PCM via FFmpeg on desktop targets.
 ///
 /// # Arguments

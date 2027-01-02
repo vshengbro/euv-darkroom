@@ -2214,3 +2214,281 @@ pub(crate) fn generate_proxy_impl(
 ) -> Result<MediaProbe, String> {
     Err(ERR_VIDEO_PLATFORM.to_string())
 }
+
+/// Computes `(mean_lab, std_lab, valid_count)` in `f64` over visible pixels of a linear RGBA32F image.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Input linear RGBA32F frame.
+///
+/// # Returns
+/// - `([f64; 3], [f64; 3], usize)` - Per-channel OKLab mean, standard deviation and visible pixel count.
+fn oklab_mean_std(img: &Rgba32FImage) -> ([f64; 3], [f64; 3], usize) {
+    let (w, h): (u32, u32) = img.dimensions();
+    if w == 0 || h == 0 {
+        return ([0.0; 3], [0.0; 3], 0);
+    }
+    let row_len: usize = w as usize;
+    let px: &[[f32; 4]] = &img.as_raw().as_chunks::<4>().0[..row_len * h as usize];
+    let (sum, sum_sq, count): ([f64; 3], [f64; 3], usize) = px
+        .par_chunks(row_len)
+        .fold(
+            || ([0.0; 3], [0.0; 3], 0_usize),
+            |mut acc: ([f64; 3], [f64; 3], usize), row: &[[f32; 4]]| {
+                let mut r_sum: [f64; 3] = [0.0; 3];
+                let mut r_sq: [f64; 3] = [0.0; 3];
+                let mut r_cnt: usize = 0;
+                for &raw in row {
+                    let p: [f32; 4] = sanitize_pixel(raw);
+                    if p[3] > 1.0e-4 {
+                        let lab: [f32; 3] = ColorMath::linear_to_oklab([
+                            p[0].max(0.0),
+                            p[1].max(0.0),
+                            p[2].max(0.0),
+                        ]);
+                        let l0: f64 = f64::from(lab[0]);
+                        let l1: f64 = f64::from(lab[1]);
+                        let l2: f64 = f64::from(lab[2]);
+                        r_sum[0] += l0;
+                        r_sum[1] += l1;
+                        r_sum[2] += l2;
+                        r_sq[0] += l0 * l0;
+                        r_sq[1] += l1 * l1;
+                        r_sq[2] += l2 * l2;
+                        r_cnt += 1;
+                    }
+                }
+                acc.0[0] += r_sum[0];
+                acc.0[1] += r_sum[1];
+                acc.0[2] += r_sum[2];
+                acc.1[0] += r_sq[0];
+                acc.1[1] += r_sq[1];
+                acc.1[2] += r_sq[2];
+                acc.2 += r_cnt;
+                acc
+            },
+        )
+        .reduce(
+            || ([0.0; 3], [0.0; 3], 0_usize),
+            |a: ([f64; 3], [f64; 3], usize), b: ([f64; 3], [f64; 3], usize)| {
+                (
+                    [a.0[0] + b.0[0], a.0[1] + b.0[1], a.0[2] + b.0[2]],
+                    [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
+                    a.2 + b.2,
+                )
+            },
+        );
+    if count == 0 {
+        return ([0.0; 3], [0.0; 3], 0);
+    }
+    let inv_n: f64 = 1.0 / count as f64;
+    let mut mean: [f64; 3] = [0.0; 3];
+    let mut std_dev: [f64; 3] = [0.0; 3];
+    for c in 0..3 {
+        let m: f64 = sum[c] * inv_n;
+        let var: f64 = (sum_sq[c] * inv_n - m * m).max(0.0);
+        mean[c] = m;
+        std_dev[c] = var.sqrt();
+    }
+    (mean, std_dev, count)
+}
+
+/// Transfers OKLab color statistics (mean and standard deviation) from `reference` onto `target` with blend `strength`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Target linear RGBA32F frame.
+/// - `&Rgba32FImage` - Reference linear RGBA32F frame.
+/// - `f32` - Blend strength in `0.0..=1.0`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Color-matched linear RGBA32F frame preserving target alpha.
+pub(crate) fn match_clip_color_impl(
+    target: &Rgba32FImage,
+    reference: &Rgba32FImage,
+    strength: f32,
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = target.dimensions();
+    if w_u32 == 0 || h_u32 == 0 {
+        return Rgba32FImage::new(w_u32, h_u32);
+    }
+    let s: f32 = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let row_len: usize = w_u32 as usize;
+    let count: usize = row_len * h_u32 as usize;
+    let src_px: &[[f32; 4]] = &target.as_raw().as_chunks::<4>().0[..count];
+    if s <= 0.0 {
+        let mut clean: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+        let dst: &mut [[f32; 4]] = &mut clean.as_mut().as_chunks_mut::<4>().0[..count];
+        dst.par_chunks_mut(row_len)
+            .zip(src_px.par_chunks(row_len))
+            .for_each(|(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, &raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    *d = sanitize_pixel(raw);
+                }
+            });
+        return clean;
+    }
+    let (mu_r, std_r, cnt_r): ([f64; 3], [f64; 3], usize) = oklab_mean_std(reference);
+    if cnt_r == 0 {
+        let mut clean: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+        let dst: &mut [[f32; 4]] = &mut clean.as_mut().as_chunks_mut::<4>().0[..count];
+        dst.par_chunks_mut(row_len)
+            .zip(src_px.par_chunks(row_len))
+            .for_each(|(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, &raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    *d = sanitize_pixel(raw);
+                }
+            });
+        return clean;
+    }
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let dst: &mut [[f32; 4]] = &mut out.as_mut().as_chunks_mut::<4>().0[..count];
+    let (sum_t, sum_sq_t, cnt_t): ([f64; 3], [f64; 3], usize) = dst
+        .par_chunks_mut(row_len)
+        .zip(src_px.par_chunks(row_len))
+        .fold(
+            || ([0.0; 3], [0.0; 3], 0_usize),
+            |mut acc: ([f64; 3], [f64; 3], usize),
+             (d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                let mut r_sum: [f64; 3] = [0.0; 3];
+                let mut r_sq: [f64; 3] = [0.0; 3];
+                let mut r_cnt: usize = 0;
+                for (d, &raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    let p: [f32; 4] = sanitize_pixel(raw);
+                    if p[3] > 1.0e-4 {
+                        let lab: [f32; 3] = ColorMath::linear_to_oklab([
+                            p[0].max(0.0),
+                            p[1].max(0.0),
+                            p[2].max(0.0),
+                        ]);
+                        *d = [lab[0], lab[1], lab[2], p[3]];
+                        let l0: f64 = f64::from(lab[0]);
+                        let l1: f64 = f64::from(lab[1]);
+                        let l2: f64 = f64::from(lab[2]);
+                        r_sum[0] += l0;
+                        r_sum[1] += l1;
+                        r_sum[2] += l2;
+                        r_sq[0] += l0 * l0;
+                        r_sq[1] += l1 * l1;
+                        r_sq[2] += l2 * l2;
+                        r_cnt += 1;
+                    } else {
+                        *d = p;
+                    }
+                }
+                acc.0[0] += r_sum[0];
+                acc.0[1] += r_sum[1];
+                acc.0[2] += r_sum[2];
+                acc.1[0] += r_sq[0];
+                acc.1[1] += r_sq[1];
+                acc.1[2] += r_sq[2];
+                acc.2 += r_cnt;
+                acc
+            },
+        )
+        .reduce(
+            || ([0.0; 3], [0.0; 3], 0_usize),
+            |a: ([f64; 3], [f64; 3], usize), b: ([f64; 3], [f64; 3], usize)| {
+                (
+                    [a.0[0] + b.0[0], a.0[1] + b.0[1], a.0[2] + b.0[2]],
+                    [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
+                    a.2 + b.2,
+                )
+            },
+        );
+    if cnt_t == 0 {
+        return out;
+    }
+    let inv_nt: f64 = 1.0 / cnt_t as f64;
+    let mut mu_t: [f64; 3] = [0.0; 3];
+    let mut std_t: [f64; 3] = [0.0; 3];
+    for c in 0..3 {
+        let m: f64 = sum_t[c] * inv_nt;
+        let var: f64 = (sum_sq_t[c] * inv_nt - m * m).max(0.0);
+        mu_t[c] = m;
+        std_t[c] = var.sqrt();
+    }
+    let scale: [f64; 3] = [0, 1, 2].map(|c: usize| {
+        if std_t[c] > 1.0e-4 {
+            (std_r[c] / std_t[c]).clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    });
+    if s >= 1.0 {
+        dst.par_chunks_mut(row_len)
+            .for_each(|d_row: &mut [[f32; 4]]| {
+                for d in d_row.iter_mut() {
+                    if d[3] <= 1.0e-4 {
+                        continue;
+                    }
+                    let mapped_lab: [f32; 3] = [
+                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.25) as f32,
+                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-0.5, 0.5) as f32,
+                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-0.5, 0.5) as f32,
+                    ];
+                    let rgb: [f32; 3] = ColorMath::oklab_to_linear(mapped_lab);
+                    *d = [
+                        if rgb[0].is_finite() {
+                            rgb[0].clamp(0.0, MAX_FINITE_CHANNEL)
+                        } else {
+                            0.0
+                        },
+                        if rgb[1].is_finite() {
+                            rgb[1].clamp(0.0, MAX_FINITE_CHANNEL)
+                        } else {
+                            0.0
+                        },
+                        if rgb[2].is_finite() {
+                            rgb[2].clamp(0.0, MAX_FINITE_CHANNEL)
+                        } else {
+                            0.0
+                        },
+                        d[3],
+                    ];
+                }
+            });
+    } else {
+        let inv_s: f32 = 1.0 - s;
+        dst.par_chunks_mut(row_len)
+            .zip(src_px.par_chunks(row_len))
+            .for_each(|(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, &raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    if d[3] <= 1.0e-4 {
+                        continue;
+                    }
+                    let p: [f32; 4] = sanitize_pixel(raw);
+                    let mapped_lab: [f32; 3] = [
+                        (mu_r[0] + (f64::from(d[0]) - mu_t[0]) * scale[0]).clamp(0.0, 1.25) as f32,
+                        (mu_r[1] + (f64::from(d[1]) - mu_t[1]) * scale[1]).clamp(-0.5, 0.5) as f32,
+                        (mu_r[2] + (f64::from(d[2]) - mu_t[2]) * scale[2]).clamp(-0.5, 0.5) as f32,
+                    ];
+                    let rgb: [f32; 3] = ColorMath::oklab_to_linear(mapped_lab);
+                    let mr: f32 = if rgb[0].is_finite() {
+                        rgb[0].clamp(0.0, MAX_FINITE_CHANNEL)
+                    } else {
+                        p[0]
+                    };
+                    let mg: f32 = if rgb[1].is_finite() {
+                        rgb[1].clamp(0.0, MAX_FINITE_CHANNEL)
+                    } else {
+                        p[1]
+                    };
+                    let mb: f32 = if rgb[2].is_finite() {
+                        rgb[2].clamp(0.0, MAX_FINITE_CHANNEL)
+                    } else {
+                        p[2]
+                    };
+                    *d = [
+                        p[0] * inv_s + mr * s,
+                        p[1] * inv_s + mg * s,
+                        p[2] * inv_s + mb * s,
+                        p[3],
+                    ];
+                }
+            });
+    }
+    out
+}
