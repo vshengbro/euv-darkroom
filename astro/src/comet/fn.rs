@@ -83,6 +83,107 @@ pub(crate) fn stack_comet(
     Ok(output)
 }
 
+/// Stacks a moving comet using per-frame starless extraction and ephemeris timestamps.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Timestamped sequence of linear frames.
+/// - `&CometEphemerisOptions` - Timestamps, ephemeris rates, target epoch, starless and blend settings.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Trail-free sharp comet recomposed with sharp stationary stars.
+pub(crate) fn stack_comet_ephemeris(
+    frames: &[&Rgba32FImage],
+    options: &CometEphemerisOptions,
+) -> Result<Rgba32FImage, String> {
+    let _dims: (u32, u32) = registration::validate_frames(frames)?;
+    let timestamps: &[f32] = options.get_timestamps_sec();
+    let ts_invalid: bool =
+        timestamps.len() != frames.len() || timestamps.iter().any(|t: &f32| !t.is_finite());
+    if ts_invalid {
+        return Err(String::from(EPHEMERIS_TIMESTAMPS_ERROR));
+    }
+    let rate_dx: f32 = options.get_rate_dx_per_sec();
+    let rate_dy: f32 = options.get_rate_dy_per_sec();
+    if !rate_dx.is_finite() || !rate_dy.is_finite() {
+        return Err(String::from(VELOCITY_ERROR));
+    }
+    let kappa: f32 = options.get_kappa();
+    if !kappa.is_finite() || !(0.5..=10.0).contains(&kappa) {
+        return Err(String::from(KAPPA_RANGE_ERROR));
+    }
+    let t_ref: f32 = match options.try_get_epoch_sec() {
+        Some(epoch) => {
+            if !epoch.is_finite() {
+                return Err(String::from(EPOCH_ERROR));
+            }
+            epoch
+        }
+        None => {
+            let mut t_min: f32 = f32::INFINITY;
+            let mut t_max: f32 = f32::NEG_INFINITY;
+            for &t in timestamps {
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+            0.5 * (t_min + t_max)
+        }
+    };
+    let mut star_opts: StackOptions = StackOptions::default();
+    star_opts
+        .set_registration(options.get_registration())
+        .set_combine(options.get_combine())
+        .set_keep(1.0)
+        .set_local(false)
+        .set_kappa_low(kappa)
+        .set_kappa_high(kappa);
+    let star_result: StackResult = registration::stack_frames(frames, &star_opts, None, None)?;
+    if frames.len() < 2 {
+        return Ok(star_result.into_image());
+    }
+    let star_offsets: Vec<Offset> = star_result.get_offsets().to_vec();
+    let star_stack: Rgba32FImage = star_result.into_image();
+    let starless_opts: StarlessOptions = options.get_starless();
+    let (_stack_starless, stars_only): (Rgba32FImage, Rgba32FImage) =
+        starless::extract_starless(&star_stack, &starless_opts)?;
+    let comet_warped: Vec<Rgba32FImage> = frames
+        .par_iter()
+        .enumerate()
+        .map(|(idx, frame): (usize, &&Rgba32FImage)| {
+            let (sl_frame, _frame_stars): (Rgba32FImage, Rgba32FImage) =
+                starless::extract_starless(frame, &starless_opts)?;
+            let base: Offset = star_offsets[idx];
+            let dt: f32 = timestamps[idx] - t_ref;
+            let cdx: f32 = rate_dx * dt;
+            let cdy: f32 = rate_dy * dt;
+            let (sin_r, cos_r): (f32, f32) = base.get_rotation().sin_cos();
+            let shifted: Offset = Offset {
+                dx: base.get_dx() + cos_r * cdx - sin_r * cdy,
+                dy: base.get_dy() + sin_r * cdx + cos_r * cdy,
+                rotation: base.get_rotation(),
+            };
+            Ok(registration::warp_global(
+                &sl_frame,
+                shifted,
+                ResampleFilter::Bilinear,
+            ))
+        })
+        .collect::<Result<Vec<Rgba32FImage>, String>>()?;
+    let comet_refs: Vec<&Rgba32FImage> = comet_warped.iter().collect();
+    let mut comet_opts: StackOptions = StackOptions::default();
+    comet_opts
+        .set_registration(Registration::None)
+        .set_combine(options.get_combine())
+        .set_keep(1.0)
+        .set_local(false)
+        .set_kappa_low(kappa)
+        .set_kappa_high(kappa);
+    let comet_stack: Rgba32FImage =
+        registration::stack_frames(&comet_refs, &comet_opts, None, None)?.into_image();
+    starless::recompose_stars(&comet_stack, &stars_only, options.get_recompose_mode(), 1.0)
+}
+
 /// Estimates a stratified per-channel median sky background of one image.
 ///
 /// # Arguments

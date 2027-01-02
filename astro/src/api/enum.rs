@@ -110,3 +110,27 @@ pub enum ScnrMethod {
     /// Caps the target channel at the minimum of the other two channels.
     MinimumNeutral,
 }
+
+/// Regularization penalty used by [`Astro::deconvolve_rl_regularized`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RlRegularization {
+    /// Dey et al. Total Variation divergence regularization preserving sharp edges.
+    #[default]
+    TotalVariation,
+    /// Multi-scale B3 wavelet soft-thresholding on deconvolution residuals.
+    Wavelet,
+}
+
+/// Bayer Color Filter Array (CFA) 2x2 photosite mosaic layout.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum BayerPattern {
+    /// Red at `(0, 0)`, Green at `(1, 0)` and `(0, 1)`, Blue at `(1, 1)`.
+    #[default]
+    Rggb,
+    /// Blue at `(0, 0)`, Green at `(1, 0)` and `(0, 1)`, Red at `(1, 1)`.
+    Bggr,
+    /// Green at `(0, 0)` and `(1, 1)`, Red at `(1, 0)`, Blue at `(0, 1)`.
+    Grbg,
+    /// Green at `(0, 0)` and `(1, 1)`, Blue at `(1, 0)`, Red at `(0, 1)`.
+    Gbrg,
+}

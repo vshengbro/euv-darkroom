@@ -13,13 +13,16 @@ mod derotation;
 mod dispersion;
 mod drizzle;
 mod local_norm;
+mod lucky;
 mod luma_wavelets;
 mod masters;
 mod mosaic;
+mod psf_deconv;
 mod registration;
 mod selection;
 mod starless;
 mod stretch;
+mod tilt;
 mod wavelets;
 
 pub use api::*;

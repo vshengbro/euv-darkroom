@@ -5,14 +5,18 @@ mod color_cal;
 mod combine;
 mod commercial;
 mod dispersion;
+mod ephemeris_oblate;
 mod local_norm;
+mod lucky;
 mod luma_wavelets;
 mod mosaic;
 mod perf;
+mod psf_deconv;
 mod selection;
 mod stack;
 mod starless;
 mod stretch;
+mod tilt;
 mod wavelets;
 
 use darkroom_astro::*;
