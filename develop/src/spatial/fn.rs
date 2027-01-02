@@ -312,6 +312,595 @@ pub(crate) fn extreme_filter_plane(
     parallel_transpose(&filtered_t, h, w)
 }
 
+/// Downsample a 2D scalar plane by 2x using the separable 5-tap Burt-Adelson `[1, 4, 6, 4, 1] / 16` kernel.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major source plane of size `w * h`.
+/// - `usize` - Source width.
+/// - `usize` - Source height.
+///
+/// # Returns
+///
+/// - `(Vec<f32>, usize, usize)` - Downsampled plane and its `(new_w, new_h)` dimensions.
+pub(crate) fn pyramid_downsample(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let nw: usize = w.div_ceil(2);
+    let nh: usize = h.div_ceil(2);
+    if nw == 0 || nh == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let max_x: isize = (w - 1) as isize;
+    let max_y: isize = (h - 1) as isize;
+    let mut horiz: Vec<f32> = vec![0.0; nw * h];
+    horiz
+        .par_chunks_exact_mut(nw)
+        .enumerate()
+        .for_each(|(y, dst_row): (usize, &mut [f32])| {
+            let src_row: &[f32] = &src[y * w..(y + 1) * w];
+            for (x, slot) in dst_row.iter_mut().enumerate() {
+                let cx: isize = (x * 2) as isize;
+                let x0: usize = (cx - 2).clamp(0, max_x) as usize;
+                let x1: usize = (cx - 1).clamp(0, max_x) as usize;
+                let x2: usize = cx.clamp(0, max_x) as usize;
+                let x3: usize = (cx + 1).clamp(0, max_x) as usize;
+                let x4: usize = (cx + 2).clamp(0, max_x) as usize;
+                *slot = 0.0625 * (src_row[x0] + src_row[x4])
+                    + 0.25 * (src_row[x1] + src_row[x3])
+                    + 0.375 * src_row[x2];
+            }
+        });
+    let mut out: Vec<f32> = vec![0.0; nw * nh];
+    out.par_chunks_exact_mut(nw)
+        .enumerate()
+        .for_each(|(y, dst_row): (usize, &mut [f32])| {
+            let cy: isize = (y * 2) as isize;
+            let r0: &[f32] = &horiz[(cy - 2).clamp(0, max_y) as usize * nw..][..nw];
+            let r1: &[f32] = &horiz[(cy - 1).clamp(0, max_y) as usize * nw..][..nw];
+            let r2: &[f32] = &horiz[cy.clamp(0, max_y) as usize * nw..][..nw];
+            let r3: &[f32] = &horiz[(cy + 1).clamp(0, max_y) as usize * nw..][..nw];
+            let r4: &[f32] = &horiz[(cy + 2).clamp(0, max_y) as usize * nw..][..nw];
+            for x in 0..nw {
+                dst_row[x] = 0.0625 * (r0[x] + r4[x]) + 0.25 * (r1[x] + r3[x]) + 0.375 * r2[x];
+            }
+        });
+    (out, nw, nh)
+}
+
+/// Upsample a coarse 2D scalar plane to `(dst_w, dst_h)` using constant-preserving Burt-Adelson expansion.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major coarse plane of size `sw * sh`.
+/// - `usize` - Coarse width.
+/// - `usize` - Coarse height.
+/// - `usize` - Target width.
+/// - `usize` - Target height.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Upsampled plane of size `dst_w * dst_h`.
+pub(crate) fn pyramid_upsample(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let max_sx: isize = (sw - 1) as isize;
+    let max_sy: isize = (sh - 1) as isize;
+    let mut horiz: Vec<f32> = vec![0.0; dst_w * sh];
+    horiz
+        .par_chunks_exact_mut(dst_w)
+        .enumerate()
+        .for_each(|(y, dst_row): (usize, &mut [f32])| {
+            let src_row: &[f32] = &src[y * sw..(y + 1) * sw];
+            for (x, slot) in dst_row.iter_mut().enumerate() {
+                let k: isize = (x / 2) as isize;
+                if x.is_multiple_of(2) {
+                    let km: usize = (k - 1).clamp(0, max_sx) as usize;
+                    let k0: usize = k.clamp(0, max_sx) as usize;
+                    let kp: usize = (k + 1).clamp(0, max_sx) as usize;
+                    *slot = 0.125 * (src_row[km] + src_row[kp]) + 0.75 * src_row[k0];
+                } else {
+                    let k0: usize = k.clamp(0, max_sx) as usize;
+                    let kp: usize = (k + 1).clamp(0, max_sx) as usize;
+                    *slot = 0.5 * (src_row[k0] + src_row[kp]);
+                }
+            }
+        });
+    let mut out: Vec<f32> = vec![0.0; dst_w * dst_h];
+    out.par_chunks_exact_mut(dst_w)
+        .enumerate()
+        .for_each(|(y, dst_row): (usize, &mut [f32])| {
+            let k: isize = (y / 2) as isize;
+            if y.is_multiple_of(2) {
+                let rm: &[f32] = &horiz[(k - 1).clamp(0, max_sy) as usize * dst_w..][..dst_w];
+                let r0: &[f32] = &horiz[k.clamp(0, max_sy) as usize * dst_w..][..dst_w];
+                let rp: &[f32] = &horiz[(k + 1).clamp(0, max_sy) as usize * dst_w..][..dst_w];
+                for x in 0..dst_w {
+                    dst_row[x] = 0.125 * (rm[x] + rp[x]) + 0.75 * r0[x];
+                }
+            } else {
+                let r0: &[f32] = &horiz[k.clamp(0, max_sy) as usize * dst_w..][..dst_w];
+                let rp: &[f32] = &horiz[(k + 1).clamp(0, max_sy) as usize * dst_w..][..dst_w];
+                for x in 0..dst_w {
+                    dst_row[x] = 0.5 * (r0[x] + rp[x]);
+                }
+            }
+        });
+    out
+}
+
+/// Build a multi-scale Burt-Adelson Gaussian pyramid for a 2D scalar plane.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Base-level row-major scalar plane.
+/// - `usize` - Base width.
+/// - `usize` - Base height.
+/// - `usize` - Requested pyramid level count (`>= 1`).
+///
+/// # Returns
+///
+/// - `Vec<(Vec<f32>, usize, usize)>` - Pyramid levels from finest (`0`) to coarsest.
+pub(crate) fn build_gaussian_pyramid(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    levels: usize,
+) -> Vec<(Vec<f32>, usize, usize)> {
+    let target: usize = levels.max(1);
+    let mut pyr: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(target);
+    pyr.push((plane.to_vec(), w, h));
+    for _ in 1..target {
+        let (prev, pw, ph): &(Vec<f32>, usize, usize) = &pyr[pyr.len() - 1];
+        if *pw <= 4 || *ph <= 4 {
+            break;
+        }
+        pyr.push(pyramid_downsample(prev, *pw, *ph));
+    }
+    pyr
+}
+
+/// Build a multi-scale Burt-Adelson Laplacian pyramid for a 2D scalar plane.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Base-level row-major scalar plane.
+/// - `usize` - Base width.
+/// - `usize` - Base height.
+/// - `usize` - Requested pyramid level count (`>= 1`).
+///
+/// # Returns
+///
+/// - `Vec<(Vec<f32>, usize, usize)>` - Band-pass detail levels (`0..n-1`) and low-pass residual (`n-1`).
+pub(crate) fn build_laplacian_pyramid(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    levels: usize,
+) -> Vec<(Vec<f32>, usize, usize)> {
+    let gauss: Vec<(Vec<f32>, usize, usize)> = build_gaussian_pyramid(plane, w, h, levels);
+    let n: usize = gauss.len();
+    let mut lap: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(n);
+    for l in 0..n - 1 {
+        let (ref cur, cw, ch): (Vec<f32>, usize, usize) = gauss[l];
+        let (ref next, nw, nh): (Vec<f32>, usize, usize) = gauss[l + 1];
+        let up: Vec<f32> = pyramid_upsample(next, nw, nh, cw, ch);
+        let diff: Vec<f32> = cur
+            .par_iter()
+            .zip(up.par_iter())
+            .map(|(&a, &b): (&f32, &f32)| a - b)
+            .collect();
+        lap.push((diff, cw, ch));
+    }
+    lap.push(gauss[n - 1].clone());
+    lap
+}
+
+/// Collapse a Burt-Adelson Laplacian pyramid back into a full-resolution 2D scalar plane.
+///
+/// # Arguments
+///
+/// - `&[(Vec<f32>, usize, usize)]` - Laplacian pyramid levels from finest to coarsest.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Reconstructed full-resolution plane.
+pub(crate) fn collapse_laplacian_pyramid(pyr: &[(Vec<f32>, usize, usize)]) -> Vec<f32> {
+    if pyr.is_empty() {
+        return Vec::new();
+    }
+    let mut acc: Vec<f32> = pyr[pyr.len() - 1].0.clone();
+    let mut aw: usize = pyr[pyr.len() - 1].1;
+    let mut ah: usize = pyr[pyr.len() - 1].2;
+    for l in (0..pyr.len() - 1).rev() {
+        let (ref detail, dw, dh): (Vec<f32>, usize, usize) = pyr[l];
+        let up: Vec<f32> = pyramid_upsample(&acc, aw, ah, dw, dh);
+        acc = up
+            .par_iter()
+            .zip(detail.par_iter())
+            .map(|(&u, &d): (&f32, &f32)| u + d)
+            .collect();
+        aw = dw;
+        ah = dh;
+    }
+    acc
+}
+
+/// Blend multiple same-sized RGBA32F frames using normalized weight maps and Burt-Adelson multi-band Laplacian pyramids.
+///
+/// # Arguments
+///
+/// - `&[&Rgba32FImage]` - Input frames sharing identical dimensions.
+/// - `&[Vec<f32>]` - Per-frame weight maps normalized to sum to `1.0` at every pixel.
+/// - `usize` - Maximum pyramid levels (`1..=8`).
+/// - `&Rgba32FImage` - Reference image supplying the output alpha channel.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Halo-free multi-band blended linear RGBA32F image.
+pub(crate) fn multiband_blend_frames(
+    frames: &[&Rgba32FImage],
+    norm_weights: &[Vec<f32>],
+    max_levels: usize,
+    alpha_ref: &Rgba32FImage,
+) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = alpha_ref.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let n: usize = w * h;
+    let levels: usize = if w <= 2 || h <= 2 || max_levels <= 1 {
+        1
+    } else {
+        ((w.min(h) as f32).log2().floor() as usize).clamp(1, max_levels)
+    };
+    if levels <= 1 {
+        let mut out: Rgba32FImage = alpha_ref.clone();
+        out.as_mut().par_chunks_exact_mut(4).enumerate().for_each(
+            |(i, dst): (usize, &mut [f32])| {
+                let mut acc: [f32; 3] = [0.0; 3];
+                for (f_idx, frame) in frames.iter().enumerate() {
+                    let wt: f32 = norm_weights[f_idx][i];
+                    let raw: &[f32] = frame.as_raw();
+                    let base: usize = i * 4;
+                    acc[0] += raw[base] * wt;
+                    acc[1] += raw[base + 1] * wt;
+                    acc[2] += raw[base + 2] * wt;
+                }
+                dst[0] = finite_nonnegative(acc[0]);
+                dst[1] = finite_nonnegative(acc[1]);
+                dst[2] = finite_nonnegative(acc[2]);
+            },
+        );
+        return out;
+    }
+    let weight_pyrs: Vec<Vec<(Vec<f32>, usize, usize)>> = norm_weights
+        .iter()
+        .map(|wm: &Vec<f32>| build_gaussian_pyramid(wm, w, h, levels))
+        .collect();
+    let depth: usize = weight_pyrs[0].len();
+    let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut channel_max: [Vec<f32>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+    for c in 0..3 {
+        let mut acc_pyr: Vec<(Vec<f32>, usize, usize)> = weight_pyrs[0]
+            .iter()
+            .map(|(_, lw, lh): &(Vec<f32>, usize, usize)| (vec![0.0; lw * lh], *lw, *lh))
+            .collect();
+        let max_c: &mut Vec<f32> = &mut channel_max[c];
+        for (f_idx, frame) in frames.iter().enumerate() {
+            let raw: &[f32] = frame.as_raw();
+            max_c
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, slot): (usize, &mut f32)| {
+                    let v: f32 = finite_nonnegative(raw[i * 4 + c]);
+                    if v > *slot {
+                        *slot = v;
+                    }
+                });
+            let plane: Vec<f32> = (0..n)
+                .into_par_iter()
+                .map(|i: usize| {
+                    let v: f32 = finite_nonnegative(raw[i * 4 + c]);
+                    v / (0.25 + v)
+                })
+                .collect();
+            let lap: Vec<(Vec<f32>, usize, usize)> = build_laplacian_pyramid(&plane, w, h, depth);
+            for l in 0..depth {
+                let wt_lvl: &[f32] = &weight_pyrs[f_idx][l].0;
+                let lap_lvl: &[f32] = &lap[l].0;
+                acc_pyr[l]
+                    .0
+                    .par_iter_mut()
+                    .zip(wt_lvl.par_iter())
+                    .zip(lap_lvl.par_iter())
+                    .for_each(|((acc, &wt), &lv): ((&mut f32, &f32), &f32)| {
+                        *acc += wt * lv;
+                    });
+            }
+        }
+        channels[c] = collapse_laplacian_pyramid(&acc_pyr);
+    }
+    let ref_raw: &[f32] = alpha_ref.as_raw();
+    let mut out_raw: Vec<f32> = vec![0.0; n * 4];
+    out_raw
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(i, dst): (usize, &mut [f32])| {
+            for c in 0..3 {
+                let max_v: f64 = f64::from(channel_max[c][i]);
+                let max_y: f64 = max_v / (0.25 + max_v);
+                let y: f64 = f64::from(channels[c][i]).clamp(0.0, max_y);
+                let lin: f64 = if y >= 1.0 - 1.0e-7 {
+                    max_v
+                } else {
+                    (0.25 * y / (1.0 - y)).min(max_v)
+                };
+                dst[c] = finite_nonnegative(lin as f32);
+            }
+            dst[3] = ref_raw[i * 4 + 3];
+        });
+    Rgba32FImage::from_raw(w_u32, h_u32, out_raw).unwrap_or_else(|| alpha_ref.clone())
+}
+
+/// Bilinearly sample a 2D scalar plane at floating-point coordinates with edge clamping.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major scalar plane.
+/// - `usize` - Width.
+/// - `usize` - Height.
+/// - `f32` - X coordinate.
+/// - `f32` - Y coordinate.
+///
+/// # Returns
+///
+/// - `f32` - Bilinearly interpolated value.
+pub(crate) fn sample_plane_bilinear(plane: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let cx: f32 = x.clamp(0.0, (w - 1) as f32);
+    let cy: f32 = y.clamp(0.0, (h - 1) as f32);
+    let x0: usize = cx.floor() as usize;
+    let y0: usize = cy.floor() as usize;
+    let x1: usize = (x0 + 1).min(w - 1);
+    let y1: usize = (y0 + 1).min(h - 1);
+    let fx: f32 = cx - x0 as f32;
+    let fy: f32 = cy - y0 as f32;
+    let p00: f32 = plane[y0 * w + x0];
+    let p10: f32 = plane[y0 * w + x1];
+    let p01: f32 = plane[y1 * w + x0];
+    let p11: f32 = plane[y1 * w + x1];
+    let top: f32 = p00 + (p10 - p00) * fx;
+    let bot: f32 = p01 + (p11 - p01) * fx;
+    top + (bot - top) * fy
+}
+
+/// Estimate subpixel translation `(ox, oy)` aligning `mov_plane(x + ox, y + oy)` to `ref_plane(x, y)`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Reference scalar plane.
+/// - `&[f32]` - Moving scalar plane sharing dimensions.
+/// - `usize` - Width.
+/// - `usize` - Height.
+/// - `i32` - Maximum expected shift magnitude in pixels.
+///
+/// # Returns
+///
+/// - `(f32, f32)` - Subpixel sampling offset `(ox, oy)` mapping reference coordinates into moving coordinates.
+pub(crate) fn estimate_subpixel_shift(
+    ref_plane: &[f32],
+    mov_plane: &[f32],
+    w: usize,
+    h: usize,
+    max_shift: i32,
+) -> (f32, f32) {
+    if w < 8 || h < 8 {
+        return (0.0, 0.0);
+    }
+    let levels: usize = (((w.min(h) as f32 / 16.0).log2().floor() as usize) + 1).clamp(1, 4);
+    let ref_pyr: Vec<(Vec<f32>, usize, usize)> = build_gaussian_pyramid(ref_plane, w, h, levels);
+    let mov_pyr: Vec<(Vec<f32>, usize, usize)> = build_gaussian_pyramid(mov_plane, w, h, levels);
+    let depth: usize = ref_pyr.len().min(mov_pyr.len());
+    let mut ox: f32 = 0.0;
+    let mut oy: f32 = 0.0;
+    for l in (0..depth).rev() {
+        if l < depth - 1 {
+            ox *= 2.0;
+            oy *= 2.0;
+        }
+        let (ref rp, lw, lh): (Vec<f32>, usize, usize) = ref_pyr[l];
+        let mp: &[f32] = &mov_pyr[l].0;
+        let base_x: i32 = ox.round() as i32;
+        let base_y: i32 = oy.round() as i32;
+        let sr: i32 = if l == depth - 1 {
+            (max_shift >> l).clamp(2, 10)
+        } else {
+            2
+        };
+        let step: usize = (lw.max(lh) / 192).max(1);
+        let mut best_score: f64 = f64::NEG_INFINITY;
+        let mut best_ix: i32 = base_x;
+        let mut best_iy: i32 = base_y;
+        for dy in base_y - sr..=base_y + sr {
+            for dx in base_x - sr..=base_x + sr {
+                let x0: i32 = (0_i32).max(-dx).max(2);
+                let y0: i32 = (0_i32).max(-dy).max(2);
+                let x1: i32 = (lw as i32 - 2).min(lw as i32 - 2 - dx);
+                let y1: i32 = (lh as i32 - 2).min(lh as i32 - 2 - dy);
+                if x1 - x0 < 4 || y1 - y0 < 4 {
+                    continue;
+                }
+                let mut sum_a: f64 = 0.0;
+                let mut sum_b: f64 = 0.0;
+                let mut sum_aa: f64 = 0.0;
+                let mut sum_bb: f64 = 0.0;
+                let mut sum_ab: f64 = 0.0;
+                let mut cnt: f64 = 0.0;
+                let mut y: i32 = y0;
+                while y < y1 {
+                    let ry_off: usize = y as usize * lw;
+                    let my_off: usize = (y + dy) as usize * lw;
+                    let mut x: i32 = x0;
+                    while x < x1 {
+                        let a: f64 = f64::from(rp[ry_off + x as usize]);
+                        let b: f64 = f64::from(mp[my_off + (x + dx) as usize]);
+                        sum_a += a;
+                        sum_b += b;
+                        sum_aa += a * a;
+                        sum_bb += b * b;
+                        sum_ab += a * b;
+                        cnt += 1.0;
+                        x += step as i32;
+                    }
+                    y += step as i32;
+                }
+                if cnt < 16.0 {
+                    continue;
+                }
+                let va: f64 = (sum_aa - sum_a * sum_a / cnt).max(0.0);
+                let vb: f64 = (sum_bb - sum_b * sum_b / cnt).max(0.0);
+                let denom: f64 = (va * vb).sqrt();
+                let score: f64 = if denom > 1.0e-9 {
+                    (sum_ab - sum_a * sum_b / cnt) / denom
+                } else {
+                    0.0
+                };
+                if score > best_score {
+                    best_score = score;
+                    best_ix = dx;
+                    best_iy = dy;
+                }
+            }
+        }
+        ox = best_ix as f32;
+        oy = best_iy as f32;
+        let lim: f32 = ((max_shift >> l).max(2) + 2) as f32;
+        for _ in 0..6 {
+            let mut hxx: f64 = 1.0e-4;
+            let mut hxy: f64 = 0.0;
+            let mut hyy: f64 = 1.0e-4;
+            let mut bx: f64 = 0.0;
+            let mut by: f64 = 0.0;
+            let mut sum_diff: f64 = 0.0;
+            let mut cnt: f64 = 0.0;
+            let x_lo: usize = (2.0_f32.max(-ox + 2.0)).ceil() as usize;
+            let y_lo: usize = (2.0_f32.max(-oy + 2.0)).ceil() as usize;
+            let x_hi: usize = ((lw as f32 - 2.0).min(lw as f32 - 2.0 - ox))
+                .floor()
+                .max(0.0) as usize;
+            let y_hi: usize = ((lh as f32 - 2.0).min(lh as f32 - 2.0 - oy))
+                .floor()
+                .max(0.0) as usize;
+            if x_hi <= x_lo + 4 || y_hi <= y_lo + 4 {
+                break;
+            }
+            let mut y: usize = y_lo;
+            while y < y_hi {
+                let mut x: usize = x_lo;
+                while x < x_hi {
+                    let mv: f32 = sample_plane_bilinear(mp, lw, lh, x as f32 + ox, y as f32 + oy);
+                    sum_diff += f64::from(mv - rp[y * lw + x]);
+                    cnt += 1.0;
+                    x += step;
+                }
+                y += step;
+            }
+            let bias: f32 = if cnt > 0.0 {
+                (sum_diff / cnt) as f32
+            } else {
+                0.0
+            };
+            let huber: f64 = 0.06;
+            let mut y2: usize = y_lo;
+            while y2 < y_hi {
+                let mut x2: usize = x_lo;
+                while x2 < x_hi {
+                    let fx: f32 = x2 as f32 + ox;
+                    let fy: f32 = y2 as f32 + oy;
+                    let mv: f32 = sample_plane_bilinear(mp, lw, lh, fx, fy);
+                    let gx: f64 = f64::from(
+                        0.5 * (sample_plane_bilinear(mp, lw, lh, fx + 1.0, fy)
+                            - sample_plane_bilinear(mp, lw, lh, fx - 1.0, fy)),
+                    );
+                    let gy: f64 = f64::from(
+                        0.5 * (sample_plane_bilinear(mp, lw, lh, fx, fy + 1.0)
+                            - sample_plane_bilinear(mp, lw, lh, fx, fy - 1.0)),
+                    );
+                    let res: f64 = f64::from(mv - rp[y2 * lw + x2] - bias);
+                    let w_h: f64 = if res.abs() <= huber {
+                        1.0
+                    } else {
+                        huber / res.abs()
+                    };
+                    hxx += w_h * gx * gx;
+                    hxy += w_h * gx * gy;
+                    hyy += w_h * gy * gy;
+                    bx += w_h * gx * res;
+                    by += w_h * gy * res;
+                    x2 += step;
+                }
+                y2 += step;
+            }
+            let det: f64 = hxx * hyy - hxy * hxy;
+            if det.abs() <= 1.0e-12 {
+                break;
+            }
+            let du: f32 = (-(hyy * bx - hxy * by) / det).clamp(-0.75, 0.75) as f32;
+            let dv: f32 = (-(-hxy * bx + hxx * by) / det).clamp(-0.75, 0.75) as f32;
+            ox = (ox + du).clamp(-lim, lim);
+            oy = (oy + dv).clamp(-lim, lim);
+            if du.abs() < 1.0e-3 && dv.abs() < 1.0e-3 {
+                break;
+            }
+        }
+    }
+    (ox, oy)
+}
+
+/// Resample an RGBA32F image shifted by `(ox, oy)` using parallel bicubic interpolation.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source image.
+/// - `f32` - Horizontal sampling offset `ox` (samples `x + ox`).
+/// - `f32` - Vertical sampling offset `oy` (samples `y + oy`).
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Warped aligned image sharing dimensions.
+pub(crate) fn warp_image_shift(image: &Rgba32FImage, ox: f32, oy: f32) -> Rgba32FImage {
+    if ox.abs() < 1.0e-3 && oy.abs() < 1.0e-3 {
+        return image.clone();
+    }
+    let (w, h): (u32, u32) = image.dimensions();
+    let wu: usize = w as usize;
+    let max_x: f32 = (w.saturating_sub(1)) as f32;
+    let max_y: f32 = (h.saturating_sub(1)) as f32;
+    let mut raw: Vec<f32> = vec![0.0; wu * h as usize * 4];
+    raw.par_chunks_exact_mut(wu * 4)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let sy: f32 = (y as f32 + oy).clamp(0.0, max_y);
+            for x in 0..wu {
+                let sx: f32 = (x as f32 + ox).clamp(0.0, max_x);
+                let mut px: [f32; 4] =
+                    Resampler::sample(image, sx, sy, ResampleFilter::Bicubic, false);
+                if !px.iter().all(|v: &f32| v.is_finite()) {
+                    let nx: u32 = sx.round().clamp(0.0, max_x) as u32;
+                    let ny: u32 = sy.round().clamp(0.0, max_y) as u32;
+                    px = image.get_pixel(nx, ny).0;
+                }
+                let base: usize = x * 4;
+                row[base..base + 4].copy_from_slice(&px);
+            }
+        });
+    Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| image.clone())
+}
+
 /// Compute scale-adaptive local neighborhood radius from image dimensions.
 ///
 /// # Arguments

@@ -281,7 +281,7 @@ fn icc_s15_fixed16(value: f32) -> [u8; 4] {
 /// # Returns
 /// `Option<f32>` - Decoded floating-point number.
 fn read_icc_s15_fixed16(bytes: &[u8], offset: usize) -> Option<f32> {
-    let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
     Some((i32::from_be_bytes(raw) as f64 / 65536.0) as f32)
 }
 
@@ -477,7 +477,7 @@ fn parse_icc_trc_lut(tag: &[u8]) -> Option<Vec<f32>> {
             }
             return Some(lut);
         }
-        if tag.len() < 12 + count * 2 {
+        if count > 65_536 || tag.len() < 12_usize.checked_add(count.checked_mul(2)?)? {
             return None;
         }
         let mut table: Vec<f32> = Vec::with_capacity(count);
@@ -599,6 +599,233 @@ pub(crate) fn parse_icc_to_srgb(icc: &[u8]) -> Option<([[f32; 3]; 3], Vec<f32>)>
     Some((to_srgb, lut))
 }
 
+/// Convert a CIE XYZ triplet into CIE 1931 `(x, y)` chromaticity coordinates.
+///
+/// # Arguments
+/// - `[f32; 3]` - CIE XYZ tristimulus values.
+///
+/// # Returns
+/// `[f32; 2]` - `(x, y)` chromaticity coordinates, or `[0.0, 0.0]` when the sum is non-positive.
+fn xyz_to_xy(xyz: [f32; 3]) -> [f32; 2] {
+    let sum: f32 = xyz[0] + xyz[1] + xyz[2];
+    if !sum.is_finite() || sum <= 1.0e-6 {
+        return [0.0, 0.0];
+    }
+    [xyz[0] / sum, xyz[1] / sum]
+}
+
+/// Parse an ICC v2 `desc` or ICC v4 `mluc` tag payload into a UTF-8 description string.
+///
+/// # Arguments
+/// - `&[u8]` - Raw ICC `desc` tag payload bytes.
+///
+/// # Returns
+/// `Option<String>` - Trimmed profile description when validly encoded.
+fn parse_icc_description(tag: &[u8]) -> Option<String> {
+    if tag.len() < 12 {
+        return None;
+    }
+    let sig: &[u8] = &tag[0..4];
+    if sig == ICC_TAG_DESC {
+        let ascii_len: usize = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
+        if ascii_len == 0 || ascii_len > 4096 {
+            return None;
+        }
+        let raw: &[u8] = tag.get(12..12_usize.checked_add(ascii_len)?)?;
+        let trimmed: &[u8] = raw.split(|&b: &u8| b == 0).next().unwrap_or(raw);
+        let text: String = String::from_utf8_lossy(trimmed).trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        return Some(text);
+    }
+    if sig == ICC_TYPE_MLUC && tag.len() >= 28 {
+        let record_count: usize = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
+        if record_count == 0 {
+            return None;
+        }
+        let str_len: usize = u32::from_be_bytes(tag[20..24].try_into().ok()?) as usize;
+        let str_off: usize = u32::from_be_bytes(tag[24..28].try_into().ok()?) as usize;
+        if str_len == 0 || str_len > 8192 {
+            return None;
+        }
+        if !str_len.is_multiple_of(2) {
+            return None;
+        }
+        let raw: &[u8] = tag.get(str_off..str_off.checked_add(str_len)?)?;
+        let mut units: Vec<u16> = Vec::with_capacity(str_len / 2);
+        for chunk in raw.as_chunks::<2>().0 {
+            units.push(u16::from_be_bytes(*chunk));
+        }
+        let text: String = String::from_utf16_lossy(&units).trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        return Some(text);
+    }
+    None
+}
+
+/// Estimate the effective scalar gamma from an ICC `curv` or `para` transfer tag.
+///
+/// # Arguments
+/// - `&[u8]` - Raw ICC TRC tag payload bytes.
+///
+/// # Returns
+/// `Option<f32>` - Positive finite scalar gamma when determinable.
+fn parse_icc_trc_gamma(tag: &[u8]) -> Option<f32> {
+    if tag.len() < 12 {
+        return None;
+    }
+    let sig: &[u8] = &tag[0..4];
+    if sig == ICC_TYPE_CURV {
+        let count: usize = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
+        if count == 0 {
+            return Some(1.0);
+        }
+        if count == 1 {
+            let raw: u16 = u16::from_be_bytes(tag.get(12..14)?.try_into().ok()?);
+            return Some(f32::from(raw) / 256.0);
+        }
+        if count > 65_536 || tag.len() < 12_usize.checked_add(count.checked_mul(2)?)? {
+            return None;
+        }
+        let mid: usize = count / 2;
+        let x: f32 = mid as f32 / (count - 1) as f32;
+        let raw: u16 = u16::from_be_bytes(tag[12 + mid * 2..14 + mid * 2].try_into().ok()?);
+        let y: f32 = f32::from(raw) / 65_535.0;
+        if x > 0.05 && x < 0.95 && y > 1.0e-5 && y < 0.9999 {
+            let gamma: f32 = y.ln() / x.ln();
+            if gamma.is_finite() && gamma > 0.0 {
+                return Some(gamma);
+            }
+        }
+        return Some(1.0);
+    }
+    if sig == ICC_TYPE_PARA && tag.len() >= 16 {
+        let g: f32 = read_icc_s15_fixed16(tag, 12)?;
+        if g.is_finite() && g > 0.0 {
+            return Some(g);
+        }
+    }
+    None
+}
+
+/// Inspect an ICC v2/v4 profile returning its description, white point, CIE 1931 primaries, and TRC gamma.
+///
+/// # Arguments
+/// - `&[u8]` - Complete ICC profile byte slice.
+///
+/// # Returns
+/// `Result<IccProfileInfo, String>` - Parsed profile diagnostics or a validation error.
+pub(crate) fn inspect_icc_profile(icc: &[u8]) -> Result<IccProfileInfo, String> {
+    if icc.len() < 132 || icc.len() > MAX_INPUT_BYTES {
+        return Err(ICC_ERROR_INVALID.to_string());
+    }
+    if &icc[36..40] != ICC_MAGIC {
+        return Err(ICC_ERROR_INVALID.to_string());
+    }
+    let tag_count: usize = u32::from_be_bytes(
+        icc[128..132]
+            .try_into()
+            .map_err(|_| ICC_ERROR_INVALID.to_string())?,
+    ) as usize;
+    let table_end: usize = tag_count
+        .checked_mul(12)
+        .and_then(|v: usize| v.checked_add(132))
+        .ok_or_else(|| ICC_ERROR_INVALID.to_string())?;
+    if tag_count > 256 || table_end > icc.len() {
+        return Err(ICC_ERROR_INVALID.to_string());
+    }
+    let color_space: String = String::from_utf8_lossy(&icc[16..20]).trim().to_string();
+    let pcs: String = String::from_utf8_lossy(&icc[20..24]).trim().to_string();
+    let mut description: String = String::new();
+    let mut wtpt: [f32; 3] = ICC_D50_XYZ;
+    let mut r_xyz: Option<[f32; 3]> = None;
+    let mut g_xyz: Option<[f32; 3]> = None;
+    let mut b_xyz: Option<[f32; 3]> = None;
+    let mut trc_gamma: f32 = 1.0;
+    for i in 0..tag_count {
+        let base: usize = 132 + i * 12;
+        let sig: &[u8] = &icc[base..base + 4];
+        let offset: usize = u32::from_be_bytes(
+            icc[base + 4..base + 8]
+                .try_into()
+                .map_err(|_| ICC_ERROR_INVALID.to_string())?,
+        ) as usize;
+        let size: usize = u32::from_be_bytes(
+            icc[base + 8..base + 12]
+                .try_into()
+                .map_err(|_| ICC_ERROR_INVALID.to_string())?,
+        ) as usize;
+        let end: usize = offset
+            .checked_add(size)
+            .ok_or_else(|| ICC_ERROR_INVALID.to_string())?;
+        let slice: &[u8] = icc
+            .get(offset..end)
+            .ok_or_else(|| ICC_ERROR_INVALID.to_string())?;
+        if sig == ICC_TAG_DESC && description.is_empty() {
+            if let Some(parsed) = parse_icc_description(slice) {
+                description = parsed;
+            }
+        } else if [ICC_TAG_WTPT, ICC_TAG_RXYZ, ICC_TAG_GXYZ, ICC_TAG_BXYZ]
+            .iter()
+            .any(|tag: &&[u8; 4]| sig == *tag)
+            && slice.len() >= 20
+            && &slice[0..4] == ICC_PCS_XYZ
+        {
+            if let (Some(x), Some(y), Some(z)) = (
+                read_icc_s15_fixed16(slice, 8),
+                read_icc_s15_fixed16(slice, 12),
+                read_icc_s15_fixed16(slice, 16),
+            ) {
+                let xyz: [f32; 3] = [x, y, z];
+                if sig == ICC_TAG_WTPT {
+                    wtpt = xyz;
+                } else if sig == ICC_TAG_RXYZ {
+                    r_xyz = Some(xyz);
+                } else if sig == ICC_TAG_GXYZ {
+                    g_xyz = Some(xyz);
+                } else {
+                    b_xyz = Some(xyz);
+                }
+            }
+        } else if sig == ICC_TAG_RTRC
+            && let Some(gamma) = parse_icc_trc_gamma(slice)
+        {
+            trc_gamma = gamma;
+        }
+    }
+    let is_d50_wtpt: bool = (wtpt[0] - ICC_D50_XYZ[0]).abs() < 5.0e-3
+        && (wtpt[1] - ICC_D50_XYZ[1]).abs() < 5.0e-3
+        && (wtpt[2] - ICC_D50_XYZ[2]).abs() < 5.0e-3;
+    let target_wp: [f32; 3] = if is_d50_wtpt || wtpt[1] <= 1.0e-4 {
+        ICC_D65_XYZ
+    } else {
+        wtpt
+    };
+    let adapt: [[f32; 3]; 3] = ColorMath::bradford_adaptation_matrix(ICC_D50_XYZ, target_wp);
+    let red_xy: [f32; 2] = r_xyz
+        .map(|xyz: [f32; 3]| xyz_to_xy(icc_mat3_mul(adapt, xyz)))
+        .unwrap_or([0.0, 0.0]);
+    let green_xy: [f32; 2] = g_xyz
+        .map(|xyz: [f32; 3]| xyz_to_xy(icc_mat3_mul(adapt, xyz)))
+        .unwrap_or([0.0, 0.0]);
+    let blue_xy: [f32; 2] = b_xyz
+        .map(|xyz: [f32; 3]| xyz_to_xy(icc_mat3_mul(adapt, xyz)))
+        .unwrap_or([0.0, 0.0]);
+    Ok(IccProfileInfo {
+        description,
+        color_space,
+        pcs,
+        white_point_xyz: wtpt,
+        red_xy,
+        green_xy,
+        blue_xy,
+        trc_gamma,
+    })
+}
+
 /// Return whether a parsed Matrix-TRC ICC profile is equivalent to standard IEC sRGB.
 ///
 /// # Arguments
@@ -717,7 +944,7 @@ pub(crate) fn extract_tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
 /// # Returns
 /// `Option<u16>` - Decoded 16-bit integer if within bounds.
 fn read_tiff_u16(bytes: &[u8], off: usize, little: bool) -> Option<u16> {
-    let raw: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    let raw: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
     Some(if little {
         u16::from_le_bytes(raw)
     } else {
@@ -735,7 +962,7 @@ fn read_tiff_u16(bytes: &[u8], off: usize, little: bool) -> Option<u16> {
 /// # Returns
 /// `Option<u32>` - Decoded 32-bit integer if within bounds.
 fn read_tiff_u32(bytes: &[u8], off: usize, little: bool) -> Option<u32> {
-    let raw: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
     Some(if little {
         u32::from_le_bytes(raw)
     } else {

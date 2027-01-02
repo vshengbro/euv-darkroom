@@ -1628,3 +1628,529 @@ pub(crate) fn warp_homography_with_inverse(
     );
     Rgba32FImage::from_raw(width, height, raw).ok_or_else(|| ERROR_ZERO_TARGET.to_owned())
 }
+
+/// Check that all three RGB channels of an RGBA pixel are finite without branching.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - RGBA pixel sample.
+///
+/// # Returns
+///
+/// - `bool` - `true` when R, G, and B are finite.
+fn rgb_finite(px: [f32; 4]) -> bool {
+    px[0].abs() <= f32::MAX && px[1].abs() <= f32::MAX && px[2].abs() <= f32::MAX
+}
+
+/// Check that an RGBA pixel is completely finite with alpha in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - RGBA pixel sample.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all channels are finite and `0.0 <= alpha <= 1.0`.
+fn pixel_valid(px: [f32; 4]) -> bool {
+    let a: f32 = px[3];
+    rgb_finite(px) && a.abs() <= f32::MAX && (0.0..=1.0).contains(&a)
+}
+
+/// Compute the exact premultiplied-alpha area average over a rectangular `[x0..x1) x [y0..y1)` source block.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source pixels as row-major RGBA slice.
+/// - `usize` - Source image width in pixels.
+/// - `(usize, usize, usize, usize)` - Packed `(x0, x1, y0, y1)` source block bounds.
+///
+/// # Returns
+///
+/// - `([f32; 4], bool)` - Averaged straight-alpha RGBA pixel and validity flag for all sampled inputs.
+fn downscale_block_general(
+    src_px: &[[f32; 4]],
+    src_w: usize,
+    bounds: (usize, usize, usize, usize),
+) -> ([f32; 4], bool) {
+    let (x0, x1, y0, y1): (usize, usize, usize, usize) = bounds;
+    let mut r_sum: f64 = 0.0;
+    let mut g_sum: f64 = 0.0;
+    let mut b_sum: f64 = 0.0;
+    let mut a_sum: f64 = 0.0;
+    let mut count: f64 = 0.0;
+    let mut valid: bool = true;
+    for sy in y0..y1 {
+        let row_off: usize = sy * src_w;
+        for sx in x0..x1 {
+            let p: [f32; 4] = src_px[row_off + sx];
+            valid &= pixel_valid(p);
+            let a: f64 = f64::from(p[3]);
+            r_sum += f64::from(p[0]) * a;
+            g_sum += f64::from(p[1]) * a;
+            b_sum += f64::from(p[2]) * a;
+            a_sum += a;
+            count += 1.0;
+        }
+    }
+    let out_a: f32 = (a_sum / count) as f32;
+    let px: [f32; 4] = if a_sum > f64::from(ALPHA_EPSILON) {
+        [
+            (r_sum / a_sum) as f32,
+            (g_sum / a_sum) as f32,
+            (b_sum / a_sum) as f32,
+            out_a,
+        ]
+    } else {
+        [0.0; 4]
+    };
+    (px, valid)
+}
+
+/// Downscale one strip of output rows with fused pixel validation and 4-wide SIMD 2x2 opaque/premul fast paths.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Source RGBA pixels.
+/// - `(usize, usize, usize, usize)` - Packed `(src_w, src_h, dst_w, dst_h)`.
+/// - `usize` - Strip index in units of `DOWNSCALE_STRIP_ROWS`.
+/// - `&mut [[f32; 4]]` - Destination pixel strip.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every source pixel contributing to this strip passed validation.
+fn downscale_half_strip(
+    src_px: &[[f32; 4]],
+    dims: (usize, usize, usize, usize),
+    strip_idx: usize,
+    dst_strip: &mut [[f32; 4]],
+) -> bool {
+    let (src_w, src_h, dst_w, dst_h): (usize, usize, usize, usize) = dims;
+    let y_start: usize = strip_idx * DOWNSCALE_STRIP_ROWS;
+    let strip_rows: usize = dst_strip.len() / dst_w;
+    let even_w: usize = if src_w.is_multiple_of(2) {
+        dst_w
+    } else {
+        dst_w.saturating_sub(1)
+    };
+    let even_h: usize = if src_h.is_multiple_of(2) {
+        dst_h
+    } else {
+        dst_h.saturating_sub(1)
+    };
+    let mut ok: bool = true;
+    for local_y in 0..strip_rows {
+        let dy: usize = y_start + local_y;
+        let dst_row: &mut [[f32; 4]] = &mut dst_strip[local_y * dst_w..(local_y + 1) * dst_w];
+        if dy < even_h && src_w >= 2 {
+            let row0: &[[f32; 4]] = &src_px[(dy * 2) * src_w..(dy * 2 + 1) * src_w];
+            let row1: &[[f32; 4]] = &src_px[(dy * 2 + 1) * src_w..(dy * 2 + 2) * src_w];
+            let (dst_q, dst_rem): (&mut [[[f32; 4]; 4]], &mut [[f32; 4]]) =
+                dst_row[..even_w].as_chunks_mut::<4>();
+            let r0_pairs: &[[[f32; 4]; 8]] = row0[..even_w * 2].as_chunks::<8>().0;
+            let r1_pairs: &[[[f32; 4]; 8]] = row1[..even_w * 2].as_chunks::<8>().0;
+            for ((dq, s0), s1) in dst_q.iter_mut().zip(r0_pairs.iter()).zip(r1_pairs.iter()) {
+                let mut all_opaque: bool = true;
+                for lane in 0..8 {
+                    all_opaque &= s0[lane][3] == 1.0 && s1[lane][3] == 1.0;
+                }
+                if all_opaque {
+                    for k in 0..4 {
+                        let p00: [f32; 4] = s0[k * 2];
+                        let p01: [f32; 4] = s0[k * 2 + 1];
+                        let p10: [f32; 4] = s1[k * 2];
+                        let p11: [f32; 4] = s1[k * 2 + 1];
+                        ok &= rgb_finite(p00)
+                            && rgb_finite(p01)
+                            && rgb_finite(p10)
+                            && rgb_finite(p11);
+                        dq[k] = [
+                            0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
+                            0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
+                            0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
+                            1.0,
+                        ];
+                    }
+                } else {
+                    for k in 0..4 {
+                        let p00: [f32; 4] = s0[k * 2];
+                        let p01: [f32; 4] = s0[k * 2 + 1];
+                        let p10: [f32; 4] = s1[k * 2];
+                        let p11: [f32; 4] = s1[k * 2 + 1];
+                        ok &= pixel_valid(p00)
+                            && pixel_valid(p01)
+                            && pixel_valid(p10)
+                            && pixel_valid(p11);
+                        let a00: f32 = p00[3];
+                        let a01: f32 = p01[3];
+                        let a10: f32 = p10[3];
+                        let a11: f32 = p11[3];
+                        let a_sum: f32 = a00 + a01 + a10 + a11;
+                        let inv_a: f32 = if a_sum > ALPHA_EPSILON {
+                            1.0 / a_sum
+                        } else {
+                            0.0
+                        };
+                        dq[k] = [
+                            (p00[0] * a00 + p01[0] * a01 + p10[0] * a10 + p11[0] * a11) * inv_a,
+                            (p00[1] * a00 + p01[1] * a01 + p10[1] * a10 + p11[1] * a11) * inv_a,
+                            (p00[2] * a00 + p01[2] * a01 + p10[2] * a10 + p11[2] * a11) * inv_a,
+                            0.25 * a_sum,
+                        ];
+                    }
+                }
+            }
+            let rem_start: usize = dst_q.len() * 4;
+            for (offset, d_px) in dst_rem.iter_mut().enumerate() {
+                let sx: usize = (rem_start + offset) * 2;
+                let p00: [f32; 4] = row0[sx];
+                let p01: [f32; 4] = row0[sx + 1];
+                let p10: [f32; 4] = row1[sx];
+                let p11: [f32; 4] = row1[sx + 1];
+                ok &= pixel_valid(p00) && pixel_valid(p01) && pixel_valid(p10) && pixel_valid(p11);
+                let a00: f32 = p00[3];
+                let a01: f32 = p01[3];
+                let a10: f32 = p10[3];
+                let a11: f32 = p11[3];
+                let a_sum: f32 = a00 + a01 + a10 + a11;
+                let inv_a: f32 = if a_sum > ALPHA_EPSILON {
+                    1.0 / a_sum
+                } else {
+                    0.0
+                };
+                *d_px = [
+                    (p00[0] * a00 + p01[0] * a01 + p10[0] * a10 + p11[0] * a11) * inv_a,
+                    (p00[1] * a00 + p01[1] * a01 + p10[1] * a10 + p11[1] * a11) * inv_a,
+                    (p00[2] * a00 + p01[2] * a01 + p10[2] * a10 + p11[2] * a11) * inv_a,
+                    0.25 * a_sum,
+                ];
+            }
+            if even_w < dst_w {
+                let x0: usize = even_w * 2;
+                let (px, b_ok): ([f32; 4], bool) =
+                    downscale_block_general(src_px, src_w, (x0, src_w, dy * 2, dy * 2 + 2));
+                dst_row[even_w] = px;
+                ok &= b_ok;
+            }
+        } else {
+            let y0: usize = dy * 2;
+            let y1: usize = if dy + 1 == dst_h { src_h } else { y0 + 2 };
+            for (dx, d_px) in dst_row.iter_mut().enumerate() {
+                let x0: usize = dx * 2;
+                let x1: usize = if dx + 1 == dst_w { src_w } else { x0 + 2 };
+                let (px, b_ok): ([f32; 4], bool) =
+                    downscale_block_general(src_px, src_w, (x0, x1, y0, y1));
+                *d_px = px;
+                ok &= b_ok;
+            }
+        }
+    }
+    ok
+}
+
+/// Downscale an RGBA32F image by 2x along each dimension via fused-validation single-pass premultiplied mipmap averaging.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Source linear straight-alpha RGBA32F image.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Half-resolution mipmap image or validation error.
+pub(crate) fn downscale_half_rgba_inner(image: &Rgba32FImage) -> Result<Rgba32FImage, String> {
+    let src_w: usize = image.width() as usize;
+    let src_h: usize = image.height() as usize;
+    if src_w == 0 || src_h == 0 {
+        return Err(ERROR_ZERO_TARGET.to_owned());
+    }
+    let dst_w: usize = (src_w / 2).max(1);
+    let dst_h: usize = (src_h / 2).max(1);
+    let src_px: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let mut raw: Vec<f32> = vec![0.0; dst_w * dst_h * 4];
+    let dst_px: &mut [[f32; 4]] = raw.as_chunks_mut::<4>().0;
+    let strip_px: usize = DOWNSCALE_STRIP_ROWS * dst_w;
+    let dims: (usize, usize, usize, usize) = (src_w, src_h, dst_w, dst_h);
+    let all_valid: bool = if src_w * src_h >= DOWNSCALE_PAR_THRESHOLD {
+        dst_px
+            .par_chunks_mut(strip_px)
+            .enumerate()
+            .map(|(strip_idx, strip): (usize, &mut [[f32; 4]])| {
+                downscale_half_strip(src_px, dims, strip_idx, strip)
+            })
+            .reduce(|| true, |a: bool, b: bool| a && b)
+    } else {
+        dst_px.chunks_mut(strip_px).enumerate().all(
+            |(strip_idx, strip): (usize, &mut [[f32; 4]])| {
+                downscale_half_strip(src_px, dims, strip_idx, strip)
+            },
+        )
+    };
+    if !all_valid {
+        ImageMath::validate_rgba(image)?;
+    }
+    Rgba32FImage::from_raw(dst_w as u32, dst_h as u32, raw)
+        .ok_or_else(|| ERROR_ZERO_TARGET.to_owned())
+}
+
+/// Build precomputed 1D mesh interpolation taps (bilinear or linear-reflected Catmull-Rom) along one axis.
+///
+/// # Arguments
+///
+/// - `usize` - Image extent along this axis in pixels.
+/// - `usize` - Mesh vertex count along this axis (`>= 2`).
+/// - `bool` - Use reflected Catmull-Rom bicubic interpolation when `true` and `grid_len >= 4`, else bilinear.
+///
+/// # Returns
+///
+/// - `Vec<MeshTap1D>` - Per-pixel interpolation taps.
+fn build_mesh_taps_1d(extent: usize, grid_len: usize, use_bicubic: bool) -> Vec<MeshTap1D> {
+    let mut taps: Vec<MeshTap1D> = Vec::with_capacity(extent);
+    let denom: f32 = if extent > 1 { (extent - 1) as f32 } else { 1.0 };
+    let max_coord: f32 = (grid_len - 1) as f32;
+    let max_cell: usize = grid_len - 2;
+    let bicubic: bool = use_bicubic && grid_len >= 4;
+    for p in 0..extent {
+        let pos: f32 = if extent > 1 {
+            (p as f32 * max_coord) / denom
+        } else {
+            0.0
+        };
+        let cell: usize = (pos.floor() as usize).min(max_cell);
+        let t: f32 = pos - cell as f32;
+        if bicubic {
+            let t2: f32 = t * t;
+            let t3: f32 = t2 * t;
+            let w0: f32 = -0.5 * t + t2 - 0.5 * t3;
+            let w1: f32 = 1.0 - 2.5 * t2 + 1.5 * t3;
+            let w2: f32 = 0.5 * t + 2.0 * t2 - 1.5 * t3;
+            let w3: f32 = -0.5 * t2 + 0.5 * t3;
+            if cell == 0 {
+                taps.push(MeshTap1D {
+                    idx: [0, 1, 2, 0],
+                    w: [2.0 * w0 + w1, w2 - w0, w3, 0.0],
+                });
+            } else if cell == max_cell {
+                taps.push(MeshTap1D {
+                    idx: [cell - 1, cell, cell + 1, cell + 1],
+                    w: [w0, w1 - w3, w2 + 2.0 * w3, 0.0],
+                });
+            } else {
+                taps.push(MeshTap1D {
+                    idx: [cell - 1, cell, cell + 1, cell + 2],
+                    w: [w0, w1, w2, w3],
+                });
+            }
+        } else {
+            taps.push(MeshTap1D {
+                idx: [cell, cell + 1, 0, 0],
+                w: [1.0 - t, t, 0.0, 0.0],
+            });
+        }
+    }
+    taps
+}
+
+/// Evaluate one 1D mesh tap across a row of interpolated 2D displacement control points.
+///
+/// # Arguments
+///
+/// - `&[[f32; 2]]` - Interpolated horizontal displacement control row.
+/// - `MeshTap1D` - Precomputed 4-tap weights and indices.
+///
+/// # Returns
+///
+/// - `[f32; 2]` - Interpolated `[dx, dy]` displacement vector.
+fn eval_mesh_tap(ctrl: &[[f32; 2]], tap: MeshTap1D) -> [f32; 2] {
+    let p0: [f32; 2] = ctrl[tap.idx[0]];
+    let p1: [f32; 2] = ctrl[tap.idx[1]];
+    let p2: [f32; 2] = ctrl[tap.idx[2]];
+    let p3: [f32; 2] = ctrl[tap.idx[3]];
+    [
+        p0[0] * tap.w[0] + p1[0] * tap.w[1] + p2[0] * tap.w[2] + p3[0] * tap.w[3],
+        p0[1] * tap.w[0] + p1[1] * tap.w[1] + p2[1] * tap.w[2] + p3[1] * tap.w[3],
+    ]
+}
+
+/// Warp an image through a regular displacement-vector mesh grid using parallel separable field evaluation.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Validated source linear RGBA32F image.
+/// - `&[[f32; 2]]` - Row-major finite displacement grid (`len == grid_cols * grid_rows`).
+/// - `usize` - Grid column count (`>= 2`).
+/// - `usize` - Grid row count (`>= 2`).
+/// - `ResampleFilter` - Reconstruction kernel.
+/// - `bool` - Whether all source pixels have alpha equal to `1.0`.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Warped linear RGBA32F image or validation error.
+pub(crate) fn warp_mesh_grid_inner(
+    image: &Rgba32FImage,
+    displacements: &[[f32; 2]],
+    grid_cols: usize,
+    grid_rows: usize,
+    filter: ResampleFilter,
+    all_opaque: bool,
+) -> Result<Rgba32FImage, String> {
+    if grid_cols < 2
+        || grid_rows < 2
+        || grid_cols.checked_mul(grid_rows) != Some(displacements.len())
+    {
+        return Err(ERROR_INVALID_MESH_GRID.to_owned());
+    }
+    if displacements
+        .iter()
+        .any(|d: &[f32; 2]| !d[0].is_finite() || !d[1].is_finite())
+    {
+        return Err(ERROR_NON_FINITE_MESH.to_owned());
+    }
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let src_w: i32 = image.width() as i32;
+    let src_h: i32 = image.height() as i32;
+    let src_stride: usize = width * 4;
+    let src_raw: &[f32] = image.as_raw();
+    let dst_stride: usize = width * 4;
+    let use_bicubic: bool = filter == ResampleFilter::Bicubic || filter == ResampleFilter::Lanczos3;
+    let x_taps: Vec<MeshTap1D> = build_mesh_taps_1d(width, grid_cols, use_bicubic);
+    let y_taps: Vec<MeshTap1D> = build_mesh_taps_1d(height, grid_rows, use_bicubic);
+    let lut: &'static [f32; LANCZOS3_LUT_LEN] = lanczos3_lut();
+    let premul: Option<Vec<f32>> = if !all_opaque
+        && (filter == ResampleFilter::Bilinear || filter == ResampleFilter::Bicubic)
+    {
+        Some(premultiply_image_raw(image))
+    } else {
+        None
+    };
+    let premul_ref: Option<&[f32]> = premul.as_deref();
+    let mut raw: Vec<f32> = vec![0.0; height * dst_stride];
+    let strip_elems: usize = WARP_TILE_H * dst_stride;
+    raw.par_chunks_mut(strip_elems).enumerate().for_each(
+        |(strip_idx, strip): (usize, &mut [f32])| {
+            let y_start: usize = strip_idx * WARP_TILE_H;
+            let strip_rows: usize = strip.len() / dst_stride;
+            let mut row_ctrl: Vec<[f32; 2]> = vec![[0.0; 2]; grid_cols];
+            for local_y in 0..strip_rows {
+                let y: usize = y_start + local_y;
+                let yt: MeshTap1D = y_taps[y];
+                let r0: usize = yt.idx[0] * grid_cols;
+                let r1: usize = yt.idx[1] * grid_cols;
+                let r2: usize = yt.idx[2] * grid_cols;
+                let r3: usize = yt.idx[3] * grid_cols;
+                for gx in 0..grid_cols {
+                    let p0: [f32; 2] = displacements[r0 + gx];
+                    let p1: [f32; 2] = displacements[r1 + gx];
+                    let p2: [f32; 2] = displacements[r2 + gx];
+                    let p3: [f32; 2] = displacements[r3 + gx];
+                    row_ctrl[gx] = [
+                        p0[0] * yt.w[0] + p1[0] * yt.w[1] + p2[0] * yt.w[2] + p3[0] * yt.w[3],
+                        p0[1] * yt.w[0] + p1[1] * yt.w[1] + p2[1] * yt.w[2] + p3[1] * yt.w[3],
+                    ];
+                }
+                let fy: f32 = y as f32;
+                let row_off: usize = local_y * dst_stride;
+                match (filter, all_opaque, premul_ref) {
+                    (ResampleFilter::Nearest, _, _) => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let sx: f32 = dx as f32 + disp[0];
+                            let sy: f32 = fy + disp[1];
+                            let in_x: bool = sx >= -0.5 && sx <= src_w as f32 - 0.5;
+                            let in_y: bool = sy >= -0.5 && sy <= src_h as f32 - 0.5;
+                            if in_x && in_y {
+                                let ix: i32 = sx.round() as i32;
+                                let iy: i32 = sy.round() as i32;
+                                if ix >= 0 && ix < src_w && iy >= 0 && iy < src_h {
+                                    let s_idx: usize = iy as usize * src_stride + ix as usize * 4;
+                                    let d_idx: usize = row_off + dx * 4;
+                                    strip[d_idx..d_idx + 4]
+                                        .copy_from_slice(&src_raw[s_idx..s_idx + 4]);
+                                }
+                            }
+                        }
+                    }
+                    (ResampleFilter::Bilinear, true, _) => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let px: [f32; 4] = sample_bilinear_opaque_unit(
+                                src_raw,
+                                src_w,
+                                src_h,
+                                src_stride,
+                                dx as f32 + disp[0],
+                                fy + disp[1],
+                            );
+                            let d_idx: usize = row_off + dx * 4;
+                            strip[d_idx..d_idx + 4].copy_from_slice(&px);
+                        }
+                    }
+                    (ResampleFilter::Bilinear, false, Some(pbuf)) => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let px: [f32; 4] = sample_bilinear_premul_unit(
+                                pbuf,
+                                src_w,
+                                src_h,
+                                src_stride,
+                                dx as f32 + disp[0],
+                                fy + disp[1],
+                            );
+                            let d_idx: usize = row_off + dx * 4;
+                            strip[d_idx..d_idx + 4].copy_from_slice(&px);
+                        }
+                    }
+                    (ResampleFilter::Bicubic, true, _) => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let px: [f32; 4] = sample_bicubic_opaque_unit(
+                                image,
+                                src_raw,
+                                src_w,
+                                src_h,
+                                src_stride,
+                                dx as f32 + disp[0],
+                                fy + disp[1],
+                            );
+                            let d_idx: usize = row_off + dx * 4;
+                            strip[d_idx..d_idx + 4].copy_from_slice(&px);
+                        }
+                    }
+                    (ResampleFilter::Bicubic, false, Some(pbuf)) => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let px: [f32; 4] = sample_bicubic_premul_unit(
+                                image,
+                                pbuf,
+                                src_w,
+                                src_h,
+                                src_stride,
+                                dx as f32 + disp[0],
+                                fy + disp[1],
+                            );
+                            let d_idx: usize = row_off + dx * 4;
+                            strip[d_idx..d_idx + 4].copy_from_slice(&px);
+                        }
+                    }
+                    _ => {
+                        for (dx, &xt) in x_taps.iter().enumerate() {
+                            let disp: [f32; 2] = eval_mesh_tap(&row_ctrl, xt);
+                            let px: [f32; 4] = sample_pixel_scaled_fast(
+                                image,
+                                dx as f32 + disp[0],
+                                fy + disp[1],
+                                (1.0, 1.0),
+                                filter,
+                                false,
+                                lut,
+                            );
+                            let d_idx: usize = row_off + dx * 4;
+                            strip[d_idx..d_idx + 4].copy_from_slice(&px);
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Rgba32FImage::from_raw(image.width(), image.height(), raw)
+        .ok_or_else(|| ERROR_ZERO_TARGET.to_owned())
+}

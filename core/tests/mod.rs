@@ -1,5 +1,6 @@
 mod blend;
 mod color;
+mod math;
 mod resample;
 
 use {

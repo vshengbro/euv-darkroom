@@ -109,6 +109,16 @@ impl Document {
                 mask_feather: layer.get_mask_feather(),
                 mask_linked: layer.get_mask_linked(),
                 blend_if_config: layer.get_blend_if_config(),
+                shape: layer.get_shape().cloned(),
+                vector_mask: layer.get_vector_mask().cloned(),
+                text_layer: layer.get_text_layer().cloned(),
+                smart_object: layer
+                    .get_smart_object()
+                    .map(|so: &SmartObject| V4SmartObjectMeta {
+                        transform: so.get_transform(),
+                        resample_filter: resample_filter_id(so.get_resample_filter()),
+                        filters: so.get_filters().to_vec(),
+                    }),
             };
             let meta_json: Vec<u8> =
                 serde_json::to_vec(&meta).map_err(|_| ERROR_V4_METADATA.to_owned())?;
@@ -162,6 +172,48 @@ impl Document {
                 }
             }
         }
+        let smart_entries: Vec<(u32, &Rgba32FImage)> = state
+            .get_layers()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer): (usize, &Layer)| {
+                layer
+                    .get_smart_object()
+                    .map(|so: &SmartObject| (idx as u32, so.source_image()))
+            })
+            .collect();
+        if !smart_entries.is_empty() {
+            raw.extend_from_slice(V4_SMART_MAGIC);
+            push_u32(&mut raw, smart_entries.len() as u32);
+            for (layer_idx, src_img) in smart_entries {
+                let (sw, sh): (u32, u32) = src_img.dimensions();
+                push_u32(&mut raw, layer_idx);
+                push_u32(&mut raw, sw);
+                push_u32(&mut raw, sh);
+                let floats: &[f32] = src_img.as_raw();
+                raw.reserve(floats.len() * 4);
+                for &v in floats {
+                    raw.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        if !state.get_guides().is_empty()
+            || state.get_grid() != GridConfig::default()
+            || !state.get_artboards().is_empty()
+            || !state.get_slices().is_empty()
+        {
+            let layout: V4LayoutMeta = V4LayoutMeta {
+                guides: state.get_guides().to_vec(),
+                grid: state.get_grid(),
+                artboards: state.get_artboards().to_vec(),
+                slices: state.get_slices().to_vec(),
+            };
+            let ljson: Vec<u8> =
+                serde_json::to_vec(&layout).map_err(|_| ERROR_V4_METADATA.to_owned())?;
+            raw.extend_from_slice(V4_LAYOUT_MAGIC);
+            push_u32(&mut raw, ljson.len() as u32);
+            raw.extend_from_slice(&ljson);
+        }
         let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder
             .write_all(&raw)
@@ -189,14 +241,18 @@ impl Document {
     ///
     /// - `Result<Self, String>` - Decoded document or validation error.
     fn decode_v4(compressed: &[u8]) -> Result<Self, String> {
-        let decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
+        let mut decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(compressed);
         let mut raw: Vec<u8> = Vec::new();
         decoder
+            .by_ref()
             .take(MAX_PROJECT_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|_| ERROR_V4_DECOMPRESS.to_owned())?;
         if raw.len() > MAX_PROJECT_BYTES {
             return Err(ERROR_PROJECT_SIZE.into());
+        }
+        if decoder.total_in() as usize != compressed.len() {
+            return Err(ERROR_TRAILING_DATA.into());
         }
         let mut reader: Reader<'_> = Reader {
             bytes: &raw,
@@ -215,6 +271,7 @@ impl Document {
         }
         let selection_flag: bool = read_flag(&mut reader)?;
         let mut layers: Vec<Layer> = Vec::with_capacity(count as usize);
+        let mut smart_metas: Vec<Option<V4SmartObjectMeta>> = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let name: String = reader.string()?;
             validate_name(&name)?;
@@ -278,6 +335,21 @@ impl Document {
             if let Some(style) = meta.style.as_ref() {
                 style.validate()?;
             }
+            if let Some(shape) = meta.shape.as_ref() {
+                shape.validate()?;
+            }
+            if let Some(vm) = meta.vector_mask.as_ref() {
+                vm.validate()?;
+            }
+            if let Some(text) = meta.text_layer.as_ref() {
+                text.validate()?;
+            }
+            if let Some(sm) = meta.smart_object.as_ref() {
+                let _: ResampleFilter = resample_filter_from_id(sm.resample_filter)?;
+                for f in &sm.filters {
+                    f.validate()?;
+                }
+            }
             if pixel_count > reader.remaining() / 16 {
                 return Err(ERROR_TRUNCATED.into());
             }
@@ -289,6 +361,7 @@ impl Document {
             let image: Rgba32FImage = Rgba32FImage::from_raw(width, height, samples)
                 .ok_or_else(|| ERROR_IMAGE_PAYLOAD.to_string())?;
             validate_image(&image)?;
+            smart_metas.push(meta.smart_object);
             layers.push(Layer {
                 name,
                 visible,
@@ -310,6 +383,10 @@ impl Document {
                 group_id: meta.group_id,
                 adjustment: meta.adjustment,
                 style: meta.style,
+                shape: meta.shape,
+                vector_mask: meta.vector_mask,
+                text_layer: meta.text_layer,
+                smart_object: None,
             });
         }
         let selection: Option<Arc<[f32]>> = if selection_flag {
@@ -333,44 +410,117 @@ impl Document {
             channels.insert(ch_name, Arc::from(ch_vals));
         }
         let mut groups: Vec<LayerGroup> = Vec::new();
-        if reader.remaining() >= V4_GROUPS_MAGIC.len()
-            && &reader.get_bytes()[reader.get_offset()..reader.get_offset() + V4_GROUPS_MAGIC.len()]
-                == V4_GROUPS_MAGIC
-        {
-            let _: &[u8] = reader.take(V4_GROUPS_MAGIC.len())?;
-            let group_count: usize = reader.u32()? as usize;
-            if group_count > MAX_LAYERS {
-                return Err(ERROR_V4_METADATA.into());
-            }
-            groups.reserve(group_count);
-            for _ in 0..group_count {
-                let gmeta_len: usize = reader.u32()? as usize;
-                let gmeta_bytes: &[u8] = reader.take(gmeta_len)?;
-                let gmeta: V4GroupMeta = serde_json::from_slice(gmeta_bytes)
+        let mut guides: Vec<Guide> = Vec::new();
+        let mut grid: GridConfig = GridConfig::default();
+        let mut artboards: Vec<Artboard> = Vec::new();
+        let mut slices: Vec<Slice> = Vec::new();
+        while reader.remaining() >= 4 {
+            let tag: &[u8] = &reader.get_bytes()[reader.get_offset()..reader.get_offset() + 4];
+            if tag == V4_GROUPS_MAGIC {
+                let _: &[u8] = reader.take(V4_GROUPS_MAGIC.len())?;
+                let group_count: usize = reader.u32()? as usize;
+                if group_count > MAX_LAYERS {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                groups.reserve(group_count);
+                for _ in 0..group_count {
+                    let gmeta_len: usize = reader.u32()? as usize;
+                    let gmeta_bytes: &[u8] = reader.take(gmeta_len)?;
+                    let gmeta: V4GroupMeta = serde_json::from_slice(gmeta_bytes)
+                        .map_err(|_| ERROR_V4_METADATA.to_owned())?;
+                    let gmask: Option<Arc<[f32]>> = if gmeta.has_mask {
+                        Some(Arc::from(read_samples(
+                            &mut reader,
+                            pixel_count,
+                            ERROR_MASK_SAMPLE,
+                        )?))
+                    } else {
+                        None
+                    };
+                    groups.push(LayerGroup {
+                        id: gmeta.id,
+                        name: gmeta.name,
+                        parent_group_id: gmeta.parent_group_id,
+                        visible: gmeta.visible,
+                        expanded: gmeta.expanded,
+                        opacity: gmeta.opacity,
+                        blend: gmeta.blend,
+                        clipped: gmeta.clipped,
+                        mask: gmask,
+                        mask_enabled: gmeta.mask_enabled,
+                    });
+                }
+                validate_group_hierarchy(&groups)?;
+            } else if tag == V4_SMART_MAGIC {
+                let _: &[u8] = reader.take(V4_SMART_MAGIC.len())?;
+                let sm_count: usize = reader.u32()? as usize;
+                if sm_count > layers.len() {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                for _ in 0..sm_count {
+                    let layer_idx: usize = reader.u32()? as usize;
+                    let sw: u32 = reader.u32()?;
+                    let sh: u32 = reader.u32()?;
+                    let spixels: usize = project_pixel_count(sw, sh)?;
+                    if layer_idx >= layers.len() || spixels > reader.remaining() / 16 {
+                        return Err(ERROR_TRUNCATED.into());
+                    }
+                    let raw_bytes: &[u8] = reader.take(spixels * 16)?;
+                    let mut samples: Vec<f32> = Vec::with_capacity(spixels * 4);
+                    for chunk in raw_bytes.as_chunks::<4>().0 {
+                        samples.push(f32::from_bits(u32::from_le_bytes(*chunk)));
+                    }
+                    let src_img: Rgba32FImage = Rgba32FImage::from_raw(sw, sh, samples)
+                        .ok_or_else(|| ERROR_IMAGE_PAYLOAD.to_string())?;
+                    validate_image(&src_img)?;
+                    let Some(sm_meta) = smart_metas[layer_idx].take() else {
+                        return Err(ERROR_V4_METADATA.into());
+                    };
+                    let filter: ResampleFilter = resample_filter_from_id(sm_meta.resample_filter)?;
+                    let smart: SmartObject = SmartObject {
+                        source: Arc::new(src_img),
+                        transform: sm_meta.transform,
+                        resample_filter: filter,
+                        filters: sm_meta.filters,
+                    };
+                    smart.validate()?;
+                    layers[layer_idx].set_smart_object(Some(smart));
+                }
+            } else if tag == V4_LAYOUT_MAGIC {
+                let _: &[u8] = reader.take(V4_LAYOUT_MAGIC.len())?;
+                let ljson_len: usize = reader.u32()? as usize;
+                let ljson_bytes: &[u8] = reader.take(ljson_len)?;
+                let layout: V4LayoutMeta = serde_json::from_slice(ljson_bytes)
                     .map_err(|_| ERROR_V4_METADATA.to_owned())?;
-                let gmask: Option<Arc<[f32]>> = if gmeta.has_mask {
-                    Some(Arc::from(read_samples(
-                        &mut reader,
-                        pixel_count,
-                        ERROR_MASK_SAMPLE,
-                    )?))
-                } else {
-                    None
-                };
-                groups.push(LayerGroup {
-                    id: gmeta.id,
-                    name: gmeta.name,
-                    parent_group_id: gmeta.parent_group_id,
-                    visible: gmeta.visible,
-                    expanded: gmeta.expanded,
-                    opacity: gmeta.opacity,
-                    blend: gmeta.blend,
-                    clipped: gmeta.clipped,
-                    mask: gmask,
-                    mask_enabled: gmeta.mask_enabled,
-                });
+                if layout.guides.len() > MAX_GUIDES
+                    || layout.artboards.len() > MAX_ARTBOARDS
+                    || layout.slices.len() > MAX_SLICES
+                {
+                    return Err(ERROR_V4_METADATA.into());
+                }
+                for g in &layout.guides {
+                    g.validate()?;
+                }
+                layout.grid.validate()?;
+                for ab in &layout.artboards {
+                    ab.validate()?;
+                }
+                for sl in &layout.slices {
+                    sl.validate()?;
+                }
+                guides = layout.guides;
+                grid = layout.grid;
+                artboards = layout.artboards;
+                slices = layout.slices;
+            } else {
+                break;
             }
-            validate_group_hierarchy(&groups)?;
+        }
+        if smart_metas
+            .iter()
+            .any(|m: &Option<V4SmartObjectMeta>| m.is_some())
+        {
+            return Err(ERROR_V4_METADATA.into());
         }
         if reader.remaining() != 0 {
             return Err(ERROR_TRAILING_DATA.into());
@@ -381,6 +531,10 @@ impl Document {
             selection,
             channels,
             groups,
+            guides,
+            grid,
+            artboards,
+            slices,
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -531,6 +685,10 @@ impl Document {
                 group_id: None,
                 adjustment: None,
                 style: None,
+                shape: None,
+                vector_mask: None,
+                text_layer: None,
+                smart_object: None,
             });
         }
         let selection: Option<Arc<[f32]>> = if selection_flag == 1 {
@@ -551,6 +709,10 @@ impl Document {
             selection,
             channels: BTreeMap::new(),
             groups: Vec::new(),
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],

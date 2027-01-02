@@ -33,3 +33,5 @@ pub(crate) const ERR_STRING_TOO_SHORT: &str = "string length is below minLength"
 pub(crate) const ERR_NO_VARIANT_MATCH: &str = "does not match any allowed schema variant";
 pub(crate) const ERR_NON_FINITE: &str = "must be a finite number";
 pub(crate) const ERR_CONST_MISMATCH: &str = "expected constant value";
+pub(crate) const ERR_SCHEMA_DEPTH: &str = "argument nesting exceeds maximum schema depth";
+pub(crate) const MAX_SCHEMA_DEPTH: usize = 32;

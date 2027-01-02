@@ -81,33 +81,32 @@ impl Develop {
         if images.len() == 1 {
             return Ok((*first).clone());
         }
-        let weights: Vec<Vec<f32>> = images
+        let mut weights: Vec<Vec<f32>> = images
             .iter()
             .map(|image: &&Rgba32FImage| fusion_weights(image))
             .collect();
-        let mut output: Rgba32FImage = (*first).clone();
-        output
-            .as_mut()
-            .par_chunks_exact_mut(4)
-            .enumerate()
-            .for_each(|(index, pixel): (usize, &mut [f32])| {
-                let mut sums: [f32; 3] = [0.0; 3];
+        let pixel_count: usize = first.width() as usize * first.height() as usize;
+        let inv_sums: Vec<f32> = (0..pixel_count)
+            .into_par_iter()
+            .map(|i: usize| {
                 let mut total: f32 = 0.0;
-                for (image_index, image) in images.iter().enumerate() {
-                    let weight: f32 = weights[image_index][index];
-                    total += weight;
-                    for (channel, sum) in sums.iter_mut().enumerate() {
-                        *sum += image.as_raw()[index * 4 + channel] * weight;
-                    }
+                for map in &weights {
+                    total += map[i];
                 }
-                for (channel, value) in pixel.iter_mut().take(3).enumerate() {
-                    *value = if total > EPSILON {
-                        finite_nonnegative(sums[channel] / total)
-                    } else {
-                        0.0
-                    };
+                if total > EPSILON {
+                    1.0 / total
+                } else {
+                    1.0 / images.len() as f32
                 }
-            });
-        Ok(output)
+            })
+            .collect();
+        for map in &mut weights {
+            map.par_iter_mut()
+                .zip(inv_sums.par_iter())
+                .for_each(|(w, &inv): (&mut f32, &f32)| {
+                    *w *= inv;
+                });
+        }
+        Ok(multiband_blend_frames(images, &weights, 7, first))
     }
 }

@@ -676,6 +676,35 @@ impl VideoClip {
         )
     }
 
+    /// Creates a compound clip wrapping an embedded [`TimelineProject`].
+    ///
+    /// # Arguments
+    /// - `u64` - Unique clip identifier (or `0` to auto-allocate on insert).
+    /// - `String` - Compound clip display name.
+    /// - `TimelineProject` - Nested timeline sequence rendered recursively.
+    /// - `f64` - Timeline start position in seconds on the parent track.
+    ///
+    /// # Returns
+    /// - `Self` - Initialized nested timeline compound clip.
+    pub fn compound_clip(
+        id: u64,
+        name: String,
+        project: TimelineProject,
+        timeline_start_sec: f64,
+    ) -> Self {
+        let dur: f64 = project.duration_sec().max(0.1);
+        Self::with_kind(
+            id,
+            name,
+            ClipKind::NestedTimeline {
+                project: Box::new(project),
+            },
+            timeline_start_sec,
+            0.0,
+            dur,
+        )
+    }
+
     /// Creates a clip backed by an arbitrary [`ClipKind`].
     ///
     /// # Arguments
@@ -721,7 +750,26 @@ impl VideoClip {
             keyframes: BTreeMap::new(),
             speed_ramp: SpeedRamp::new(),
             retiming: RetimingMode::Nearest,
+            effects: Vec::new(),
+            proxy_path: None,
         }
+    }
+
+    /// Appends a composable [`VideoEffect`] to this clip's non-destructive effect stack.
+    ///
+    /// # Arguments
+    /// - `VideoEffect` - Video effect pass to append.
+    pub fn add_effect(&mut self, effect: VideoEffect) {
+        self.get_mut_effects().push(effect);
+    }
+
+    /// Returns the optional low-resolution proxy media path configured for this clip.
+    ///
+    /// # Returns
+    /// - `Option<&str>` - Proxy file path if configured.
+    pub fn proxy_path(&self) -> Option<&str> {
+        let Self { proxy_path, .. } = self;
+        proxy_path.as_deref()
     }
 
     /// Returns the optional frozen source timestamp.
@@ -1013,6 +1061,8 @@ impl TimelineProject {
                 effects: AudioEffects::standard_3band(),
             }],
             subtitle_tracks: Vec::new(),
+            markers: Vec::new(),
+            use_proxies: false,
         }
     }
 
@@ -2017,6 +2067,496 @@ impl VideoSession {
     pub fn scopes_at(&mut self, time_sec: f64) -> Result<ImageScopes, String> {
         let frame: Rgba32FImage = self.render_frame_at(time_sec)?;
         Ok(Develop::compute_scopes(&frame, 256, 128, 128))
+    }
+
+    /// Adds a timeline marker in sorted chronological order and records an undo snapshot.
+    ///
+    /// # Arguments
+    /// - `TimelineMarker` - Marker payload (`id == 0` allocates a new unique ID).
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Assigned marker ID or validation error.
+    pub fn add_marker(&mut self, mut marker: TimelineMarker) -> Result<u64, String> {
+        let valid: bool = marker.get_time_sec().is_finite()
+            && marker.get_time_sec() >= 0.0
+            && marker.get_duration_sec().is_finite()
+            && marker.get_duration_sec() >= 0.0;
+        if !valid {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        self.push_undo(UNDO_LABEL_MARKER);
+        if marker.get_id() == 0 {
+            let id: u64 = self.get_mut_project().allocate_id();
+            marker.set_id(id);
+        }
+        let assigned: u64 = marker.get_id();
+        let markers: &mut Vec<TimelineMarker> = self.get_mut_project().get_mut_markers();
+        markers.push(marker);
+        markers.sort_by(|a: &TimelineMarker, b: &TimelineMarker| {
+            a.get_time_sec().total_cmp(&b.get_time_sec())
+        });
+        Ok(assigned)
+    }
+
+    /// Mutates an existing timeline marker by ID while recording an undo snapshot.
+    ///
+    /// # Arguments
+    /// - `u64` - Target marker identifier.
+    /// - `F` - Mutation closure receiving `&mut TimelineMarker`.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or marker-not-found error.
+    pub fn update_marker<F>(&mut self, marker_id: u64, op: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut TimelineMarker),
+    {
+        if self.find_marker(marker_id).is_none() {
+            return Err(ERR_MARKER_NOT_FOUND.to_string());
+        }
+        self.push_undo(UNDO_LABEL_MARKER);
+        let markers: &mut Vec<TimelineMarker> = self.get_mut_project().get_mut_markers();
+        if let Some(m) = markers
+            .iter_mut()
+            .find(|m: &&mut TimelineMarker| m.get_id() == marker_id)
+        {
+            op(m);
+            markers.sort_by(|a: &TimelineMarker, b: &TimelineMarker| {
+                a.get_time_sec().total_cmp(&b.get_time_sec())
+            });
+            return Ok(());
+        }
+        Err(ERR_MARKER_NOT_FOUND.to_string())
+    }
+
+    /// Removes a timeline marker by ID while recording an undo snapshot.
+    ///
+    /// # Arguments
+    /// - `u64` - Target marker identifier.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or marker-not-found error.
+    pub fn remove_marker(&mut self, marker_id: u64) -> Result<(), String> {
+        let pos: usize = self
+            .get_project()
+            .get_markers()
+            .iter()
+            .position(|m: &TimelineMarker| m.get_id() == marker_id)
+            .ok_or_else(|| ERR_MARKER_NOT_FOUND.to_string())?;
+        self.push_undo(UNDO_LABEL_MARKER);
+        self.get_mut_project().get_mut_markers().remove(pos);
+        Ok(())
+    }
+
+    /// Finds an immutable reference to a timeline marker by ID.
+    ///
+    /// # Arguments
+    /// - `u64` - Marker identifier.
+    ///
+    /// # Returns
+    /// - `Option<&TimelineMarker>` - Matching marker if present.
+    pub fn find_marker(&self, marker_id: u64) -> Option<&TimelineMarker> {
+        self.get_project()
+            .get_markers()
+            .iter()
+            .find(|m: &&TimelineMarker| m.get_id() == marker_id)
+    }
+
+    /// Returns all timeline markers overlapping the inclusive time range `[start_sec, end_sec]`.
+    ///
+    /// # Arguments
+    /// - `f64` - Inclusive range start in seconds.
+    /// - `f64` - Inclusive range end in seconds.
+    ///
+    /// # Returns
+    /// - `Vec<&TimelineMarker>` - Matching markers in chronological order.
+    pub fn markers_in_range(&self, start_sec: f64, end_sec: f64) -> Vec<&TimelineMarker> {
+        let lo: f64 = start_sec.min(end_sec);
+        let hi: f64 = start_sec.max(end_sec);
+        self.get_project()
+            .get_markers()
+            .iter()
+            .filter(|m: &&TimelineMarker| {
+                let m_start: f64 = m.get_time_sec();
+                let m_end: f64 = m_start + m.get_duration_sec().max(0.0);
+                m_end >= lo && m_start <= hi
+            })
+            .collect()
+    }
+
+    /// Records a live non-destructive angle switch on a [`ClipKind::MultiCam`] clip at `timeline_sec`.
+    ///
+    /// # Arguments
+    /// - `u64` - Multicam clip identifier.
+    /// - `f64` - Timeline timestamp in seconds where the switch takes effect.
+    /// - `usize` - Zero-based target camera angle index.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or validation error.
+    pub fn switch_multicam_angle(
+        &mut self,
+        clip_id: u64,
+        timeline_sec: f64,
+        angle_index: usize,
+    ) -> Result<(), String> {
+        if !timeline_sec.is_finite() || timeline_sec < 0.0 {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let mut target_loc: Option<(usize, usize, f64)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    if track.get_locked() {
+                        return Err(ERR_TRACK_LOCKED.to_string());
+                    }
+                    let ClipKind::MultiCam { angles, .. } = clip.get_kind() else {
+                        return Err(ERR_INVALID_MULTICAM.to_string());
+                    };
+                    if angle_index >= angles.len() {
+                        return Err(ERR_INVALID_MULTICAM.to_string());
+                    }
+                    target_loc = Some((ti, ci, clip.get_timeline_start_sec()));
+                    break;
+                }
+            }
+        }
+        let (ti, ci, clip_start): (usize, usize, f64) =
+            target_loc.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        self.push_undo(UNDO_LABEL_MULTICAM);
+        let local_sec: f64 = (timeline_sec - clip_start).max(0.0);
+        let clip: &mut VideoClip =
+            &mut self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips()[ci];
+        if let ClipKind::MultiCam {
+            active_angle, cuts, ..
+        } = clip.get_mut_kind()
+        {
+            if local_sec <= 1.0e-6 {
+                *active_angle = angle_index;
+            }
+            if let Some(existing) = cuts
+                .iter_mut()
+                .find(|c: &&mut MultiCamCut| (c.get_time_sec() - local_sec).abs() < 1.0e-5)
+            {
+                existing.set_angle_index(angle_index);
+            } else {
+                cuts.push(MultiCamCut {
+                    time_sec: local_sec,
+                    angle_index,
+                });
+                cuts.sort_by(|a: &MultiCamCut, b: &MultiCamCut| {
+                    a.get_time_sec().total_cmp(&b.get_time_sec())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs an NLE slip edit shifting source in/out points equally while keeping timeline position and duration fixed.
+    ///
+    /// # Arguments
+    /// - `u64` - Clip identifier.
+    /// - `f64` - Source time offset in seconds.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or validation error.
+    pub fn slip_clip(&mut self, clip_id: u64, delta_source_sec: f64) -> Result<(), String> {
+        if !delta_source_sec.is_finite() {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let clip: &VideoClip = self
+            .find_clip(clip_id)
+            .ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        let new_in: f64 = clip.get_source_in_sec() + delta_source_sec;
+        let new_out: f64 = clip.get_source_out_sec() + delta_source_sec;
+        if new_in < 0.0 || new_out <= new_in {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        self.mutate_clip(clip_id, |c: &mut VideoClip| {
+            c.set_source_in_sec(new_in).set_source_out_sec(new_out);
+        })
+    }
+
+    /// Performs an NLE slide edit shifting a clip in time while trimming adjacent preceding and following clips to keep them flush.
+    ///
+    /// # Arguments
+    /// - `u64` - Target clip identifier.
+    /// - `f64` - Timeline displacement in seconds.
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or validation error.
+    pub fn slide_clip(&mut self, clip_id: u64, delta_timeline_sec: f64) -> Result<(), String> {
+        if !delta_timeline_sec.is_finite() {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        let track: &VideoTrack = &self.get_project().get_video_tracks()[ti];
+        if track.get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        let clips: &[VideoClip] = track.get_clips();
+        let cur: &VideoClip = &clips[ci];
+        let cur_start: f64 = cur.get_timeline_start_sec();
+        let cur_dur: f64 = cur.timeline_duration_sec();
+        let cur_end: f64 = cur_start + cur_dur;
+        let new_start: f64 = cur_start + delta_timeline_sec;
+        let new_end: f64 = new_start + cur_dur;
+        if new_start < 0.0 {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let prev_update: Option<f64> = if ci > 0 {
+            let prev: &VideoClip = &clips[ci - 1];
+            let prev_end: f64 = prev.timeline_end_sec();
+            let adjacent: bool = (prev_end - cur_start).abs() < 1.0e-4 || prev_end > new_start;
+            if adjacent {
+                let speed: f64 = prev.get_speed().clamp(0.1, 16.0);
+                let d_tl: f64 = new_start - prev_end;
+                let next_out: f64 = prev.get_source_out_sec() + d_tl * speed;
+                if next_out <= prev.get_source_in_sec() + 1.0e-4 {
+                    return Err(ERR_INVALID_RANGE.to_string());
+                }
+                Some(next_out)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let next_update: Option<(f64, f64)> = if ci + 1 < clips.len() {
+            let next: &VideoClip = &clips[ci + 1];
+            let next_start: f64 = next.get_timeline_start_sec();
+            let adjacent: bool = (next_start - cur_end).abs() < 1.0e-4 || next_start < new_end;
+            if adjacent {
+                let speed: f64 = next.get_speed().clamp(0.1, 16.0);
+                let d_tl: f64 = new_end - next_start;
+                let next_in: f64 = next.get_source_in_sec() + d_tl * speed;
+                if next_in < 0.0 || next_in >= next.get_source_out_sec() - 1.0e-4 {
+                    return Err(ERR_INVALID_RANGE.to_string());
+                }
+                Some((new_end, next_in))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.push_undo(UNDO_LABEL_TRIM);
+        let mut_clips: &mut Vec<VideoClip> =
+            self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+        if let Some(prev_out) = prev_update {
+            mut_clips[ci - 1].set_source_out_sec(prev_out);
+        }
+        mut_clips[ci].set_timeline_start_sec(new_start);
+        if let Some((next_start, next_in)) = next_update {
+            mut_clips[ci + 1]
+                .set_timeline_start_sec(next_start)
+                .set_source_in_sec(next_in);
+        }
+        Ok(())
+    }
+
+    /// Performs an NLE roll edit moving the edit boundary between two clips on the same track by `delta_sec`.
+    ///
+    /// # Arguments
+    /// - `u64` - Outgoing left clip identifier.
+    /// - `u64` - Incoming right clip identifier on the same track.
+    /// - `f64` - Edit-point displacement in seconds (negative pulls boundary earlier, positive pushes later).
+    ///
+    /// # Returns
+    /// - `Result<(), String>` - Success or validation error.
+    pub fn roll_edit(
+        &mut self,
+        left_clip_id: u64,
+        right_clip_id: u64,
+        delta_sec: f64,
+    ) -> Result<(), String> {
+        if !delta_sec.is_finite() || left_clip_id == right_clip_id {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let mut found: Option<(usize, usize, usize)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            let l_pos: Option<usize> = track
+                .get_clips()
+                .iter()
+                .position(|c: &VideoClip| c.get_id() == left_clip_id);
+            let r_pos: Option<usize> = track
+                .get_clips()
+                .iter()
+                .position(|c: &VideoClip| c.get_id() == right_clip_id);
+            if let (Some(li), Some(ri)) = (l_pos, r_pos) {
+                found = Some((ti, li, ri));
+                break;
+            }
+        }
+        let (ti, li, ri): (usize, usize, usize) =
+            found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        let track: &VideoTrack = &self.get_project().get_video_tracks()[ti];
+        if track.get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        let left: &VideoClip = &track.get_clips()[li];
+        let right: &VideoClip = &track.get_clips()[ri];
+        let l_speed: f64 = left.get_speed().clamp(0.1, 16.0);
+        let r_speed: f64 = right.get_speed().clamp(0.1, 16.0);
+        let new_left_out: f64 = left.get_source_out_sec() + delta_sec * l_speed;
+        let new_right_start: f64 = right.get_timeline_start_sec() + delta_sec;
+        let new_right_in: f64 = right.get_source_in_sec() + delta_sec * r_speed;
+        let valid: bool = new_left_out > left.get_source_in_sec() + 1.0e-4
+            && new_right_start >= 0.0
+            && new_right_in >= 0.0
+            && new_right_in < right.get_source_out_sec() - 1.0e-4;
+        if !valid {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        self.push_undo(UNDO_LABEL_TRIM);
+        let mut_clips: &mut Vec<VideoClip> =
+            self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+        mut_clips[li].set_source_out_sec(new_left_out);
+        mut_clips[ri]
+            .set_timeline_start_sec(new_right_start)
+            .set_source_in_sec(new_right_in);
+        Ok(())
+    }
+
+    /// Inserts a video clip at its timeline start position while rippling subsequent clips later on the track.
+    ///
+    /// # Arguments
+    /// - `u64` - Target video track identifier.
+    /// - `VideoClip` - Clip to insert (`id == 0` allocates a new unique ID).
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Assigned clip identifier or validation error.
+    pub fn ripple_insert_clip(
+        &mut self,
+        track_id: u64,
+        mut clip: VideoClip,
+    ) -> Result<u64, String> {
+        let valid: bool = clip.get_source_out_sec() > clip.get_source_in_sec()
+            && clip.get_speed().is_finite()
+            && clip.get_speed() >= 0.1
+            && clip.get_speed() <= 16.0
+            && clip.get_timeline_start_sec().is_finite()
+            && clip.get_timeline_start_sec() >= 0.0;
+        if !valid {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let ti: usize = self
+            .get_project()
+            .get_video_tracks()
+            .iter()
+            .position(|t: &VideoTrack| t.get_id() == track_id)
+            .ok_or_else(|| ERR_TRACK_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        self.push_undo(UNDO_LABEL_TRIM);
+        if clip.get_id() == 0 {
+            let id: u64 = self.get_mut_project().allocate_id();
+            clip.set_id(id);
+        }
+        let assigned: u64 = clip.get_id();
+        let insert_t: f64 = clip.get_timeline_start_sec();
+        let insert_dur: f64 = clip.timeline_duration_sec();
+        let straddle_idx: Option<usize> = self.get_project().get_video_tracks()[ti]
+            .get_clips()
+            .iter()
+            .position(|c: &VideoClip| {
+                c.get_timeline_start_sec() < insert_t - 1.0e-5
+                    && c.timeline_end_sec() > insert_t + 1.0e-5
+            });
+        if let Some(ci) = straddle_idx {
+            let right_id: u64 = self.get_mut_project().allocate_id();
+            let orig: VideoClip = self.get_project().get_video_tracks()[ti].get_clips()[ci].clone();
+            let local_split: f64 = insert_t - orig.get_timeline_start_sec();
+            let delta_src: f64 = if orig.get_speed_ramp().is_empty() {
+                local_split * orig.get_speed().clamp(0.1, 16.0)
+            } else {
+                orig.get_speed_ramp()
+                    .integrate_source_offset(local_split, orig.get_speed())
+            };
+            let mut left_half: VideoClip = orig.clone();
+            let mut right_half: VideoClip = orig.clone();
+            right_half.set_id(right_id).set_timeline_start_sec(insert_t);
+            if orig.get_reversed() {
+                let cut: f64 =
+                    (orig.get_source_out_sec() - delta_src).max(orig.get_source_in_sec());
+                left_half.set_source_in_sec(cut);
+                right_half.set_source_out_sec(cut);
+            } else {
+                let cut: f64 =
+                    (orig.get_source_in_sec() + delta_src).min(orig.get_source_out_sec());
+                left_half.set_source_out_sec(cut);
+                right_half.set_source_in_sec(cut);
+            }
+            let clips: &mut Vec<VideoClip> =
+                self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+            clips[ci] = left_half;
+            clips.insert(ci + 1, right_half);
+        }
+        let clips: &mut Vec<VideoClip> =
+            self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+        for existing in clips.iter_mut() {
+            if existing.get_timeline_start_sec() >= insert_t - 1.0e-5 {
+                let shifted: f64 = existing.get_timeline_start_sec() + insert_dur;
+                existing.set_timeline_start_sec(shifted);
+            }
+        }
+        clips.push(clip);
+        clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+            a.get_timeline_start_sec()
+                .total_cmp(&b.get_timeline_start_sec())
+        });
+        Ok(assigned)
+    }
+}
+
+/// Inherent implementation of [`MultiCamAngle`].
+impl MultiCamAngle {
+    /// Creates a new camera angle entry for a [`ClipKind::MultiCam`] clip.
+    ///
+    /// # Arguments
+    /// - `String` - Human-readable camera label.
+    /// - `ClipKind` - Media payload for this angle.
+    /// - `f64` - Synchronization offset in seconds.
+    ///
+    /// # Returns
+    /// - `Self` - Initialized camera angle.
+    pub fn new(name: String, kind: ClipKind, sync_offset_sec: f64) -> Self {
+        Self {
+            name,
+            kind,
+            sync_offset_sec,
+        }
+    }
+}
+
+/// Inherent implementation of [`TimelineMarker`].
+impl TimelineMarker {
+    /// Creates a new point timeline marker with default cyan display tag.
+    ///
+    /// # Arguments
+    /// - `u64` - Unique marker identifier (`0` to auto-allocate on insert).
+    /// - `f64` - Timeline timestamp in seconds.
+    /// - `String` - Marker title or label.
+    ///
+    /// # Returns
+    /// - `Self` - Initialized point marker.
+    pub fn new(id: u64, time_sec: f64, name: String) -> Self {
+        Self {
+            id,
+            time_sec: time_sec.max(0.0),
+            duration_sec: 0.0,
+            name,
+            comment: String::new(),
+            color: [0.2, 0.75, 1.0, 1.0],
+        }
     }
 }
 

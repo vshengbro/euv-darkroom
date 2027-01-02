@@ -23,6 +23,8 @@ pub(crate) struct PreparedLayer {
     pub(crate) curves: Option<[Tone; 4]>,
     /// Region-cropped feathered mask when `mask_feather > 0`, empty otherwise.
     pub(crate) feathered_mask: Option<Vec<f32>>,
+    /// Region-cropped rasterized vector mask when an enabled [`VectorMask`] exists.
+    pub(crate) vector_mask: Option<Vec<f32>>,
     /// Resolved Blend-If configuration (`None` when identity/absent).
     pub(crate) blend_if: Option<BlendIfConfig>,
     /// Precomputed whether this layer's style is active.
@@ -338,6 +340,109 @@ pub struct Layer {
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) style: Option<LayerStyle>,
+    /// Optional non-destructive vector shape metadata.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) shape: Option<ShapeLayer>,
+    /// Optional non-destructive resolution-independent vector mask.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) vector_mask: Option<VectorMask>,
+    /// Optional editable typography specification.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) text_layer: Option<TextLayerData>,
+    /// Optional non-destructive Smart Object source, cumulative transform, and filter stack.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) smart_object: Option<SmartObject>,
+}
+
+/// Horizontal or vertical document alignment guide line.
+#[derive(Clone, Copy, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct Guide {
+    /// Horizontal or vertical orientation.
+    #[get(type(copy))]
+    pub(crate) orientation: GuideOrientation,
+    /// Guide coordinate in document pixels.
+    #[get(type(copy))]
+    pub(crate) position: f32,
+    /// Display linear RGBA color.
+    #[get(type(copy))]
+    pub(crate) color: [f32; 4],
+}
+
+/// Non-printing document grid overlay specification.
+#[derive(Clone, Copy, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct GridConfig {
+    /// Whether the grid overlay is visible.
+    #[get(type(copy))]
+    pub(crate) enabled: bool,
+    /// Major gridline spacing in document pixels (`1..=4096`).
+    #[get(type(copy))]
+    pub(crate) spacing: f32,
+    /// Number of subdivisions per major grid cell (`1..=64`).
+    #[get(type(copy))]
+    pub(crate) subdivisions: u32,
+    /// Gridline display linear RGBA color.
+    #[get(type(copy))]
+    pub(crate) color: [f32; 4],
+}
+
+/// Named artboard frame inside a multi-artboard document canvas.
+#[derive(Clone, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct Artboard {
+    /// Unique positive artboard identifier.
+    #[get(type(copy))]
+    pub(crate) id: u32,
+    /// Human-readable artboard name.
+    #[get(skip)]
+    pub(crate) name: String,
+    /// Left origin coordinate in document pixels.
+    #[get(type(copy))]
+    pub(crate) x: i32,
+    /// Top origin coordinate in document pixels.
+    #[get(type(copy))]
+    pub(crate) y: i32,
+    /// Positive artboard width in pixels.
+    #[get(type(copy))]
+    pub(crate) width: u32,
+    /// Positive artboard height in pixels.
+    #[get(type(copy))]
+    pub(crate) height: u32,
+    /// Optional linear RGBA artboard matte color.
+    #[get(type(copy))]
+    pub(crate) background: Option<[f32; 4]>,
+}
+
+/// Rectangular web/asset export slice region attached to a document.
+#[derive(Clone, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct Slice {
+    /// Unique positive slice identifier.
+    #[get(type(copy))]
+    pub(crate) id: u32,
+    /// Human-readable slice label.
+    #[get(skip)]
+    pub(crate) name: String,
+    /// Left origin coordinate in pixels.
+    #[get(type(copy))]
+    pub(crate) x: u32,
+    /// Top origin coordinate in pixels.
+    #[get(type(copy))]
+    pub(crate) y: u32,
+    /// Positive slice width in pixels.
+    #[get(type(copy))]
+    pub(crate) width: u32,
+    /// Positive slice height in pixels.
+    #[get(type(copy))]
+    pub(crate) height: u32,
+    /// Optional destination URL metadata for web export.
+    #[get(skip)]
+    pub(crate) url: String,
 }
 
 /// An immutable document snapshot containing layers and selection coverage.
@@ -368,6 +473,26 @@ pub(crate) struct State {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) groups: Vec<LayerGroup>,
+    /// Document layout alignment guides.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) guides: Vec<Guide>,
+    /// Document grid overlay configuration.
+    #[get(pub(crate), type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) grid: GridConfig,
+    /// Multi-artboard frame definitions.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) artboards: Vec<Artboard>,
+    /// Rectangular asset export slices.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) slices: Vec<Slice>,
 }
 
 /// Bounded undo and redo state snapshots.

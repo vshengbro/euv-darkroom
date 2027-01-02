@@ -1,0 +1,102 @@
+use super::*;
+
+/// Composable non-destructive video effect applied in linear RGBA32F color space.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum VideoEffect {
+    /// Separable O(1)-per-pixel 3-pass Gaussian blur approximating sigma equal to `radius`.
+    GaussianBlur {
+        /// Blur sigma/radius in output pixels (`0.0..=128.0`).
+        radius: f32,
+    },
+    /// Directional linear motion blur along `angle_deg`.
+    MotionBlur {
+        /// Motion direction angle in degrees (`0.0` = horizontal).
+        angle_deg: f32,
+        /// Total blur trail length in output pixels.
+        distance_px: f32,
+        /// Number of tap samples along the trail (`2..=64`).
+        samples: u32,
+    },
+    /// Radial zoom or rotational spin blur anchored at `(center_x, center_y)`.
+    RadialBlur {
+        /// Normalized horizontal center in `0..=1`.
+        center_x: f32,
+        /// Normalized vertical center in `0..=1`.
+        center_y: f32,
+        /// Zoom pull fraction or spin angle in radians.
+        strength: f32,
+        /// When true applies rotational spin blur; when false applies zoom blur.
+        spin: bool,
+        /// Number of tap samples (`2..=64`).
+        samples: u32,
+    },
+    /// Half-resolution bright-pass optical highlight bloom.
+    Bloom {
+        /// Linear luminance threshold above which highlights emit glow.
+        threshold: f32,
+        /// Glow spread radius in output pixels.
+        radius: f32,
+        /// Additive bloom gain multiplier.
+        intensity: f32,
+    },
+    /// Warm film-emulsion red/amber halation scatter around bright highlights.
+    Halation {
+        /// Linear luminance threshold above which halation scatters.
+        threshold: f32,
+        /// Scatter radius in output pixels.
+        radius: f32,
+        /// Additive halation gain multiplier.
+        intensity: f32,
+        /// Warmth tint factor in `0..=1` biasing red over blue.
+        warmth: f32,
+    },
+    /// Smooth optical edge darkening or brightening vignette.
+    Vignette {
+        /// Darkening strength (`> 0`) or brightening strength (`< 0`) in `-1..=1`.
+        amount: f32,
+        /// Normalized radius midpoint in `0..=1` where falloff is centered.
+        midpoint: f32,
+        /// Transition softness width in `0..=1`.
+        feather: f32,
+        /// Shape roundness blending box (`0.0`) to circular (`1.0`).
+        roundness: f32,
+    },
+    /// Lateral or radial RGB chromatic aberration channel dispersion.
+    ChromaticAberration {
+        /// Channel dispersion strength (`-0.5..=0.5`).
+        strength: f32,
+        /// When true scales dispersion radially from frame center; otherwise shifts horizontally.
+        radial: bool,
+    },
+    /// Brown-Conrady radial barrel (`k1 > 0`) or pincushion (`k1 < 0`) lens distortion.
+    LensDistortion {
+        /// Primary quadratic radial distortion coefficient.
+        k1: f32,
+        /// Secondary quartic radial distortion coefficient.
+        k2: f32,
+        /// Post-distortion optical zoom multiplier (`0.1..=10.0`).
+        zoom: f32,
+    },
+    /// Soft alpha-projected drop shadow composited beneath the source frame.
+    DropShadow {
+        /// Horizontal shadow offset in output pixels.
+        offset_x: f32,
+        /// Vertical shadow offset in output pixels.
+        offset_y: f32,
+        /// Gaussian shadow softness radius in pixels.
+        blur_radius: f32,
+        /// Linear straight-alpha shadow RGBA color.
+        color: [f32; 4],
+    },
+    /// Four-point projective homography warping the frame onto an arbitrary destination quad.
+    CornerPin {
+        /// Normalized destination top-left corner `[x, y]`.
+        top_left: [f32; 2],
+        /// Normalized destination top-right corner `[x, y]`.
+        top_right: [f32; 2],
+        /// Normalized destination bottom-right corner `[x, y]`.
+        bottom_right: [f32; 2],
+        /// Normalized destination bottom-left corner `[x, y]`.
+        bottom_left: [f32; 2],
+    },
+}

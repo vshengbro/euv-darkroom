@@ -45,3 +45,25 @@ pub(crate) struct SrgbU8Lut {
     /// Interleaved `(threshold, base_code)` entries keeping both fields in one cache line.
     pub(crate) entries: Box<[(f32, u8); SRGB_U8_LUT_LEN]>,
 }
+
+/// IEEE-754 float-bit log-spaced 1D lookup table for steep HDR power and log transfer curves.
+pub(crate) struct FloatBitLut {
+    /// Minimum positive IEEE-754 bit pattern covered by the table.
+    pub(crate) min_bits: u32,
+    /// Maximum positive IEEE-754 bit pattern covered by the table.
+    pub(crate) max_bits: u32,
+    /// Tabulated output values spaced linearly within each power-of-two octave.
+    pub(crate) table: Box<[f32]>,
+}
+
+/// Uniformly spaced 1D lookup table over a closed `[min, max]` interval.
+pub(crate) struct UniformLut {
+    /// Lower interval endpoint.
+    pub(crate) min: f32,
+    /// Reciprocal step width mapping `[min, max]` to `[0, max_idx + 1]`.
+    pub(crate) scale: f32,
+    /// Maximum valid base index (`table.len() - 2`).
+    pub(crate) max_idx: usize,
+    /// Tabulated output samples.
+    pub(crate) table: Box<[f32]>,
+}

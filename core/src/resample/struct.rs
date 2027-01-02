@@ -18,3 +18,12 @@ pub(crate) struct AxisTapTable {
     /// Flat contiguous array of normalized filter weights.
     pub(crate) weights: Vec<f32>,
 }
+
+/// Precomputed 4-tap 1D mesh interpolation descriptor covering both bilinear and reflected Catmull-Rom.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshTap1D {
+    /// Grid vertex indices sampled along one mesh axis.
+    pub(crate) idx: [usize; 4],
+    /// Normalized weights summing to `1.0`.
+    pub(crate) w: [f32; 4],
+}

@@ -32,6 +32,10 @@ pub(crate) const ICC_TYPE_TEXT: &[u8; 4] = b"text";
 pub(crate) const ICC_TYPE_CURV: &[u8; 4] = b"curv";
 /// Four-byte ICC type signature for parametric curve.
 pub(crate) const ICC_TYPE_PARA: &[u8; 4] = b"para";
+/// Four-byte ICC type signature for multi-localized Unicode description (`mluc`, ICC v4).
+pub(crate) const ICC_TYPE_MLUC: &[u8; 4] = b"mluc";
+/// Error message returned when inspecting malformed or truncated ICC profiles.
+pub(crate) const ICC_ERROR_INVALID: &str = "invalid or truncated ICC profile";
 /// Profile copyright string embedded in generated ICC profiles.
 pub(crate) const ICC_COPYRIGHT: &str = "Darkroom ICC v2.4";
 /// Profile description for sRGB.

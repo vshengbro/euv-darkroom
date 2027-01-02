@@ -569,4 +569,349 @@ impl Develop {
             });
         Rgba32FImage::from_raw(dims.0, dims.1, out_raw).ok_or_else(|| ERROR_NEED_FRAMES.to_owned())
     }
+
+    /// Subpixel-align a focus bracket to the first frame and blend focal planes using a multi-scale Laplacian focus pyramid.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Two or more focal-plane frames sharing dimensions.
+    /// - `u32` - Smoothness radius (`1..=16`) for focus-map regularization.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Registered, halo-free focus-stacked linear image or validation error.
+    pub fn focus_stack_aligned(
+        frames: &[&Rgba32FImage],
+        radius: u32,
+    ) -> Result<Rgba32FImage, String> {
+        if frames.len() < 2 {
+            return Err(ERROR_NEED_FRAMES.to_owned());
+        }
+        let dims: (u32, u32) = frames[0].dimensions();
+        if dims.0 == 0 || dims.1 == 0 {
+            return Err(ERROR_NEED_FRAMES.to_owned());
+        }
+        for frame in frames {
+            if frame.dimensions() != dims {
+                return Err(ERROR_NEED_FRAMES.to_owned());
+            }
+        }
+        let wu: usize = dims.0 as usize;
+        let hu: usize = dims.1 as usize;
+        let ref_luma: Vec<f32> = luma_plane(frames[0]);
+        let max_shift: i32 = (dims.0.min(dims.1) / 4).clamp(4, 24) as i32;
+        let aligned_owned: Vec<Rgba32FImage> = frames
+            .iter()
+            .enumerate()
+            .map(|(idx, frame): (usize, &&Rgba32FImage)| {
+                if idx == 0 {
+                    (*frame).clone()
+                } else {
+                    let mov_luma: Vec<f32> = luma_plane(frame);
+                    let (ox, oy): (f32, f32) =
+                        estimate_subpixel_shift(&ref_luma, &mov_luma, wu, hu, max_shift);
+                    warp_image_shift(frame, ox, oy)
+                }
+            })
+            .collect();
+        let aligned_refs: Vec<&Rgba32FImage> = aligned_owned.iter().collect();
+        let maps: Vec<Vec<f32>> = aligned_refs
+            .iter()
+            .map(|frame: &&Rgba32FImage| focus_sharpness_map(frame, radius))
+            .collect();
+        let pixel_count: usize = wu * hu;
+        let mut weights: Vec<Vec<f32>> = vec![vec![0.0; pixel_count]; aligned_refs.len()];
+        let per_pixel_norm: Vec<(f32, f32)> = (0..pixel_count)
+            .into_par_iter()
+            .map(|i: usize| {
+                let mut max_s: f32 = 0.0;
+                for map in &maps {
+                    if map[i] > max_s {
+                        max_s = map[i];
+                    }
+                }
+                let scale: f32 = max_s.max(1.0e-6);
+                let mut sum: f32 = 0.0;
+                for map in &maps {
+                    let norm: f32 = (map[i] / scale).clamp(0.0, 1.0);
+                    sum += norm.powi(4) + 1.0e-5;
+                }
+                (scale, 1.0 / sum.max(1.0e-9))
+            })
+            .collect();
+        for (f_idx, w_plane) in weights.iter_mut().enumerate() {
+            let map: &[f32] = &maps[f_idx];
+            w_plane
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, dst): (usize, &mut f32)| {
+                    let (scale, inv_sum): (f32, f32) = per_pixel_norm[i];
+                    let norm: f32 = (map[i] / scale).clamp(0.0, 1.0);
+                    *dst = (norm.powi(4) + 1.0e-5) * inv_sum;
+                });
+        }
+        Ok(multiband_blend_frames(
+            &aligned_refs,
+            &weights,
+            6,
+            aligned_refs[0],
+        ))
+    }
+
+    /// Align exposure-bracketed frames and merge them into a linear HDR radiance map with irradiance outlier deghosting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Two or more exposure-bracketed frames sharing dimensions.
+    /// - `&[f32]` - Exposure offset in EV stops per frame (e.g. `[-2.0, 0.0, 2.0]`).
+    /// - `f32` - Deghosting aggressiveness in `0..=1` (`0.0` disables outlier rejection, `1.0` strictly rejects moving ghosts).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Aligned, deghosted linear HDR radiance image or validation error.
+    pub fn hdr_merge_deghosted(
+        frames: &[&Rgba32FImage],
+        ev_offsets: &[f32],
+        deghost_strength: f32,
+    ) -> Result<Rgba32FImage, String> {
+        if frames.len() < 2 {
+            return Err(ERROR_NEED_FRAMES.to_owned());
+        }
+        if ev_offsets.len() != frames.len() || ev_offsets.iter().any(|v: &f32| !v.is_finite()) {
+            return Err(ERROR_EV_OFFSETS.to_owned());
+        }
+        let dims: (u32, u32) = frames[0].dimensions();
+        if dims.0 == 0 || dims.1 == 0 {
+            return Err(ERROR_NEED_FRAMES.to_owned());
+        }
+        for frame in frames {
+            if frame.dimensions() != dims {
+                return Err(ERROR_NEED_FRAMES.to_owned());
+            }
+        }
+        let strength: f32 = if deghost_strength.is_finite() {
+            deghost_strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut ref_idx: usize = frames.len() / 2;
+        let mut best_ev: f32 = ev_offsets[ref_idx].abs();
+        for (idx, &ev) in ev_offsets.iter().enumerate() {
+            if ev.abs() < best_ev {
+                best_ev = ev.abs();
+                ref_idx = idx;
+            }
+        }
+        let gains: Vec<f32> = ev_offsets
+            .iter()
+            .map(|&ev: &f32| 2.0_f32.powf(-ev))
+            .collect();
+        let wu: usize = dims.0 as usize;
+        let hu: usize = dims.1 as usize;
+        let log_irrad_plane: fn(&Rgba32FImage, f32) -> Vec<f32> =
+            |img: &Rgba32FImage, gain: f32| {
+                let (sum, cnt): (f64, usize) = img
+                    .as_raw()
+                    .par_chunks_exact(4)
+                    .fold(
+                        || (0.0_f64, 0_usize),
+                        |(s, c): (f64, usize), px: &[f32]| {
+                            if px[0].is_finite()
+                                && px[1].is_finite()
+                                && px[2].is_finite()
+                                && px[3].is_finite()
+                                && px[3] > 0.0
+                            {
+                                let lum: f32 =
+                                    ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
+                                (s + f64::from((lum * gain + 0.01).ln()), c + 1)
+                            } else {
+                                (s, c)
+                            }
+                        },
+                    )
+                    .reduce(
+                        || (0.0_f64, 0_usize),
+                        |(s0, c0): (f64, usize), (s1, c1): (f64, usize)| (s0 + s1, c0 + c1),
+                    );
+                let fill: f32 = if cnt > 0 {
+                    (sum / cnt as f64) as f32
+                } else {
+                    0.01_f32.ln()
+                };
+                img.as_raw()
+                    .par_chunks_exact(4)
+                    .map(|px: &[f32]| {
+                        if px[0].is_finite()
+                            && px[1].is_finite()
+                            && px[2].is_finite()
+                            && px[3].is_finite()
+                            && px[3] > 0.0
+                        {
+                            let lum: f32 =
+                                ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
+                            (lum * gain + 0.01).ln()
+                        } else {
+                            fill
+                        }
+                    })
+                    .collect()
+            };
+        let ref_log: Vec<f32> = log_irrad_plane(frames[ref_idx], gains[ref_idx]);
+        let max_shift: i32 = (dims.0.min(dims.1) / 4).clamp(4, 24) as i32;
+        let aligned_owned: Vec<Rgba32FImage> = frames
+            .iter()
+            .enumerate()
+            .map(|(idx, frame): (usize, &&Rgba32FImage)| {
+                if idx == ref_idx {
+                    (*frame).clone()
+                } else {
+                    let mov_log: Vec<f32> = log_irrad_plane(frame, gains[idx]);
+                    let (ox, oy): (f32, f32) =
+                        estimate_subpixel_shift(&ref_log, &mov_log, wu, hu, max_shift);
+                    warp_image_shift(frame, ox, oy)
+                }
+            })
+            .collect();
+        let pixel_count: usize = wu * hu;
+        let anchor_irrad: Vec<([f32; 3], usize)> = (0..pixel_count)
+            .into_par_iter()
+            .map(|i: usize| {
+                let base: usize = i * 4;
+                let r_raw: &[f32] = aligned_owned[ref_idx].as_raw();
+                let r_px: [f32; 3] = [r_raw[base], r_raw[base + 1], r_raw[base + 2]];
+                let r_valid: bool = r_px.iter().all(|v: &f32| v.is_finite())
+                    && r_raw[base + 3].is_finite()
+                    && r_raw[base + 3] > 0.0;
+                if r_valid {
+                    let r_peak: f32 = r_px[0].max(r_px[1]).max(r_px[2]);
+                    let r_lum: f32 = ColorMath::luminance(r_px);
+                    if r_peak < 0.98 && r_lum > 0.005 {
+                        let g: f32 = gains[ref_idx];
+                        return ([r_px[0] * g, r_px[1] * g, r_px[2] * g], ref_idx);
+                    }
+                }
+                let mut best_k: Option<usize> = None;
+                let mut best_score: f32 = -1.0;
+                for (k, img) in aligned_owned.iter().enumerate() {
+                    let raw: &[f32] = img.as_raw();
+                    let px: [f32; 3] = [raw[base], raw[base + 1], raw[base + 2]];
+                    if !px.iter().all(|v: &f32| v.is_finite())
+                        || !raw[base + 3].is_finite()
+                        || raw[base + 3] <= 0.0
+                    {
+                        continue;
+                    }
+                    let peak: f32 = px[0].max(px[1]).max(px[2]);
+                    let s_l: f32 =
+                        ColorMath::linear_to_srgb(ColorMath::luminance(px).clamp(0.0, 1.0));
+                    let score: f32 = if peak >= 0.99 {
+                        0.01
+                    } else {
+                        1.0 - (s_l - 0.5).abs() * 2.0
+                    };
+                    if score > best_score {
+                        best_score = score;
+                        best_k = Some(k);
+                    }
+                }
+                if let Some(bk) = best_k {
+                    let b_raw: &[f32] = aligned_owned[bk].as_raw();
+                    let g: f32 = gains[bk];
+                    (
+                        [b_raw[base] * g, b_raw[base + 1] * g, b_raw[base + 2] * g],
+                        bk,
+                    )
+                } else {
+                    ([0.0; 3], ref_idx)
+                }
+            })
+            .collect();
+        let ghost_maps: Vec<Vec<f32>> = aligned_owned
+            .iter()
+            .enumerate()
+            .map(|(k, img): (usize, &Rgba32FImage)| {
+                let raw: &[f32] = img.as_raw();
+                let g: f32 = gains[k];
+                let diff: Vec<f32> = (0..pixel_count)
+                    .into_par_iter()
+                    .map(|i: usize| {
+                        let (anc, anc_k): ([f32; 3], usize) = anchor_irrad[i];
+                        if k == anc_k {
+                            return 0.0;
+                        }
+                        let base: usize = i * 4;
+                        if !raw[base].is_finite()
+                            || !raw[base + 1].is_finite()
+                            || !raw[base + 2].is_finite()
+                        {
+                            return 1.0;
+                        }
+                        let e0: f32 = raw[base] * g;
+                        let e1: f32 = raw[base + 1] * g;
+                        let e2: f32 = raw[base + 2] * g;
+                        let d: f32 = (e0 - anc[0])
+                            .abs()
+                            .max((e1 - anc[1]).abs())
+                            .max((e2 - anc[2]).abs());
+                        let denom: f32 = anc[0]
+                            .max(anc[1])
+                            .max(anc[2])
+                            .max(e0.max(e1).max(e2))
+                            .max(0.02);
+                        (d / denom).clamp(0.0, 4.0)
+                    })
+                    .collect();
+                box_blur_plane(&diff, dims.0, dims.1, 2)
+            })
+            .collect();
+        let tau: f64 = f64::from(0.45 - 0.35 * strength);
+        let mut out_raw: Vec<f32> = vec![0.0; pixel_count * 4];
+        out_raw
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(i, dst): (usize, &mut [f32])| {
+                let (_, anc_k): ([f32; 3], usize) = anchor_irrad[i];
+                let mut acc: [f64; 3] = [0.0; 3];
+                let mut w_sum: f64 = 0.0;
+                let mut alpha_acc: f64 = 0.0;
+                for (k, frame) in aligned_owned.iter().enumerate() {
+                    let base: usize = i * 4;
+                    let raw: &[f32] = frame.as_raw();
+                    let px: [f32; 4] = [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+                    if !px.iter().all(|v: &f32| v.is_finite()) || px[3] <= 0.0 {
+                        continue;
+                    }
+                    let peak: f32 = px[0].max(px[1]).max(px[2]);
+                    let luma: f32 = ColorMath::luminance([px[0], px[1], px[2]]).clamp(0.0, 1.0);
+                    let srgb_l: f32 = ColorMath::linear_to_srgb(luma);
+                    let well: f64 = if peak >= 0.995 {
+                        0.005
+                    } else {
+                        let d: f64 = f64::from(srgb_l) - 0.5;
+                        (-d * d / 0.08).exp().max(0.01)
+                    };
+                    let ghost_w: f64 = if strength <= 1.0e-5 || k == anc_k {
+                        1.0
+                    } else {
+                        let ratio: f64 = f64::from(ghost_maps[k][i]) / tau.max(0.02);
+                        (-(ratio * ratio * ratio * ratio)).exp()
+                    };
+                    let weight: f64 = well * ghost_w * f64::from(px[3].clamp(0.0, 1.0));
+                    let inv_exp: f64 = f64::from(gains[k]);
+                    for c in 0..3 {
+                        acc[c] += f64::from(px[c]) * inv_exp * weight;
+                    }
+                    alpha_acc += f64::from(px[3]) * weight;
+                    w_sum += weight;
+                }
+                if w_sum > 1.0e-9 {
+                    dst[0] = (acc[0] / w_sum) as f32;
+                    dst[1] = (acc[1] / w_sum) as f32;
+                    dst[2] = (acc[2] / w_sum) as f32;
+                    dst[3] = (alpha_acc / w_sum).clamp(0.0, 1.0) as f32;
+                }
+            });
+        Rgba32FImage::from_raw(dims.0, dims.1, out_raw).ok_or_else(|| ERROR_NEED_FRAMES.to_owned())
+    }
 }

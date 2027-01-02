@@ -348,3 +348,281 @@ pub struct MosaicOptions {
     #[get(type(copy))]
     pub(crate) resample: ResampleFilter,
 }
+
+/// Empirical elliptical Moffat Point Spread Function estimated from field stars.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct MoffatPsf {
+    /// Core scale parameter `alpha` along the major axis in pixels.
+    #[get(type(copy))]
+    pub(crate) alpha: f32,
+    /// Wing shape exponent `beta`, typically in `1.5..=6.0`.
+    #[get(type(copy))]
+    pub(crate) beta: f32,
+    /// Full Width at Half Maximum in pixels derived from `(alpha, beta)`.
+    #[get(type(copy))]
+    pub(crate) fwhm: f32,
+    /// Minor-to-major axis ratio in `0.2..=1.0` (`1.0` is circular).
+    #[get(type(copy))]
+    pub(crate) axis_ratio: f32,
+    /// Major-axis orientation angle in radians.
+    #[get(type(copy))]
+    pub(crate) position_angle: f32,
+    /// Number of unsaturated isolated field stars combined in the estimate.
+    #[get(type(copy))]
+    pub(crate) stars_used: usize,
+    /// Odd side length of the synthesized square 2D PSF kernel.
+    #[get(type(copy))]
+    pub(crate) kernel_size: usize,
+    /// Unit-sum row-major 2D PSF kernel of length `kernel_size * kernel_size`.
+    pub(crate) kernel: Vec<f32>,
+}
+
+/// Controls regularized Richardson-Lucy PSF deconvolution with star-support deringing.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct DeconvolveRegularizedOptions {
+    /// Optional pre-estimated empirical Moffat PSF; auto-estimated or Gaussian fallback when `None`.
+    pub(crate) psf: Option<MoffatPsf>,
+    /// Fallback Gaussian PSF standard deviation in pixels when no PSF is available, in `0.4..=6.0`.
+    #[get(type(copy))]
+    pub(crate) psf_sigma: f32,
+    /// Number of Richardson-Lucy iterations, in `1..=50`.
+    #[get(type(copy))]
+    pub(crate) iterations: u32,
+    /// Regularization penalty strength in `0.0..=1.0` (`0.0` disables regularization).
+    #[get(type(copy))]
+    pub(crate) regularization_weight: f32,
+    /// Regularization family (`TotalVariation` or `Wavelet`).
+    #[get(type(copy))]
+    pub(crate) regularization: RlRegularization,
+    /// Dark-ring halo suppression strength around bright stars in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) deringing_dark: f32,
+    /// Bright-overshoot halo damping strength in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) deringing_bright: f32,
+    /// Apply deconvolution strictly to OKLab luminance while preserving chromaticity.
+    #[get(type(copy))]
+    pub(crate) luma_only: bool,
+}
+
+/// Controls native Bayer CFA Drizzle supersampling without prior demosaicing.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct BayerDrizzleOptions {
+    /// Output linear magnification factor, in `1..=3`.
+    #[get(type(copy))]
+    pub(crate) scale: u32,
+    /// Linear pixel drop shrink factor in `0.1..=1.0`.
+    #[get(type(copy))]
+    pub(crate) drop_fraction: f32,
+    /// Sensor 2x2 Bayer CFA mosaic pattern.
+    #[get(type(copy))]
+    pub(crate) pattern: BayerPattern,
+    /// Registration model applied to demosaiced proxy frames before CFA splatting.
+    #[get(type(copy))]
+    pub(crate) registration: Registration,
+    /// Optional per-channel sky background normalization applied before dropping.
+    #[get(type(copy))]
+    pub(crate) sky_norm: SkyNormalization,
+}
+
+/// Single contrast-driven local Alignment Point (AP) for planetary and lunar stacking.
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AlignmentPoint {
+    /// Horizontal center coordinate in reference pixels.
+    #[get(type(copy))]
+    pub(crate) x: f32,
+    /// Vertical center coordinate in reference pixels.
+    #[get(type(copy))]
+    pub(crate) y: f32,
+    /// Local correlation patch half-width in pixels.
+    #[get(type(copy))]
+    pub(crate) radius: u32,
+    /// Measured local detail contrast score.
+    #[get(type(copy))]
+    pub(crate) contrast: f32,
+}
+
+/// Controls AutoStakkert-style adaptive multi-scale Alignment Point placement and stacking.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct AdaptiveApOptions {
+    /// Minimum alignment box width in pixels for fine high-contrast detail, in `8..=256`.
+    #[get(type(copy))]
+    pub(crate) min_ap_size: u32,
+    /// Maximum alignment box width in pixels for smooth regions, in `min_ap_size..=256`.
+    #[get(type(copy))]
+    pub(crate) max_ap_size: u32,
+    /// Minimum local contrast threshold required to place an AP, in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) min_contrast: f32,
+    /// Maximum number of retained Alignment Points, in `1..=1024`.
+    #[get(type(copy))]
+    pub(crate) max_points: usize,
+    /// Maximum local patch search radius in pixels, in `1..=64`.
+    #[get(type(copy))]
+    pub(crate) search_radius: usize,
+    /// Fraction of quality-ranked frames retained for stacking, in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) keep: f32,
+    /// Per-pixel combiner for locally aligned frames.
+    #[get(type(copy))]
+    pub(crate) combine: Combine,
+}
+
+/// Lucky-imaging seeing quality curve and retention recommendation telemetry.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LuckyTelemetry {
+    /// Total number of analyzed input frames.
+    #[get(type(copy))]
+    pub(crate) frame_count: usize,
+    /// Original frame indices sorted from sharpest to softest.
+    pub(crate) sorted_indices: Vec<usize>,
+    /// Normalized sharpness scores in `0.0..=1.0` corresponding to `sorted_indices`.
+    pub(crate) sorted_scores: Vec<f32>,
+    /// Unnormalized sharpness scores in original input frame order.
+    pub(crate) raw_scores: Vec<f32>,
+    /// Arithmetic mean of normalized quality scores.
+    #[get(type(copy))]
+    pub(crate) mean_quality: f32,
+    /// Median of normalized quality scores.
+    #[get(type(copy))]
+    pub(crate) median_quality: f32,
+    /// 90th-percentile quality score (top 10% seeing tier).
+    #[get(type(copy))]
+    pub(crate) p90_quality: f32,
+    /// Number of frames reaching at least 50% of peak sharpness.
+    #[get(type(copy))]
+    pub(crate) frames_above_50pct: usize,
+    /// Number of frames reaching at least 75% of peak sharpness.
+    #[get(type(copy))]
+    pub(crate) frames_above_75pct: usize,
+    /// Seeing-adaptive recommended keep fraction in `0.1..=1.0`.
+    #[get(type(copy))]
+    pub(crate) recommended_keep: f32,
+}
+
+/// Controls planetary and lunar Region-of-Interest (ROI) stabilization and centering.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct RoiStabilizeOptions {
+    /// Registration model tracking subject drift across frames.
+    #[get(type(copy))]
+    pub(crate) registration: Registration,
+    /// Output crop width in pixels (`0` auto-sizes from detected planetary disc plus padding).
+    #[get(type(copy))]
+    pub(crate) crop_width: u32,
+    /// Output crop height in pixels (`0` auto-sizes from detected planetary disc plus padding).
+    #[get(type(copy))]
+    pub(crate) crop_height: u32,
+    /// Extra border margin around an auto-sized planetary disc in pixels.
+    #[get(type(copy))]
+    pub(crate) padding: u32,
+    /// Global correlation search radius in pixels for surface tracking, in `1..=128`.
+    #[get(type(copy))]
+    pub(crate) search_radius: usize,
+    /// Resampling kernel used to recenter each frame.
+    #[get(type(copy))]
+    pub(crate) resample: ResampleFilter,
+}
+
+/// Controls timestamped starless-pass ephemeris comet stacking with zero star trails.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct CometEphemerisOptions {
+    /// Capture timestamp in seconds for each input frame.
+    pub(crate) timestamps_sec: Vec<f32>,
+    /// Ephemeris comet horizontal drift rate in pixels per second.
+    #[get(type(copy))]
+    pub(crate) rate_dx_per_sec: f32,
+    /// Ephemeris comet vertical drift rate in pixels per second.
+    #[get(type(copy))]
+    pub(crate) rate_dy_per_sec: f32,
+    /// Target comet alignment epoch in seconds (`None` defaults to mid-epoch).
+    #[get(type(copy))]
+    pub(crate) epoch_sec: Option<f32>,
+    /// Background star registration model.
+    #[get(type(copy))]
+    pub(crate) registration: Registration,
+    /// Per-pixel combiner used for both star and starless comet stacks.
+    #[get(type(copy))]
+    pub(crate) combine: Combine,
+    /// Kappa rejection factor in `0.5..=10.0`.
+    #[get(type(copy))]
+    pub(crate) kappa: f32,
+    /// Starless extraction configuration removing stars prior to comet-frame shifting.
+    #[get(type(copy))]
+    pub(crate) starless: StarlessOptions,
+    /// Blending mode recomposing sharp stationary stars over the stacked starless comet.
+    #[get(type(copy))]
+    pub(crate) recompose_mode: StarRecomposeMode,
+}
+
+/// Controls oblate spheroid mid-epoch planetary derotation with sub-Earth latitude geometry.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct OblateDerotationOptions {
+    /// Capture timestamp in seconds for each input frame.
+    pub(crate) timestamps_sec: Vec<f32>,
+    /// Target derotation epoch in seconds (`None` defaults to mid-epoch).
+    #[get(type(copy))]
+    pub(crate) target_epoch_sec: Option<f32>,
+    /// Planet sidereal rotation period in seconds (nonzero).
+    #[get(type(copy))]
+    pub(crate) rotation_period_sec: f32,
+    /// Spin-axis position angle in radians on the image plane.
+    #[get(type(copy))]
+    pub(crate) axial_tilt_rad: f32,
+    /// Sub-Earth planetocentric latitude `B0` in radians, in `(-pi/2, pi/2)`.
+    #[get(type(copy))]
+    pub(crate) sub_earth_lat_rad: f32,
+    /// Polar flattening `(r_eq - r_pol) / r_eq` in `0.0..=0.3` (e.g. `0.06487` for Jupiter).
+    #[get(type(copy))]
+    pub(crate) flattening: f32,
+    /// Soft limb fade width as a fraction of limb cosine, in `0.0..=0.5`.
+    #[get(type(copy))]
+    pub(crate) limb_softness: f32,
+    /// Per-pixel combiner for derotated frames.
+    #[get(type(copy))]
+    pub(crate) combine: Combine,
+}
+
+/// Star optical sharpness statistics for one cell of a 3x3 sensor field grid.
+#[derive(Clone, Copy, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct TiltZoneMetric {
+    /// Number of detected stars falling inside this grid zone.
+    #[get(type(copy))]
+    pub(crate) count: usize,
+    /// Median Full Width at Half Maximum in pixels inside this zone.
+    #[get(type(copy))]
+    pub(crate) median_fwhm: f32,
+    /// Median Half-Flux Radius in pixels inside this zone.
+    #[get(type(copy))]
+    pub(crate) median_hfr: f32,
+    /// Median star eccentricity in `0.0..=1.0` inside this zone.
+    #[get(type(copy))]
+    pub(crate) median_eccentricity: f32,
+}
+
+/// 3x3 optical sensor tilt and field curvature inspection report.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StarTiltReport {
+    /// Nine row-major zone metrics from top-left (`0`) through center (`4`) to bottom-right (`8`).
+    pub(crate) zones: [TiltZoneMetric; 9],
+    /// Total number of stars measured across all nine zones.
+    #[get(type(copy))]
+    pub(crate) total_stars: usize,
+    /// Median FWHM of the central zone (`zones[4]`) in pixels.
+    #[get(type(copy))]
+    pub(crate) center_fwhm: f32,
+    /// Mean median-FWHM across the four populated corner zones in pixels.
+    #[get(type(copy))]
+    pub(crate) corner_mean_fwhm: f32,
+    /// Corner-to-corner focus spread percentage `(max_corner - min_corner) / mean_corner * 100`.
+    #[get(type(copy))]
+    pub(crate) tilt_percent: f32,
+    /// Radial corner-minus-center softness percentage `(corner_mean - center) / center * 100`.
+    #[get(type(copy))]
+    pub(crate) field_curvature_percent: f32,
+    /// Signed horizontal HFR tilt gradient (right mean minus left mean) in pixels.
+    #[get(type(copy))]
+    pub(crate) tilt_x_hfr: f32,
+    /// Signed vertical HFR tilt gradient (bottom mean minus top mean) in pixels.
+    #[get(type(copy))]
+    pub(crate) tilt_y_hfr: f32,
+}

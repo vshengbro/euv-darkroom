@@ -289,6 +289,9 @@ fn compute_scopes_tracks_excursions_zones_chroma_hue_and_dynamic_range() {
 
 #[test]
 fn release_speedup_benchmarks_prove_10x_to_100x_gains() {
+    let _bench_guard: MutexGuard<'_, ()> = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(|e: PoisonError<MutexGuard<'_, ()>>| e.into_inner());
     if cfg!(debug_assertions) {
         let tiny: Rgba32FImage = solid(16, 16, [0.25, 0.3, 0.35], 1.0);
         let mut prof: DenoiseProfile = DenoiseProfile::default();

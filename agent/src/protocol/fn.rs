@@ -21,6 +21,16 @@ pub(crate) fn handle_mcp_line_with_notifications(
             );
         }
     };
+    if !parsed.is_object() {
+        return (
+            Vec::new(),
+            Some(rpc_error(
+                Value::Null,
+                ERR_RPC_INVALID_REQ_CODE,
+                ERR_INVALID_REQUEST_OBJ,
+            )),
+        );
+    }
     let id: Option<Value> = parsed.get("id").cloned();
     let method: &str = parsed.get(KEY_METHOD).and_then(Value::as_str).unwrap_or("");
     let params: Value = parsed.get(KEY_PARAMS).cloned().unwrap_or(Value::Null);

@@ -236,3 +236,77 @@ pub(crate) const AGX_MAX_EV: f32 = 4.026_069;
 pub(crate) const AGX_INV_EV_SPAN: f32 = 1.0 / (AGX_MAX_EV - AGX_MIN_EV);
 /// Precomputed `25^7` constant used in CIEDE2000 weighting.
 pub(crate) const CIEDE2000_POW25_7: f64 = 6_103_515_625.0;
+/// Bit shift extracting top 8 mantissa bits per octave for IEEE-754 float-bit transfer LUTs.
+pub(crate) const FLOAT_LUT_SHIFT: u32 = 15;
+/// Bit mask extracting the 15-bit linear interpolation fraction for float-bit transfer LUTs.
+pub(crate) const FLOAT_LUT_MASK: u32 = 0x7fff;
+/// Reciprocal of `2^15` scaling float-bit LUT interpolation fractions into `[0, 1)`.
+pub(crate) const FLOAT_LUT_INV_FRAC: f32 = 1.0 / 32_768.0;
+/// Number of uniform intervals in the CIEDE2000 hue-dependent `(T, rot_sin)` LUT.
+pub(crate) const CIEDE2000_HUE_BUCKETS: usize = 8192;
+/// Entry count (`8192 + 1`) for the CIEDE2000 hue LUT.
+pub(crate) const CIEDE2000_HUE_LEN: usize = 8193;
+/// Scale converting hue angle `[0, 360]` to CIEDE2000 LUT bucket index.
+pub(crate) const CIEDE2000_HUE_SCALE: f32 = CIEDE2000_HUE_BUCKETS as f32 / 360.0;
+/// Number of uniform intervals in the PQ ST 2084 decode LUT.
+pub(crate) const PQ_DEC_BUCKETS: usize = 8192;
+/// Number of uniform intervals in cinema/broadcast decode LUTs.
+pub(crate) const TRANSFER_UNIFORM_BUCKETS: usize = 4096;
+/// Lower IEEE-754 bit bound (`2^-9`) for extended sRGB encode LUT.
+pub(crate) const SRGB_EXT_ENC_MIN_BITS: u32 = 0x3b00_0000;
+/// Upper IEEE-754 bit bound (`2^8 = 256.0`) for extended sRGB encode LUT.
+pub(crate) const SRGB_EXT_ENC_MAX_BITS: u32 = 0x4380_0000;
+/// Lower IEEE-754 bit bound (`2^-6`) for extended sRGB decode LUT.
+pub(crate) const SRGB_EXT_DEC_MIN_BITS: u32 = 0x3c80_0000;
+/// Upper IEEE-754 bit bound (`2^5 = 32.0`) for extended sRGB decode LUT.
+pub(crate) const SRGB_EXT_DEC_MAX_BITS: u32 = 0x4200_0000;
+/// Lower IEEE-754 bit bound (`2^-24`) for PQ ST 2084 encode LUT.
+pub(crate) const PQ_ENC_MIN_BITS: u32 = 0x3380_0000;
+/// Upper IEEE-754 bit bound (`1.0`) for PQ ST 2084 encode LUT.
+pub(crate) const PQ_ENC_MAX_BITS: u32 = 0x3f80_0000;
+/// Lower IEEE-754 bit bound (`2^-20`) for Adobe RGB 2.2 encode LUT.
+pub(crate) const ADOBE_ENC_MIN_BITS: u32 = 0x3580_0000;
+/// Upper IEEE-754 bit bound (`2^12 = 4096.0`) for Adobe RGB 2.2 encode LUT.
+pub(crate) const ADOBE_ENC_MAX_BITS: u32 = 0x4580_0000;
+/// Lower IEEE-754 bit bound (`2^-14`) for Adobe RGB 2.2 decode LUT.
+pub(crate) const ADOBE_DEC_MIN_BITS: u32 = 0x3880_0000;
+/// Upper IEEE-754 bit bound (`2^6 = 64.0`) for Adobe RGB 2.2 decode LUT.
+pub(crate) const ADOBE_DEC_MAX_BITS: u32 = 0x4280_0000;
+/// Lower IEEE-754 bit bound (`2^-6`) for Rec. 709 encode LUT.
+pub(crate) const REC709_ENC_MIN_BITS: u32 = 0x3c80_0000;
+/// Upper IEEE-754 bit bound (`2^12 = 4096.0`) for Rec. 709 encode LUT.
+pub(crate) const REC709_ENC_MAX_BITS: u32 = 0x4580_0000;
+/// Lower IEEE-754 bit bound (`2^-4`) for Rec. 709 decode LUT.
+pub(crate) const REC709_DEC_MIN_BITS: u32 = 0x3d80_0000;
+/// Upper IEEE-754 bit bound (`2^6 = 64.0`) for Rec. 709 decode LUT.
+pub(crate) const REC709_DEC_MAX_BITS: u32 = 0x4280_0000;
+/// Lower IEEE-754 bit bound (`2^-7`) for ACEScct encode LUT.
+pub(crate) const ACESCCT_ENC_MIN_BITS: u32 = 0x3c00_0000;
+/// Upper IEEE-754 bit bound (`2^17`) for ACEScct encode LUT.
+pub(crate) const ACESCCT_ENC_MAX_BITS: u32 = 0x4800_0000;
+/// Lower IEEE-754 bit bound (`2^-7`) for Sony S-Log3 encode LUT.
+pub(crate) const SLOG3_ENC_MIN_BITS: u32 = 0x3c00_0000;
+/// Upper IEEE-754 bit bound (`2^12 = 4096.0`) for Sony S-Log3 encode LUT.
+pub(crate) const SLOG3_ENC_MAX_BITS: u32 = 0x4580_0000;
+/// Lower IEEE-754 bit bound (`2^-7`) for ARRI LogC3 encode LUT.
+pub(crate) const LOGC3_ENC_MIN_BITS: u32 = 0x3c00_0000;
+/// Upper IEEE-754 bit bound (`2^12 = 4096.0`) for ARRI LogC3 encode LUT.
+pub(crate) const LOGC3_ENC_MAX_BITS: u32 = 0x4580_0000;
+/// Lower IEEE-754 bit bound (`2^4 = 16.0`) for ARRI LogC4 shifted argument LUT.
+pub(crate) const LOGC4_U_MIN_BITS: u32 = 0x4180_0000;
+/// Upper IEEE-754 bit bound (`2^28`) for ARRI LogC4 shifted argument LUT.
+pub(crate) const LOGC4_U_MAX_BITS: u32 = 0x4d80_0000;
+/// HLG logarithmic-segment linear threshold (`1 / 12`).
+pub(crate) const HLG_ENC_CUT: f32 = 1.0 / 12.0;
+/// Sony S-Log3 logarithmic-segment encoded threshold.
+pub(crate) const SLOG3_CUT_LOG: f32 = 171.210_3 / 1023.0;
+/// ARRI LogC3 logarithmic-segment encoded threshold.
+pub(crate) const LOGC3_CUT_LOG: f32 = (LOGC3_E * LOGC3_CUT + LOGC3_F) as f32;
+/// Upper encoded bound for ACEScct decode LUT.
+pub(crate) const ACESCCT_DEC_MAX: f32 = 1.5;
+/// Upper encoded bound for Sony S-Log3 decode LUT.
+pub(crate) const SLOG3_DEC_MAX: f32 = 1.25;
+/// Upper encoded bound for ARRI LogC3 decode LUT.
+pub(crate) const LOGC3_DEC_MAX: f32 = 1.25;
+/// Upper encoded bound for ARRI LogC4 decode LUT.
+pub(crate) const LOGC4_DEC_MAX: f32 = 1.3;

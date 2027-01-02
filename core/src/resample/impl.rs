@@ -183,4 +183,48 @@ impl Resampler {
         let ty: f64 = pivot.1 + translate.1 - (c * pivot.0 + d * pivot.1);
         [[a, b, tx], [c, d, ty], [0.0, 0.0, 1.0]]
     }
+
+    /// Downscale an RGBA32F image by 2x along each dimension via an exact premultiplied-alpha 2x2 mipmap pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Source linear straight-alpha image.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Half-resolution `(width / 2).max(1) x (height / 2).max(1)` mipmap or validation error.
+    pub fn downscale_half_rgba(image: &Rgba32FImage) -> Result<Rgba32FImage, String> {
+        downscale_half_rgba_inner(image)
+    }
+
+    /// Warp an image through a regular displacement-vector mesh grid using parallel bilinear/Catmull-Rom interpolation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Source linear straight-alpha image.
+    /// - `&[[f32; 2]]` - Row-major finite `[dx, dy]` displacement vectors (`len == grid_cols * grid_rows`).
+    /// - `usize` - Mesh grid column count (`>= 2`).
+    /// - `usize` - Mesh grid row count (`>= 2`).
+    /// - `ResampleFilter` - Reconstruction filter kernel.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Warped linear RGBA32F image or validation error.
+    pub fn warp_mesh_grid(
+        image: &Rgba32FImage,
+        displacements: &[[f32; 2]],
+        grid_cols: usize,
+        grid_rows: usize,
+        filter: ResampleFilter,
+    ) -> Result<Rgba32FImage, String> {
+        let all_opaque: bool = ImageMath::validate_rgba_opaque(image)?;
+        warp_mesh_grid_inner(
+            image,
+            displacements,
+            grid_cols,
+            grid_rows,
+            filter,
+            all_opaque,
+        )
+    }
 }

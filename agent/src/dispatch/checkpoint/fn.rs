@@ -160,6 +160,7 @@ fn checkpoint_restore(
     let restored_from: u64 = cp.get_revision();
     entry.set_payload(cp.payload);
     let new_rev: u64 = entry.bump_revision();
+    engine.evict_scopes_for_session(&target_sid);
     let mut out: Map<String, Value> = Map::new();
     out.insert(K_NAME.to_string(), Value::String(name));
     out.insert(K_RESTORED_FROM_REV.to_string(), Value::from(restored_from));

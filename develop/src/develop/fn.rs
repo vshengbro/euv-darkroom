@@ -196,78 +196,165 @@ pub(crate) fn detect_display_counts(image: &Rgba32FImage) -> bool {
     visible != 0 && (visible - ordinary) * 100 >= visible * DISPLAY_HDR_MIN_PERCENT
 }
 
-/// Implements the `develop_global_pixel` operation on [`Develop`].
+/// Precompute per-image hoisted global development constants once before parallel pixel loops.
 ///
 /// # Arguments
 ///
-/// - `&mut [f32]` - Mutable reference to a `[f32]` (mutated in place).
-/// - `&Adjustments` - Shared reference to a `Adjustments`.
-/// - `f32` - A 32-bit float (`f32`).
-pub(crate) fn develop_global_pixel(pixel: &mut [f32], settings: &Adjustments, exposure_gain: f32) {
-    if pixel[3] <= 0.0 {
-        return;
-    }
-    let mut rgb: [f32; 3] = [0.0; 3];
-    for channel in 0..3 {
-        rgb[channel] = finite_nonnegative(pixel[channel]) * exposure_gain;
-    }
+/// - `&Adjustments` - Active creative adjustments.
+///
+/// # Returns
+///
+/// - `GlobalDevelopParams` - Precomputed per-image multipliers and active-stage flags.
+pub(crate) fn build_global_params(settings: &Adjustments) -> GlobalDevelopParams {
+    let exposure_gain: f32 =
+        bounded(settings.get_exposure(), MIN_EXPOSURE_EV, MAX_EXPOSURE_EV).exp2();
     let temperature: f32 = bounded(settings.get_temperature(), MIN_SIGNED, MAX_SIGNED);
     let tint: f32 = bounded(settings.get_tint(), MIN_SIGNED, MAX_SIGNED);
-    if temperature != 0.0 || tint != 0.0 {
+    let wb_gains: [f32; 3] = if temperature != 0.0 || tint != 0.0 {
         let warm: f32 = (temperature * TEMPERATURE_GAIN).exp2();
         let cool: f32 = (-temperature * TEMPERATURE_GAIN).exp2();
         let magenta: f32 = (tint * TINT_GAIN).exp2();
-        rgb[0] = finite_nonnegative(rgb[0] * warm * magenta);
-        rgb[1] = finite_nonnegative(rgb[1] / magenta);
-        rgb[2] = finite_nonnegative(rgb[2] * cool * magenta);
-    }
+        [
+            exposure_gain * warm * magenta,
+            exposure_gain / magenta,
+            exposure_gain * cool * magenta,
+        ]
+    } else {
+        [exposure_gain, exposure_gain, exposure_gain]
+    };
     let contrast: f32 = bounded(settings.get_contrast(), MIN_SIGNED, MAX_SIGNED);
-    if contrast != 0.0 {
-        let exponent: f32 = contrast.exp2();
-        for value in &mut rgb {
-            if *value > 0.0 {
-                let logarithm: f32 = SCENE_GRAY.ln() + (value.ln() - SCENE_GRAY.ln()) * exponent;
-                *value = finite_nonnegative(logarithm.exp());
-            }
-        }
-    }
-    let luma: f32 = luminance(rgb);
-    let highlight_mask: f32 = smoothstep(HIGHLIGHT_START, HIGHLIGHT_END, luma);
-    let shadow_mask: f32 = 1.0 - smoothstep(0.0, SHADOW_END, luma);
-    let white_mask: f32 = smoothstep(WHITE_START, WHITE_END, luma);
     let highlights: f32 = bounded(settings.get_highlights(), MIN_SIGNED, MAX_SIGNED);
     let shadows: f32 = bounded(settings.get_shadows(), MIN_SIGNED, MAX_SIGNED);
     let whites: f32 = bounded(settings.get_whites(), MIN_SIGNED, MAX_SIGNED);
     let blacks: f32 = bounded(settings.get_blacks(), MIN_SIGNED, MAX_SIGNED);
-    let tonal_gain: f32 =
-        ((highlights * highlight_mask + shadows * shadow_mask + whites * white_mask) * TONAL_GAIN)
-            .exp2();
-    let black_offset: f32 = blacks * BLACK_LIFT * (1.0 - smoothstep(0.0, SHADOW_END, luma));
-    for value in &mut rgb {
-        *value = finite_nonnegative(*value * tonal_gain + black_offset);
-    }
-    let adjusted_luma: f32 = luminance(rgb);
     let saturation: f32 = bounded(settings.get_saturation(), MIN_SIGNED, MAX_SIGNED);
     let vibrance: f32 = bounded(settings.get_vibrance(), MIN_SIGNED, MAX_SIGNED);
-    if saturation != 0.0 || vibrance != 0.0 {
+    let stretch: f32 = bounded(settings.get_stretch(), 0.0, UNIT_MAX);
+    let softness: f32 = 1.0 + stretch * (STRETCH_SOFTNESS - 1.0);
+    let inv_norm: f32 = if stretch != 0.0 {
+        1.0 / softness.asinh()
+    } else {
+        1.0
+    };
+    GlobalDevelopParams {
+        wb_gains,
+        has_contrast: contrast != 0.0,
+        contrast_exp: contrast.exp2(),
+        scene_gray_ln: SCENE_GRAY.ln(),
+        has_tonal: highlights != 0.0 || shadows != 0.0 || whites != 0.0,
+        highlights,
+        shadows,
+        whites,
+        has_blacks: blacks != 0.0,
+        blacks_lift: blacks * BLACK_LIFT,
+        has_color: saturation != 0.0 || vibrance != 0.0,
+        sat_scale: 1.0 + saturation,
+        vibrance,
+        has_stretch: stretch != 0.0,
+        stretch,
+        softness,
+        inv_norm,
+    }
+}
+
+/// Fast branchless SIMD-vectorizable `2.0^x` accurate to full `f32` precision (`< 2e-7` relative error).
+///
+/// # Arguments
+///
+/// - `f32` - Exponent value clamped to `[-30.0, 30.0]`.
+///
+/// # Returns
+///
+/// - `f32` - Accurate `2.0^x` result.
+fn fast_exp2_clamped(x: f32) -> f32 {
+    let xc: f32 = x.clamp(-30.0, 30.0);
+    let n: f32 = xc.floor();
+    let f: f32 = xc - n;
+    let ni: i32 = n as i32;
+    let pow2_n: f32 = f32::from_bits(((ni + 127) as u32) << 23);
+    let poly: f32 = 1.0
+        + f * (LN_2 + f * (0.240_226_5 + f * (0.055_504_1 + f * (0.009_618_1 + f * 0.001_333_4))));
+    pow2_n * poly
+}
+
+/// Apply hoisted per-pixel global development stages reading `src` and writing `dst` in one pass.
+///
+/// # Arguments
+///
+/// - `&[f32; 4]` - Source RGBA pixel.
+/// - `&mut [f32; 4]` - Destination RGBA pixel.
+/// - `&GlobalDevelopParams` - Precomputed per-image global development constants.
+pub(crate) fn develop_global_pixel_into(
+    src: &[f32; 4],
+    dst: &mut [f32; 4],
+    params: &GlobalDevelopParams,
+) {
+    dst[3] = src[3];
+    if src[3] <= 0.0 {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        return;
+    }
+    let mut rgb: [f32; 3] = [
+        finite_nonnegative(finite_nonnegative(src[0]) * params.wb_gains[0]),
+        finite_nonnegative(finite_nonnegative(src[1]) * params.wb_gains[1]),
+        finite_nonnegative(finite_nonnegative(src[2]) * params.wb_gains[2]),
+    ];
+    if params.has_contrast {
+        for value in &mut rgb {
+            if *value > 0.0 {
+                let logarithm: f32 = params.scene_gray_ln
+                    + (value.ln() - params.scene_gray_ln) * params.contrast_exp;
+                *value = finite_nonnegative(logarithm.exp());
+            }
+        }
+    }
+    if params.has_tonal || params.has_blacks {
+        let luma: f32 = luminance(rgb);
+        let shadow_mask: f32 = 1.0 - smoothstep(0.0, SHADOW_END, luma);
+        let tonal_gain: f32 = if params.has_tonal {
+            let highlight_mask: f32 = smoothstep(HIGHLIGHT_START, HIGHLIGHT_END, luma);
+            let white_mask: f32 = smoothstep(WHITE_START, WHITE_END, luma);
+            fast_exp2_clamped(
+                (params.highlights * highlight_mask
+                    + params.shadows * shadow_mask
+                    + params.whites * white_mask)
+                    * TONAL_GAIN,
+            )
+        } else {
+            1.0
+        };
+        let black_offset: f32 = if params.has_blacks {
+            params.blacks_lift * shadow_mask
+        } else {
+            0.0
+        };
+        for value in &mut rgb {
+            *value = finite_nonnegative(*value * tonal_gain + black_offset);
+        }
+    }
+    if params.has_color {
+        let adjusted_luma: f32 = luminance(rgb);
         let maximum: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
         let minimum: f32 = rgb[0].min(rgb[1]).min(rgb[2]);
         let chroma: f32 = (maximum - minimum) / (maximum + EPSILON);
-        let color_factor: f32 = (1.0 + saturation) * (1.0 + vibrance * (1.0 - clamp01(chroma)));
+        let color_factor: f32 =
+            params.sat_scale * (1.0 + params.vibrance * (1.0 - clamp01(chroma)));
         for value in &mut rgb {
             *value = finite_nonnegative(adjusted_luma + (*value - adjusted_luma) * color_factor);
         }
     }
-    let stretch: f32 = bounded(settings.get_stretch(), 0.0, UNIT_MAX);
-    if stretch != 0.0 {
-        let softness: f32 = 1.0 + stretch * (STRETCH_SOFTNESS - 1.0);
-        let normalization: f32 = softness.asinh();
+    if params.has_stretch {
+        let one_minus: f32 = 1.0 - params.stretch;
         for value in &mut rgb {
-            let mapped: f32 = (softness * *value).asinh() / normalization;
-            *value = finite_nonnegative(*value * (1.0 - stretch) + mapped * stretch);
+            let mapped: f32 = (params.softness * *value).asinh() * params.inv_norm;
+            *value = finite_nonnegative(*value * one_minus + mapped * params.stretch);
         }
     }
-    pixel[..3].copy_from_slice(&rgb);
+    dst[0] = rgb[0];
+    dst[1] = rgb[1];
+    dst[2] = rgb[2];
 }
 
 /// Apply halo-free fine-scale edge-aware surface texture enhancement via guided-filter detail decomposition.

@@ -1,5 +1,37 @@
 use super::*;
 
+/// Starts a monotonic wall-clock timer token for `pipeline.benchmark`.
+///
+/// # Returns
+/// `BenchTimer` - Platform-appropriate start timestamp.
+pub(crate) fn bench_start() -> BenchTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Instant::now()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {}
+}
+
+/// Computes elapsed wall-clock milliseconds since `start` (`0.0` on `wasm32`).
+///
+/// # Arguments
+/// - `BenchTimer` - Start timestamp returned by [`bench_start`].
+///
+/// # Returns
+/// `f64` - Non-negative elapsed milliseconds.
+pub(crate) fn bench_elapsed_ms(start: BenchTimer) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        start.elapsed().as_secs_f64() * 1000.0
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (): BenchTimer = start;
+        0.0
+    }
+}
+
 /// Builds a dry-run failure response recording `failed_step` and `dry_run: true`.
 ///
 /// # Arguments
@@ -19,12 +51,13 @@ pub(crate) fn dry_run_failure(idx: usize, sid: Option<String>, msg: String) -> A
     fail
 }
 
-/// Validates any filesystem path arguments in a pipeline step during `dry_run`.
+/// Validates any filesystem path arguments in a pipeline step during `dry_run` with recursion depth checks.
 ///
 /// # Arguments
 /// - `&AgentSandboxConfig` - Active sandbox configuration.
 /// - `&str` - Step tool identifier.
 /// - `&Value` - Step argument object.
+/// - `usize` - Current pipeline nesting depth.
 ///
 /// # Returns
 /// `Result<(), String>` - `Ok(())` when all referenced paths satisfy the sandbox policy.
@@ -32,7 +65,11 @@ pub(crate) fn validate_step_sandbox_paths(
     sandbox: &AgentSandboxConfig,
     tool: &str,
     args: &Value,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth >= MAX_CALL_DEPTH {
+        return Err(format!("{ERR_MAX_CALL_DEPTH} (max={MAX_CALL_DEPTH})"));
+    }
     let is_write: bool = tool == TOOL_SESSION_SAVE_PROJECT
         || tool == TOOL_SESSION_EXPORT_IMAGE
         || tool == TOOL_VIDEO_SAVE_PROJECT
@@ -76,7 +113,7 @@ pub(crate) fn validate_step_sandbox_paths(
     if tool == TOOL_VIDEO_OPEN_PROJECT {
         validate_video_project_arg_paths(sandbox, args)?;
     }
-    if tool == TOOL_BATCH_RUN
+    if (tool == TOOL_BATCH_RUN || tool == TOOL_PIPELINE_RUN || tool == TOOL_PIPELINE_BENCHMARK)
         && let Some(nested_steps) = args.get(KEY_STEPS).and_then(Value::as_array)
     {
         for nested in nested_steps {
@@ -85,7 +122,7 @@ pub(crate) fn validate_step_sandbox_paths(
                     .get(KEY_ARGS)
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
-                validate_step_sandbox_paths(sandbox, nested_tool, &nested_args)?;
+                validate_step_sandbox_paths(sandbox, nested_tool, &nested_args, depth + 1)?;
             }
         }
     }

@@ -8,8 +8,22 @@ pub enum ExportBitDepth {
     /// 16-bit sRGB per channel.
     #[default]
     Bits16,
+    /// 16-bit IEEE-754 half-precision linear floating point per channel (HDR EXR).
+    Float16,
     /// 32-bit linear floating point per channel.
     Float32,
+}
+
+/// PNG zlib compression speed vs size trade-off.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PngSpeed {
+    /// Fastest lossless encoding (`CompressionType::Fast` + `FilterType::NoFilter`, `< 10ms` at 2K).
+    Fast,
+    /// Balanced lossless encoding (`CompressionType::Default` + `FilterType::Adaptive`).
+    #[default]
+    Default,
+    /// Maximum lossless compression ratio (`CompressionType::Best` + `FilterType::Adaptive`).
+    Best,
 }
 
 /// White balance mode used during RAW image development.

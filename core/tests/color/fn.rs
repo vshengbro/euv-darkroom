@@ -718,3 +718,266 @@ fn color_perf_benchmark_vs_scalar_baseline() {
         }
     }
 }
+
+#[test]
+fn all_10_transfer_curves_slice_match_scalar_formulas_across_sdr_and_hdr() {
+    let sample_count: usize = 20_000;
+    let mut lin_samples: Vec<f32> = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        let v: f32 = if i < 200 {
+            -0.5 + 0.5 * (i as f32 / 200.0)
+        } else if i < 2000 {
+            1.0e-5 * (1000.0_f32).powf((i - 200) as f32 / 1800.0)
+        } else if i < 18_000 {
+            (i - 2000) as f32 / 16_000.0
+        } else {
+            1.0 + 63.0 * ((i - 18_000) as f32 / 2000.0).powi(2)
+        };
+        lin_samples.push(v);
+    }
+    for tf in [
+        TransferFunction::Srgb,
+        TransferFunction::SrgbExtended,
+        TransferFunction::PqSt2084,
+        TransferFunction::Hlg,
+        TransferFunction::AdobeRgb22,
+        TransferFunction::Rec709,
+        TransferFunction::AcesCct,
+        TransferFunction::SonySLog3,
+        TransferFunction::ArriLogC3,
+        TransferFunction::ArriLogC4,
+    ] {
+        let mut encoded: Vec<f32> = lin_samples.clone();
+        ColorMath::apply_transfer_slice(&mut encoded, tf, false);
+        for (i, &got) in encoded.iter().enumerate() {
+            let expected: f32 = tf.from_linear(lin_samples[i]);
+            let scale: f32 = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() / scale < 2.0e-5,
+                "encode mismatch for {:?} at idx {i} (in={}): got={got} exp={expected}",
+                tf,
+                lin_samples[i]
+            );
+        }
+        let mut decoded: Vec<f32> = encoded.clone();
+        ColorMath::apply_transfer_slice(&mut decoded, tf, true);
+        for (i, &got) in decoded.iter().enumerate() {
+            let expected: f32 = tf.to_linear(encoded[i]);
+            let scale: f32 = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() / scale < 2.0e-5,
+                "decode mismatch for {:?} at idx {i} (in={}): got={got} exp={expected}",
+                tf,
+                encoded[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn delta_e_2000_slice_matches_scalar_sharma_oracle_and_edge_cases() {
+    let count: usize = 20_000;
+    let mut a: Vec<[f32; 3]> = Vec::with_capacity(count);
+    let mut b: Vec<[f32; 3]> = Vec::with_capacity(count);
+    a.push([50.0, 0.0, 0.0]);
+    b.push([50.0, 0.0, 0.0]);
+    a.push([50.0, 2.6772, -79.7751]);
+    b.push([50.0, 0.0, -82.7485]);
+    a.push([50.0, 3.1571, -77.2803]);
+    b.push([50.0, 0.0, -82.7485]);
+    a.push([50.0, 2.8361, -74.02]);
+    b.push([50.0, 0.0, -82.7485]);
+    a.push([60.0, 45.0, -1.0]);
+    b.push([60.0, 45.0, 1.0]);
+    a.push([25.0, -30.0, -40.0]);
+    b.push([75.0, 35.0, 45.0]);
+    while a.len() < count {
+        let i: usize = a.len();
+        let l1: f32 = ((i * 17) % 1000) as f32 * 0.1;
+        let a1: f32 = ((i * 43) % 2000) as f32 * 0.1 - 100.0;
+        let b1: f32 = ((i * 89) % 2000) as f32 * 0.1 - 100.0;
+        let l2: f32 = ((i * 29 + 13) % 1000) as f32 * 0.1;
+        let a2: f32 = ((i * 67 + 7) % 2000) as f32 * 0.1 - 100.0;
+        let b2: f32 = ((i * 101 + 3) % 2000) as f32 * 0.1 - 100.0;
+        a.push([l1, a1, b1]);
+        b.push([l2, a2, b2]);
+    }
+    let mut out: Vec<f32> = vec![0.0; count];
+    ColorMath::delta_e_2000_slice(&a, &b, &mut out);
+    assert_eq!(out[0], 0.0);
+    for i in 0..count {
+        let expected: f32 = ColorMath::delta_e_2000(a[i], b[i]);
+        assert!(
+            (out[i] - expected).abs() < 1.0e-4,
+            "delta_e_2000_slice mismatch at {i}: a={:?} b={:?} got={} exp={}",
+            a[i],
+            b[i],
+            out[i],
+            expected
+        );
+    }
+}
+
+#[test]
+fn sample_lut_3d_tetrahedral_slice_matches_scalar_and_preserves_alpha() {
+    let size: usize = 17;
+    let mut lut: Vec<[f32; 3]> = Vec::with_capacity(size * size * size);
+    for b_idx in 0..size {
+        for g_idx in 0..size {
+            for r_idx in 0..size {
+                let r: f32 = r_idx as f32 / (size - 1) as f32;
+                let g: f32 = g_idx as f32 / (size - 1) as f32;
+                let b: f32 = b_idx as f32 / (size - 1) as f32;
+                lut.push([
+                    (0.75 * r + 0.2 * g + 0.05 * b).powf(0.9),
+                    (0.1 * r + 0.8 * g + 0.1 * b).powf(1.05),
+                    (0.05 * r + 0.15 * g + 0.8 * b).powf(0.95),
+                ]);
+            }
+        }
+    }
+    let count: usize = 20_000;
+    let mut pixels: Vec<[f32; 4]> = (0..count)
+        .map(|i: usize| {
+            [
+                ((i * 37) % 1009) as f32 / 1008.0,
+                ((i * 73) % 1009) as f32 / 1008.0,
+                ((i * 109) % 1009) as f32 / 1008.0,
+                ((i * 53) % 256) as f32 / 255.0,
+            ]
+        })
+        .collect();
+    pixels[0] = [-0.25, 1.5, f32::NAN, 0.37];
+    let orig: Vec<[f32; 4]> = pixels.clone();
+    ColorMath::sample_lut_3d_tetrahedral_slice(&lut, size, &mut pixels);
+    for i in 1..count {
+        let expected: [f32; 3] =
+            ColorMath::sample_lut_3d_tetrahedral(&lut, size, [orig[i][0], orig[i][1], orig[i][2]]);
+        for c in 0..3 {
+            assert!(
+                (pixels[i][c] - expected[c]).abs() < 1.0e-6,
+                "LUT slice mismatch at {i}[{c}]: got={} exp={}",
+                pixels[i][c],
+                expected[c]
+            );
+        }
+        assert_eq!(pixels[i][3].to_bits(), orig[i][3].to_bits());
+    }
+    assert!(pixels[0].iter().all(|v: &f32| v.is_finite()));
+    assert_eq!(pixels[0][3].to_bits(), orig[0][3].to_bits());
+    let mut unchanged: Vec<[f32; 4]> = orig[..8].to_vec();
+    ColorMath::sample_lut_3d_tetrahedral_slice(&[], 0, &mut unchanged);
+    for i in 1..8 {
+        assert_eq!(unchanged[i], orig[i]);
+    }
+}
+
+#[test]
+fn color_wave2_perf_benchmark() {
+    let de_n: usize = if cfg!(debug_assertions) {
+        8_192
+    } else {
+        1_048_576
+    };
+    let a: Vec<[f32; 3]> = (0..de_n)
+        .map(|i: usize| {
+            [
+                ((i * 17) % 1000) as f32 * 0.1,
+                ((i * 43) % 2000) as f32 * 0.1 - 100.0,
+                ((i * 89) % 2000) as f32 * 0.1 - 100.0,
+            ]
+        })
+        .collect();
+    let b: Vec<[f32; 3]> = (0..de_n)
+        .map(|i: usize| {
+            [
+                ((i * 29 + 11) % 1000) as f32 * 0.1,
+                ((i * 67 + 5) % 2000) as f32 * 0.1 - 100.0,
+                ((i * 101 + 3) % 2000) as f32 * 0.1 - 100.0,
+            ]
+        })
+        .collect();
+    let mut de_scalar: Vec<f32> = vec![0.0; de_n];
+    let mut de_fast: Vec<f32> = vec![0.0; de_n];
+    ColorMath::delta_e_2000_slice(&a, &b, &mut de_fast);
+    let t0: Instant = Instant::now();
+    for i in 0..de_n {
+        de_scalar[i] = ColorMath::delta_e_2000(a[i], b[i]);
+    }
+    let de_scalar_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    black_box(&de_scalar);
+    let t1: Instant = Instant::now();
+    ColorMath::delta_e_2000_slice(black_box(&a), black_box(&b), &mut de_fast);
+    let de_fast_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    black_box(&de_fast);
+    for i in (0..de_n).step_by(509) {
+        assert!(
+            (de_fast[i] - de_scalar[i]).abs() < 1.0e-4,
+            "DE2000 mismatch at {i}: a={:?} b={:?} fast={} scalar={}",
+            a[i],
+            b[i],
+            de_fast[i],
+            de_scalar[i]
+        );
+    }
+    let lut_size: usize = 33;
+    let mut lut: Vec<[f32; 3]> = Vec::with_capacity(lut_size * lut_size * lut_size);
+    for b_i in 0..lut_size {
+        for g_i in 0..lut_size {
+            for r_i in 0..lut_size {
+                lut.push([
+                    r_i as f32 / (lut_size - 1) as f32,
+                    g_i as f32 / (lut_size - 1) as f32,
+                    b_i as f32 / (lut_size - 1) as f32,
+                ]);
+            }
+        }
+    }
+    let lut_n: usize = if cfg!(debug_assertions) {
+        16_384
+    } else {
+        3840 * 2160
+    };
+    let mut lut_px: Vec<[f32; 4]> = (0..lut_n)
+        .map(|i: usize| {
+            [
+                ((i * 19) % 1000) as f32 / 1000.0,
+                ((i * 37) % 1000) as f32 / 1000.0,
+                ((i * 71) % 1000) as f32 / 1000.0,
+                1.0,
+            ]
+        })
+        .collect();
+    let t2: Instant = Instant::now();
+    ColorMath::sample_lut_3d_tetrahedral_slice(black_box(&lut), lut_size, &mut lut_px);
+    let lut_ms: f64 = t2.elapsed().as_secs_f64() * 1000.0;
+    black_box(&lut_px);
+    let mut pq_vals: Vec<f32> = (0..de_n)
+        .map(|i: usize| (i as f32 / de_n as f32).powi(2))
+        .collect();
+    let mut pq_scalar: Vec<f32> = pq_vals.clone();
+    let t3: Instant = Instant::now();
+    for v in pq_scalar.iter_mut() {
+        *v = TransferFunction::PqSt2084.from_linear(*v);
+    }
+    let pq_scalar_ms: f64 = t3.elapsed().as_secs_f64() * 1000.0;
+    black_box(&pq_scalar);
+    ColorMath::apply_transfer_slice(&mut pq_vals.clone(), TransferFunction::PqSt2084, false);
+    let t4: Instant = Instant::now();
+    ColorMath::apply_transfer_slice(&mut pq_vals, TransferFunction::PqSt2084, false);
+    let pq_fast_ms: f64 = t4.elapsed().as_secs_f64() * 1000.0;
+    black_box(&pq_vals);
+    println!(
+        "[bench:color-w2] DE2000({}): {:.2}ms -> {:.2}ms ({:.1}x) | LUT33({}): {:.2}ms | PQ({}): {:.2}ms -> {:.2}ms ({:.1}x)",
+        de_n,
+        de_scalar_ms,
+        de_fast_ms,
+        de_scalar_ms / de_fast_ms.max(1.0e-6),
+        lut_n,
+        lut_ms,
+        de_n,
+        pq_scalar_ms,
+        pq_fast_ms,
+        pq_scalar_ms / pq_fast_ms.max(1.0e-6),
+    );
+}

@@ -1,5 +1,6 @@
 mod agent;
 mod wave1;
+mod wave2;
 
 use darkroom_agent::{
     AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, McpServer, ToolCatalog,
@@ -22,5 +23,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use tempfile::{TempDir, tempdir};

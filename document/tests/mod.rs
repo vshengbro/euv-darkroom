@@ -1,4 +1,5 @@
 mod adjustments;
+mod brush_engine;
 mod clipping;
 mod clone_stamp;
 mod codec;
@@ -16,9 +17,13 @@ mod mask_exchange;
 mod masks_blendif;
 mod morphology;
 mod painting;
+mod pro_selection_warp_layout;
 mod render_region;
+mod smart_objects;
+mod text_layers;
+mod vector_shapes;
 
-use std::time::Instant;
+use std::{f64::consts::PI, time::Instant};
 use {
     darkroom_document::*,
     image::{Rgba, Rgba32FImage, RgbaImage},

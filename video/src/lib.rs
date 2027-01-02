@@ -3,6 +3,7 @@
 //! Cross-platform multi-track video editing, Video PS grading, masking, tracking, audio DSP, subtitles and high-speed streaming export engine.
 
 mod audio;
+mod effect;
 mod io;
 mod mask;
 mod project;
@@ -10,14 +11,14 @@ mod render;
 mod subtitle;
 mod track;
 
-pub use {audio::*, io::*, mask::*, project::*, render::*, subtitle::*, track::*};
+pub use {audio::*, effect::*, io::*, mask::*, project::*, render::*, subtitle::*, track::*};
 
 pub use darkroom_core::BlendMode;
 
 use darkroom_core::{ColorMath, ResampleFilter, Resampler, TransferFunction};
 use darkroom_develop::{
-    Adjustments, ColorGrade, CubeLut, DenoiseProfile, Develop, ImageScopes, LensCorrection,
-    UnsharpMask,
+    Adjustments, ColorGrade, CubeLut, DenoiseMethod, DenoiseProfile, Develop, ImageScopes,
+    LensCorrection, UnsharpMask,
 };
 use darkroom_formats::Formats;
 use image::{Rgba, Rgba32FImage};

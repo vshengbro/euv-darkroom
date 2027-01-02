@@ -32,3 +32,12 @@ pub(crate) const RESAMPLE_PAR_THRESHOLD: usize = 65_536;
 pub(crate) const RESIZE_STRIP_ROWS: usize = 32;
 /// Maximum source rows per strip before falling back from L2 strip-fused to full-frame intermediate.
 pub(crate) const RESIZE_MAX_STRIP_SPAN: usize = 256;
+/// Error reported when a mesh warp grid has dimensions below `2` or length mismatch.
+pub(crate) const ERROR_INVALID_MESH_GRID: &str =
+    "mesh grid dimensions must be at least 2 and match displacements length";
+/// Error reported when a mesh displacement entry contains NaN or infinity.
+pub(crate) const ERROR_NON_FINITE_MESH: &str = "mesh displacements must be finite";
+/// Row height of each Rayon strip during 2x mipmap downscaling.
+pub(crate) const DOWNSCALE_STRIP_ROWS: usize = 32;
+/// Minimum source pixel count before parallelizing 2x mipmap downscaling.
+pub(crate) const DOWNSCALE_PAR_THRESHOLD: usize = 16_384;

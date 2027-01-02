@@ -64,6 +64,66 @@ pub(crate) fn validate_against_schema(
     value: &Value,
     path: &str,
 ) -> Result<(), String> {
+    check_value_depth(value, path, 0)?;
+    validate_against_schema_depth(schema, value, path, 0)
+}
+
+/// Rejects arbitrarily deeply nested JSON argument payloads before recursive validation.
+///
+/// # Arguments
+/// - `&Value` - Candidate JSON value.
+/// - `&str` - Current field path.
+/// - `usize` - Current recursion depth.
+///
+/// # Returns
+/// `Result<(), String>` - `Ok(())` when within `MAX_SCHEMA_DEPTH`.
+fn check_value_depth(value: &Value, path: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        let loc: &str = display_path(path);
+        return Err(format!(
+            "{ERR_VALIDATION_PREFIX} '{loc}': {ERR_SCHEMA_DEPTH}"
+        ));
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child_path: String = join_field_path(path, k);
+                check_value_depth(v, &child_path, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let child_path: String = format!("{}[{idx}]", display_path(path));
+                check_value_depth(item, &child_path, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Recursively validates a JSON value against a Draft-07 schema node at a bounded nesting depth.
+///
+/// # Arguments
+/// - `&Value` - JSON Schema node.
+/// - `&Value` - Candidate JSON value.
+/// - `&str` - Current dotted/indexed field path.
+/// - `usize` - Current recursion depth.
+///
+/// # Returns
+/// `Result<(), String>` - `Ok(())` on match or pinpoint error naming field path and expected type.
+fn validate_against_schema_depth(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        let loc: &str = display_path(path);
+        return Err(format!(
+            "{ERR_VALIDATION_PREFIX} '{loc}': {ERR_SCHEMA_DEPTH}"
+        ));
+    }
     let Some(obj) = schema.as_object() else {
         return Ok(());
     };
@@ -72,7 +132,7 @@ pub(crate) fn validate_against_schema(
         .or_else(|| obj.get(SCHEMA_KEY_ANY_OF))
         .and_then(Value::as_array)
     {
-        return validate_union_variants(variants, value, path);
+        return validate_union_variants(variants, value, path, depth + 1);
     }
     if let Some(expected_const) = obj.get(SCHEMA_KEY_CONST)
         && value != expected_const
@@ -146,7 +206,7 @@ pub(crate) fn validate_against_schema(
         if let Some(item_schema) = obj.get(SCHEMA_KEY_ITEMS) {
             for (idx, item) in arr.iter().enumerate() {
                 let child_path: String = format!("{}[{idx}]", display_path(path));
-                validate_against_schema(item_schema, item, &child_path)?;
+                validate_against_schema_depth(item_schema, item, &child_path, depth + 1)?;
             }
         }
     }
@@ -167,7 +227,7 @@ pub(crate) fn validate_against_schema(
             for (prop_key, prop_val) in val_obj {
                 if let Some(prop_schema) = props.get(prop_key) {
                     let child_path: String = join_field_path(path, prop_key);
-                    validate_against_schema(prop_schema, prop_val, &child_path)?;
+                    validate_against_schema_depth(prop_schema, prop_val, &child_path, depth + 1)?;
                 }
             }
         }
@@ -181,24 +241,30 @@ pub(crate) fn validate_against_schema(
 /// - `&[Value]` - Candidate variant schemas.
 /// - `&Value` - Candidate JSON value.
 /// - `&str` - Current field path.
+/// - `usize` - Current recursion depth.
 ///
 /// # Returns
 /// `Result<(), String>` - `Ok(())` when any variant matches, else most specific branch error.
-fn validate_union_variants(variants: &[Value], value: &Value, path: &str) -> Result<(), String> {
+fn validate_union_variants(
+    variants: &[Value],
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
     for variant in variants {
-        if validate_against_schema(variant, value, path).is_ok() {
+        if validate_against_schema_depth(variant, value, path, depth).is_ok() {
             return Ok(());
         }
     }
     let mut best_error: Option<String> = None;
     for variant in variants {
         if is_discriminated_match(variant, value)
-            && let Err(e) = validate_against_schema(variant, value, path)
+            && let Err(e) = validate_against_schema_depth(variant, value, path, depth)
         {
             return Err(e);
         }
         if best_error.is_none()
-            && let Err(e) = validate_against_schema(variant, value, path)
+            && let Err(e) = validate_against_schema_depth(variant, value, path, depth)
         {
             best_error = Some(e);
         }

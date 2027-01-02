@@ -189,6 +189,7 @@ impl Document {
                     mask_enabled: true,
                     mask_density: 1.0,
                     mask_feather: 0.0,
+                    vector_mask: None,
                     curves: IDENTITY_CURVES,
                     ..layer.clone()
                 };
@@ -224,6 +225,10 @@ impl Document {
             selection,
             channels: BTreeMap::new(),
             groups,
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
         })
     }
 

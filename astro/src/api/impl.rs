@@ -573,6 +573,166 @@ impl Astro {
     ) -> Result<Rgba32FImage, String> {
         mosaic::stitch_mosaic(panels, options)
     }
+
+    /// Estimates an empirical elliptical Moffat PSF from isolated field stars.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input starfield image.
+    /// - `f32` - Star detection threshold in sky noise sigmas, in `2.0..=12.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<MoffatPsf, String>` - Fitted elliptical Moffat PSF parameters and unit-sum 2D kernel.
+    pub fn estimate_moffat_psf(image: &Rgba32FImage, sigma: f32) -> Result<MoffatPsf, String> {
+        psf_deconv::estimate_moffat_psf(image, sigma)
+    }
+
+    /// Sharpens optical blur via TV or wavelet-regularized Richardson-Lucy deconvolution with deringing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha input image.
+    /// - `&DeconvolveRegularizedOptions` - PSF, regularization penalty, iterations and deringing settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Regularized deconvolved image or a validation error.
+    pub fn deconvolve_rl_regularized(
+        image: &Rgba32FImage,
+        options: &DeconvolveRegularizedOptions,
+    ) -> Result<Rgba32FImage, String> {
+        psf_deconv::deconvolve_rl_regularized(image, options)
+    }
+
+    /// Reconstructs full RGB supersampled imagery directly from registered raw Bayer CFA frames.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Un-demosaiced raw Bayer CFA frames of identical dimensions.
+    /// - `&BayerDrizzleOptions` - Scale factor, drop shrink, Bayer pattern, registration and sky settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Full-color CFA-drizzled linear image or a validation error.
+    pub fn drizzle_bayer(
+        frames: &[&Rgba32FImage],
+        options: &BayerDrizzleOptions,
+    ) -> Result<Rgba32FImage, String> {
+        lucky::drizzle_bayer(frames, options)
+    }
+
+    /// Places contrast-driven multi-scale Alignment Points on textured planetary or lunar regions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Reference linear planetary or lunar frame.
+    /// - `&AdaptiveApOptions` - Box size bounds, contrast threshold and maximum point limit.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<AlignmentPoint>, String>` - Placed Alignment Points skipping empty black space.
+    pub fn place_adaptive_aps(
+        image: &Rgba32FImage,
+        options: &AdaptiveApOptions,
+    ) -> Result<Vec<AlignmentPoint>, String> {
+        lucky::place_adaptive_aps(image, options)
+    }
+
+    /// Ranks, locally aligns via adaptive Alignment Points and stacks planetary or lunar frames.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Sequence of equally sized planetary or lunar frames.
+    /// - `&AdaptiveApOptions` - Adaptive AP sizing, correlation radius, retention and combiner settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<StackResult, String>` - Locally aligned stack and frame quality diagnostics.
+    pub fn stack_adaptive_aps(
+        frames: &[&Rgba32FImage],
+        options: &AdaptiveApOptions,
+    ) -> Result<StackResult, String> {
+        lucky::stack_adaptive_aps(frames, options)
+    }
+
+    /// Computes a lucky-imaging seeing quality curve and adaptive frame retention recommendation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Sequence of equally sized linear frames.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<LuckyTelemetry, String>` - Sorted sharpness scores, percentiles and recommended keep fraction.
+    pub fn analyze_lucky_telemetry(frames: &[&Rgba32FImage]) -> Result<LuckyTelemetry, String> {
+        lucky::analyze_lucky_telemetry(frames)
+    }
+
+    /// Tracks subject drift and recenters every frame onto a stabilized ROI canvas.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Sequence of equally sized linear frames.
+    /// - `&RoiStabilizeOptions` - Tracking model, target crop dimensions, padding and resampling filter.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Vec<Rgba32FImage>, Vec<Offset>), String>` - Stabilized ROI frames and measured offsets.
+    pub fn stabilize_roi(
+        frames: &[&Rgba32FImage],
+        options: &RoiStabilizeOptions,
+    ) -> Result<(Vec<Rgba32FImage>, Vec<Offset>), String> {
+        lucky::stabilize_roi(frames, options)
+    }
+
+    /// Stacks a moving comet using per-frame starless extraction and ephemeris timestamps for zero star trails.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Timestamped linear starfield and comet frames.
+    /// - `&CometEphemerisOptions` - Timestamps, ephemeris rates, target epoch, starless and blend settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Trail-free sharp comet and sharp stationary starfield stack.
+    pub fn stack_comet_ephemeris(
+        frames: &[&Rgba32FImage],
+        options: &CometEphemerisOptions,
+    ) -> Result<Rgba32FImage, String> {
+        comet::stack_comet_ephemeris(frames, options)
+    }
+
+    /// Derotates timestamped planetary frames onto an oblate spheroid at a target mid-epoch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[&Rgba32FImage]` - Timestamped planetary frames.
+    /// - `&OblateDerotationOptions` - Timestamps, epoch, period, tilt, sub-Earth latitude and flattening.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Rgba32FImage, String>` - Oblate mid-epoch derotated planetary stack.
+    pub fn derotate_planet_oblate(
+        frames: &[&Rgba32FImage],
+        options: &OblateDerotationOptions,
+    ) -> Result<Rgba32FImage, String> {
+        derotation::derotate_planet_oblate(frames, options)
+    }
+
+    /// Inspects optical sensor tilt and field curvature across a 3x3 star-field grid.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear straight-alpha starfield image.
+    /// - `f32` - Star detection threshold in sky noise sigmas, in `2.0..=12.0`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<StarTiltReport, String>` - Nine-zone FWHM/HFR/eccentricity metrics, tilt% and curvature%.
+    pub fn analyze_star_tilt(image: &Rgba32FImage, sigma: f32) -> Result<StarTiltReport, String> {
+        tilt::analyze_star_tilt(image, sigma)
+    }
 }
 
 /// Inherent implementation of [`StackResult`].
@@ -819,6 +979,127 @@ impl Default for MosaicOptions {
             match_background: true,
             min_star_matches: DEFAULT_MOSAIC_MIN_MATCHES,
             resample: ResampleFilter::Bilinear,
+        }
+    }
+}
+
+/// Default construction for [`DeconvolveRegularizedOptions`].
+impl Default for DeconvolveRegularizedOptions {
+    /// Creates Total Variation regularized luminance deconvolution defaults with star-support deringing.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default regularized deconvolution configuration.
+    fn default() -> Self {
+        Self {
+            psf: None,
+            psf_sigma: DEFAULT_PSF_SIGMA,
+            iterations: DEFAULT_DECONVOLVE_ITERS,
+            regularization_weight: DEFAULT_REG_WEIGHT,
+            regularization: RlRegularization::TotalVariation,
+            deringing_dark: DEFAULT_DERINGING_DARK,
+            deringing_bright: DEFAULT_DERINGING_BRIGHT,
+            luma_only: true,
+        }
+    }
+}
+
+/// Default construction for [`BayerDrizzleOptions`].
+impl Default for BayerDrizzleOptions {
+    /// Creates 2x RGGB star-registered Bayer CFA drizzle defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default Bayer CFA drizzle configuration.
+    fn default() -> Self {
+        Self {
+            scale: DEFAULT_DRIZZLE_SCALE,
+            drop_fraction: DEFAULT_DROP_FRACTION,
+            pattern: BayerPattern::Rggb,
+            registration: Registration::Stars,
+            sky_norm: SkyNormalization::None,
+        }
+    }
+}
+
+/// Default construction for [`AdaptiveApOptions`].
+impl Default for AdaptiveApOptions {
+    /// Creates multi-scale planetary Alignment Point placement and stacking defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default adaptive AP configuration.
+    fn default() -> Self {
+        Self {
+            min_ap_size: DEFAULT_AP_MIN_SIZE,
+            max_ap_size: DEFAULT_AP_MAX_SIZE,
+            min_contrast: DEFAULT_AP_MIN_CONTRAST,
+            max_points: DEFAULT_AP_MAX_POINTS,
+            search_radius: DEFAULT_AP_SEARCH_RADIUS,
+            keep: DEFAULT_AP_KEEP,
+            combine: Combine::Mean,
+        }
+    }
+}
+
+/// Default construction for [`RoiStabilizeOptions`].
+impl Default for RoiStabilizeOptions {
+    /// Creates auto-sized planetary disc ROI stabilization defaults with bicubic resampling.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default ROI stabilization configuration.
+    fn default() -> Self {
+        Self {
+            registration: Registration::Planet,
+            crop_width: 0,
+            crop_height: 0,
+            padding: DEFAULT_ROI_PADDING,
+            search_radius: DEFAULT_ROI_SEARCH_RADIUS,
+            resample: ResampleFilter::Bicubic,
+        }
+    }
+}
+
+/// Default construction for [`CometEphemerisOptions`].
+impl Default for CometEphemerisOptions {
+    /// Creates mid-epoch starless-pass ephemeris comet stacking defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default ephemeris comet stacking configuration.
+    fn default() -> Self {
+        Self {
+            timestamps_sec: Vec::new(),
+            rate_dx_per_sec: 0.0,
+            rate_dy_per_sec: 0.0,
+            epoch_sec: None,
+            registration: Registration::Stars,
+            combine: Combine::Winsorized,
+            kappa: DEFAULT_KAPPA,
+            starless: StarlessOptions::default(),
+            recompose_mode: StarRecomposeMode::LinearAdd,
+        }
+    }
+}
+
+/// Default construction for [`OblateDerotationOptions`].
+impl Default for OblateDerotationOptions {
+    /// Creates Jupiter-flattening mid-epoch oblate planetary derotation defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default oblate planetary derotation configuration.
+    fn default() -> Self {
+        Self {
+            timestamps_sec: Vec::new(),
+            target_epoch_sec: None,
+            rotation_period_sec: DEFAULT_ROTATION_PERIOD_SEC,
+            axial_tilt_rad: 0.0,
+            sub_earth_lat_rad: 0.0,
+            flattening: DEFAULT_OBLATE_FLATTENING,
+            limb_softness: DEFAULT_LIMB_SOFTNESS,
+            combine: Combine::Winsorized,
         }
     }
 }

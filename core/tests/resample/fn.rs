@@ -373,3 +373,246 @@ fn resample_perf_benchmark_vs_2d_scalar_baseline() {
         );
     }
 }
+
+fn oracle_downscale_half(image: &Rgba32FImage) -> Rgba32FImage {
+    let sw: u32 = image.width();
+    let sh: u32 = image.height();
+    let dw: u32 = (sw / 2).max(1);
+    let dh: u32 = (sh / 2).max(1);
+    let mut out: Rgba32FImage = Rgba32FImage::new(dw, dh);
+    for dy in 0..dh {
+        let y0: u32 = dy * 2;
+        let y1: u32 = if dy + 1 == dh { sh } else { y0 + 2 };
+        for dx in 0..dw {
+            let x0: u32 = dx * 2;
+            let x1: u32 = if dx + 1 == dw { sw } else { x0 + 2 };
+            let mut r_sum: f64 = 0.0;
+            let mut g_sum: f64 = 0.0;
+            let mut b_sum: f64 = 0.0;
+            let mut a_sum: f64 = 0.0;
+            let mut count: f64 = 0.0;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let p: [f32; 4] = image.get_pixel(sx, sy).0;
+                    let a: f64 = f64::from(p[3]);
+                    r_sum += f64::from(p[0]) * a;
+                    g_sum += f64::from(p[1]) * a;
+                    b_sum += f64::from(p[2]) * a;
+                    a_sum += a;
+                    count += 1.0;
+                }
+            }
+            let out_a: f32 = (a_sum / count) as f32;
+            let px: [f32; 4] = if a_sum > 1.0e-7 {
+                [
+                    (r_sum / a_sum) as f32,
+                    (g_sum / a_sum) as f32,
+                    (b_sum / a_sum) as f32,
+                    out_a,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            out.put_pixel(dx, dy, Rgba(px));
+        }
+    }
+    out
+}
+
+#[test]
+fn downscale_half_rgba_matches_exact_2x2_premul_oracle_across_even_and_odd_sizes() {
+    for (w, h) in [(16u32, 12u32), (15, 11), (1, 5), (5, 1), (1, 1), (34, 22)] {
+        let mut img: Rgba32FImage = Rgba32FImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let a: f32 = if (x + y) % 5 == 0 {
+                    0.0
+                } else {
+                    (((x * 7 + y * 13) % 100) as f32) / 99.0
+                };
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        (x as f32 + 1.0) / (w as f32 + 1.0),
+                        (y as f32 + 1.0) / (h as f32 + 1.0),
+                        ((x * y) % 17) as f32 / 16.0,
+                        a,
+                    ]),
+                );
+            }
+        }
+        let got: Rgba32FImage = Resampler::downscale_half_rgba(&img).unwrap();
+        let expected: Rgba32FImage = oracle_downscale_half(&img);
+        assert_eq!(got.dimensions(), expected.dimensions());
+        for y in 0..got.height() {
+            for x in 0..got.width() {
+                let gp: [f32; 4] = got.get_pixel(x, y).0;
+                let ep: [f32; 4] = expected.get_pixel(x, y).0;
+                for c in 0..4 {
+                    assert!(
+                        (gp[c] - ep[c]).abs() < 1.0e-5,
+                        "downscale ({w}x{h}) mismatch at ({x},{y})[{c}]: got={} exp={}",
+                        gp[c],
+                        ep[c]
+                    );
+                }
+            }
+        }
+    }
+    let mut fringe: Rgba32FImage = Rgba32FImage::from_pixel(2, 2, Rgba([0.0, 0.0, 0.0, 0.0]));
+    fringe.put_pixel(0, 0, Rgba([1.0, 0.0, 0.0, 1.0]));
+    let down_fringe: Rgba32FImage = Resampler::downscale_half_rgba(&fringe).unwrap();
+    let p: [f32; 4] = down_fringe.get_pixel(0, 0).0;
+    assert!((p[0] - 1.0).abs() < 1.0e-6);
+    assert!((p[1]).abs() < 1.0e-6);
+    assert!((p[3] - 0.25).abs() < 1.0e-6);
+    let mut bad_odd: Rgba32FImage = Rgba32FImage::from_pixel(5, 5, Rgba([0.5, 0.5, 0.5, 1.0]));
+    bad_odd.put_pixel(4, 4, Rgba([f32::NAN, 0.5, 0.5, 1.0]));
+    assert!(Resampler::downscale_half_rgba(&bad_odd).is_err());
+}
+
+#[test]
+fn warp_mesh_grid_matches_identity_affine_and_smooth_displacement_oracles() {
+    let w: u32 = 48;
+    let h: u32 = 32;
+    let mut img: Rgba32FImage = Rgba32FImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            img.put_pixel(
+                x,
+                y,
+                Rgba([
+                    x as f32 / w as f32,
+                    y as f32 / h as f32,
+                    ((x * 3 + y * 5) % 29) as f32 / 28.0,
+                    if x >= 4 && x < w - 4 && y >= 4 && y < h - 4 {
+                        1.0
+                    } else {
+                        0.6
+                    },
+                ]),
+            );
+        }
+    }
+    let zero_grid: Vec<[f32; 2]> = vec![[0.0, 0.0]; 5 * 4];
+    for filter in [
+        ResampleFilter::Nearest,
+        ResampleFilter::Bilinear,
+        ResampleFilter::Bicubic,
+        ResampleFilter::Lanczos3,
+    ] {
+        let ident: Rgba32FImage =
+            Resampler::warp_mesh_grid(&img, &zero_grid, 5, 4, filter).unwrap();
+        for y in 2..(h - 2) {
+            for x in 2..(w - 2) {
+                for c in 0..4 {
+                    assert!(
+                        (ident.get_pixel(x, y).0[c] - img.get_pixel(x, y).0[c]).abs() < 1.0e-5,
+                        "identity mesh mismatch for {:?} at ({x},{y})[{c}]",
+                        filter
+                    );
+                }
+            }
+        }
+    }
+    let shift: [f32; 2] = [3.5, -2.25];
+    let shift_grid: Vec<[f32; 2]> = vec![shift; 5 * 4];
+    let affine_mat: [[f64; 3]; 3] = [
+        [1.0, 0.0, -f64::from(shift[0])],
+        [0.0, 1.0, -f64::from(shift[1])],
+        [0.0, 0.0, 1.0],
+    ];
+    for filter in [ResampleFilter::Bilinear, ResampleFilter::Bicubic] {
+        let mesh_out: Rgba32FImage =
+            Resampler::warp_mesh_grid(&img, &shift_grid, 5, 4, filter).unwrap();
+        let affine_out: Rgba32FImage =
+            Resampler::warp_affine(&img, affine_mat, w, h, filter).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..4 {
+                    assert!(
+                        (mesh_out.get_pixel(x, y).0[c] - affine_out.get_pixel(x, y).0[c]).abs()
+                            < 1.0e-4,
+                        "uniform shift mismatch {:?} at ({x},{y})[{c}]",
+                        filter
+                    );
+                }
+            }
+        }
+    }
+    let cols: usize = 6;
+    let rows: usize = 5;
+    let mut wave_grid: Vec<[f32; 2]> = Vec::with_capacity(cols * rows);
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let u: f32 = gx as f32 / (cols - 1) as f32;
+            let v: f32 = gy as f32 / (rows - 1) as f32;
+            wave_grid.push([(v * PI * 2.0).sin() * 2.0, (u * PI * 2.0).cos() * 1.5]);
+        }
+    }
+    let warped: Rgba32FImage =
+        Resampler::warp_mesh_grid(&img, &wave_grid, cols, rows, ResampleFilter::Bicubic).unwrap();
+    assert!(warped.as_raw().iter().all(|v: &f32| v.is_finite()));
+    assert!(
+        Resampler::warp_mesh_grid(&img, &zero_grid[..4], 1, 4, ResampleFilter::Bilinear).is_err()
+    );
+    assert!(
+        Resampler::warp_mesh_grid(&img, &zero_grid[..4], 5, 4, ResampleFilter::Bilinear).is_err()
+    );
+    let mut nan_grid: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4];
+    nan_grid[2][0] = f32::NAN;
+    assert!(Resampler::warp_mesh_grid(&img, &nan_grid, 2, 2, ResampleFilter::Bilinear).is_err());
+}
+
+#[test]
+fn resample_wave2_perf_benchmark() {
+    let (w4, h4): (u32, u32) = if cfg!(debug_assertions) {
+        (128, 72)
+    } else {
+        (3840, 2160)
+    };
+    let img4k: Rgba32FImage = Rgba32FImage::from_fn(w4, h4, |x: u32, y: u32| {
+        Rgba([
+            (x % 256) as f32 / 255.0,
+            (y % 256) as f32 / 255.0,
+            ((x + y) % 256) as f32 / 255.0,
+            1.0,
+        ])
+    });
+    let _warm: Rgba32FImage = Resampler::downscale_half_rgba(&img4k).unwrap();
+    let t0: Instant = Instant::now();
+    let mip: Rgba32FImage = Resampler::downscale_half_rgba(black_box(&img4k)).unwrap();
+    let mip_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(mip.dimensions(), (w4 / 2, h4 / 2));
+    let (w2, h2): (u32, u32) = if cfg!(debug_assertions) {
+        (128, 72)
+    } else {
+        (2048, 1080)
+    };
+    let img2k: Rgba32FImage = Rgba32FImage::from_fn(w2, h2, |x: u32, y: u32| {
+        Rgba([(x % 256) as f32 / 255.0, (y % 256) as f32 / 255.0, 0.5, 1.0])
+    });
+    let grid: Vec<[f32; 2]> = (0..16 * 12)
+        .map(|i: usize| {
+            let f: f32 = i as f32 * 0.1;
+            [f.sin() * 4.0, f.cos() * 3.0]
+        })
+        .collect();
+    let t1: Instant = Instant::now();
+    let mesh_bi: Rgba32FImage =
+        Resampler::warp_mesh_grid(black_box(&img2k), &grid, 16, 12, ResampleFilter::Bilinear)
+            .unwrap();
+    let mesh_bi_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    let t2: Instant = Instant::now();
+    let mesh_bc: Rgba32FImage =
+        Resampler::warp_mesh_grid(black_box(&img2k), &grid, 16, 12, ResampleFilter::Bicubic)
+            .unwrap();
+    let mesh_bc_ms: f64 = t2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(mesh_bi.dimensions(), (w2, h2));
+    assert_eq!(mesh_bc.dimensions(), (w2, h2));
+    println!(
+        "[bench:resample-w2] downscale_half {}x{}: {:.2}ms | warp_mesh {}x{} Bilinear: {:.2}ms, Bicubic: {:.2}ms",
+        w4, h4, mip_ms, w2, h2, mesh_bi_ms, mesh_bc_ms,
+    );
+}

@@ -343,3 +343,23 @@ fn full_selection_can_be_revealed_after_reopening() {
     again.edit(Edit::RemoveMask).unwrap();
     assert_eq!(again.render(), image);
 }
+
+#[test]
+fn v4_codec_rejects_trailing_garbage_bytes() {
+    let mut doc: Document =
+        Document::new(Rgba32FImage::from_pixel(4, 4, Rgba([0.2, 0.4, 0.6, 1.0]))).unwrap();
+    doc.edit(Edit::AddGuide(Guide::new(
+        GuideOrientation::Vertical,
+        2.0,
+        [0.0, 1.0, 1.0, 1.0],
+    )))
+    .unwrap();
+    let encoded: Vec<u8> = doc.encode().unwrap();
+    assert!(Document::decode(&encoded).is_ok());
+    for extra in [&[1_u8, 2, 3, 4][..], &[0_u8][..]] {
+        let mut bad: Vec<u8> = encoded.clone();
+        bad.extend_from_slice(extra);
+        let err: String = Document::decode(&bad).expect_err("trailing v4 bytes must fail");
+        assert!(err.contains("trailing"), "unexpected error: {err}");
+    }
+}

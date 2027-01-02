@@ -625,7 +625,7 @@ fn resolve_clip_source_dims(
                 None
             }
         }
-        ClipKind::SolidColor { .. } | ClipKind::TextOverlay(_) => None,
+        _ => None,
     }
 }
 

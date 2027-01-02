@@ -617,7 +617,7 @@ fn finite_f32(value: f64) -> f32 {
     }
 }
 
-/// Runs a row-chunked slice operation with Rayon on native targets.
+/// Runs a row-chunked slice operation with coarse strips on native targets.
 ///
 /// # Arguments
 ///
@@ -633,10 +633,18 @@ where
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    values
-        .par_chunks_mut(row_len)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [T])| operation(y, row));
+    {
+        let total_rows: usize = values.len() / row_len;
+        let strip: usize = (total_rows / 16).clamp(8, 64);
+        values.par_chunks_mut(row_len * strip).enumerate().for_each(
+            |(si, block): (usize, &mut [T])| {
+                let y0: usize = si * strip;
+                for (ry, row) in block.chunks_exact_mut(row_len).enumerate() {
+                    operation(y0 + ry, row);
+                }
+            },
+        );
+    }
     #[cfg(target_arch = "wasm32")]
     for (y, row) in values.chunks_mut(row_len).enumerate() {
         operation(y, row);

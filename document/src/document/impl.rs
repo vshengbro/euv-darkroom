@@ -350,11 +350,19 @@ impl Document {
                 group_id: None,
                 adjustment: None,
                 style: None,
+                shape: None,
+                vector_mask: None,
+                text_layer: None,
+                smart_object: None,
             }],
             active: 0,
             selection: None,
             channels: BTreeMap::new(),
             groups: Vec::new(),
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
         });
         let history: History = History {
             states: vec![Arc::clone(&state)],
@@ -387,6 +395,10 @@ impl Document {
             selection: None,
             channels: BTreeMap::new(),
             groups: Vec::new(),
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
         });
         let previous: State = State {
             layers: Vec::new(),
@@ -394,6 +406,10 @@ impl Document {
             selection: None,
             channels: BTreeMap::new(),
             groups: Vec::new(),
+            guides: Vec::new(),
+            grid: GridConfig::default(),
+            artboards: Vec::new(),
+            slices: Vec::new(),
         };
         for layer in state.get_layers() {
             validate_name(layer.get_name_ref())?;
@@ -476,6 +492,42 @@ impl Document {
             .get_groups()
             .iter()
             .find(|group: &&LayerGroup| group.get_id() == id)
+    }
+
+    /// Returns all layout alignment guides attached to this document.
+    ///
+    /// # Returns
+    ///
+    /// - `&[Guide]` - Slice of document guides.
+    pub fn guides(&self) -> &[Guide] {
+        self.get_state().get_guides()
+    }
+
+    /// Returns the document grid overlay configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `GridConfig` - Active grid settings.
+    pub fn grid(&self) -> GridConfig {
+        self.get_state().get_grid()
+    }
+
+    /// Returns all artboard frames defined on this document.
+    ///
+    /// # Returns
+    ///
+    /// - `&[Artboard]` - Slice of artboards.
+    pub fn artboards(&self) -> &[Artboard] {
+        self.get_state().get_artboards()
+    }
+
+    /// Returns all export slice regions defined on this document.
+    ///
+    /// # Returns
+    ///
+    /// - `&[Slice]` - Slice of export slices.
+    pub fn slices(&self) -> &[Slice] {
+        self.get_state().get_slices()
     }
 
     /// Sample the visible composite without allocating a canvas or changing history.
@@ -665,16 +717,32 @@ impl Document {
                         && coverage_eq(&a.mask, &b.mask)
                 },
             );
+        let layout_eq: bool = next.guides == previous.guides
+            && next.grid == previous.grid
+            && next.artboards == previous.artboards
+            && next.slices == previous.slices;
         if next.get_active() == previous.get_active()
             && coverage_eq(&next.selection, &previous.selection)
             && channels_eq
             && groups_eq
+            && layout_eq
             && next.layers.len() == previous.layers.len()
             && next
                 .layers
                 .iter()
                 .zip(&previous.layers)
                 .all(|(a, b): (&Layer, &Layer)| {
+                    let smart_eq: bool = match (&a.smart_object, &b.smart_object) {
+                        (None, None) => true,
+                        (Some(sa), Some(sb)) => {
+                            sa.get_transform() == sb.get_transform()
+                                && sa.get_resample_filter() == sb.get_resample_filter()
+                                && sa.get_filters() == sb.get_filters()
+                                && (Arc::ptr_eq(sa.source_arc(), sb.source_arc())
+                                    || sa.source_image() == sb.source_image())
+                        }
+                        _ => false,
+                    };
                     a.name == b.name
                         && a.visible == b.visible
                         && a.opacity.to_bits() == b.opacity.to_bits()
@@ -692,6 +760,10 @@ impl Document {
                         && a.group_id == b.group_id
                         && a.adjustment == b.adjustment
                         && a.style == b.style
+                        && a.shape == b.shape
+                        && a.vector_mask == b.vector_mask
+                        && a.text_layer == b.text_layer
+                        && smart_eq
                         && a.curves == b.curves
                         && coverage_eq(&a.mask, &b.mask)
                         && (Arc::ptr_eq(&a.image, &b.image) || a.image == b.image)
@@ -839,6 +911,10 @@ impl Layer {
             group_id: None,
             adjustment: None,
             style: None,
+            shape: None,
+            vector_mask: None,
+            text_layer: None,
+            smart_object: None,
         })
     }
 
@@ -981,20 +1057,41 @@ impl Layer {
     ///
     /// - `Option<Vec<f32>>` - Effective mask weights when an enabled mask exists.
     pub(crate) fn effective_mask_plane(&self, dims: (u32, u32)) -> Option<Vec<f32>> {
-        let raw: &[f32] = self.mask().filter(|_: &&[f32]| self.get_mask_enabled())?;
-        let feather: f32 = self.get_mask_feather();
-        let density: f32 = self.get_mask_density();
-        let mut plane: Vec<f32> = if feather > 0.0 {
-            fast_blur_plane(raw, dims, feather)
-        } else {
-            raw.to_vec()
-        };
-        if density != 1.0 {
-            plane
-                .par_iter_mut()
-                .for_each(|v: &mut f32| *v = apply_mask_density(*v, density));
+        let raster_plane: Option<Vec<f32>> = self
+            .mask()
+            .filter(|_: &&[f32]| self.get_mask_enabled())
+            .map(|raw: &[f32]| {
+                let feather: f32 = self.get_mask_feather();
+                let density: f32 = self.get_mask_density();
+                let mut plane: Vec<f32> = if feather > 0.0 {
+                    fast_blur_plane(raw, dims, feather)
+                } else {
+                    raw.to_vec()
+                };
+                if density != 1.0 {
+                    plane
+                        .par_iter_mut()
+                        .for_each(|v: &mut f32| *v = apply_mask_density(*v, density));
+                }
+                plane
+            });
+        let vec_plane: Option<Vec<f32>> = self
+            .get_vector_mask()
+            .filter(|vm: &&VectorMask| vm.get_enabled())
+            .map(|vm: &VectorMask| vm.rasterize(dims));
+        match (raster_plane, vec_plane) {
+            (None, None) => None,
+            (Some(r), None) => Some(r),
+            (None, Some(v)) => Some(v),
+            (Some(mut r), Some(v)) => {
+                r.par_iter_mut()
+                    .zip(v.par_iter())
+                    .for_each(|(dst, &vm): (&mut f32, &f32)| {
+                        *dst *= vm;
+                    });
+                Some(r)
+            }
         }
-        Some(plane)
     }
 
     /// Returns the layer name without cloning it.
@@ -1022,6 +1119,152 @@ impl Layer {
     /// - `Option<&LayerStyle>` - Borrowed layer style stack.
     pub fn get_style(&self) -> Option<&LayerStyle> {
         self.style.as_ref()
+    }
+
+    /// Returns the optional non-destructive vector shape descriptor by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&ShapeLayer>` - Borrowed shape descriptor.
+    pub fn get_shape(&self) -> Option<&ShapeLayer> {
+        self.shape.as_ref()
+    }
+
+    /// Returns the optional non-destructive vector mask by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&VectorMask>` - Borrowed vector mask.
+    pub fn get_vector_mask(&self) -> Option<&VectorMask> {
+        self.vector_mask.as_ref()
+    }
+
+    /// Returns the optional editable typography metadata by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&TextLayerData>` - Borrowed text layer specification.
+    pub fn get_text_layer(&self) -> Option<&TextLayerData> {
+        self.text_layer.as_ref()
+    }
+
+    /// Returns the optional non-destructive Smart Object descriptor by reference.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&SmartObject>` - Borrowed Smart Object.
+    pub fn get_smart_object(&self) -> Option<&SmartObject> {
+        self.smart_object.as_ref()
+    }
+}
+
+/// Default non-printing grid configuration.
+impl Default for GridConfig {
+    /// Returns a hidden 64px grid with 4 subdivisions and neutral semi-transparent overlay color.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default grid configuration.
+    fn default() -> Self {
+        Self::new(false, 64.0, 4, [0.5, 0.5, 0.5, 0.35])
+    }
+}
+
+/// Inherent validation for [`Guide`].
+impl Guide {
+    /// Validates finite guide position and linear RGBA color.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when valid or a validation error.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.get_position().is_finite() {
+            return Err(ERROR_GUIDE_INVALID.to_owned());
+        }
+        validate_color(self.get_color())
+    }
+}
+
+/// Inherent validation for [`GridConfig`].
+impl GridConfig {
+    /// Validates grid spacing, subdivisions, and display color.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when valid or a validation error.
+    pub fn validate(&self) -> Result<(), String> {
+        let sp: f32 = self.get_spacing();
+        let sub: u32 = self.get_subdivisions();
+        if !sp.is_finite() || !(1.0..=4096.0).contains(&sp) || !(1..=64).contains(&sub) {
+            return Err(ERROR_GRID_INVALID.to_owned());
+        }
+        validate_color(self.get_color())
+    }
+}
+
+/// Inherent accessors and validation for [`Artboard`].
+impl Artboard {
+    /// Returns the borrowed artboard name.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Human-readable artboard name.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Validates identifier, name, positive dimensions, and optional background color.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when valid or a validation error.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_name(self.get_name())?;
+        if self.get_id() == 0 || self.get_width() == 0 || self.get_height() == 0 {
+            return Err(ERROR_ARTBOARD_INVALID.to_owned());
+        }
+        if let Some(bg) = self.get_background() {
+            validate_color(bg)?;
+        }
+        Ok(())
+    }
+}
+
+/// Inherent accessors and validation for [`Slice`].
+impl Slice {
+    /// Returns the borrowed slice label.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Human-readable slice name.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the borrowed optional export URL metadata.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Export URL string.
+    pub fn get_url(&self) -> &str {
+        &self.url
+    }
+
+    /// Validates slice identifier, label, URL length, and positive dimensions.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), String>` - `Ok(())` when valid or a validation error.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_name(self.get_name())?;
+        if self.get_id() == 0
+            || self.get_width() == 0
+            || self.get_height() == 0
+            || self.get_url().len() > MAX_NAME_BYTES
+        {
+            return Err(ERROR_SLICE_INVALID.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -1407,6 +1650,10 @@ impl State {
                     group_id: None,
                     adjustment: Some(adjustment),
                     style: None,
+                    shape: None,
+                    vector_mask: None,
+                    text_layer: None,
+                    smart_object: None,
                 });
                 let active: usize = self.get_layers().len() - 1;
                 self.set_active(active);
@@ -1567,6 +1814,207 @@ impl State {
                 apply_edge_refine_selection(self, radius, eps)?
             }
             Edit::ContentAwareFill => apply_content_aware_fill(self)?,
+            Edit::AddShapeLayer(name, shape) => {
+                validate_name(&name)?;
+                shape.validate()?;
+                if self.get_layers().len() >= MAX_LAYERS {
+                    return Err(ERROR_LAYER_LIMIT.into());
+                }
+                let dims: (u32, u32) = self.dimensions();
+                let img: Rgba32FImage = shape.rasterize(dims);
+                self.add(&name, img)?;
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_shape(Some(shape));
+            }
+            Edit::SetVectorMask(mask) => {
+                if let Some(vm) = mask.as_ref() {
+                    vm.validate()?;
+                }
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_vector_mask(mask);
+            }
+            Edit::StrokePath(path, width, color) => {
+                apply_stroke_path(self, &path, width, color)?;
+            }
+            Edit::PathToSelection(path, op) => {
+                apply_path_to_selection(self, &path, op)?;
+            }
+            Edit::AddTextLayer(name, text_data) => {
+                validate_name(&name)?;
+                text_data.validate()?;
+                if self.get_layers().len() >= MAX_LAYERS {
+                    return Err(ERROR_LAYER_LIMIT.into());
+                }
+                let dims: (u32, u32) = self.dimensions();
+                let img: Rgba32FImage = text_data.rasterize(dims);
+                self.add(&name, img)?;
+                let active: usize = self.get_active();
+                self.get_mut_layers()[active].set_text_layer(Some(text_data));
+            }
+            Edit::UpdateTextLayer(text_data) => {
+                text_data.validate()?;
+                let active: usize = self.get_active();
+                if self.get_layers()[active].get_lock_pixels() {
+                    return Err(ERROR_PIXELS_LOCKED.into());
+                }
+                if self.get_layers()[active].get_text_layer().is_none() {
+                    return Err(ERROR_NOT_TEXT_LAYER.into());
+                }
+                let dims: (u32, u32) = self.dimensions();
+                let img: Rgba32FImage = text_data.rasterize(dims);
+                let layer: &mut Layer = &mut self.get_mut_layers()[active];
+                layer.set_image(Arc::new(img));
+                layer.set_text_layer(Some(text_data));
+            }
+            Edit::RasterizeTextLayer => {
+                let active: usize = self.get_active();
+                if self.get_layers()[active].get_text_layer().is_none() {
+                    return Err(ERROR_NOT_TEXT_LAYER.into());
+                }
+                self.get_mut_layers()[active].set_text_layer(None);
+            }
+            Edit::ConvertToSmartObject => {
+                let active: usize = self.get_active();
+                if self.get_layers()[active].get_smart_object().is_some() {
+                    return Err(ERROR_ALREADY_SMART_OBJECT.into());
+                }
+                let src: Arc<Rgba32FImage> = Arc::clone(self.get_layers()[active].get_image());
+                let smart: SmartObject = SmartObject::new_identity(src);
+                self.get_mut_layers()[active].set_smart_object(Some(smart));
+            }
+            Edit::AddSmartFilter(filter) => {
+                filter.validate()?;
+                let active: usize = self.get_active();
+                let dims: (u32, u32) = self.dimensions();
+                let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() else {
+                    return Err(ERROR_NOT_SMART_OBJECT.into());
+                };
+                if smart.get_filters().len() >= MAX_SMART_FILTERS {
+                    return Err(ERROR_SMART_FILTER_LIMIT.into());
+                }
+                smart.get_mut_filters().push(filter);
+                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                self.get_mut_layers()[active].set_image(Arc::new(rendered));
+            }
+            Edit::UpdateSmartFilter(index, filter) => {
+                filter.validate()?;
+                let active: usize = self.get_active();
+                let dims: (u32, u32) = self.dimensions();
+                let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() else {
+                    return Err(ERROR_NOT_SMART_OBJECT.into());
+                };
+                if index >= smart.get_filters().len() {
+                    return Err(ERROR_SMART_FILTER_INDEX.into());
+                }
+                smart.get_mut_filters()[index] = filter;
+                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                self.get_mut_layers()[active].set_image(Arc::new(rendered));
+            }
+            Edit::RemoveSmartFilter(index) => {
+                let active: usize = self.get_active();
+                let dims: (u32, u32) = self.dimensions();
+                let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() else {
+                    return Err(ERROR_NOT_SMART_OBJECT.into());
+                };
+                if index >= smart.get_filters().len() {
+                    return Err(ERROR_SMART_FILTER_INDEX.into());
+                }
+                smart.get_mut_filters().remove(index);
+                let rendered: Rgba32FImage = smart.render_to_canvas(dims)?;
+                self.get_mut_layers()[active].set_image(Arc::new(rendered));
+            }
+            Edit::RasterizeSmartObject => {
+                let active: usize = self.get_active();
+                if self.get_layers()[active].get_smart_object().is_none() {
+                    return Err(ERROR_NOT_SMART_OBJECT.into());
+                }
+                self.get_mut_layers()[active].set_smart_object(None);
+            }
+            Edit::BrushStroke(points, color, preset, tool) => {
+                apply_preset_brush_stroke(self, &points, color, &preset, tool)?;
+            }
+            Edit::FloodFill(seed, color, tolerance, contiguous, opacity, blend) => {
+                apply_flood_fill(self, seed, color, tolerance, contiguous, opacity, blend)?;
+            }
+            Edit::MixerBrush(points, cfg) => {
+                apply_mixer_brush(self, &points, &cfg)?;
+            }
+            Edit::PatternStamp(points, preset, tw, th, pixels, scale, offset) => {
+                apply_pattern_stamp(self, &points, &preset, (tw, th), &pixels, scale, offset)?;
+            }
+            Edit::EdgeDecontaminate(amount) => apply_edge_decontaminate(self, amount)?,
+            Edit::QuickSelect(points, radius, op) => {
+                apply_quick_select(self, &points, radius, op)?;
+            }
+            Edit::SelectSubject => apply_select_subject(self)?,
+            Edit::MeshWarp(cols, rows, control_points, filter) => {
+                apply_mesh_warp(self, cols, rows, &control_points, filter)?;
+            }
+            Edit::PuppetWarp(pins, stiffness, filter) => {
+                apply_puppet_warp(self, &pins, stiffness, filter)?;
+            }
+            Edit::AddGuide(guide) => {
+                guide.validate()?;
+                if self.get_guides().len() >= MAX_GUIDES {
+                    return Err(ERROR_GUIDE_INVALID.into());
+                }
+                self.get_mut_guides().push(guide);
+            }
+            Edit::RemoveGuide(index) => {
+                if index >= self.get_guides().len() {
+                    return Err(ERROR_GUIDE_INDEX.into());
+                }
+                self.get_mut_guides().remove(index);
+            }
+            Edit::ClearGuides => self.get_mut_guides().clear(),
+            Edit::SetGridConfig(grid) => {
+                grid.validate()?;
+                self.set_grid(grid);
+            }
+            Edit::AddArtboard(artboard) => {
+                artboard.validate()?;
+                if self.get_artboards().len() >= MAX_ARTBOARDS
+                    || self
+                        .get_artboards()
+                        .iter()
+                        .any(|ab: &Artboard| ab.get_id() == artboard.get_id())
+                {
+                    return Err(ERROR_ARTBOARD_INVALID.into());
+                }
+                self.get_mut_artboards().push(artboard);
+            }
+            Edit::RemoveArtboard(id) => {
+                let Some(pos) = self
+                    .get_artboards()
+                    .iter()
+                    .position(|ab: &Artboard| ab.get_id() == id)
+                else {
+                    return Err(ERROR_ARTBOARD_MISSING.into());
+                };
+                self.get_mut_artboards().remove(pos);
+            }
+            Edit::AddSlice(slice) => {
+                slice.validate()?;
+                if self.get_slices().len() >= MAX_SLICES
+                    || self
+                        .get_slices()
+                        .iter()
+                        .any(|sl: &Slice| sl.get_id() == slice.get_id())
+                {
+                    return Err(ERROR_SLICE_INVALID.into());
+                }
+                self.get_mut_slices().push(slice);
+            }
+            Edit::RemoveSlice(id) => {
+                let Some(pos) = self
+                    .get_slices()
+                    .iter()
+                    .position(|sl: &Slice| sl.get_id() == id)
+                else {
+                    return Err(ERROR_SLICE_MISSING.into());
+                };
+                self.get_mut_slices().remove(pos);
+            }
         }
         Ok(())
     }
@@ -1611,6 +2059,10 @@ impl State {
             group_id: None,
             adjustment: None,
             style: None,
+            shape: None,
+            vector_mask: None,
+            text_layer: None,
+            smart_object: None,
         });
         let active: usize = self.get_layers().len() - 1;
         self.set_active(active);
@@ -2126,6 +2578,10 @@ impl State {
             group_id: None,
             adjustment: None,
             style: None,
+            shape: None,
+            vector_mask: None,
+            text_layer: None,
+            smart_object: None,
         }]);
         self.set_groups(Vec::new());
         self.set_active(0);
@@ -2155,6 +2611,10 @@ impl State {
                 selection: None,
                 channels: BTreeMap::new(),
                 groups: Vec::new(),
+                guides: Vec::new(),
+                grid: GridConfig::default(),
+                artboards: Vec::new(),
+                slices: Vec::new(),
             }),
             history: Arc::new(History::default()),
         };
@@ -2170,6 +2630,10 @@ impl State {
         below.set_blend_if_config(None);
         below.set_adjustment(None);
         below.set_style(None);
+        below.set_shape(None);
+        below.set_vector_mask(None);
+        below.set_text_layer(None);
+        below.set_smart_object(None);
         below.set_mask_density(1.0);
         below.set_mask_feather(0.0);
         below.set_mask_linked(true);
@@ -2222,8 +2686,20 @@ impl State {
     /// - `Result<(), String>` - Success.
     fn rotate(&mut self) -> Result<(), String> {
         let dims: (u32, u32) = self.dimensions();
+        let new_dims: (u32, u32) = (dims.1, dims.0);
+        let rot_mat: [[f64; 3]; 3] = [
+            [0.0, -1.0, f64::from(dims.1 - 1)],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let rotated: Rgba32FImage = rotate90(layer.get_image().as_ref());
+            let rotated: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(rot_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(new_dims)?
+            } else {
+                rotate90(layer.get_image().as_ref())
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| rotate90(plane))?;
             layer.set_image(Arc::new(rotated));
         }
@@ -2250,12 +2726,31 @@ impl State {
     /// - `Result<(), String>` - Success.
     fn flip(&mut self, horizontal: bool) -> Result<(), String> {
         self.ensure_pixels_unlocked()?;
+        let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
-        let image: Rgba32FImage = if horizontal {
-            flip_horizontal(self.get_layers()[active].get_image().as_ref())
+        let flip_mat: [[f64; 3]; 3] = if horizontal {
+            [
+                [-1.0, 0.0, f64::from(dims.0 - 1)],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
         } else {
-            flip_vertical(self.get_layers()[active].get_image().as_ref())
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, -1.0, f64::from(dims.1 - 1)],
+                [0.0, 0.0, 1.0],
+            ]
         };
+        let image: Rgba32FImage =
+            if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(flip_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(dims)?
+            } else if horizontal {
+                flip_horizontal(self.get_layers()[active].get_image().as_ref())
+            } else {
+                flip_vertical(self.get_layers()[active].get_image().as_ref())
+            };
         if self.get_layers()[active].get_mask_linked() {
             self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 if horizontal {
@@ -2283,13 +2778,26 @@ impl State {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         validate_dimensions(width, height)?;
         let dims: (u32, u32) = self.dimensions();
+        let sx: f64 = f64::from(width) / f64::from(dims.0);
+        let sy: f64 = f64::from(height) / f64::from(dims.1);
+        let scale_mat: [[f64; 3]; 3] = [
+            [sx, 0.0, 0.5 * (sx - 1.0)],
+            [0.0, sy, 0.5 * (sy - 1.0)],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let resized: Rgba32FImage = Resampler::resize(
-                layer.get_image().as_ref(),
-                width,
-                height,
-                ResampleFilter::Bilinear,
-            )?;
+            let resized: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas((width, height))?
+            } else {
+                Resampler::resize(
+                    layer.get_image().as_ref(),
+                    width,
+                    height,
+                    ResampleFilter::Bilinear,
+                )?
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 resize(plane, width, height, FilterType::Triangle)
             })?;
@@ -2327,9 +2835,19 @@ impl State {
         {
             return Err("crop rectangle exceeds document bounds".into());
         }
+        let crop_mat: [[f64; 3]; 3] = [
+            [1.0, 0.0, -f64::from(x)],
+            [0.0, 1.0, -f64::from(y)],
+            [0.0, 0.0, 1.0],
+        ];
         for layer in self.get_mut_layers() {
-            let cropped: Rgba32FImage =
-                crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image();
+            let cropped: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(crop_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas((width, height))?
+            } else {
+                crop_imm(layer.get_image().as_ref(), x, y, width, height).to_image()
+            };
             layer.map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 ImageBuffer::from_fn(width, height, |i: u32, j: u32| {
                     *plane.get_pixel(x + i, y + j)
@@ -2852,17 +3370,30 @@ impl State {
         self.ensure_pixels_unlocked()?;
         let dims: (u32, u32) = self.dimensions();
         let active: usize = self.get_active();
-        let source: &Rgba32FImage = self.get_layers()[active].get_image();
-        let mut output: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
-        for y in 0..dims.1 {
-            for x in 0..dims.0 {
-                let sx: i64 = i64::from(x) - i64::from(dx);
-                let sy: i64 = i64::from(y) - i64::from(dy);
-                if sx >= 0 && sy >= 0 && sx < i64::from(dims.0) && sy < i64::from(dims.1) {
-                    output.put_pixel(x, y, *source.get_pixel(sx as u32, sy as u32));
+        let move_mat: [[f64; 3]; 3] = [
+            [1.0, 0.0, f64::from(dx)],
+            [0.0, 1.0, f64::from(dy)],
+            [0.0, 0.0, 1.0],
+        ];
+        let output: Rgba32FImage =
+            if let Some(smart) = self.get_mut_layers()[active].smart_object.as_mut() {
+                let combined: [[f64; 3]; 3] = mat3_mul(move_mat, smart.get_transform());
+                smart.set_transform(combined);
+                smart.render_to_canvas(dims)?
+            } else {
+                let source: &Rgba32FImage = self.get_layers()[active].get_image();
+                let mut shifted: Rgba32FImage = Rgba32FImage::new(dims.0, dims.1);
+                for y in 0..dims.1 {
+                    for x in 0..dims.0 {
+                        let sx: i64 = i64::from(x) - i64::from(dx);
+                        let sy: i64 = i64::from(y) - i64::from(dy);
+                        if sx >= 0 && sy >= 0 && sx < i64::from(dims.0) && sy < i64::from(dims.1) {
+                            shifted.put_pixel(x, y, *source.get_pixel(sx as u32, sy as u32));
+                        }
+                    }
                 }
-            }
-        }
+                shifted
+            };
         if self.get_layers()[active].get_mask_linked() {
             self.get_mut_layers()[active].map_mask(|plane: &ImageBuffer<Luma<f32>, &[f32]>| {
                 ImageBuffer::from_fn(dims.0, dims.1, |x: u32, y: u32| {

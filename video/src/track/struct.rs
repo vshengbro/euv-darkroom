@@ -1,6 +1,6 @@
 use super::*;
 
-/// Stateless planar motion tracking and video stabilization service.
+/// Stateless planar motion tracking and 4-DOF video stabilization service.
 pub struct VideoTracker;
 
 /// Normalized initial target region for planar patch tracking.
@@ -36,6 +36,26 @@ pub struct TrackPoint {
     #[get(type(copy))]
     pub(crate) dy: f32,
     /// Normalized cross-correlation match confidence in `-1..=1`.
+    #[get(type(copy))]
+    pub(crate) confidence: f32,
+}
+
+/// Estimated 4-DOF similarity camera motion (translation, rotation and uniform scale) between two frames.
+#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Motion4Dof {
+    /// Horizontal camera translation in pixels.
+    #[get(type(copy))]
+    pub(crate) tx: f32,
+    /// Vertical camera translation in pixels.
+    #[get(type(copy))]
+    pub(crate) ty: f32,
+    /// Clockwise camera rotation in degrees around frame center.
+    #[get(type(copy))]
+    pub(crate) rotation_deg: f32,
+    /// Uniform zoom/scale multiplier (`1.0` = no zoom change).
+    #[get(type(copy))]
+    pub(crate) scale: f32,
+    /// Mean normalized cross-correlation confidence across matched quadrants in `0..=1`.
     #[get(type(copy))]
     pub(crate) confidence: f32,
 }

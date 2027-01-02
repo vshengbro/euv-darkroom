@@ -1,0 +1,14 @@
+/// Cache-friendly square tile edge length used during parallel image transposition.
+pub(crate) const TRANSPOSE_TILE: usize = 32;
+/// Maximum Gaussian blur radius in pixels to preserve interactive memory and numeric bounds.
+pub(crate) const MAX_BLUR_RADIUS: f32 = 128.0;
+/// Maximum finite channel clamp applied while sanitizing non-finite pixel samples.
+pub(crate) const MAX_FINITE_CHANNEL: f32 = 1.0e4;
+/// Minimum sample count for directional and radial blur kernels.
+pub(crate) const MIN_BLUR_SAMPLES: u32 = 2;
+/// Maximum sample count for directional and radial blur kernels.
+pub(crate) const MAX_BLUR_SAMPLES: u32 = 64;
+/// Reciprocal square root of two mapping unit-square corners to unit diagonal distance.
+pub(crate) const INV_SQRT_2: f32 = 0.707_106_77;
+/// Pivot stability floor for projective corner-pin 8x8 linear solver.
+pub(crate) const HOMOGRAPHY_EPS: f64 = 1.0e-10;

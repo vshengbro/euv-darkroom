@@ -1,5 +1,22 @@
 use super::*;
 
+/// Default identity 4-DOF similarity motion.
+impl Default for Motion4Dof {
+    /// Creates an identity motion estimate with unit scale and zero translation or rotation.
+    ///
+    /// # Returns
+    /// - `Self` - Identity [`Motion4Dof`].
+    fn default() -> Self {
+        Self {
+            tx: 0.0,
+            ty: 0.0,
+            rotation_deg: 0.0,
+            scale: 1.0,
+            confidence: 0.0,
+        }
+    }
+}
+
 /// Inherent implementation of [`VideoTracker`].
 impl VideoTracker {
     /// Tracks a normalized target patch across a frame sequence using subpixel NCC.
@@ -11,7 +28,7 @@ impl VideoTracker {
     /// - `&TrackPatch` - Initial target region on frame 0 and search radius.
     ///
     /// # Returns
-    /// `Result<Vec<TrackPoint>, String>` - Per-frame cumulative normalized offsets and confidences.
+    /// - `Result<Vec<TrackPoint>, String>` - Per-frame cumulative normalized offsets and confidences.
     pub fn track_sequence(
         frames: &[Rgba32FImage],
         fps: f64,
@@ -27,7 +44,7 @@ impl VideoTracker {
     /// - `&[TrackPoint]` - Measured motion trajectory.
     ///
     /// # Returns
-    /// `Vec<MaskKeyframe>` - Ready-to-attach linear mask keyframes.
+    /// - `Vec<MaskKeyframe>` - Ready-to-attach linear mask keyframes.
     pub fn to_mask_keyframes(points: &[TrackPoint]) -> Vec<MaskKeyframe> {
         points
             .iter()
@@ -44,7 +61,24 @@ impl VideoTracker {
             .collect()
     }
 
-    /// Stabilizes camera shake across a frame sequence via trajectory smoothing.
+    /// Estimates 4-DOF similarity motion (translation, rotation and scale) between two consecutive frames.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Earlier reference frame.
+    /// - `&Rgba32FImage` - Subsequent target frame.
+    /// - `i32` - Inter-frame NCC search radius in pixels.
+    ///
+    /// # Returns
+    /// - `Motion4Dof` - Estimated similarity transform from `prev` to `curr`.
+    pub fn estimate_4dof_motion(
+        prev: &Rgba32FImage,
+        curr: &Rgba32FImage,
+        search_radius: i32,
+    ) -> Motion4Dof {
+        estimate_4dof_pair(prev, curr, search_radius)
+    }
+
+    /// Stabilizes camera translation, rotation and scale shake across a frame sequence via 4-DOF trajectory smoothing.
     ///
     /// # Arguments
     /// - `&[Rgba32FImage]` - Input unstable video frames.
@@ -52,7 +86,7 @@ impl VideoTracker {
     /// - `i32` - Inter-frame NCC search radius in pixels.
     ///
     /// # Returns
-    /// `Result<Vec<Rgba32FImage>, String>` - Stabilized frames with smooth motion.
+    /// - `Result<Vec<Rgba32FImage>, String>` - Stabilized frames with smooth 4-DOF camera motion.
     pub fn stabilize_sequence(
         frames: &[Rgba32FImage],
         smooth_radius: usize,
