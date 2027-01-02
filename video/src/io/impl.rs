@@ -278,39 +278,133 @@ impl StreamingDecoder {
     }
 }
 
-/// Ensures open FFmpeg streaming decoder child processes are cleanly terminated on drop.
+/// Ensures open FFmpeg streaming decoder child processes and pool permits are cleanly released on drop.
 impl Drop for StreamingDecoder {
-    /// Closes the persistent FFmpeg pipe and reaps its child process.
+    /// Releases any active pool lease permit and reaps the persistent FFmpeg child process.
     fn drop(&mut self) {
+        streaming_decoder_release_lease_on_drop(self);
         self.close();
+    }
+}
+
+/// Default bounded thread-safe [`StreamingDecoderPool`] holding up to 8 decoders.
+impl Default for StreamingDecoderPool {
+    /// Creates an empty pool bounded to the default maximum of 8 decoders.
+    ///
+    /// # Returns
+    /// - `Self` - Default thread-safe streaming decoder pool.
+    fn default() -> Self {
+        Self::new(MAX_ACTIVE_STREAMS)
     }
 }
 
 /// Inherent implementation of [`StreamingDecoderPool`].
 impl StreamingDecoderPool {
-    /// Creates an empty persistent decoder pool.
+    /// Creates an empty thread-safe [`StreamingDecoderPool`] bounded to `max_decoders` (`>= 1`).
+    ///
+    /// # Arguments
+    /// - `usize` - Maximum concurrent/idle pooled FFmpeg decoders (`>= 1`).
     ///
     /// # Returns
-    /// - `Self` - Empty decoder pool.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// - `Self` - Thread-safe bounded streaming decoder pool.
+    pub fn new(max_decoders: usize) -> Self {
+        streaming_pool_new_impl(max_decoders)
+    }
+
+    /// Returns the configured maximum pooled decoder bound.
+    ///
+    /// # Returns
+    /// - `usize` - Maximum pooled decoders (`>= 1`).
+    pub fn get_max_decoders(&self) -> usize {
+        let Self { inner } = self;
+        inner.max_decoders
+    }
+
+    /// Returns the number of warm decoders currently parked in the idle pool.
+    ///
+    /// # Returns
+    /// - `usize` - Idle pooled decoder count.
+    pub fn idle_count(&self) -> usize {
+        let Self { inner } = self;
+        inner.idle_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of decoders currently leased out to active callers.
+    ///
+    /// # Returns
+    /// - `usize` - Active checked-out lease count.
+    pub fn active_leases(&self) -> usize {
+        let Self { inner } = self;
+        inner.active_leases.load(Ordering::Acquire)
+    }
+
+    /// Returns the peak simultaneous checked-out lease count observed on this pool.
+    ///
+    /// # Returns
+    /// - `usize` - Peak concurrent lease high-water mark.
+    pub fn peak_active_leases(&self) -> usize {
+        let Self { inner } = self;
+        inner.peak_active_leases.load(Ordering::Relaxed)
     }
 
     /// Returns cumulative FFmpeg stream process spawns performed through this pool.
     ///
     /// # Returns
     /// - `u64` - Total spawns.
-    pub(crate) fn total_spawns(&self) -> u64 {
-        self.get_spawns()
+    pub fn total_spawns(&self) -> u64 {
+        let Self { inner } = self;
+        inner.spawns.load(Ordering::Relaxed)
     }
 
-    /// Closes and drops all pooled persistent streaming decoders.
-    pub(crate) fn clear(&mut self) {
-        self.get_mut_decoders().clear();
-        self.get_mut_order().clear();
+    /// Returns cumulative warm decoder checkouts served without spawning a new FFmpeg child.
+    ///
+    /// # Returns
+    /// - `u64` - Total warm reuses.
+    pub fn total_reuses(&self) -> u64 {
+        let Self { inner } = self;
+        inner.reuses.load(Ordering::Relaxed)
     }
 
-    /// Decodes a frame from a pooled persistent decoder for `(path, width, height, fps)`.
+    /// Returns cumulative idle decoder evictions executed to honor bounds or idle-age limits.
+    ///
+    /// # Returns
+    /// - `u64` - Total evictions.
+    pub fn total_evictions(&self) -> u64 {
+        let Self { inner } = self;
+        inner.evictions.load(Ordering::Relaxed)
+    }
+
+    /// Leases a warm reusable [`StreamingDecoder`] keyed by `(canonical_path, width, height)` or opens a new pipe outside the pool lock.
+    ///
+    /// # Arguments
+    /// - `&str` - Source media file path.
+    /// - `u32` - Target width in pixels.
+    /// - `u32` - Target height in pixels.
+    /// - `f64` - Target stream frame rate in fps.
+    /// - `f64` - Target seek timestamp in seconds.
+    ///
+    /// # Returns
+    /// - `Result<StreamingDecoder, String>` - Checked-out streaming decoder or error.
+    pub fn lease(
+        &self,
+        path: &str,
+        width: u32,
+        height: u32,
+        fps: f64,
+        start_sec: f64,
+    ) -> Result<StreamingDecoder, String> {
+        streaming_pool_lease_impl(self, path, width, height, fps, start_sec)
+    }
+
+    /// Returns a previously leased [`StreamingDecoder`] back to the idle pool for reuse.
+    ///
+    /// # Arguments
+    /// - `StreamingDecoder` - Warm streaming decoder to return.
+    pub fn release(&self, decoder: StreamingDecoder) {
+        streaming_pool_release_impl(self, decoder);
+    }
+
+    /// Decodes a frame lock-free from a pooled persistent decoder for `(canonical_path, width, height)`.
     ///
     /// # Arguments
     /// - `&str` - Source video file path.
@@ -321,63 +415,45 @@ impl StreamingDecoderPool {
     ///
     /// # Returns
     /// - `Result<Arc<Rgba32FImage>, String>` - Shared decoded linear RGBA32F frame.
-    pub(crate) fn decode_frame(
-        &mut self,
+    pub fn decode_frame(
+        &self,
         path: &str,
         time_sec: f64,
         fps: f64,
         width: u32,
         height: u32,
     ) -> Result<Arc<Rgba32FImage>, String> {
-        let safe_fps: f64 = fps.max(1.0);
-        let key: (String, u32, u32, u64) = (
-            path.to_string(),
-            width,
-            height,
-            (safe_fps * 1000.0).round() as u64,
-        );
-        if !self.get_decoders().contains_key(&key) {
-            while self.get_decoders().len() >= MAX_ACTIVE_STREAMS {
-                if let Some(oldest) = self.get_mut_order().pop_front() {
-                    self.get_mut_decoders().remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            let decoder: StreamingDecoder =
-                StreamingDecoder::open(path, time_sec, safe_fps, Some((width, height)))?;
-            let spawned: u64 = self.get_spawns() + decoder.get_spawn_count();
-            self.set_spawns(spawned);
-            self.get_mut_decoders().insert(key.clone(), decoder);
-            self.get_mut_order().push_back(key.clone());
-        } else {
-            let order: &mut VecDeque<(String, u32, u32, u64)> = self.get_mut_order();
-            if let Some(pos) = order
-                .iter()
-                .position(|k: &(String, u32, u32, u64)| k == &key)
-            {
-                order.remove(pos);
-            }
-            order.push_back(key.clone());
-        }
-        let before_spawns: u64 = self
-            .get_decoders()
-            .get(&key)
-            .map_or(0, |d: &StreamingDecoder| d.get_spawn_count());
-        let frame_res: Result<Arc<Rgba32FImage>, String> = self
-            .get_mut_decoders()
-            .get_mut(&key)
-            .ok_or_else(|| ERR_FFMPEG_DECODE.to_string())?
-            .decode_at_arc(time_sec);
-        let after_spawns: u64 = self
-            .get_decoders()
-            .get(&key)
-            .map_or(before_spawns, |d: &StreamingDecoder| d.get_spawn_count());
-        if after_spawns > before_spawns {
-            let total: u64 = self.get_spawns() + (after_spawns - before_spawns);
-            self.set_spawns(total);
-        }
-        frame_res
+        streaming_pool_decode_frame_impl(self, path, time_sec, fps, width, height)
+    }
+
+    /// Evicts oldest idle decoders until at most `max_idle_keep` remain resident.
+    ///
+    /// # Arguments
+    /// - `usize` - Maximum idle decoders to retain.
+    ///
+    /// # Returns
+    /// - `usize` - Number of idle decoders evicted and closed.
+    pub fn evict_idle(&self, max_idle_keep: usize) -> usize {
+        streaming_pool_evict_idle_impl(self, max_idle_keep)
+    }
+
+    /// Evicts idle decoders that have remained unused for at least `max_age_ms` milliseconds.
+    ///
+    /// # Arguments
+    /// - `u64` - Idle age threshold in milliseconds.
+    ///
+    /// # Returns
+    /// - `usize` - Number of idle decoders evicted and closed.
+    pub fn evict_idle_older_than(&self, max_age_ms: u64) -> usize {
+        streaming_pool_evict_older_than_impl(self, max_age_ms)
+    }
+
+    /// Closes and drops every idle pooled decoder cleanly outside the pool lock.
+    ///
+    /// # Returns
+    /// - `usize` - Number of idle decoders closed.
+    pub fn close_all(&self) -> usize {
+        streaming_pool_close_all_impl(self)
     }
 }
 

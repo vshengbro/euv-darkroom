@@ -1402,6 +1402,49 @@ impl Default for VideoSession {
     }
 }
 
+/// Clones a [`VideoSession`] assigning a fresh unique `project_id` so cloned sessions never collide in a shared [`VideoWorkspaceCache`].
+impl Clone for VideoSession {
+    /// Clones timeline state, history and shared cache/pool attachments under a fresh unique `project_id`.
+    ///
+    /// # Returns
+    /// - `Self` - Independent session clone with its own unique `project_id`.
+    fn clone(&self) -> Self {
+        let Self {
+            project,
+            undo_stack,
+            redo_stack,
+            revision,
+            cache_epoch,
+            saved_revision,
+            memory_sources,
+            frame_cache,
+            render_cache,
+            shared_cache,
+            lut_cache,
+            stream_pool,
+            ..
+        } = self;
+        let project_id: u64 = NEXT_VIDEO_PROJECT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            project_id,
+            project: project.clone(),
+            undo_stack: undo_stack.clone(),
+            redo_stack: redo_stack.clone(),
+            revision: *revision,
+            cache_epoch: *cache_epoch,
+            saved_revision: *saved_revision,
+            memory_sources: memory_sources.clone(),
+            frame_cache: frame_cache.clone(),
+            concurrent_frame_cache: Arc::new(Mutex::new(FrameCache::new(DEFAULT_CACHE_CAPACITY))),
+            render_cache: render_cache.clone(),
+            shared_cache: shared_cache.as_ref().map(Arc::clone),
+            lut_cache: lut_cache.clone(),
+            concurrent_lut_cache: Arc::new(Mutex::new(lut_cache.clone())),
+            stream_pool: Arc::clone(stream_pool),
+        }
+    }
+}
+
 /// Inherent implementation of [`VideoSession`].
 impl VideoSession {
     /// Creates a new video editing session around a timeline project.
@@ -1410,9 +1453,11 @@ impl VideoSession {
     /// - `TimelineProject` - Initial project state.
     ///
     /// # Returns
-    /// - `Self` - Clean session at revision 0.
+    /// - `Self` - Clean session at revision 0 with a unique `project_id`.
     pub fn new(project: TimelineProject) -> Self {
+        let project_id: u64 = NEXT_VIDEO_PROJECT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            project_id,
             project,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1421,10 +1466,74 @@ impl VideoSession {
             saved_revision: 0,
             memory_sources: BTreeMap::new(),
             frame_cache: FrameCache::new(DEFAULT_CACHE_CAPACITY),
+            concurrent_frame_cache: Arc::new(Mutex::new(FrameCache::new(DEFAULT_CACHE_CAPACITY))),
             render_cache: VideoFrameCache::new(DEFAULT_RENDER_CACHE_CAPACITY),
+            shared_cache: None,
             lut_cache: BTreeMap::new(),
-            stream_pool: Arc::new(Mutex::new(StreamingDecoderPool::new())),
+            concurrent_lut_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            stream_pool: Arc::new(StreamingDecoderPool::default()),
         }
+    }
+
+    /// Stores the optional shared [`VideoWorkspaceCache`] handle on this session.
+    ///
+    /// # Arguments
+    /// - `Option<Arc<VideoWorkspaceCache>>` - Optional shared cache handle.
+    fn set_shared_cache(&mut self, cache: Option<Arc<VideoWorkspaceCache>>) {
+        self.shared_cache = cache;
+    }
+
+    /// Replaces the [`StreamingDecoderPool`] handle on this session.
+    ///
+    /// # Arguments
+    /// - `Arc<StreamingDecoderPool>` - Shared thread-safe decoder pool handle.
+    fn set_stream_pool(&mut self, pool: Arc<StreamingDecoderPool>) {
+        self.stream_pool = pool;
+    }
+
+    /// Attaches a shared multi-project [`VideoWorkspaceCache`] to this session for sharded cross-project caching.
+    ///
+    /// # Arguments
+    /// - `Arc<VideoWorkspaceCache>` - Shared multi-project workspace frame cache.
+    pub fn attach_shared_cache(&mut self, cache: Arc<VideoWorkspaceCache>) {
+        self.set_shared_cache(Some(cache));
+    }
+
+    /// Detaches any shared [`VideoWorkspaceCache`] from this session and evicts this project's cached entries.
+    pub fn detach_shared_cache(&mut self) {
+        let prev: Option<Arc<VideoWorkspaceCache>> = self.try_get_shared_cache();
+        self.set_shared_cache(None);
+        if let Some(cache) = prev {
+            let _: usize = cache.evict_project(self.get_project_id());
+        }
+    }
+
+    /// Returns the attached shared [`VideoWorkspaceCache`] handle if configured.
+    ///
+    /// # Returns
+    /// - `Option<Arc<VideoWorkspaceCache>>` - Attached shared workspace cache handle.
+    pub fn try_get_shared_cache(&self) -> Option<Arc<VideoWorkspaceCache>> {
+        let Self { shared_cache, .. } = self;
+        shared_cache.as_ref().map(Arc::clone)
+    }
+
+    /// Evicts all entries belonging to this session from its attached [`VideoWorkspaceCache`].
+    ///
+    /// # Returns
+    /// - `usize` - Number of frames evicted (`0` if no shared cache is attached).
+    pub fn evict_shared_cache(&self) -> usize {
+        self.try_get_shared_cache()
+            .map_or(0, |c: Arc<VideoWorkspaceCache>| {
+                c.evict_project(self.get_project_id())
+            })
+    }
+
+    /// Attaches a shared process-wide [`StreamingDecoderPool`] so multiple sessions reuse bounded FFmpeg pipes.
+    ///
+    /// # Arguments
+    /// - `Arc<StreamingDecoderPool>` - Shared thread-safe streaming decoder pool.
+    pub fn attach_stream_pool(&mut self, pool: Arc<StreamingDecoderPool>) {
+        self.set_stream_pool(pool);
     }
 
     /// Invalidates all cached rendered timeline frames and advances the strictly monotonic cache epoch.
@@ -1432,6 +1541,9 @@ impl VideoSession {
         let next_epoch: u64 = self.get_cache_epoch().wrapping_add(1);
         self.set_cache_epoch(next_epoch);
         self.get_mut_render_cache().invalidate();
+        if let Some(ws_cache) = self.try_get_shared_cache() {
+            let _: usize = ws_cache.evict_project_before_epoch(self.get_project_id(), next_epoch);
+        }
     }
 
     /// Toggles project proxy playback mode and invalidates the rendered frame cache.
@@ -1472,20 +1584,12 @@ impl VideoSession {
     /// # Returns
     /// - `u64` - Cumulative persistent stream spawn count.
     pub fn stream_spawn_count(&self) -> u64 {
-        let pool: MutexGuard<'_, StreamingDecoderPool> = self
-            .get_stream_pool()
-            .lock()
-            .unwrap_or_else(|e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner());
-        pool.total_spawns()
+        self.get_stream_pool().total_spawns()
     }
 
     /// Closes all active persistent FFmpeg streaming pipes held by this session.
     pub fn close_streams(&mut self) {
-        let mut pool: MutexGuard<'_, StreamingDecoderPool> = self
-            .get_stream_pool()
-            .lock()
-            .unwrap_or_else(|e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner());
-        pool.clear();
+        let _: usize = self.get_stream_pool().close_all();
     }
 
     /// Reports whether the timeline has uncommitted changes relative to the last save point.
@@ -1511,6 +1615,12 @@ impl VideoSession {
         self.get_mut_memory_sources()
             .insert(source_id, Arc::new(frames));
         self.get_mut_frame_cache().clear();
+        let mut guard: MutexGuard<'_, FrameCache> = self
+            .get_concurrent_frame_cache()
+            .lock()
+            .unwrap_or_else(|e: PoisonError<MutexGuard<'_, FrameCache>>| e.into_inner());
+        guard.clear();
+        drop(guard);
         self.invalidate_render_cache();
     }
 
@@ -2356,9 +2466,24 @@ impl VideoSession {
         if !time_sec.is_finite() || time_sec < 0.0 {
             return Err(ERR_RENDER_TIME.to_string());
         }
-        let rev_key: u64 = self.render_cache_revision_key();
         let width: u32 = self.get_project().get_width();
         let height: u32 = self.get_project().get_height();
+        if let Some(ws_cache) = self.try_get_shared_cache() {
+            let pid: u64 = self.get_project_id();
+            let epoch: u64 = self.get_cache_epoch();
+            if let Some(ts_ms) = timestamp_sec_to_ms(time_sec) {
+                if let Some(hit) = ws_cache.get(pid, epoch, ts_ms)
+                    && hit.dimensions() == (width, height)
+                {
+                    return Ok(hit);
+                }
+                let rendered: Arc<Rgba32FImage> = Arc::new(render_timeline_frame(self, time_sec)?);
+                let _: bool = ws_cache.insert(pid, epoch, ts_ms, Arc::clone(&rendered));
+                return Ok(rendered);
+            }
+            return Ok(Arc::new(render_timeline_frame(self, time_sec)?));
+        }
+        let rev_key: u64 = self.render_cache_revision_key();
         if let Some(hit) = self
             .get_mut_render_cache()
             .get(rev_key, time_sec, width, height)
@@ -2369,6 +2494,54 @@ impl VideoSession {
         self.get_mut_render_cache()
             .insert(rev_key, time_sec, Arc::clone(&rendered));
         Ok(rendered)
+    }
+
+    /// Renders multiple timestamps on this session concurrently via Rayon while honoring attached [`VideoWorkspaceCache`] and [`StreamingDecoderPool`].
+    ///
+    /// # Arguments
+    /// - `&[f64]` - Ordered timeline timestamps in seconds.
+    ///
+    /// # Returns
+    /// - `Result<Vec<Rgba32FImage>, String>` - Rendered linear RGBA32F frames matching `timestamps` order.
+    pub fn render_frames_parallel(&self, timestamps: &[f64]) -> Result<Vec<Rgba32FImage>, String> {
+        if timestamps.is_empty() {
+            return Ok(Vec::new());
+        }
+        if timestamps.len() == 1 {
+            return Ok(vec![render_timeline_frame_shared_cached(
+                self,
+                timestamps[0],
+            )?]);
+        }
+        timestamps
+            .par_iter()
+            .map(|&t: &f64| render_timeline_frame_shared_cached(self, t))
+            .collect()
+    }
+
+    /// Renders multiple independent [`VideoSession`] timelines concurrently in parallel via Rayon while sharing pooled decoders and sharded caches.
+    ///
+    /// # Arguments
+    /// - `&[(&VideoSession, f64)]` - Ordered `(session, timestamp_sec)` render requests across open projects.
+    ///
+    /// # Returns
+    /// - `Result<Vec<Rgba32FImage>, String>` - Rendered linear RGBA32F frames matching `requests` order.
+    pub fn render_timelines_parallel(
+        requests: &[(&VideoSession, f64)],
+    ) -> Result<Vec<Rgba32FImage>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if requests.len() == 1 {
+            return Ok(vec![render_timeline_frame_shared_cached(
+                requests[0].0,
+                requests[0].1,
+            )?]);
+        }
+        requests
+            .par_iter()
+            .map(|&(sess, t): &(&VideoSession, f64)| render_timeline_frame_shared_cached(sess, t))
+            .collect()
     }
 
     /// Inserts an animated motion-graphics [`TitlePreset`] clip onto `track_id` inside one atomic undo snapshot.
