@@ -83,15 +83,30 @@ impl Develop {
     ///
     /// - `Rgba32FImage` - Denoised image preserving alpha.
     pub fn denoise_advanced(image: &Rgba32FImage, profile: &DenoiseProfile) -> Rgba32FImage {
-        let luma_s: f32 = profile.get_luma_strength().clamp(0.0, 1.0);
-        let chroma_s: f32 = profile.get_chroma_strength().clamp(0.0, 1.0);
+        let raw_luma: f32 = profile.get_luma_strength();
+        let raw_chroma: f32 = profile.get_chroma_strength();
+        let luma_s: f32 = if raw_luma.is_finite() {
+            raw_luma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let chroma_s: f32 = if raw_chroma.is_finite() {
+            raw_chroma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if (luma_s <= 1.0e-5 && chroma_s <= 1.0e-5) || image.width() == 0 || image.height() == 0 {
             return image.clone();
         }
         let dims: (u32, u32) = image.dimensions();
         let (orig_l, orig_a, orig_b): (Vec<f32>, Vec<f32>, Vec<f32>) = image_to_oklab_planes(image);
         let radius: u32 = profile.get_radius().clamp(1, MAX_DENOISE_RADIUS);
-        let detail: f32 = profile.get_detail_preserve().clamp(0.0, 1.0);
+        let raw_detail: f32 = profile.get_detail_preserve();
+        let detail: f32 = if raw_detail.is_finite() {
+            raw_detail.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let method: DenoiseMethod = profile.get_method();
         let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
             || {

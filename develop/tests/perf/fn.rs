@@ -143,6 +143,87 @@ fn bilateral_grid_preserves_edges_and_denoises_at_small_and_large_radius() {
 }
 
 #[test]
+fn bilateral_grid_denoises_every_row_phase_without_dropped_rows() {
+    let w: u32 = 64;
+    let h: u32 = 64;
+    let mut profile: DenoiseProfile = DenoiseProfile::default();
+    profile
+        .set_method(DenoiseMethod::GaussianBilateral)
+        .set_luma_strength(1.0)
+        .set_chroma_strength(0.0)
+        .set_detail_preserve(0.0)
+        .set_radius(12);
+    for y0 in 0..16_u32 {
+        let mut img: Rgba32FImage = solid(w, h, [0.05, 0.05, 0.05], 1.0);
+        for y in y0..y0 + 4 {
+            for x in 8..56 {
+                let v: f32 = if (x + y).is_multiple_of(2) {
+                    0.85
+                } else {
+                    0.95
+                };
+                img.put_pixel(x, y, Rgba([v, v, v, 1.0]));
+            }
+        }
+        let out: Rgba32FImage = Develop::denoise_advanced(&img, &profile);
+        let mut max_delta: f32 = 0.0;
+        for y in y0..y0 + 4 {
+            for x in 16..48 {
+                let a: f32 = out.get_pixel(x, y).0[0];
+                let b: f32 = out.get_pixel(x + 1, y).0[0];
+                let d: f32 = (a - b).abs();
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+        }
+        assert!(
+            max_delta < 0.025,
+            "dropped row phase at y0={y0}: checkerboard delta stayed {max_delta}"
+        );
+    }
+}
+
+#[test]
+fn denoise_advanced_sanitizes_nonfinite_pixels_without_poisoning_neighbors() {
+    let mut img: Rgba32FImage = solid(32, 32, [0.3, 0.4, 0.5], 1.0);
+    img.put_pixel(16, 16, Rgba([f32::NAN, 0.4, 0.5, 1.0]));
+    img.put_pixel(8, 8, Rgba([f32::INFINITY, 0.4, 0.5, 1.0]));
+    img.put_pixel(24, 24, Rgba([f32::NEG_INFINITY, 0.4, 0.5, 1.0]));
+    for method in [
+        DenoiseMethod::NonLocalMeans,
+        DenoiseMethod::WaveletBayes,
+        DenoiseMethod::GuidedFilter,
+        DenoiseMethod::GaussianBilateral,
+    ] {
+        let mut profile: DenoiseProfile = DenoiseProfile::default();
+        profile
+            .set_method(method)
+            .set_luma_strength(0.8)
+            .set_chroma_strength(0.8)
+            .set_detail_preserve(0.2)
+            .set_radius(4);
+        let out: Rgba32FImage = Develop::denoise_advanced(&img, &profile);
+        assert!(
+            out.as_raw().iter().all(|v: &f32| v.is_finite()),
+            "non-finite value leaked in {:?}",
+            method
+        );
+        for &(nx, ny) in &[(2_u32, 2_u32), (30, 30), (15, 16), (17, 16)] {
+            let px: [f32; 4] = out.get_pixel(nx, ny).0;
+            assert!(
+                (px[0] - 0.3).abs() < 0.12
+                    && (px[1] - 0.4).abs() < 0.12
+                    && (px[2] - 0.5).abs() < 0.12,
+                "neighbor ({nx},{ny}) poisoned in {:?}: {:?}",
+                method,
+                px
+            );
+        }
+    }
+}
+
+#[test]
 fn abe_removes_cubic_background_and_preserves_stars_in_subtract_and_divide_modes() {
     let w: u32 = 96;
     let h: u32 = 96;

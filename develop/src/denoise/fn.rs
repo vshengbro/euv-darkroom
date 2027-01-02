@@ -10,9 +10,15 @@ use super::*;
 ///
 /// - `f32` - Cube root preserving sign and zero.
 fn fast_cbrt(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     let ax: f32 = x.abs();
     if ax < 1.0e-30 {
         return 0.0;
+    }
+    if ax > 1.0e36 {
+        return x.cbrt();
     }
     let seed: u32 = ax.to_bits() / 3 + 0x2a51_7d47;
     let y0: f32 = f32::from_bits(seed);
@@ -43,9 +49,21 @@ pub(crate) fn image_to_oklab_planes(image: &Rgba32FImage) -> (Vec<f32>, Vec<f32>
         .zip(pixels.par_iter())
         .for_each(
             |(((lv, av), bv), px): (((&mut f32, &mut f32), &mut f32), &[f32; 4])| {
-                let r: f32 = px[0];
-                let g: f32 = px[1];
-                let b: f32 = px[2];
+                let r: f32 = if px[0].is_finite() {
+                    px[0].clamp(-1.0e12, 1.0e12)
+                } else {
+                    0.0
+                };
+                let g: f32 = if px[1].is_finite() {
+                    px[1].clamp(-1.0e12, 1.0e12)
+                } else {
+                    0.0
+                };
+                let b: f32 = if px[2].is_finite() {
+                    px[2].clamp(-1.0e12, 1.0e12)
+                } else {
+                    0.0
+                };
                 let l_: f32 = fast_cbrt(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b);
                 let m_: f32 = fast_cbrt(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b);
                 let s_: f32 = fast_cbrt(0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b);
@@ -608,7 +626,13 @@ pub(crate) fn gaussian_bilateral_plane(
         .par_iter()
         .fold(
             || (f32::INFINITY, f32::NEG_INFINITY),
-            |(lo, hi): (f32, f32), &v: &f32| (lo.min(v), hi.max(v)),
+            |(lo, hi): (f32, f32), &v: &f32| {
+                if v.is_finite() {
+                    (lo.min(v), hi.max(v))
+                } else {
+                    (lo, hi)
+                }
+            },
         )
         .reduce(
             || (f32::INFINITY, f32::NEG_INFINITY),
@@ -616,7 +640,10 @@ pub(crate) fn gaussian_bilateral_plane(
         );
     let span: f32 = max_v - min_v;
     if !span.is_finite() || span <= 1.0e-7 {
-        return plane.to_vec();
+        return plane
+            .iter()
+            .map(|&v: &f32| if v.is_finite() { v } else { 0.0 })
+            .collect();
     }
     let spatial_s: f32 = (r as f32 * 0.6).max(0.8);
     let s_s: f32 = spatial_s.max(1.0);
@@ -640,10 +667,17 @@ pub(crate) fn gaussian_bilateral_plane(
                 return;
             }
             let gy_rel: f32 = (gy - pad) as f32;
-            let y_lo_f: f32 = ((gy_rel - 0.5) * s_s - off_y - 0.5).ceil();
-            let y_hi_f: f32 = ((gy_rel + 0.5) * s_s - off_y - 0.5).floor();
-            let y_start: usize = (y_lo_f.max(0.0) as usize).min(hu);
-            let y_end: usize = ((y_hi_f + 1.0).max(0.0) as usize).min(hu);
+            let y_start: usize = if gy == pad {
+                0
+            } else {
+                (((gy_rel * s_s - off_y - 0.5).floor() - 1.0).max(0.0) as usize).min(hu)
+            };
+            let y_end: usize = if gy == pad + inner_h - 1 {
+                hu
+            } else {
+                (((gy_rel + 1.0) * s_s - off_y - 0.5).ceil() + 2.0).max(0.0) as usize
+            }
+            .min(hu);
             for y in y_start..y_end {
                 let fy: f32 = (y as f32 + 0.5 + off_y) * inv_ss;
                 let gy_check: usize = (fy.floor().max(0.0) as usize).min(inner_h - 1) + pad;
@@ -652,6 +686,9 @@ pub(crate) fn gaussian_bilateral_plane(
                 }
                 let src_row: &[f32] = &plane[y * wu..(y + 1) * wu];
                 for (x, &v) in src_row.iter().enumerate() {
+                    if !v.is_finite() {
+                        continue;
+                    }
                     let fx: f32 = (x as f32 + 0.5 + off_x) * inv_ss;
                     let gx: usize = (fx.floor().max(0.0) as usize).min(inner_w - 1) + pad;
                     let fz: f32 = ((v - min_v) * inv_sr).clamp(0.0, (inner_d - 1) as f32);
@@ -753,7 +790,8 @@ pub(crate) fn gaussian_bilateral_plane(
             let row1: &[[f32; 2]] = &blur_z[(y0 + 1) * row_stride..(y0 + 2) * row_stride];
             let src_row: &[f32] = &plane[y * wu..(y + 1) * wu];
             for x in 0..wu {
-                let v: f32 = src_row[x];
+                let raw_v: f32 = src_row[x];
+                let v: f32 = if raw_v.is_finite() { raw_v } else { min_v };
                 let fx: f32 =
                     ((x as f32 + 0.5 + off_x) * inv_ss - 0.5 + pad as f32).clamp(0.0, max_gx);
                 let x0: usize = fx.floor() as usize;
