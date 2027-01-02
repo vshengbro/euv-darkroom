@@ -984,3 +984,291 @@ fn wave3_preview_lru_cache_1000x_repeat_speed_and_invalidation() {
         cold_ms / hot_avg_ms.max(0.0001)
     );
 }
+
+#[test]
+fn wave3_bounce_duplicate_stems_completion_enums_and_transactional_restore() {
+    let dir: TempDir = tempdir().expect("dup stem dir");
+    let card_a: PathBuf = dir.path().join("card_a");
+    let card_b: PathBuf = dir.path().join("card_b");
+    let card_c: PathBuf = dir.path().join("card_c");
+    fs::create_dir_all(&card_a).expect("mkdir a");
+    fs::create_dir_all(&card_b).expect("mkdir b");
+    fs::create_dir_all(&card_c).expect("mkdir c");
+    let p_a: PathBuf = card_a.join("shot.png");
+    let p_b: PathBuf = card_b.join("shot.png");
+    let p_c: PathBuf = card_c.join("SHOT.png");
+    let colors: [(&PathBuf, [f32; 4]); 3] = [
+        (&p_a, [0.8, 0.1, 0.1, 1.0]),
+        (&p_b, [0.1, 0.8, 0.1, 1.0]),
+        (&p_c, [0.1, 0.1, 0.8, 1.0]),
+    ];
+    for (path, rgba) in colors {
+        let mut maker: AgentEngine = AgentEngine::new();
+        assert!(
+            maker
+                .call(AgentRequest::new(
+                    "session.create_photo".to_string(),
+                    Some("g".to_string()),
+                    json!({"width": 16, "height": 16, "fill_rgba": rgba}),
+                ))
+                .get_ok()
+        );
+        assert!(
+            maker
+                .call(AgentRequest::new(
+                    "session.export_image".to_string(),
+                    Some("g".to_string()),
+                    json!({"path": path.to_string_lossy().to_string(), "extension": "png"}),
+                ))
+                .get_ok()
+        );
+    }
+    let out_batch: PathBuf = dir.path().join("batch_dup_out");
+    let out_macro: PathBuf = dir.path().join("macro_dup_out");
+    let mut engine: AgentEngine = AgentEngine::new();
+    let inputs_json: Value = json!([
+        p_a.to_string_lossy().to_string(),
+        p_b.to_string_lossy().to_string(),
+        p_c.to_string_lossy().to_string()
+    ]);
+    let r_batch: AgentResponse = engine.call(AgentRequest::new(
+        "batch.run".to_string(),
+        None,
+        json!({
+            "inputs": inputs_json,
+            "output_dir": out_batch.to_string_lossy().to_string(),
+            "steps": [{"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.0}}}],
+            "concurrency": 3
+        }),
+    ));
+    assert!(r_batch.get_ok(), "dup batch failed: {:?}", r_batch.error());
+    let batch_items: &Vec<Value> = r_batch.get_result()["items"]
+        .as_array()
+        .expect("batch items");
+    let mut seen_batch_paths: BTreeSet<String> = BTreeSet::new();
+    for item in batch_items {
+        let out_p: &str = item["output"].as_str().expect("out path");
+        assert!(Path::new(out_p).is_file(), "missing output {out_p}");
+        assert!(
+            seen_batch_paths.insert(out_p.to_ascii_lowercase()),
+            "duplicate output path collision: {out_p}"
+        );
+    }
+    assert_eq!(seen_batch_paths.len(), 3);
+    let px0: Rgba<u8> =
+        load_from_memory(&fs::read(batch_items[0]["output"].as_str().expect("o0")).expect("r0"))
+            .expect("d0")
+            .to_rgba8()
+            .get_pixel(8, 8)
+            .to_owned();
+    let px1: Rgba<u8> =
+        load_from_memory(&fs::read(batch_items[1]["output"].as_str().expect("o1")).expect("r1"))
+            .expect("d1")
+            .to_rgba8()
+            .get_pixel(8, 8)
+            .to_owned();
+    let px2: Rgba<u8> =
+        load_from_memory(&fs::read(batch_items[2]["output"].as_str().expect("o2")).expect("r2"))
+            .expect("d2")
+            .to_rgba8()
+            .get_pixel(8, 8)
+            .to_owned();
+    assert!(px0[0] > px0[1] && px0[0] > px0[2]);
+    assert!(px1[1] > px1[0] && px1[1] > px1[2]);
+    assert!(px2[2] > px2[0] && px2[2] > px2[1]);
+    assert!(
+        engine
+            .call(AgentRequest::new(
+                "macro.import_json".to_string(),
+                None,
+                json!({
+                    "macro": {
+                        "version": 1,
+                        "name": "noop_m",
+                        "steps": [{"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.0}}}]
+                    }
+                }),
+            ))
+            .get_ok()
+    );
+    let r_mb: AgentResponse = engine.call(AgentRequest::new(
+        "macro.play".to_string(),
+        None,
+        json!({
+            "name": "noop_m",
+            "inputs": inputs_json,
+            "output_dir": out_macro.to_string_lossy().to_string(),
+            "concurrency": 3
+        }),
+    ));
+    assert!(r_mb.get_ok(), "dup macro batch failed: {:?}", r_mb.error());
+    let mb_items: &Vec<Value> = r_mb.get_result()["items"].as_array().expect("mb items");
+    let mut seen_mb_paths: BTreeSet<String> = BTreeSet::new();
+    for item in mb_items {
+        let out_p: &str = item["output"].as_str().expect("mb out");
+        assert!(Path::new(out_p).is_file(), "missing macro output {out_p}");
+        assert!(
+            seen_mb_paths.insert(out_p.to_ascii_lowercase()),
+            "duplicate macro batch output path collision: {out_p}"
+        );
+    }
+    assert_eq!(seen_mb_paths.len(), 3);
+    let comp_ui_tool: Value = from_str(
+        &McpServer::handle_line(
+            &mut engine,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "completion/complete",
+                "params": {
+                    "ref": {"type": "ref/tool", "name": "ui.select_tool"},
+                    "argument": {"name": "tool", "value": ""}
+                }
+            })
+            .to_string(),
+        )
+        .expect("ui tool comp"),
+    )
+    .expect("ui tool comp json");
+    let ui_vals: &Vec<Value> = comp_ui_tool["result"]["completion"]["values"]
+        .as_array()
+        .expect("ui tool vals");
+    assert_eq!(
+        comp_ui_tool["result"]["completion"]["total"].as_u64(),
+        Some(14)
+    );
+    assert_eq!(
+        comp_ui_tool["result"]["completion"]["hasMore"].as_bool(),
+        Some(false)
+    );
+    assert!(ui_vals.iter().any(|v: &Value| v.as_str() == Some("zoom")));
+    assert!(
+        !ui_vals
+            .iter()
+            .any(|v: &Value| v.as_str().is_some_and(|s: &str| s.contains('.')))
+    );
+    let comp_paint_tool: Value = from_str(
+        &McpServer::handle_line(
+            &mut engine,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "completion/complete",
+                "params": {
+                    "ref": {"type": "ref/tool", "name": "paint.stroke"},
+                    "argument": {"name": "tool", "value": ""}
+                }
+            })
+            .to_string(),
+        )
+        .expect("paint tool comp"),
+    )
+    .expect("paint tool comp json");
+    let paint_vals: &Vec<Value> = comp_paint_tool["result"]["completion"]["values"]
+        .as_array()
+        .expect("paint vals");
+    assert_eq!(
+        comp_paint_tool["result"]["completion"]["total"].as_u64(),
+        Some(11)
+    );
+    assert!(
+        !paint_vals
+            .iter()
+            .any(|v: &Value| v.as_str().is_some_and(|s: &str| s.contains('.')))
+    );
+    let mut tx_engine: AgentEngine = AgentEngine::new();
+    assert!(
+        tx_engine
+            .call(AgentRequest::new(
+                "session.create_photo".to_string(),
+                Some("tx_p".to_string()),
+                json!({"width": 16, "height": 16, "fill_rgba": [0.3, 0.3, 0.3, 1.0]}),
+            ))
+            .get_ok()
+    );
+    let r_bench: AgentResponse = tx_engine.call(AgentRequest::new(
+        "pipeline.benchmark".to_string(),
+        Some("tx_p".to_string()),
+        json!({
+            "iterations": 2,
+            "restore_after": true,
+            "steps": [
+                {"tool": "ui.set_view", "args": {"zoom": 8.0}},
+                {
+                    "tool": "macro.import_json",
+                    "args": {
+                        "overwrite": true,
+                        "macro": {
+                            "version": 1,
+                            "name": "leaked_bench_macro",
+                            "steps": [{"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.1}}}]
+                        }
+                    }
+                }
+            ]
+        }),
+    ));
+    assert!(r_bench.get_ok(), "bench failed: {:?}", r_bench.error());
+    assert_eq!(tx_engine.ui_bridge_state().get_zoom(), 1.0);
+    let bench_macros: AgentResponse =
+        tx_engine.call(AgentRequest::new("macro.list".to_string(), None, json!({})));
+    assert_eq!(bench_macros.get_result()["count"].as_u64(), Some(0));
+    assert!(
+        tx_engine
+            .call(AgentRequest::new(
+                "macro.import_json".to_string(),
+                None,
+                json!({
+                    "macro": {
+                        "version": 1,
+                        "name": "leaky_rollback_macro",
+                        "steps": [
+                            {
+                                "tool": "preset.save",
+                                "args": {
+                                    "name": "leaked_preset",
+                                    "steps": [{"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.1}}}]
+                                }
+                            },
+                            {
+                                "tool": "macro.import_json",
+                                "args": {
+                                    "macro": {
+                                        "version": 1,
+                                        "name": "leaked_inner_macro",
+                                        "steps": [{"tool": "develop.adjust", "args": {"adjustments": {"exposure": 0.1}}}]
+                                    }
+                                }
+                            },
+                            {"tool": "ui.set_view", "args": {"zoom": 6.0}},
+                            {"tool": "develop.adjust", "args": {"adjustments": {"exposure": 3.5}}}
+                        ],
+                        "guard": {"if_psnr_lt": 30.0, "on_trigger": "abort_rollback"}
+                    }
+                }),
+            ))
+            .get_ok()
+    );
+    let r_rb: AgentResponse = tx_engine.call(AgentRequest::new(
+        "macro.play".to_string(),
+        Some("tx_p".to_string()),
+        json!({"name": "leaky_rollback_macro"}),
+    ));
+    assert!(!r_rb.get_ok());
+    assert_eq!(r_rb.get_result()["rolled_back"].as_bool(), Some(true));
+    assert_eq!(tx_engine.ui_bridge_state().get_zoom(), 1.0);
+    let presets_after: AgentResponse = tx_engine.call(AgentRequest::new(
+        "preset.list".to_string(),
+        None,
+        json!({}),
+    ));
+    assert_eq!(
+        presets_after.get_result()["presets"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    let macros_after: AgentResponse =
+        tx_engine.call(AgentRequest::new("macro.list".to_string(), None, json!({})));
+    assert_eq!(macros_after.get_result()["count"].as_u64(), Some(1));
+}

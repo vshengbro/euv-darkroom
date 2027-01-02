@@ -778,6 +778,12 @@ fn collect_tool_completion_candidates(
     arg_name: &str,
     out: &mut BTreeSet<String>,
 ) {
+    let mut schema_enums: BTreeSet<String> = BTreeSet::new();
+    if let Some(def) = ToolCatalog::find(tool_name) {
+        collect_schema_enum_for_key(def.get_input_schema(), arg_name, &mut schema_enums);
+    }
+    let has_schema_enums: bool = !schema_enums.is_empty();
+    out.extend(schema_enums);
     if matches!(
         arg_name,
         KEY_SESSION_ID | "id" | KEY_ARG_SRC_SESSION | KEY_ARG_DST_SESSION
@@ -786,7 +792,7 @@ fn collect_tool_completion_candidates(
             out.insert(sid);
         }
     }
-    if arg_name == KEY_ARG_TOOL || arg_name == KEY_ARG_TOOL_NAME {
+    if !has_schema_enums && (arg_name == KEY_ARG_TOOL || arg_name == KEY_ARG_TOOL_NAME) {
         for def in ToolCatalog::all() {
             out.insert(def.get_name().clone());
         }
@@ -831,9 +837,6 @@ fn collect_tool_completion_candidates(
                 out.insert(cp_name.clone());
             }
         }
-    }
-    if let Some(def) = ToolCatalog::find(tool_name) {
-        collect_schema_enum_for_key(def.get_input_schema(), arg_name, out);
     }
 }
 

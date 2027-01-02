@@ -28,6 +28,48 @@ pub(crate) fn dispatch_automation(
     }
 }
 
+/// Allocates collision-free sandbox-validated output file paths for batch items in input order.
+///
+/// # Arguments
+/// - `&AgentSandboxConfig` - Active sandbox policy for write-path validation.
+/// - `&Path` - Validated output directory path.
+/// - `&[String]` - Ordered input file paths.
+/// - `&str` - Optional filename suffix appended before the extension.
+/// - `&str` - Lowercase target export extension.
+///
+/// # Returns
+/// `Result<Vec<String>, String>` - Unique validated output paths aligned 1:1 with `inputs`.
+pub(crate) fn allocate_batch_output_paths(
+    sandbox: &AgentSandboxConfig,
+    out_dir: &Path,
+    inputs: &[String],
+    suffix: &str,
+    export_fmt: &str,
+) -> Result<Vec<String>, String> {
+    let mut output_paths: Vec<String> = Vec::with_capacity(inputs.len());
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for input_path in inputs {
+        let stem: String = Path::new(input_path)
+            .file_stem()
+            .and_then(|s: &OsStr| s.to_str())
+            .filter(|s: &&str| !s.is_empty())
+            .unwrap_or(DEFAULT_BATCH_STEM)
+            .to_string();
+        let mut candidate_name: String = format!("{stem}{suffix}.{export_fmt}");
+        let mut disambig: usize = 2;
+        while seen_names.contains(&candidate_name.to_ascii_lowercase()) {
+            candidate_name = format!("{stem}_{disambig}{suffix}.{export_fmt}");
+            disambig += 1;
+        }
+        seen_names.insert(candidate_name.to_ascii_lowercase());
+        let output_file: PathBuf = out_dir.join(candidate_name);
+        let output_path_str: String = output_file.to_string_lossy().to_string();
+        let _: PathBuf = sandbox.validate_write_path(&output_path_str)?;
+        output_paths.push(output_path_str);
+    }
+    Ok(output_paths)
+}
+
 /// Executes indexed batch items either sequentially or across a bounded Rayon thread pool in exact input order.
 ///
 /// # Arguments
@@ -113,19 +155,8 @@ fn batch_run(
     let suffix: &str = opt_str(args, K_SUFFIX).unwrap_or("");
     let concurrency: usize = opt_u32(args, K_CONCURRENCY, 1).clamp(1, 32) as usize;
     let total: usize = inputs.len();
-    let mut output_paths: Vec<String> = Vec::with_capacity(total);
-    for input_path in &inputs {
-        let stem: String = Path::new(input_path)
-            .file_stem()
-            .and_then(|s: &OsStr| s.to_str())
-            .filter(|s: &&str| !s.is_empty())
-            .unwrap_or(DEFAULT_BATCH_STEM)
-            .to_string();
-        let output_file: PathBuf = out_dir.join(format!("{stem}{suffix}.{export_fmt}"));
-        let output_path_str: String = output_file.to_string_lossy().to_string();
-        let _: PathBuf = engine.get_sandbox().validate_write_path(&output_path_str)?;
-        output_paths.push(output_path_str);
-    }
+    let output_paths: Vec<String> =
+        allocate_batch_output_paths(engine.get_sandbox(), &out_dir, &inputs, suffix, &export_fmt)?;
     let batch_start: BenchTimer = bench_start();
     let mut succeeded: usize = 0;
     let mut failed: usize = 0;

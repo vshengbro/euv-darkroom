@@ -490,10 +490,14 @@ fn play_macro_single_session(
     steps: &[(String, Value, Option<MacroQualityGuard>)],
     top_guard: Option<&MacroQualityGuard>,
 ) -> AgentResponse {
-    let backup_sessions: BTreeMap<String, SessionEntry> = engine.get_sessions().clone();
-    let backup_active: Option<String> = engine.active_session().map(str::to_string);
-    let backup_next: u64 = engine.get_next_session_num();
-    let backup_ui_state: UiViewState = engine.ui_bridge_state();
+    let backup: MacroBackup = MacroBackup {
+        sessions: engine.get_sessions().clone(),
+        active: engine.active_session().map(str::to_string),
+        next_num: engine.get_next_session_num(),
+        presets: engine.get_presets().clone(),
+        macros: engine.get_macros().clone(),
+        ui_state: engine.ui_bridge_state(),
+    };
     let initial_sid: Option<String> = req_sid
         .clone()
         .or_else(|| engine.active_session().map(str::to_string));
@@ -529,13 +533,7 @@ fn play_macro_single_session(
             ) {
                 Ok(v) => v,
                 Err(err) => {
-                    restore_macro_backup(
-                        engine,
-                        backup_sessions,
-                        backup_active,
-                        backup_next,
-                        backup_ui_state,
-                    );
+                    restore_macro_backup(engine, backup);
                     return macro_rollback_failure(current_sid, idx, err, Value::Null);
                 }
             };
@@ -557,13 +555,7 @@ fn play_macro_single_session(
             step_args.clone(),
         ));
         if !resp.get_ok() {
-            restore_macro_backup(
-                engine,
-                backup_sessions,
-                backup_active,
-                backup_next,
-                backup_ui_state,
-            );
+            restore_macro_backup(engine, backup);
             let msg: String = resp.error().unwrap_or(ERR_INVALID_ARG).to_string();
             return macro_rollback_failure(current_sid, idx, msg, Value::Null);
         }
@@ -584,26 +576,14 @@ fn play_macro_single_session(
             ) {
                 Ok(v) => v,
                 Err(err) => {
-                    restore_macro_backup(
-                        engine,
-                        backup_sessions,
-                        backup_active,
-                        backup_next,
-                        backup_ui_state,
-                    );
+                    restore_macro_backup(engine, backup);
                     return macro_rollback_failure(current_sid, idx, err, Value::Null);
                 }
             };
             guard_evals.push(telemetry.clone());
             if triggered {
                 if action == V_GUARD_ABORT_ROLLBACK {
-                    restore_macro_backup(
-                        engine,
-                        backup_sessions,
-                        backup_active,
-                        backup_next,
-                        backup_ui_state,
-                    );
+                    restore_macro_backup(engine, backup);
                     return macro_rollback_failure(
                         current_sid,
                         idx,
@@ -627,26 +607,14 @@ fn play_macro_single_session(
         ) {
             Ok(v) => v,
             Err(err) => {
-                restore_macro_backup(
-                    engine,
-                    backup_sessions,
-                    backup_active,
-                    backup_next,
-                    backup_ui_state,
-                );
+                restore_macro_backup(engine, backup);
                 return macro_rollback_failure(current_sid, executed_steps, err, Value::Null);
             }
         };
         guard_evals.push(telemetry.clone());
         let top_action: &str = guard.on_trigger().unwrap_or(V_GUARD_ABORT_ROLLBACK);
         if triggered && top_action == V_GUARD_ABORT_ROLLBACK {
-            restore_macro_backup(
-                engine,
-                backup_sessions,
-                backup_active,
-                backup_next,
-                backup_ui_state,
-            );
+            restore_macro_backup(engine, backup);
             return macro_rollback_failure(
                 current_sid,
                 executed_steps,
@@ -729,21 +697,16 @@ fn play_macro_batch_replay(
     let suffix: String = opt_str(args, K_SUFFIX).unwrap_or("").to_string();
     let concurrency: usize = opt_u32(args, K_CONCURRENCY, 1).clamp(1, 32) as usize;
     let total: usize = inputs.len();
-    let mut output_paths: Vec<String> = Vec::with_capacity(total);
-    for input_path in &inputs {
-        let stem: String = Path::new(input_path)
-            .file_stem()
-            .and_then(|s: &OsStr| s.to_str())
-            .filter(|s: &&str| !s.is_empty())
-            .unwrap_or(DEFAULT_BATCH_STEM)
-            .to_string();
-        let output_file: PathBuf = out_dir.join(format!("{stem}{suffix}.{export_fmt}"));
-        let output_path_str: String = output_file.to_string_lossy().to_string();
-        if let Err(err) = engine.get_sandbox().validate_write_path(&output_path_str) {
-            return AgentResponse::failure(TOOL_MACRO_PLAY.to_string(), None, err);
-        }
-        output_paths.push(output_path_str);
-    }
+    let output_paths: Vec<String> = match allocate_batch_output_paths(
+        engine.get_sandbox(),
+        &out_dir,
+        &inputs,
+        &suffix,
+        &export_fmt,
+    ) {
+        Ok(paths) => paths,
+        Err(err) => return AgentResponse::failure(TOOL_MACRO_PLAY.to_string(), None, err),
+    };
     let macro_name: String = name.to_string();
     let steps_owned: Vec<(String, Value, Option<MacroQualityGuard>)> = steps.to_vec();
     let top_guard_owned: Option<MacroQualityGuard> = top_guard.cloned();
@@ -964,24 +927,25 @@ fn compute_scopes_clipped_fraction(scopes: &ImageScopes) -> f64 {
     peak_clipped.clamp(0.0, 1.0)
 }
 
-/// Restores engine session and UI state snapshots after a macro replay error or guard rollback.
+/// Restores engine session, preset, macro and UI state snapshots after a macro error or guard rollback.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
-/// - `BTreeMap<String, SessionEntry>` - Saved session map.
-/// - `Option<String>` - Saved active session ID.
-/// - `u64` - Saved session ID counter.
-/// - `UiViewState` - Saved Studio UI state snapshot.
-fn restore_macro_backup(
-    engine: &mut AgentEngine,
-    sessions: BTreeMap<String, SessionEntry>,
-    active: Option<String>,
-    next_num: u64,
-    ui_state: UiViewState,
-) {
+/// - `MacroBackup` - Captured pre-replay engine snapshot.
+fn restore_macro_backup(engine: &mut AgentEngine, backup: MacroBackup) {
+    let MacroBackup {
+        sessions,
+        active,
+        next_num,
+        presets,
+        macros,
+        ui_state,
+    } = backup;
     engine.set_sessions(sessions);
     engine.set_active_session(active);
     engine.set_next_session_num(next_num);
+    engine.set_presets(presets);
+    engine.set_macros(macros);
     engine.sync_external_ui_state(ui_state);
     engine.clear_scopes_cache();
 }

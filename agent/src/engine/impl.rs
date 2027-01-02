@@ -1253,6 +1253,8 @@ impl AgentEngine {
         let backup_active: Option<String> = self.active_session().map(str::to_string);
         let backup_next: u64 = self.get_next_session_num();
         let backup_presets: BTreeMap<String, AgentPreset> = self.get_presets().clone();
+        let backup_macros: BTreeMap<String, AgentMacro> = self.get_macros().clone();
+        let backup_ui_state: UiViewState = self.ui_bridge_state();
         let step_count: usize = steps.len();
         let mut step_sums: Vec<f64> = vec![0.0; step_count];
         let mut step_mins: Vec<f64> = vec![f64::INFINITY; step_count];
@@ -1267,6 +1269,8 @@ impl AgentEngine {
                 self.set_active_session(backup_active.clone());
                 self.set_next_session_num(backup_next);
                 self.set_presets(backup_presets.clone());
+                self.set_macros(backup_macros.clone());
+                self.sync_external_ui_state(backup_ui_state.clone());
                 self.clear_scopes_cache();
             }
             let mut current_sid: Option<String> = req_sid.clone();
@@ -1277,6 +1281,8 @@ impl AgentEngine {
                     self.set_active_session(backup_active);
                     self.set_next_session_num(backup_next);
                     self.set_presets(backup_presets);
+                    self.set_macros(backup_macros);
+                    self.sync_external_ui_state(backup_ui_state);
                     self.clear_scopes_cache();
                     return AgentResponse::failure(
                         TOOL_PIPELINE_BENCHMARK.to_string(),
@@ -1306,6 +1312,8 @@ impl AgentEngine {
                     self.set_active_session(backup_active);
                     self.set_next_session_num(backup_next);
                     self.set_presets(backup_presets);
+                    self.set_macros(backup_macros);
+                    self.sync_external_ui_state(backup_ui_state);
                     self.clear_scopes_cache();
                     let mut err_obj: Map<String, Value> = Map::new();
                     err_obj.insert(KEY_STEP_INDEX.to_string(), Value::from(idx));
@@ -1339,6 +1347,8 @@ impl AgentEngine {
             self.set_active_session(backup_active);
             self.set_next_session_num(backup_next);
             self.set_presets(backup_presets);
+            self.set_macros(backup_macros);
+            self.sync_external_ui_state(backup_ui_state);
             self.clear_scopes_cache();
             final_rev = final_sid
                 .as_deref()
