@@ -35,6 +35,10 @@ pub(crate) fn dispatch_astro_pro(
         TOOL_ASTRO_PLANETARY_DEROTATE => Some(astro_planetary_derotate(engine, sid, args)),
         TOOL_ASTRO_STAR_TILT_DIAGNOSTICS => Some(astro_star_tilt_diagnostics(engine, sid, args)),
         TOOL_ASTRO_ADAPTIVE_AP_STACK => Some(astro_adaptive_ap_stack(engine, sid, args)),
+        TOOL_ASTRO_STACK_WITH_REJECTION_MAPS => {
+            Some(astro_stack_with_rejection_maps(engine, sid, args))
+        }
+        TOOL_ASTRO_BLEND_NARROWBAND => Some(astro_blend_narrowband(engine, sid, args)),
         _ => None,
     }
 }
@@ -693,6 +697,223 @@ fn astro_adaptive_ap_stack(
         out.insert(K_AP_COUNT.to_string(), Value::from(aps.len()));
         out.insert(K_USED.to_string(), Value::from(used));
         out.insert(K_REJECTED.to_string(), Value::from(rejected));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Stacks all document layers while atomically emitting low and high pixel rejection fraction map sessions.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional source photo session ID.
+/// - `&Value` - Arguments (`options`, `output_session_id`, `low_rejection_session_id`, `high_rejection_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Stacking diagnostics plus stacked, low and high rejection session IDs.
+fn astro_stack_with_rejection_maps(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: StackOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => StackOptions::default(),
+    };
+    let src_sid: String = engine.resolve_session_id(sid)?;
+    let out_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    let low_sid: String = opt_str(args, K_LOW_REJECTION_SESSION_ID)
+        .map(str::to_string)
+        .unwrap_or_else(|| engine.allocate_session_id(PREFIX_REJECT_LOW));
+    let high_sid: String = opt_str(args, K_HIGH_REJECTION_SESSION_ID)
+        .map(str::to_string)
+        .unwrap_or_else(|| engine.allocate_session_id(PREFIX_REJECT_HIGH));
+    let stacked_target: String = out_sid_opt.clone().unwrap_or_else(|| src_sid.clone());
+    if low_sid == high_sid || low_sid == stacked_target || high_sid == stacked_target {
+        return Err(ERR_DUPLICATE_REJECTION_IDS.to_string());
+    }
+    let (res, low_map, high_map): (StackResult, Rgba32FImage, Rgba32FImage) = {
+        let doc: &Document = engine
+            .photo_document(&src_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        let refs: Vec<&Rgba32FImage> = doc.images();
+        Astro::stack_with_rejection_maps(&refs, &opts)?
+    };
+    let used: usize = res.get_used();
+    let rejected: usize = res.get_rejected();
+    let quality: Vec<f32> = res.get_quality().clone();
+    let decisions: Vec<Value> = res
+        .get_decisions()
+        .iter()
+        .map(|d: &FrameDecision| to_value(d).unwrap_or(Value::Null))
+        .collect();
+    let stacked_img: Rgba32FImage = res.into_image();
+    let (w, h): (u32, u32) = stacked_img.dimensions();
+    let low_doc: Document = Document::new(low_map)?;
+    let high_doc: Document = Document::new(high_map)?;
+    let low_bytes: usize = sandbox::estimate_document_bytes(&low_doc);
+    let high_bytes: usize = sandbox::estimate_document_bytes(&high_doc);
+    let (final_sid, rev): (String, u64) = if let Some(target_out) = out_sid_opt {
+        let out_doc: Document = Document::new(stacked_img)?;
+        let out_bytes: usize = sandbox::estimate_document_bytes(&out_doc);
+        let budget_items: [(&str, usize); 3] = [
+            (target_out.as_str(), out_bytes),
+            (low_sid.as_str(), low_bytes),
+            (high_sid.as_str(), high_bytes),
+        ];
+        engine.check_multi_session_budget(&budget_items)?;
+        engine.attach_photo(low_sid.clone(), low_doc);
+        engine.attach_photo(high_sid.clone(), high_doc);
+        engine.attach_photo(target_out.clone(), out_doc);
+        (target_out, 0)
+    } else {
+        let budget_items: [(&str, usize); 2] = [
+            (low_sid.as_str(), low_bytes),
+            (high_sid.as_str(), high_bytes),
+        ];
+        engine.check_multi_session_budget(&budget_items)?;
+        let (_, r, _): (Option<String>, u64, Value) =
+            mutate_photo(engine, Some(&src_sid), |doc: &mut Document| {
+                doc.edit(Edit::Stack(K_DEFAULT_STACK_NAME.to_string(), stacked_img))?;
+                Ok(Value::Null)
+            })?;
+        engine.attach_photo(low_sid.clone(), low_doc);
+        engine.attach_photo(high_sid.clone(), high_doc);
+        engine.set_active_session(Some(src_sid.clone()));
+        (src_sid, r)
+    };
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_USED.to_string(), Value::from(used));
+    out.insert(K_REJECTED.to_string(), Value::from(rejected));
+    out.insert(
+        K_QUALITY.to_string(),
+        to_value(&quality).unwrap_or(Value::Null),
+    );
+    out.insert(K_DECISIONS.to_string(), Value::Array(decisions));
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert(
+        K_STACKED_SESSION_ID.to_string(),
+        Value::String(final_sid.clone()),
+    );
+    out.insert(
+        K_LOW_REJECTION_SESSION_ID.to_string(),
+        Value::String(low_sid),
+    );
+    out.insert(
+        K_HIGH_REJECTION_SESSION_ID.to_string(),
+        Value::String(high_sid),
+    );
+    Ok((Some(final_sid), rev, Value::Object(out)))
+}
+
+/// Resolves an optional auxiliary channel image from either a named photo session or a layer index on `base_sid`.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `&str` - Fallback base photo session ID for layer-index lookups.
+/// - `&Value` - Tool arguments object.
+/// - `&str` - Session ID argument key.
+/// - `&str` - Layer index argument key.
+///
+/// # Returns
+/// `Result<Option<Rgba32FImage>, String>` - Cloned channel image when requested, or `None`.
+fn resolve_optional_channel(
+    engine: &AgentEngine,
+    base_sid: &str,
+    args: &Value,
+    sid_key: &str,
+    layer_key: &str,
+) -> Result<Option<Rgba32FImage>, String> {
+    if let Some(ch_sid) = opt_str(args, sid_key) {
+        let doc: &Document = engine
+            .photo_document(ch_sid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        return Ok(Some(doc.render()));
+    }
+    if let Some(idx) = args
+        .get(layer_key)
+        .and_then(Value::as_u64)
+        .map(|n: u64| n as usize)
+    {
+        let doc: &Document = engine
+            .photo_document(base_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        let layer: &Layer = doc
+            .layers()
+            .get(idx)
+            .ok_or_else(|| ERR_LAYER_INDEX_OOB.to_string())?;
+        return Ok(Some(layer.source_image().clone()));
+    }
+    Ok(None)
+}
+
+/// Blends narrowband Ha/OIII/SII and optional broadband RGB channels across `ShoHubble`, `HooBicolor`, `Foraxx`, or `HaRgbContinuum` palettes.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional base photo session ID.
+/// - `&Value` - Arguments (`ha_session_id`, `oiii_session_id`, `sii_session_id`, `rgb_session_id`, `oiii_layer_index`, `sii_layer_index`, `rgb_layer_index`, `options`, `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Blended dimensions, palette and target session ID.
+fn astro_blend_narrowband(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let opts: NarrowbandOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => NarrowbandOptions::default(),
+    };
+    let base_sid: String = engine.resolve_session_id(sid)?;
+    let ha_sid: &str = opt_str(args, K_HA_SESSION_ID).unwrap_or(base_sid.as_str());
+    let ha_img: Rgba32FImage = {
+        let doc: &Document = engine
+            .photo_document(ha_sid)
+            .ok_or_else(|| ERR_NOT_PHOTO.to_string())?;
+        doc.active_image().clone()
+    };
+    let oiii_img: Option<Rgba32FImage> = resolve_optional_channel(
+        engine,
+        &base_sid,
+        args,
+        K_OIII_SESSION_ID,
+        K_OIII_LAYER_INDEX,
+    )?;
+    let sii_img: Option<Rgba32FImage> =
+        resolve_optional_channel(engine, &base_sid, args, K_SII_SESSION_ID, K_SII_LAYER_INDEX)?;
+    let rgb_img: Option<Rgba32FImage> =
+        resolve_optional_channel(engine, &base_sid, args, K_RGB_SESSION_ID, K_RGB_LAYER_INDEX)?;
+    let blended: Rgba32FImage = Astro::blend_narrowband(
+        &ha_img,
+        oiii_img.as_ref(),
+        sii_img.as_ref(),
+        rgb_img.as_ref(),
+        &opts,
+    )?;
+    let (w, h): (u32, u32) = blended.dimensions();
+    let palette_val: Value = to_value(opts.get_palette()).unwrap_or(Value::Null);
+    if let Some(target_sid) = opt_str(args, K_OUTPUT_SESSION) {
+        let out_doc: Document = Document::new(blended)?;
+        engine.check_session_budget(target_sid, sandbox::estimate_document_bytes(&out_doc))?;
+        engine.attach_photo(target_sid.to_string(), out_doc);
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            KEY_SESSION_ID.to_string(),
+            Value::String(target_sid.to_string()),
+        );
+        out.insert(K_PALETTE.to_string(), palette_val);
+        out.insert(K_WIDTH.to_string(), Value::from(w));
+        out.insert(K_HEIGHT.to_string(), Value::from(h));
+        return Ok((Some(target_sid.to_string()), 0, Value::Object(out)));
+    }
+    mutate_photo(engine, Some(&base_sid), |doc: &mut Document| {
+        doc.edit(Edit::Filter(blended))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_PALETTE.to_string(), palette_val);
+        out.insert(K_WIDTH.to_string(), Value::from(w));
+        out.insert(K_HEIGHT.to_string(), Value::from(h));
         Ok(Value::Object(out))
     })
 }

@@ -47,15 +47,20 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_SESSION_LIST
             | TOOL_SESSION_DIFF_SUMMARY
             | TOOL_LAYER_LIST
+            | TOOL_COMP_LIST
             | TOOL_ASTRO_ANALYZE
             | TOOL_ASTRO_MEASURE_STARS
             | TOOL_ASTRO_LUCKY_TELEMETRY
             | TOOL_ASTRO_STAR_TILT_DIAGNOSTICS
             | TOOL_FORMATS_INSPECT_ICC
             | TOOL_FORMATS_INSPECT_XMP
+            | TOOL_FORMATS_INSPECT_BIGTIFF
+            | TOOL_FORMATS_INSPECT_ISOBMFF
             | TOOL_VIDEO_PROBE
             | TOOL_VIDEO_MEASURE_LOUDNESS_LUFS
             | TOOL_VIDEO_AUDIO_WAVEFORM
+            | TOOL_VIDEO_DETECT_SCENE_CUTS
+            | TOOL_VIDEO_DETECT_SILENCE_REGIONS
             | TOOL_INSPECT_SUMMARY
             | TOOL_INSPECT_SCOPES
             | TOOL_INSPECT_PROBE_COLOR
@@ -82,6 +87,7 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_LAYER_MERGE_DOWN
                 | TOOL_LAYER_FLATTEN
                 | TOOL_LAYER_UNGROUP
+                | TOOL_COMP_REMOVE
                 | TOOL_TEXT_RASTERIZE_LAYER
                 | TOOL_SMART_REMOVE_FILTER
                 | TOOL_SMART_RASTERIZE_LAYER
@@ -93,10 +99,15 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_FORMATS_EXPORT_SVG
                 | TOOL_FORMATS_EXPORT_ANIMATION
                 | TOOL_FORMATS_ENCODE_EXR
+                | TOOL_FORMATS_ENCODE_DNG
+                | TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE
                 | TOOL_VIDEO_SAVE_PROJECT
                 | TOOL_VIDEO_REMOVE_CLIP
                 | TOOL_VIDEO_EXPORT
                 | TOOL_VIDEO_EXPORT_SUBTITLES
+                | TOOL_VIDEO_EXPORT_EDL
+                | TOOL_VIDEO_EXPORT_FCPXML
+                | TOOL_VIDEO_GENERATE_PROXY
                 | TOOL_PIPELINE_RUN
                 | TOOL_MACRO_PLAY
         );
@@ -111,6 +122,9 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_LAYER_SET_GROUP_PROPS
                 | TOOL_LAYER_SET_BLEND_IF
                 | TOOL_LAYER_SET_STYLE
+                | TOOL_LAYER_SET_STYLE_VISIBLE
+                | TOOL_COMP_SAVE
+                | TOOL_COMP_APPLY
                 | TOOL_MASK_SET_PROPERTIES
                 | TOOL_VECTOR_SET_MASK
                 | TOOL_TEXT_UPDATE_LAYER
@@ -125,6 +139,7 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_VIDEO_AUDIO_DSP
                 | TOOL_VIDEO_SET_TRANSITION
                 | TOOL_VIDEO_SET_PROXY
+                | TOOL_VIDEO_APPLY_LAYOUT_PRESET
                 | TOOL_UI_SET_VIEW
                 | TOOL_UI_FOCUS_PANEL
                 | TOOL_UI_SELECT_TOOL
@@ -140,14 +155,20 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_SESSION_EXPORT_IMAGE
             | TOOL_DEVELOP_APPLY_LUT
             | TOOL_DEVELOP_APPLY_LUT_FILE
+            | TOOL_DEVELOP_FUSED_GRADE
             | TOOL_DEVELOP_RAW_OPEN
             | TOOL_FORMATS_RAW_PREVIEW
             | TOOL_FORMATS_INSPECT_ICC
             | TOOL_FORMATS_INSPECT_XMP
+            | TOOL_FORMATS_INSPECT_BIGTIFF
+            | TOOL_FORMATS_INSPECT_ISOBMFF
             | TOOL_FORMATS_EXPORT_PDF
             | TOOL_FORMATS_EXPORT_SVG
             | TOOL_FORMATS_EXPORT_ANIMATION
             | TOOL_FORMATS_ENCODE_EXR
+            | TOOL_FORMATS_ENCODE_DNG
+            | TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE
+            | TOOL_FORMATS_DECODE_TIFF_MULTIPAGE
             | TOOL_LAYER_ADD
             | TOOL_VIDEO_OPEN_PROJECT
             | TOOL_VIDEO_SAVE_PROJECT
@@ -159,6 +180,13 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_VIDEO_AUDIO_WAVEFORM
             | TOOL_VIDEO_IMPORT_SUBTITLES
             | TOOL_VIDEO_EXPORT_SUBTITLES
+            | TOOL_VIDEO_EXPORT_EDL
+            | TOOL_VIDEO_IMPORT_EDL
+            | TOOL_VIDEO_EXPORT_FCPXML
+            | TOOL_VIDEO_DETECT_SCENE_CUTS
+            | TOOL_VIDEO_DETECT_SILENCE_REGIONS
+            | TOOL_VIDEO_EXTRACT_FILMSTRIP
+            | TOOL_VIDEO_GENERATE_PROXY
             | TOOL_VIDEO_SET_PROXY
             | TOOL_VIDEO_MULTICAM_SWITCH
             | TOOL_VIDEO_RIPPLE_INSERT

@@ -67,6 +67,18 @@ pub(crate) fn dispatch_document_pro(
         TOOL_LAYOUT_SET_GUIDES => Some(layout_set_guides(engine, sid, args)),
         TOOL_LAYOUT_ADD_ARTBOARD => Some(layout_add_artboard(engine, sid, args)),
         TOOL_LAYOUT_ADD_SLICE => Some(layout_add_slice(engine, sid, args)),
+        TOOL_COMP_SAVE => Some(comp_save(engine, sid, args)),
+        TOOL_COMP_APPLY => Some(comp_apply(engine, sid, args)),
+        TOOL_COMP_REMOVE => Some(comp_remove(engine, sid, args)),
+        TOOL_COMP_LIST => Some(comp_list(engine, sid)),
+        TOOL_LAYER_SET_STYLE_VISIBLE => Some(layer_set_style_visible(engine, sid, args)),
+        TOOL_SELECT_COLOR_RANGE => Some(select_color_range_pro(engine, sid, args)),
+        TOOL_SELECT_LUMINOSITY_RANGE => Some(select_luminosity_range_pro(engine, sid, args)),
+        TOOL_SELECT_FOCUS_AREA => Some(select_focus_area_pro(engine, sid, args)),
+        TOOL_FILTER_HIGH_PASS => Some(filter_high_pass(engine, sid, args)),
+        TOOL_FILTER_MOTION_BLUR => Some(filter_motion_blur(engine, sid, args)),
+        TOOL_FILTER_RADIAL_BLUR => Some(filter_radial_blur(engine, sid, args)),
+        TOOL_FILTER_DISPLACEMENT_MAP => Some(filter_displacement_map(engine, sid, args)),
         _ => None,
     }
 }
@@ -1173,6 +1185,408 @@ fn layout_add_slice(
             K_SLICES.to_string(),
             to_value(doc.slices()).unwrap_or(Value::Null),
         );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Serializes all [`LayerComp`] snapshots on a photo [`Document`] to summary JSON.
+///
+/// # Arguments
+/// - `&Document` - Photo document.
+///
+/// # Returns
+/// `Value` - JSON object containing `comp_count` and `comps`.
+fn comps_json(doc: &Document) -> Value {
+    let items: Vec<Value> = doc
+        .layer_comps()
+        .iter()
+        .map(|comp: &LayerComp| {
+            let mut m: Map<String, Value> = Map::new();
+            m.insert(
+                K_NAME.to_string(),
+                Value::String(comp.get_name().to_string()),
+            );
+            m.insert(
+                K_COMMENT_COMP.to_string(),
+                Value::String(comp.get_comment().to_string()),
+            );
+            m.insert(
+                K_CAPTURE_VISIBILITY.to_string(),
+                Value::Bool(comp.get_capture_visibility()),
+            );
+            m.insert(
+                K_CAPTURE_POSITION.to_string(),
+                Value::Bool(comp.get_capture_position()),
+            );
+            m.insert(
+                K_CAPTURE_APPEARANCE.to_string(),
+                Value::Bool(comp.get_capture_appearance()),
+            );
+            m.insert(
+                K_ENTRY_COUNT.to_string(),
+                Value::from(comp.get_entries().len()),
+            );
+            Value::Object(m)
+        })
+        .collect();
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_COMP_COUNT.to_string(), Value::from(items.len()));
+    out.insert(K_COMPS.to_string(), Value::Array(items));
+    Value::Object(out)
+}
+
+/// Captures current layer visibility, position, and appearance into a named [`LayerComp`].
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`name`, `comment`, `capture_visibility`, `capture_position`, `capture_appearance`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layer comps list.
+fn comp_save(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let name: String = req_str(args, K_NAME)?.to_string();
+    let comment: String = opt_str(args, K_COMMENT_COMP).unwrap_or("").to_string();
+    let cap_vis: bool = opt_bool(args, K_CAPTURE_VISIBILITY, true);
+    let cap_pos: bool = opt_bool(args, K_CAPTURE_POSITION, true);
+    let cap_app: bool = opt_bool(args, K_CAPTURE_APPEARANCE, true);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::SaveLayerComp(
+            name, comment, cap_vis, cap_pos, cap_app,
+        ))?;
+        Ok(comps_json(doc))
+    })
+}
+
+/// Restores layer states from a saved named [`LayerComp`].
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`name`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied comp name and updated layers summary.
+fn comp_apply(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let name: String = req_str(args, K_NAME)?.to_string();
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::ApplyLayerComp(name.clone()))?;
+        let mut out: Map<String, Value> = photo::layers_json(doc)
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        out.insert(K_APPLIED_COMP.to_string(), Value::String(name));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Deletes a named [`LayerComp`] from the photo document.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`name`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Removed comp name and remaining comps list.
+fn comp_remove(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let name: String = req_str(args, K_NAME)?.to_string();
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::RemoveLayerComp(name.clone()))?;
+        let mut out: Map<String, Value> = comps_json(doc).as_object().cloned().unwrap_or_default();
+        out.insert(K_REMOVED_COMP.to_string(), Value::String(name));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Lists all saved [`LayerComp`] entries on the target photo document.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Layer comps summary JSON.
+fn comp_list(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    read_photo(engine, sid, |doc: &Document| Ok(comps_json(doc)))
+}
+
+/// Toggles non-destructive visibility of the active layer's [`LayerStyle`].
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`visible`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Active layer style visibility state.
+fn layer_set_style_visible(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let visible: bool = args
+        .get(K_VISIBLE)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_VISIBLE}"))?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::SetLayerStyleVisible(visible))?;
+        let active: &Layer = &doc.layers()[doc.active()];
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(
+            K_STYLE_VISIBLE.to_string(),
+            Value::Bool(active.get_style_visible()),
+        );
+        out.insert(
+            K_HAS_STYLE.to_string(),
+            Value::Bool(active.get_style().is_some()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Selects pixels by perceptual OKLab color distance from `target_rgb` with `fuzziness` falloff.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`target_rgb`, `fuzziness`, `op`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Selection status summary.
+fn select_color_range_pro(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let rgb_val: &Value = args
+        .get(K_TARGET_RGB)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_TARGET_RGB}"))?;
+    let target_rgb: [f32; 3] = validation::deserialize_at(rgb_val, K_TARGET_RGB)?;
+    let fuzziness: f32 = opt_f32(args, K_FUZZINESS, 0.2);
+    let op: SelectionOp = parse_sel_op(opt_str(args, "op"));
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::SelectColorRange(target_rgb, fuzziness, op))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_HAS_SELECTION.to_string(),
+            Value::Bool(doc.selection().is_some()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Selects pixels by smooth trapezoidal shadow/midtone/highlight luminosity bands.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`low_start`, `low_full`, `high_full`, `high_end`, `op`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Selection status summary.
+fn select_luminosity_range_pro(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let low_start: f32 = req_f32(args, K_LOW_START)?;
+    let low_full: f32 = req_f32(args, K_LOW_FULL)?;
+    let high_full: f32 = req_f32(args, K_HIGH_FULL)?;
+    let high_end: f32 = req_f32(args, K_HIGH_END)?;
+    let op: SelectionOp = parse_sel_op(opt_str(args, "op"));
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::SelectLuminosityRange(
+            low_start, low_full, high_full, high_end, op,
+        ))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_HAS_SELECTION.to_string(),
+            Value::Bool(doc.selection().is_some()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Selects sharp in-focus regions using multi-scale Laplacian and gradient focus energy.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`threshold`, `feather`, `op`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Selection status summary.
+fn select_focus_area_pro(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let threshold: f32 = opt_f32(args, K_THRESHOLD, 0.35);
+    let feather: f32 = opt_f32(args, K_FEATHER, 2.0);
+    let op: SelectionOp = parse_sel_op(opt_str(args, "op"));
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::SelectFocusArea(threshold, feather, op))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_HAS_SELECTION.to_string(),
+            Value::Bool(doc.selection().is_some()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies frequency-separation High Pass filtering centered at `0.5` to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied filter confirmation.
+fn filter_high_pass(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: f32 = req_f32(args, K_RADIUS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::HighPass(radius))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies directional linear Motion Blur to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`angle_deg`, `distance`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied filter confirmation.
+fn filter_motion_blur(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let angle_deg: f32 = req_f32(args, K_ANGLE_DEG)?;
+    let distance: f32 = req_f32(args, K_DISTANCE)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::MotionBlur(angle_deg, distance))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_ANGLE_DEG.to_string(), Value::from(angle_deg));
+        out.insert(K_DISTANCE.to_string(), Value::from(distance));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies spin or zoom Radial Blur around normalized center `(cx, cy)` on the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`center`, `amount`, `zoom`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied filter confirmation.
+fn filter_radial_blur(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let amount: f32 = req_f32(args, K_AMOUNT)?;
+    let zoom: bool = opt_bool(args, K_ZOOM, true);
+    let center: (f32, f32) = match args.get(K_CENTER) {
+        Some(v) => {
+            let pair: [f32; 2] = validation::deserialize_at(v, K_CENTER)?;
+            (pair[0], pair[1])
+        }
+        None => (0.5, 0.5),
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::RadialBlur(center, amount, zoom))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(
+            K_CENTER.to_string(),
+            Value::Array(vec![Value::from(center.0), Value::from(center.1)]),
+        );
+        out.insert(K_AMOUNT.to_string(), Value::from(amount));
+        out.insert(K_ZOOM.to_string(), Value::Bool(zoom));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies a 2-channel UV Displacement Map warp to the active layer from inline `map_rg` or another photo session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`scale_x`, `scale_y`, `wrap`, `map_session_id` or `map_width`/`map_height`/`map_rg`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied displacement map summary.
+fn filter_displacement_map(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let scale_x: f32 = req_f32(args, K_SCALE_X)?;
+    let scale_y: f32 = req_f32(args, K_SCALE_Y)?;
+    let wrap: bool = opt_bool(args, K_WRAP, false);
+    let (map_w, map_h, map_rg): (u32, u32, Vec<[f32; 2]>) =
+        if let Some(map_sid) = opt_str(args, K_MAP_SESSION_ID) {
+            let map_doc: &Document = engine
+                .photo_document(map_sid)
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let rendered: Rgba32FImage = map_doc.render();
+            let (mw, mh): (u32, u32) = rendered.dimensions();
+            let mut rg: Vec<[f32; 2]> = Vec::with_capacity((mw as usize) * (mh as usize));
+            for px in rendered.pixels() {
+                rg.push([px[0], px[1]]);
+            }
+            (mw, mh, rg)
+        } else if let Some(raw_rg) = args.get(K_MAP_RG) {
+            let mw: u32 = req_u32(args, K_MAP_WIDTH)?;
+            let mh: u32 = req_u32(args, K_MAP_HEIGHT)?;
+            let rg: Vec<[f32; 2]> = validation::deserialize_at(raw_rg, K_MAP_RG)?;
+            (mw, mh, rg)
+        } else {
+            return Err(ERR_MISSING_DISP_MAP.to_string());
+        };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::DisplacementMap(
+            scale_x, scale_y, wrap, map_w, map_h, map_rg,
+        ))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_SCALE_X.to_string(), Value::from(scale_x));
+        out.insert(K_SCALE_Y.to_string(), Value::from(scale_y));
+        out.insert(K_WRAP.to_string(), Value::Bool(wrap));
+        out.insert(K_MAP_WIDTH.to_string(), Value::from(map_w));
+        out.insert(K_MAP_HEIGHT.to_string(), Value::from(map_h));
         Ok(Value::Object(out))
     })
 }
