@@ -1,5 +1,119 @@
 use super::*;
 
+/// Multiply a 3x3 row-major matrix by a 3-element RGB vector.
+///
+/// # Arguments
+///
+/// - `[[f32; 3]; 3]` - Row-major 3x3 transform matrix.
+/// - `[f32; 3]` - Input RGB vector.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Transformed RGB vector.
+fn mat3_mul_rgb(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Evaluate Troy Sobotka's 6th-order polynomial AgX default contrast sigmoid on `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Normalized log2 domain input in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `f32` - Display-referred contrast-mapped output in `[0, 1]`.
+fn agx_default_contrast_sigmoid(x: f32) -> f32 {
+    let v: f32 =
+        (((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232;
+    v.clamp(0.0, 1.0)
+}
+
+/// Hash one integer 2D lattice point into a zero-mean deterministic scalar in `[-1, 1]`.
+///
+/// # Arguments
+///
+/// - `i64` - Lattice X coordinate.
+/// - `i64` - Lattice Y coordinate.
+/// - `u64` - Noise seed.
+///
+/// # Returns
+///
+/// - `f32` - Uniform deterministic value in `[-1, 1]`.
+fn grain_lattice_hash(ix: i64, iy: i64, seed: u64) -> f32 {
+    let key: u64 = (ix as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (iy as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ seed;
+    let mixed: u64 = ImageMath::mix64(key);
+    ((mixed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+}
+
+/// Evaluate C2-continuous quintic-interpolated 2D value noise in `[-1, 1]`.
+///
+/// # Arguments
+///
+/// - `f32` - Continuous X coordinate.
+/// - `f32` - Continuous Y coordinate.
+/// - `u64` - Noise seed.
+///
+/// # Returns
+///
+/// - `f32` - Smooth continuous noise sample in `[-1, 1]`.
+fn value_noise_2d(fx: f32, fy: f32, seed: u64) -> f32 {
+    let x0_f: f32 = fx.floor();
+    let y0_f: f32 = fy.floor();
+    let ix: i64 = x0_f as i64;
+    let iy: i64 = y0_f as i64;
+    let ux: f32 = fx - x0_f;
+    let uy: f32 = fy - y0_f;
+    let sx: f32 = ux * ux * ux * (ux * (ux * 6.0 - 15.0) + 10.0);
+    let sy: f32 = uy * uy * uy * (uy * (uy * 6.0 - 15.0) + 10.0);
+    let n00: f32 = grain_lattice_hash(ix, iy, seed);
+    let n10: f32 = grain_lattice_hash(ix + 1, iy, seed);
+    let n01: f32 = grain_lattice_hash(ix, iy + 1, seed);
+    let n11: f32 = grain_lattice_hash(ix + 1, iy + 1, seed);
+    let nx0: f32 = n00 + (n10 - n00) * sx;
+    let nx1: f32 = n01 + (n11 - n01) * sx;
+    nx0 + (nx1 - nx0) * sy
+}
+
+/// Evaluate smooth organic band-limited multi-scale photographic film grain at `(x, y)`.
+///
+/// # Arguments
+///
+/// - `f32` - Pixel X coordinate.
+/// - `f32` - Pixel Y coordinate.
+/// - `f32` - Grain particle scale (`1..=8`).
+/// - `f32` - Grain roughness (`0..=1`) controlling high-frequency micro-granularity.
+/// - `u64` - Deterministic seed.
+///
+/// # Returns
+///
+/// - `f32` - Zero-mean band-limited organic grain sample.
+pub(crate) fn organic_film_grain(x: f32, y: f32, size: f32, roughness: f32, seed: u64) -> f32 {
+    let f0: f32 = 1.0 / size.clamp(1.0, 8.0);
+    let primary: f32 = value_noise_2d(x * f0 + 0.37, y * f0 + 0.71, seed);
+    let low_freq: f32 = value_noise_2d(
+        x * (f0 * 0.38) + 1.13,
+        y * (f0 * 0.38) + 2.41,
+        seed ^ 0x9e37_79b9_7f4a_7c15,
+    );
+    let band_limited: f32 = primary - 0.45 * low_freq;
+    let rough_c: f32 = roughness.clamp(0.0, 1.0);
+    if rough_c <= 1.0e-5 {
+        return band_limited;
+    }
+    let rx: f32 = x * 0.73 + y * 0.31;
+    let ry: f32 = y * 0.73 - x * 0.31;
+    let fine: f32 = value_noise_2d(rx, ry, seed ^ 0x517c_c1b7_2722_0a95);
+    let micro: f32 = grain_lattice_hash(x as i64, y as i64, seed ^ 0xd1b5_4a32_d192_ed03);
+    band_limited * (1.0 - 0.2 * rough_c) + rough_c * (0.55 * fine + 0.35 * micro)
+}
+
 /// Interpolate across the 8-band HSL hue circle with exact partition-of-unity weights at every band center.
 ///
 /// # Arguments
@@ -135,7 +249,7 @@ pub(crate) fn apply_wheels_pixel(rgb: [f32; 3], wheels: &ColorWheels) -> [f32; 3
     out
 }
 
-/// Apply a film/HDR tone mapping curve to linear RGB.
+/// Apply a film/HDR tone mapping curve (AP1 ACES RRT/ODT, Troy Sobotka AgX, Hable Filmic, or Reinhard) to linear RGB.
 ///
 /// # Arguments
 ///
@@ -149,24 +263,42 @@ pub(crate) fn apply_tone_map_pixel(rgb: [f32; 3], op: ToneMapOperator) -> [f32; 
     match op {
         ToneMapOperator::None => rgb,
         ToneMapOperator::Aces => {
-            let mut out: [f32; 3] = [0.0; 3];
+            let pos: [f32; 3] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+            let ap1: [f32; 3] = mat3_mul_rgb(ACES_INPUT_MATRIX, pos);
+            let mut fit: [f32; 3] = [0.0; 3];
             for c in 0..3 {
-                let x: f32 = rgb[c].max(0.0);
-                out[c] = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+                let v: f32 = ap1[c];
+                let num: f32 = v * (v + 0.024_578_6) - 0.000_090_537;
+                let den: f32 = v * (0.983_729 * v + 0.432_951) + 0.238_081;
+                fit[c] = num / den;
             }
-            out
+            let out: [f32; 3] = mat3_mul_rgb(ACES_OUTPUT_MATRIX, fit);
+            [
+                out[0].clamp(0.0, 1.0),
+                out[1].clamp(0.0, 1.0),
+                out[2].clamp(0.0, 1.0),
+            ]
         }
         ToneMapOperator::AgX => {
-            let mut out: [f32; 3] = [0.0; 3];
-            let luma: f32 = ColorMath::luminance(rgb).max(0.0);
-            let desat: f32 = (luma / (luma + 1.5)).clamp(0.0, 0.75);
+            let pos: [f32; 3] = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+            let inset: [f32; 3] = mat3_mul_rgb(AGX_INSET_MATRIX, pos);
+            let inv_span: f32 = 1.0 / (AGX_MAX_EV - AGX_MIN_EV);
+            let mut sig: [f32; 3] = [0.0; 3];
             for c in 0..3 {
-                let x: f32 = (rgb[c].max(0.0) * (1.0 - desat) + luma * desat).max(0.0);
-                let log_v: f32 = ((x + 1.0e-5).log2() + 10.0) / 14.0;
-                let t: f32 = log_v.clamp(0.0, 1.0);
-                out[c] = t * t * (3.0 - 2.0 * t);
+                let v: f32 = inset[c];
+                if v <= 1.0e-10 {
+                    sig[c] = 0.0;
+                } else {
+                    let norm_log: f32 = ((v.log2() - AGX_MIN_EV) * inv_span).clamp(0.0, 1.0);
+                    sig[c] = agx_default_contrast_sigmoid(norm_log);
+                }
             }
-            out
+            let outset: [f32; 3] = mat3_mul_rgb(AGX_OUTSET_MATRIX, sig);
+            [
+                outset[0].clamp(0.0, 1.0).powf(AGX_EOTF_GAMMA),
+                outset[1].clamp(0.0, 1.0).powf(AGX_EOTF_GAMMA),
+                outset[2].clamp(0.0, 1.0).powf(AGX_EOTF_GAMMA),
+            ]
         }
         ToneMapOperator::Filmic => {
             let curve: fn(f32) -> f32 = |x: f32| {

@@ -147,6 +147,7 @@ pub(crate) fn grade_is_neutral(settings: &Adjustments) -> bool {
         && settings.get_tint() == 0.0
         && settings.get_saturation() == 0.0
         && settings.get_vibrance() == 0.0
+        && settings.get_texture() == 0.0
         && settings.get_clarity() == 0.0
         && settings.get_dehaze() == 0.0
         && settings.get_vignette() == 0.0
@@ -269,7 +270,42 @@ pub(crate) fn develop_global_pixel(pixel: &mut [f32], settings: &Adjustments, ex
     pixel[..3].copy_from_slice(&rgb);
 }
 
-/// Implements the `apply_clarity` operation on [`Develop`].
+/// Apply halo-free fine-scale edge-aware surface texture enhancement via guided-filter detail decomposition.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear RGBA32F input image.
+/// - `f32` - Signed texture strength in `-1..=1`.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Texture-enhanced linear RGBA32F image preserving alpha.
+pub(crate) fn apply_texture(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
+    let width: u32 = image.width();
+    let height: u32 = image.height();
+    let plane: Vec<f32> = luma_plane(image);
+    let radius: u32 = (local_radius(width, height) / 3).clamp(1, 12);
+    let base: Vec<f32> = guided_filter_plane(&plane, width, height, radius, TEXTURE_EPS);
+    let mut output: Rgba32FImage = image.clone();
+    output
+        .as_mut()
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .for_each(|(index, pixel): (usize, &mut [f32])| {
+            let luma: f32 = plane[index];
+            let mask: f32 = smoothstep(0.0, 0.01, luma) * (1.0 - smoothstep(2.0, 12.0, luma));
+            let target: f32 =
+                finite_nonnegative(luma + amount * TEXTURE_GAIN * (luma - base[index]) * mask);
+            if luma > EPSILON {
+                scale_rgb(pixel, target / luma);
+            } else {
+                scale_rgb(pixel, 0.0);
+            }
+        });
+    output
+}
+
+/// Apply halo-free edge-aware midtone clarity via guided-filter detail decomposition.
 ///
 /// # Arguments
 ///
@@ -283,7 +319,8 @@ pub(crate) fn apply_clarity(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
     let width: u32 = image.width();
     let height: u32 = image.height();
     let plane: Vec<f32> = luma_plane(image);
-    let blurred: Vec<f32> = box_blur_plane(&plane, width, height, local_radius(width, height));
+    let radius: u32 = local_radius(width, height);
+    let base: Vec<f32> = guided_filter_plane(&plane, width, height, radius, CLARITY_EPS);
     let mut output: Rgba32FImage = image.clone();
     output
         .as_mut()
@@ -294,7 +331,7 @@ pub(crate) fn apply_clarity(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
             let midtone_mask: f32 = smoothstep(0.0, CLARITY_LOW_END, luma)
                 * (1.0 - smoothstep(CLARITY_HIGH_START, CLARITY_HIGH_END, luma));
             let target: f32 = finite_nonnegative(
-                luma + amount * CLARITY_GAIN * (luma - blurred[index]) * midtone_mask,
+                luma + amount * CLARITY_GAIN * (luma - base[index]) * midtone_mask,
             );
             if luma > EPSILON {
                 scale_rgb(pixel, target / luma);
@@ -305,12 +342,67 @@ pub(crate) fn apply_clarity(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
     output
 }
 
-/// Implements the `apply_dehaze` operation on [`Develop`].
+/// Estimate symmetry-preserving global atmospheric light from the brightest 0.1% dark-channel pixels.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear RGBA32F input image.
+/// - `&[f32]` - Dark-channel plane.
+///
+/// # Returns
+///
+/// - `[f32; 3]` - Per-channel atmospheric light `[A_r, A_g, A_b]`.
+fn estimate_airlight(image: &Rgba32FImage, dark: &[f32]) -> [f32; 3] {
+    if dark.is_empty() {
+        return [1.0; 3];
+    }
+    let step: usize = (dark.len() / 16_384).max(1);
+    let mut sample: Vec<f32> = dark.iter().step_by(step).copied().collect();
+    let keep_idx: usize = ((sample.len() as f32 * 0.999).floor() as usize).min(sample.len() - 1);
+    sample.select_nth_unstable_by(keep_idx, |a: &f32, b: &f32| a.total_cmp(b));
+    let threshold: f32 = sample[keep_idx];
+    let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..dark.len()];
+    let (sum_r, sum_g, sum_b, count): (f64, f64, f64, u64) = dark
+        .par_iter()
+        .zip(pixels.par_iter())
+        .fold(
+            || (0.0_f64, 0.0_f64, 0.0_f64, 0_u64),
+            |(sr, sg, sb, cnt): (f64, f64, f64, u64), (&d, px): (&f32, &[f32; 4])| {
+                if d >= threshold && px[3] > 0.0 {
+                    (
+                        sr + f64::from(finite_nonnegative(px[0])),
+                        sg + f64::from(finite_nonnegative(px[1])),
+                        sb + f64::from(finite_nonnegative(px[2])),
+                        cnt + 1,
+                    )
+                } else {
+                    (sr, sg, sb, cnt)
+                }
+            },
+        )
+        .reduce(
+            || (0.0_f64, 0.0_f64, 0.0_f64, 0_u64),
+            |a: (f64, f64, f64, u64), b: (f64, f64, f64, u64)| {
+                (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+            },
+        );
+    if count == 0 {
+        return [1.0; 3];
+    }
+    let inv: f64 = 1.0 / count as f64;
+    [
+        ((sum_r * inv) as f32).max(EPSILON),
+        ((sum_g * inv) as f32).max(EPSILON),
+        ((sum_b * inv) as f32).max(EPSILON),
+    ]
+}
+
+/// Apply guided-filter dark-channel haze removal (`amount > 0`) or physically-based atmospheric mist (`amount < 0`).
 ///
 /// # Arguments
 ///
 /// - `&Rgba32FImage` - Shared reference to a `Rgba32FImage`.
-/// - `f32` - A 32-bit float (`f32`).
+/// - `f32` - Signed dehaze/mist strength in `-1..=1`.
 ///
 /// # Returns
 ///
@@ -318,35 +410,87 @@ pub(crate) fn apply_clarity(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
 pub(crate) fn apply_dehaze(image: &Rgba32FImage, amount: f32) -> Rgba32FImage {
     let width: u32 = image.width();
     let height: u32 = image.height();
-    let maxima: Vec<f32> = image
-        .as_raw()
-        .par_chunks_exact(4)
-        .map(|pixel: &[f32]| pixel[0].max(pixel[1]).max(pixel[2]))
-        .collect();
+    let guide: Vec<f32> = luma_plane(image);
     let minima: Vec<f32> = image
         .as_raw()
         .par_chunks_exact(4)
         .map(|pixel: &[f32]| pixel[0].min(pixel[1]).min(pixel[2]))
         .collect();
     let radius: u32 = local_radius(width, height);
-    let dark: Vec<f32> = extreme_filter_plane(&minima, width, height, radius, false);
-    let air: Vec<f32> = box_blur_plane(&maxima, width, height, radius.saturating_mul(3));
-    let mut output: Rgba32FImage = image.clone();
-    output
-        .as_mut()
-        .par_chunks_exact_mut(4)
-        .enumerate()
-        .for_each(|(index, pixel): (usize, &mut [f32])| {
-            let atmospheric: f32 = air[index].max(EPSILON);
-            let transmission: f32 = (1.0 - DEHAZE_OMEGA * clamp01(dark[index] / atmospheric))
-                .max(DEHAZE_MIN_TRANSMISSION);
-            for value in pixel.iter_mut().take(3) {
-                let restored: f32 =
-                    finite_nonnegative((*value - atmospheric) / transmission + atmospheric);
-                *value = finite_nonnegative(*value * (1.0 - amount) + restored * amount);
-            }
-        });
-    output
+    let dark_raw: Vec<f32> = extreme_filter_plane(&minima, width, height, radius, false);
+    let airlight: [f32; 3] = estimate_airlight(image, &dark_raw);
+    let guide_radius: u32 = radius.saturating_mul(2).min(MAX_LOCAL_RADIUS);
+    if amount > 0.0 {
+        let norm_min: Vec<f32> = image
+            .as_raw()
+            .par_chunks_exact(4)
+            .map(|pixel: &[f32]| {
+                (finite_nonnegative(pixel[0]) / airlight[0])
+                    .min(finite_nonnegative(pixel[1]) / airlight[1])
+                    .min(finite_nonnegative(pixel[2]) / airlight[2])
+            })
+            .collect();
+        let dark_norm: Vec<f32> = extreme_filter_plane(&norm_min, width, height, radius, false);
+        let raw_trans: Vec<f32> = dark_norm
+            .par_iter()
+            .map(|&d: &f32| (1.0 - DEHAZE_OMEGA * clamp01(d)).max(DEHAZE_MIN_TRANSMISSION))
+            .collect();
+        let refined_trans: Vec<f32> = guided_filter_with_guide(
+            &guide,
+            &raw_trans,
+            width,
+            height,
+            guide_radius,
+            DEHAZE_GUIDE_EPS,
+        );
+        let mut output: Rgba32FImage = image.clone();
+        output
+            .as_mut()
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(index, pixel): (usize, &mut [f32])| {
+                let transmission: f32 = refined_trans[index].clamp(DEHAZE_MIN_TRANSMISSION, 1.0);
+                for (c, value) in pixel.iter_mut().take(3).enumerate() {
+                    let atm: f32 = airlight[c];
+                    let restored: f32 = finite_nonnegative((*value - atm) / transmission + atm);
+                    *value = finite_nonnegative(*value * (1.0 - amount) + restored * amount);
+                }
+            });
+        output
+    } else {
+        let mist: f32 = (-amount).clamp(0.0, 1.0);
+        let maxima: Vec<f32> = image
+            .as_raw()
+            .par_chunks_exact(4)
+            .map(|pixel: &[f32]| pixel[0].max(pixel[1]).max(pixel[2]))
+            .collect();
+        let air_local: Vec<f32> = box_blur_plane(&maxima, width, height, radius.saturating_mul(3));
+        let depth_cue: Vec<f32> = guided_filter_with_guide(
+            &guide,
+            &dark_raw,
+            width,
+            height,
+            guide_radius,
+            DEHAZE_GUIDE_EPS,
+        );
+        let air_luma: f32 = luminance(airlight).max(0.5);
+        let mut output: Rgba32FImage = image.clone();
+        output
+            .as_mut()
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(index, pixel): (usize, &mut [f32])| {
+                let soft_air: f32 = air_local[index].max(EPSILON);
+                let veil: f32 = 0.55 * air_luma + 0.45 * soft_air;
+                let cue: f32 = clamp01(depth_cue[index] / soft_air);
+                let veil_weight: f32 = (mist * (0.45 + 0.35 * cue)).clamp(0.0, 0.92);
+                for value in pixel.iter_mut().take(3) {
+                    let src: f32 = finite_nonnegative(*value);
+                    *value = finite_nonnegative(src * (1.0 - veil_weight) + veil * veil_weight);
+                }
+            });
+        output
+    }
 }
 
 /// Implements the `apply_denoise` operation on [`Develop`].

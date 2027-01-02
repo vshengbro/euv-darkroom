@@ -12,3 +12,9 @@ pub(crate) const MIN_VECTOR_SIZE: usize = 32;
 pub(crate) const MAX_VECTOR_SIZE: usize = 256;
 /// Seven standard luminance percentiles: P01, P05, P25, P50, P75, P95, P99.
 pub(crate) const PERCENTILE_POINTS: [f64; 7] = [0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99];
+/// Number of entries in the L1-resident linear-to-sRGB lookup table.
+pub(crate) const SRGB_LUT_LEN: usize = 4096;
+/// Number of entries in the L1-resident quantized chrominance magnitude table.
+pub(crate) const CHROMA_LUT_LEN: usize = 4097;
+/// Number of entries in the precomputed `ln_1p` density normalization table.
+pub(crate) const LOG1P_LUT_LEN: usize = 4096;

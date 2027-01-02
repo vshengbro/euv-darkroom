@@ -33,6 +33,10 @@ pub struct Adjustments {
     /// Selective saturation boost for muted colors.
     #[get(type(copy))]
     pub(crate) vibrance: f32,
+    /// Fine-scale halo-free edge-aware surface texture enhancement strength (`-1..=1`).
+    #[serde(default)]
+    #[get(type(copy))]
+    pub(crate) texture: f32,
     /// Midtone local-contrast strength.
     #[get(type(copy))]
     pub(crate) clarity: f32,

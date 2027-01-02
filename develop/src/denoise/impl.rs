@@ -93,30 +93,49 @@ impl Develop {
         let radius: u32 = profile.get_radius().clamp(1, MAX_DENOISE_RADIUS);
         let detail: f32 = profile.get_detail_preserve().clamp(0.0, 1.0);
         let method: DenoiseMethod = profile.get_method();
-        let mut new_l: Vec<f32> = if luma_s > 1.0e-5 {
-            denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14)
+        let (mut new_l, (new_a, new_b)): (Vec<f32>, (Vec<f32>, Vec<f32>)) = join(
+            || {
+                if luma_s > 1.0e-5 {
+                    denoise_plane(&orig_l, dims, radius, method, luma_s, 0.14)
+                } else {
+                    Vec::new()
+                }
+            },
+            || {
+                join(
+                    || {
+                        if chroma_s > 1.0e-5 {
+                            denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10)
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    || {
+                        if chroma_s > 1.0e-5 {
+                            denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10)
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                )
+            },
+        );
+        let l_slice: &[f32] = if luma_s > 1.0e-5 {
+            if detail > 0.0 {
+                let keep: f32 = detail * 0.45;
+                new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
+                    |(dst, &src): (&mut f32, &f32)| {
+                        *dst = *dst + (src - *dst) * keep;
+                    },
+                );
+            }
+            &new_l
         } else {
-            orig_l.clone()
+            &orig_l
         };
-        if luma_s > 1.0e-5 && detail > 0.0 {
-            let keep: f32 = detail * 0.45;
-            new_l.par_iter_mut().zip(orig_l.par_iter()).for_each(
-                |(dst, &src): (&mut f32, &f32)| {
-                    *dst = *dst + (src - *dst) * keep;
-                },
-            );
-        }
-        let new_a: Vec<f32> = if chroma_s > 1.0e-5 {
-            denoise_plane(&orig_a, dims, radius, method, chroma_s, 0.10)
-        } else {
-            orig_a
-        };
-        let new_b: Vec<f32> = if chroma_s > 1.0e-5 {
-            denoise_plane(&orig_b, dims, radius, method, chroma_s, 0.10)
-        } else {
-            orig_b
-        };
-        oklab_planes_to_image(image, &new_l, &new_a, &new_b)
+        let a_slice: &[f32] = if chroma_s > 1.0e-5 { &new_a } else { &orig_a };
+        let b_slice: &[f32] = if chroma_s > 1.0e-5 { &new_b } else { &orig_b };
+        oklab_planes_to_image(image, l_slice, a_slice, b_slice)
     }
 
     /// Apply luminance-preserving Unsharp Mask with configurable amount, radius, and contrast threshold.

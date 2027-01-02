@@ -40,28 +40,26 @@ pub struct ImageScopes {
     pub(crate) dominant_hue_deg: f32,
 }
 
-/// Thread-local parallel accumulator merged across row stripes inside `Develop::compute_scopes`.
+/// Thread-local parallel accumulator merged across horizontal row stripes inside `Develop::compute_scopes`.
 pub(crate) struct ScopeAccum {
     /// 256-bin R/G/B/Luma display histograms.
     pub(crate) histograms: [[u32; 256]; 4],
-    /// Ansel Adams 11-zone counts.
-    pub(crate) zones_raw: [u64; 11],
-    /// Raw waveform density grid.
+    /// Column-major raw waveform density grid (`sw * sh_pad`).
     pub(crate) wave_raw: Vec<u32>,
-    /// Raw RGB parade density grids.
+    /// Column-major raw RGB parade density grids (`sw * sh_pad` each).
     pub(crate) parade_raw: [Vec<u32>; 3],
-    /// Raw vectorscope density grid.
+    /// Raw vectorscope density grid (`vec_pad`).
     pub(crate) vec_raw: Vec<u32>,
     /// Strided positive linear luminance samples for dynamic range EV.
     pub(crate) luma_samples: Vec<f32>,
     /// Visible pixel count.
     pub(crate) visible_count: u64,
-    /// Cumulative chrominance sum.
-    pub(crate) chroma_sum: f64,
-    /// Cumulative hue X projection weighted by chroma.
-    pub(crate) hue_cos: f64,
-    /// Cumulative hue Y projection weighted by chroma.
-    pub(crate) hue_sin: f64,
+    /// Cumulative fixed-point chrominance sum (`0..=65535` per pixel).
+    pub(crate) chroma_sum_u64: u64,
+    /// Cumulative integer hue X projection (`2*R - G - B`) weighted by chroma.
+    pub(crate) hue_cos_i: i64,
+    /// Cumulative integer hue Y projection (`G - B`) weighted by chroma.
+    pub(crate) hue_sin_i: i64,
     /// Below-zero linear channel excursion counts.
     pub(crate) below: [u64; 3],
     /// Above-one linear channel excursion counts.

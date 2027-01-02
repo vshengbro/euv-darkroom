@@ -18,18 +18,40 @@ impl Default for LensCorrection {
             angle_deg: 0.0,
             perspective_v: 0.0,
             perspective_h: 0.0,
+            defringe_purple_amount: 0.0,
+            defringe_purple_hue: DEFAULT_PURPLE_HUE,
+            defringe_green_amount: 0.0,
+            defringe_green_hue: DEFAULT_GREEN_HUE,
         }
     }
 }
 
-/// Lens optics, 2D background extraction, focus stacking, and HDR merge extensions on [`Develop`].
+/// Default neutral post-crop vignette settings.
+impl Default for PostCropVignette {
+    /// Construct neutral zero-amount post-crop vignette controls.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Neutral post-crop vignette.
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            midpoint: 0.5,
+            roundness: 0.0,
+            feather: 0.5,
+            highlights: 0.0,
+        }
+    }
+}
+
+/// Lens optics, post-crop vignette, 2D background extraction, focus stacking, and HDR merge extensions on [`Develop`].
 impl Develop {
-    /// Apply Brown-Conrady lens distortion, lateral chromatic aberration defringe, positive/negative vignetting, horizon straighten, and perspective keystone correction.
+    /// Apply Brown-Conrady lens distortion, lateral and axial chromatic aberration defringing, positive/negative vignetting, horizon straighten, and perspective keystone correction.
     ///
     /// # Arguments
     ///
     /// - `&Rgba32FImage` - Source linear RGBA32F image.
-    /// - `&LensCorrection` - Lens and geometry correction parameters.
+    /// - `&LensCorrection` - Lens, axial defringe, and geometry correction parameters.
     ///
     /// # Returns
     ///
@@ -48,6 +70,8 @@ impl Develop {
         let angle: f32 = lens.get_angle_deg().clamp(-45.0, 45.0).to_radians();
         let pv: f32 = lens.get_perspective_v().clamp(-0.5, 0.5);
         let ph: f32 = lens.get_perspective_h().clamp(-0.5, 0.5);
+        let defringe_active: bool = lens.get_defringe_purple_amount().clamp(0.0, 1.0) > 1.0e-5
+            || lens.get_defringe_green_amount().clamp(0.0, 1.0) > 1.0e-5;
         let geom_active: bool = k1.abs() > 1.0e-6
             || k2.abs() > 1.0e-6
             || (ca_r - 1.0).abs() > 1.0e-6
@@ -55,74 +79,175 @@ impl Develop {
             || angle.abs() > 1.0e-6
             || pv.abs() > 1.0e-6
             || ph.abs() > 1.0e-6;
-        if !geom_active && vig_ev.abs() <= 1.0e-6 {
+        if !geom_active && vig_ev.abs() <= 1.0e-6 && !defringe_active {
             return image.clone();
         }
-        let cx: f32 = (w as f32 - 1.0) * 0.5;
-        let cy: f32 = (h as f32 - 1.0) * 0.5;
-        let norm_r: f32 = (cx * cx + cy * cy).sqrt().max(1.0);
-        let (sin_a, cos_a): (f32, f32) = (-angle).sin_cos();
+        let mut out: Rgba32FImage = if geom_active || vig_ev.abs() > 1.0e-6 {
+            let cx: f32 = (w as f32 - 1.0) * 0.5;
+            let cy: f32 = (h as f32 - 1.0) * 0.5;
+            let norm_r: f32 = (cx * cx + cy * cy).sqrt().max(1.0);
+            let (sin_a, cos_a): (f32, f32) = (-angle).sin_cos();
+            let wu: usize = w as usize;
+            let mut raw: Vec<f32> = vec![0.0; wu * h as usize * 4];
+            raw.par_chunks_exact_mut(wu * 4).enumerate().for_each(
+                |(y, row): (usize, &mut [f32])| {
+                    let ny_base: f32 = (y as f32 - cy) / norm_r;
+                    for x in 0..wu {
+                        let nx_base: f32 = (x as f32 - cx) / norm_r;
+                        let r_len: f32 = (nx_base * nx_base + ny_base * ny_base).sqrt();
+                        let mut px: [f32; 4] = if geom_active {
+                            let denom: f32 = (1.0 + pv * ny_base + ph * nx_base).max(0.25);
+                            let ux: f32 = nx_base / denom;
+                            let uy: f32 = ny_base / denom;
+                            let rx: f32 = ux * cos_a - uy * sin_a;
+                            let ry: f32 = ux * sin_a + uy * cos_a;
+                            let r2: f32 = rx * rx + ry * ry;
+                            let dist: f32 = 1.0 + k1 * r2 + k2 * r2 * r2;
+                            let sx_g: f32 = cx + rx * dist * norm_r;
+                            let sy_g: f32 = cy + ry * dist * norm_r;
+                            let g_sample: [f32; 4] = Resampler::sample(
+                                image,
+                                sx_g,
+                                sy_g,
+                                ResampleFilter::Bicubic,
+                                false,
+                            );
+                            if (ca_r - 1.0).abs() > 1.0e-6 || (ca_b - 1.0).abs() > 1.0e-6 {
+                                let sx_r: f32 = cx + rx * dist * ca_r * norm_r;
+                                let sy_r: f32 = cy + ry * dist * ca_r * norm_r;
+                                let sx_b: f32 = cx + rx * dist * ca_b * norm_r;
+                                let sy_b: f32 = cy + ry * dist * ca_b * norm_r;
+                                let r_s: [f32; 4] = Resampler::sample(
+                                    image,
+                                    sx_r,
+                                    sy_r,
+                                    ResampleFilter::Bicubic,
+                                    false,
+                                );
+                                let b_s: [f32; 4] = Resampler::sample(
+                                    image,
+                                    sx_b,
+                                    sy_b,
+                                    ResampleFilter::Bicubic,
+                                    false,
+                                );
+                                [r_s[0], g_sample[1], b_s[2], g_sample[3]]
+                            } else {
+                                g_sample
+                            }
+                        } else {
+                            image.get_pixel(x as u32, y as u32).0
+                        };
+                        if vig_ev.abs() > 1.0e-6 {
+                            let t: f32 = ((r_len - vig_mid * 0.5)
+                                / (1.0 - vig_mid * 0.5).max(0.05))
+                            .clamp(0.0, 1.0);
+                            let falloff: f32 = t * t * (3.0 - 2.0 * t);
+                            let gain: f32 = 2.0_f32.powf(vig_ev * falloff);
+                            px[0] *= gain;
+                            px[1] *= gain;
+                            px[2] *= gain;
+                        }
+                        let base: usize = x * 4;
+                        row[base..base + 4].copy_from_slice(&px);
+                    }
+                },
+            );
+            Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| image.clone())
+        } else {
+            image.clone()
+        };
+        if defringe_active {
+            apply_axial_defringe(&mut out, lens);
+        }
+        out
+    }
+
+    /// Apply a creative bright or dark post-crop vignette with midpoint, roundness, feather, and highlight protection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `&PostCropVignette` - Post-crop vignette settings.
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Vignetted linear RGBA32F image preserving alpha.
+    pub fn apply_post_crop_vignette(
+        image: &Rgba32FImage,
+        vignette: &PostCropVignette,
+    ) -> Rgba32FImage {
+        let amt: f32 = bounded(vignette.get_amount(), MIN_SIGNED, MAX_SIGNED);
+        let (w, h): (u32, u32) = image.dimensions();
+        if amt.abs() <= 1.0e-6 || w == 0 || h == 0 {
+            return image.clone();
+        }
         let wu: usize = w as usize;
-        let mut raw: Vec<f32> = vec![0.0; wu * h as usize * 4];
-        raw.par_chunks_exact_mut(wu * 4)
+        let wf: f32 = w as f32;
+        let hf: f32 = h as f32;
+        let norm: f32 = (wf * hf).sqrt().max(1.0);
+        let circ_sx: f32 = wf / norm;
+        let circ_sy: f32 = hf / norm;
+        let mid: f32 = 0.25 + clamp01(vignette.get_midpoint()) * 1.25;
+        let round: f32 = bounded(vignette.get_roundness(), MIN_SIGNED, MAX_SIGNED);
+        let half_f: f32 = clamp01(vignette.get_feather()) * 0.55;
+        let hi_prot: f32 = clamp01(vignette.get_highlights());
+        let super_p: f32 = 2.0 + (-round).max(0.0) * 6.0;
+        let inv_p: f32 = 1.0 / super_p;
+        let mut out: Rgba32FImage = image.clone();
+        out.as_mut()
+            .par_chunks_exact_mut(wu * 4)
             .enumerate()
             .for_each(|(y, row): (usize, &mut [f32])| {
-                let ny_base: f32 = (y as f32 - cy) / norm_r;
+                let ny: f32 = (y as f32 + 0.5) / hf * 2.0 - 1.0;
+                let ny2: f32 = ny * ny;
+                let cy2: f32 = (ny * circ_sy) * (ny * circ_sy);
+                let ny_p: f32 = if round < 0.0 {
+                    ny.abs().powf(super_p)
+                } else {
+                    0.0
+                };
                 for x in 0..wu {
-                    let nx_base: f32 = (x as f32 - cx) / norm_r;
-                    let r_len: f32 = (nx_base * nx_base + ny_base * ny_base).sqrt();
-                    let mut px: [f32; 4] = if geom_active {
-                        let denom: f32 = (1.0 + pv * ny_base + ph * nx_base).max(0.25);
-                        let ux: f32 = nx_base / denom;
-                        let uy: f32 = ny_base / denom;
-                        let rx: f32 = ux * cos_a - uy * sin_a;
-                        let ry: f32 = ux * sin_a + uy * cos_a;
-                        let r2: f32 = rx * rx + ry * ry;
-                        let dist: f32 = 1.0 + k1 * r2 + k2 * r2 * r2;
-                        let sx_g: f32 = cx + rx * dist * norm_r;
-                        let sy_g: f32 = cy + ry * dist * norm_r;
-                        let g_sample: [f32; 4] =
-                            Resampler::sample(image, sx_g, sy_g, ResampleFilter::Bicubic, false);
-                        if (ca_r - 1.0).abs() > 1.0e-6 || (ca_b - 1.0).abs() > 1.0e-6 {
-                            let sx_r: f32 = cx + rx * dist * ca_r * norm_r;
-                            let sy_r: f32 = cy + ry * dist * ca_r * norm_r;
-                            let sx_b: f32 = cx + rx * dist * ca_b * norm_r;
-                            let sy_b: f32 = cy + ry * dist * ca_b * norm_r;
-                            let r_s: [f32; 4] = Resampler::sample(
-                                image,
-                                sx_r,
-                                sy_r,
-                                ResampleFilter::Bicubic,
-                                false,
-                            );
-                            let b_s: [f32; 4] = Resampler::sample(
-                                image,
-                                sx_b,
-                                sy_b,
-                                ResampleFilter::Bicubic,
-                                false,
-                            );
-                            [r_s[0], g_sample[1], b_s[2], g_sample[3]]
-                        } else {
-                            g_sample
-                        }
-                    } else {
-                        image.get_pixel(x as u32, y as u32).0
-                    };
-                    if vig_ev.abs() > 1.0e-6 {
-                        let t: f32 = ((r_len - vig_mid * 0.5) / (1.0 - vig_mid * 0.5).max(0.05))
-                            .clamp(0.0, 1.0);
-                        let falloff: f32 = t * t * (3.0 - 2.0 * t);
-                        let gain: f32 = 2.0_f32.powf(vig_ev * falloff);
-                        px[0] *= gain;
-                        px[1] *= gain;
-                        px[2] *= gain;
-                    }
                     let base: usize = x * 4;
-                    row[base..base + 4].copy_from_slice(&px);
+                    if row[base + 3] <= 0.0 {
+                        continue;
+                    }
+                    let nx: f32 = (x as f32 + 0.5) / wf * 2.0 - 1.0;
+                    let d: f32 = if round >= 0.0 {
+                        let r_ell: f32 = (nx * nx + ny2).sqrt();
+                        let cx: f32 = nx * circ_sx;
+                        let r_circ: f32 = (cx * cx + cy2).sqrt();
+                        r_ell * (1.0 - round) + r_circ * round
+                    } else {
+                        (nx.abs().powf(super_p) + ny_p).powf(inv_p)
+                    };
+                    let t: f32 = if half_f <= 1.0e-6 {
+                        if d > mid { 1.0 } else { 0.0 }
+                    } else {
+                        smoothstep((mid - half_f).max(0.0), mid + half_f, d)
+                    };
+                    if t <= 1.0e-6 {
+                        continue;
+                    }
+                    if amt < 0.0 {
+                        let luma: f32 =
+                            luminance([row[base], row[base + 1], row[base + 2]]).max(0.0);
+                        let prot: f32 = hi_prot * smoothstep(0.35, 1.2, luma);
+                        let ev_drop: f32 = amt * 3.0 * t * (1.0 - prot * 0.85);
+                        let gain: f32 = ev_drop.exp2();
+                        row[base] = finite_nonnegative(row[base] * gain);
+                        row[base + 1] = finite_nonnegative(row[base + 1] * gain);
+                        row[base + 2] = finite_nonnegative(row[base + 2] * gain);
+                    } else {
+                        let gain: f32 = (amt * 2.0 * t).exp2();
+                        let lift: f32 = amt * 0.15 * t;
+                        row[base] = finite_nonnegative(row[base] * gain + lift);
+                        row[base + 1] = finite_nonnegative(row[base + 1] * gain + lift);
+                        row[base + 2] = finite_nonnegative(row[base + 2] * gain + lift);
+                    }
                 }
             });
-        Rgba32FImage::from_raw(w, h, raw).unwrap_or_else(|| image.clone())
+        out
     }
 
     /// Remove complex diagonal, radial, or multi-dome sky light pollution using a 2D polynomial background model (ABE).
@@ -142,7 +267,7 @@ impl Develop {
         Self::extract_background_poly_mode(image, degree, true)
     }
 
-    /// Fits a 2D polynomial sky/lighting surface (degree `1..=3`) and removes it via subtraction or division.
+    /// Fits a 2D polynomial sky/lighting surface (degree `1..=3`) via zero-alloc parallel tile reduction and removes it via subtraction or division.
     ///
     /// # Arguments
     ///
@@ -165,57 +290,78 @@ impl Develop {
         if w < 4 || h < 4 {
             return Ok(image.clone());
         }
-        let grid: usize = ABE_GRID_TILES.min(w as usize).min(h as usize);
-        let tile_w: usize = (w as usize) / grid;
-        let tile_h: usize = (h as usize) / grid;
-        let terms: usize = poly_basis(0.0, 0.0, degree).len();
-        let mut samples: Vec<(f64, f64, [f64; 3])> = Vec::with_capacity(grid * grid);
-        let mut buf: Vec<f32> = Vec::with_capacity(tile_w * tile_h);
-        for gy in 0..grid {
-            let y0: usize = gy * tile_h;
-            let y1: usize = if gy + 1 == grid {
-                h as usize
-            } else {
-                y0 + tile_h
-            };
-            for gx in 0..grid {
-                let x0: usize = gx * tile_w;
-                let x1: usize = if gx + 1 == grid {
-                    w as usize
-                } else {
-                    x0 + tile_w
-                };
-                let mut rgb_med: [f64; 3] = [0.0; 3];
-                let mut any_visible: bool = false;
-                for (c, slot) in rgb_med.iter_mut().enumerate() {
-                    buf.clear();
-                    for py in y0..y1 {
-                        for px in x0..x1 {
-                            let pixel: [f32; 4] = image.get_pixel(px as u32, py as u32).0;
-                            if pixel[3] > 0.0 && pixel[c].is_finite() {
-                                buf.push(pixel[c]);
+        let wu: usize = w as usize;
+        let hu: usize = h as usize;
+        let grid: usize = ABE_GRID_TILES.min(wu).min(hu);
+        let tile_w: usize = wu / grid;
+        let tile_h: usize = hu / grid;
+        let (_, terms): ([f64; 10], usize) = poly_basis_stack(0.0, 0.0, degree);
+        let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..wu * hu];
+        let tile_count: usize = grid * grid;
+        let samples: Vec<(f64, f64, [f64; 3])> = (0..tile_count)
+            .into_par_iter()
+            .map_init(
+                || [Vec::<f32>::new(), Vec::<f32>::new(), Vec::<f32>::new()],
+                |bufs: &mut [Vec<f32>; 3], tile_idx: usize| {
+                    let gy: usize = tile_idx / grid;
+                    let gx: usize = tile_idx % grid;
+                    let y0: usize = gy * tile_h;
+                    let y1: usize = if gy + 1 == grid { hu } else { y0 + tile_h };
+                    let x0: usize = gx * tile_w;
+                    let x1: usize = if gx + 1 == grid { wu } else { x0 + tile_w };
+                    let tw: usize = x1 - x0;
+                    let th: usize = y1 - y0;
+                    let area: usize = tw * th;
+                    let stride: usize = if area > ABE_MAX_TILE_SAMPLES {
+                        ((area as f64 / ABE_MAX_TILE_SAMPLES as f64).sqrt().ceil() as usize).max(1)
+                    } else {
+                        1
+                    };
+                    for buf in bufs.iter_mut() {
+                        buf.clear();
+                    }
+                    let mut py: usize = y0;
+                    while py < y1 {
+                        let row_off: usize = py * wu;
+                        let mut px: usize = x0;
+                        while px < x1 {
+                            let pixel: [f32; 4] = pixels[row_off + px];
+                            if pixel[3] > 0.0 {
+                                for c in 0..3 {
+                                    if pixel[c].is_finite() {
+                                        bufs[c].push(pixel[c]);
+                                    }
+                                }
                             }
+                            px += stride;
+                        }
+                        py += stride;
+                    }
+                    let mut rgb_med: [f64; 3] = [0.0; 3];
+                    let mut any_visible: bool = false;
+                    for c in 0..3 {
+                        if !bufs[c].is_empty() {
+                            any_visible = true;
+                            let q25: usize = bufs[c].len() / 4;
+                            bufs[c].select_nth_unstable_by(q25, |a: &f32, b: &f32| a.total_cmp(b));
+                            rgb_med[c] = f64::from(bufs[c][q25]);
                         }
                     }
-                    if !buf.is_empty() {
-                        any_visible = true;
-                        let n: usize = buf.len();
-                        let q25: usize = n / 4;
-                        buf.select_nth_unstable_by(q25, |a: &f32, b: &f32| a.total_cmp(b));
-                        *slot = f64::from(buf[q25]);
+                    if any_visible {
+                        let nx: f64 = ((x0 + x1) as f64) / f64::from(w) - 1.0;
+                        let ny: f64 = ((y0 + y1) as f64) / f64::from(h) - 1.0;
+                        Some((nx, ny, rgb_med))
+                    } else {
+                        None
                     }
-                }
-                if any_visible {
-                    let nx: f64 = ((x0 + x1) as f64) / f64::from(w) - 1.0;
-                    let ny: f64 = ((y0 + y1) as f64) / f64::from(h) - 1.0;
-                    samples.push((nx, ny, rgb_med));
-                }
-            }
-        }
+                },
+            )
+            .flatten()
+            .collect();
         if samples.len() < terms {
             return Ok(image.clone());
         }
-        let mut coeffs: [Vec<f64>; 3] = [vec![0.0; terms], vec![0.0; terms], vec![0.0; terms]];
+        let mut coeffs: [[f64; 10]; 3] = [[0.0; 10]; 3];
         let mut target_floor: [f64; 3] = [0.0; 3];
         for c in 0..3 {
             let mut vals: Vec<f32> = samples
@@ -234,7 +380,7 @@ impl Develop {
                 if (rgb[c] - med).abs() > 2.5 * mad {
                     continue;
                 }
-                let phi: Vec<f64> = poly_basis(nx, ny, degree);
+                let (phi, _): ([f64; 10], usize) = poly_basis_stack(nx, ny, degree);
                 for i in 0..terms {
                     atb[i] += phi[i] * rgb[c];
                     for j in 0..terms {
@@ -246,30 +392,41 @@ impl Develop {
                 row[i] += 1.0e-8;
             }
             if let Some(solved) = solve_linear(ata, atb) {
-                coeffs[c] = solved;
+                for (i, &v) in solved.iter().enumerate() {
+                    coeffs[c][i] = v;
+                }
                 target_floor[c] = med;
             }
         }
-        let wu: usize = w as usize;
+        let inv_w: f64 = 2.0 / f64::from(w);
+        let inv_h: f64 = 2.0 / f64::from(h);
         let mut out: Rgba32FImage = image.clone();
         out.as_mut()
             .par_chunks_exact_mut(wu * 4)
             .enumerate()
             .for_each(|(y, row): (usize, &mut [f32])| {
-                let ny: f64 = (2.0 * (y as f64 + 0.5)) / f64::from(h) - 1.0;
+                let ny: f64 = (y as f64 + 0.5) * inv_h - 1.0;
+                let ny2: f64 = ny * ny;
+                let ny3: f64 = ny2 * ny;
+                let mut k0: [f64; 3] = [0.0; 3];
+                let mut k1: [f64; 3] = [0.0; 3];
+                let mut k2: [f64; 3] = [0.0; 3];
+                let mut k3: [f64; 3] = [0.0; 3];
+                for c in 0..3 {
+                    let cf: &[f64; 10] = &coeffs[c];
+                    k0[c] = cf[0] + cf[2] * ny + cf[5] * ny2 + cf[9] * ny3;
+                    k1[c] = cf[1] + cf[4] * ny + cf[8] * ny2;
+                    k2[c] = cf[3] + cf[7] * ny;
+                    k3[c] = cf[6];
+                }
                 for x in 0..wu {
-                    let nx: f64 = (2.0 * (x as f64 + 0.5)) / f64::from(w) - 1.0;
-                    let phi: Vec<f64> = poly_basis(nx, ny, degree);
                     let base: usize = x * 4;
                     if row[base + 3] <= 0.0 {
                         continue;
                     }
+                    let nx: f64 = (x as f64 + 0.5) * inv_w - 1.0;
                     for c in 0..3 {
-                        let bg: f64 = coeffs[c]
-                            .iter()
-                            .zip(phi.iter())
-                            .map(|(&a, &p): (&f64, &f64)| a * p)
-                            .sum();
+                        let bg: f64 = k0[c] + nx * (k1[c] + nx * (k2[c] + nx * k3[c]));
                         let adjusted: f64 = if subtract {
                             f64::from(row[base + c]) - (bg - target_floor[c])
                         } else {
