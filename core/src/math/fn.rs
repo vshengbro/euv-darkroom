@@ -8555,12 +8555,25 @@ fn solve_poisson_channel(
     }
     if pure_neumann {
         poisson_project_zero_mean_f64(fine, &mut b0);
+        max_rhs = 0.0;
+        for &v in &b0 {
+            if v.abs() > max_rhs {
+                max_rhs = v.abs();
+            }
+        }
     }
     let mut sol: Vec<f64> = vec![0.0; cells];
-    if max_rhs <= 1.0e-12 {
+    if max_rhs == 0.0 || !max_rhs.is_finite() {
         return sol;
     }
-    let tol: f64 = (1.0e-6 * max_rhs).clamp(1.0e-6, 2.0e-5);
+    let inv_scale: f64 = 1.0 / max_rhs;
+    if !inv_scale.is_finite() {
+        return sol;
+    }
+    for v in b0.iter_mut() {
+        *v *= inv_scale;
+    }
+    let tol_norm: f64 = 1.0e-7_f64.min(2.0e-5 / max_rhs).max(1.0e-12);
     let mut u_all: Vec<Vec<f64>> = levels
         .iter()
         .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
@@ -8596,9 +8609,9 @@ fn solve_poisson_channel(
                 max_r = nr.abs();
             }
         }
-        if max_r <= tol {
+        if max_r <= tol_norm {
             let true_r: f64 = poisson_compute_residual_f64(fine, &sol, &b0, &mut ap_vec);
-            if true_r <= tol {
+            if true_r <= tol_norm {
                 break;
             }
             b_all[0].copy_from_slice(&ap_vec);
@@ -8624,6 +8637,9 @@ fn solve_poisson_channel(
     }
     if pure_neumann {
         poisson_project_zero_mean_f64(fine, &mut sol);
+    }
+    for v in sol.iter_mut() {
+        *v *= max_rhs;
     }
     sol
 }
@@ -9033,7 +9049,7 @@ fn poisson_apply_a_f32(lvl: &PoissonLevel, p: &[f32], ap: &mut [f32]) -> f64 {
     pap
 }
 
-/// Solve one RGB channel of the seamless Poisson blend in L2-resident `f32` precision via Galerkin W-cycle MGCG.
+/// Solve one RGB channel of the seamless Poisson blend in L2-resident `f32` precision via unit-normalized Galerkin W-cycle MGCG.
 ///
 /// # Arguments
 ///
@@ -9043,10 +9059,11 @@ fn poisson_apply_a_f32(lvl: &PoissonLevel, p: &[f32], ap: &mut [f32]) -> f64 {
 /// - `(usize, usize, usize, usize, usize)` - Tuple `(w, h, bx0, by0, channel)`.
 /// - `bool` - When `true`, solve mixed-gradient `u = f - t`; otherwise solve harmonic `v = f - s`.
 /// - `bool` - When `true`, domain is pure-Neumann (zero-mean subspace projection active).
+/// - `f32` - Peak finite signal magnitude across the masked bounding box.
 ///
 /// # Returns
 ///
-/// - `Vec<f32>` - Converged field (`v = f - s` when `!mixed_gradients`, `u = f - t` when `mixed_gradients`).
+/// - `Option<Vec<f32>>` - Converged field or `None` when low-curvature conditioning requires `f64` fallback.
 fn solve_poisson_channel_f32(
     raw_t: &[f32],
     raw_s: &[f32],
@@ -9054,7 +9071,8 @@ fn solve_poisson_channel_f32(
     meta: (usize, usize, usize, usize, usize),
     mixed_gradients: bool,
     pure_neumann: bool,
-) -> Vec<f32> {
+    max_abs: f32,
+) -> Option<Vec<f32>> {
     let (w, h, bx0, by0, ch): (usize, usize, usize, usize, usize) = meta;
     let fine: &PoissonLevel = &levels[0];
     let bw: usize = fine.bw;
@@ -9148,12 +9166,28 @@ fn solve_poisson_channel_f32(
     }
     if pure_neumann {
         poisson_project_zero_mean_f32(fine, &mut b0);
+        max_rhs = 0.0;
+        for &v in &b0 {
+            if v.abs() > max_rhs {
+                max_rhs = v.abs();
+            }
+        }
     }
     let mut sol: Vec<f32> = vec![0.0; cells];
-    if max_rhs <= 1.0e-7 {
-        return sol;
+    if max_rhs == 0.0 {
+        return Some(sol);
     }
-    let tol: f32 = (2.0e-5 * max_rhs).clamp(1.0e-5, 3.0e-5);
+    if !max_rhs.is_finite() || max_rhs < 1.0e-3 * max_abs {
+        return None;
+    }
+    let inv_scale: f32 = 1.0 / max_rhs;
+    if !inv_scale.is_finite() {
+        return None;
+    }
+    for v in b0.iter_mut() {
+        *v *= inv_scale;
+    }
+    let tol_norm: f32 = 2.0e-5_f32.min(3.0e-5 / max_rhs).max(2.0e-6);
     let mut u_all: Vec<Vec<f32>> = levels
         .iter()
         .map(|l: &PoissonLevel| vec![0.0; (l.bw + 2) * (l.bh + 2)])
@@ -9174,6 +9208,7 @@ fn solve_poisson_channel_f32(
         .zip(u_all[0].iter())
         .map(|(&rv, &zv): (&f32, &f32)| f64::from(rv) * f64::from(zv))
         .sum();
+    let mut converged: bool = false;
     for _ in 0..POISSON_MAX_VCYCLES {
         let pap: f64 = poisson_apply_a_f32(fine, &p_vec, &mut ap_vec);
         if pap <= 1.0e-30 {
@@ -9189,9 +9224,10 @@ fn solve_poisson_channel_f32(
                 max_r = nr.abs();
             }
         }
-        if max_r <= tol {
+        if max_r <= tol_norm {
             let true_r: f32 = poisson_compute_residual_f32(fine, &sol, &b0, &mut ap_vec);
-            if true_r <= tol {
+            if true_r <= tol_norm {
+                converged = true;
                 break;
             }
             b_all[0].copy_from_slice(&ap_vec);
@@ -9215,10 +9251,16 @@ fn solve_poisson_channel_f32(
             *p_s = z_s + beta * *p_s;
         }
     }
+    if !converged {
+        return None;
+    }
     if pure_neumann {
         poisson_project_zero_mean_f32(fine, &mut sol);
     }
-    sol
+    for v in sol.iter_mut() {
+        *v *= max_rhs;
+    }
+    Some(sol)
 }
 
 /// Seamlessly blend `source` into `target` inside `mask` using a 2x2 Galerkin W-cycle MGCG Poisson solver.
@@ -9310,7 +9352,7 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
             }
         }
     }
-    let use_f32: bool = max_abs <= 64.0;
+    let use_f32: bool = (1.0e-2..=64.0).contains(&max_abs);
     let levels: Vec<PoissonLevel> =
         build_poisson_hierarchy(mask, (w, h, min_x, min_y, bw, bh), use_f32);
     let mut out_raw: Vec<f32> = vec![0.0; n * 4];
@@ -9343,8 +9385,9 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
     let fine: &PoissonLevel = &levels[0];
     let stride: usize = bw + 2;
     let base_raw: &[f32] = if mixed_gradients { raw_t } else { raw_s };
+    let mut need_f64: bool = !use_f32;
     if use_f32 {
-        let solutions_f32: Vec<Vec<f32>> = [0_usize, 1, 2]
+        let maybe_f32: Vec<Option<Vec<f32>>> = [0_usize, 1, 2]
             .into_par_iter()
             .map(|ch: usize| {
                 solve_poisson_channel_f32(
@@ -9354,32 +9397,54 @@ pub(crate) fn solve_poisson_blend_rgba_inner(
                     (w, h, min_x, min_y, ch),
                     mixed_gradients,
                     pure_neumann,
+                    max_abs,
                 )
             })
             .collect();
-        for gy in 1..=bh {
-            let y: usize = min_y + gy - 1;
-            let g_row: usize = gy * stride;
-            for gx in 1..=bw {
-                let g_idx: usize = g_row + gx;
-                if fine.active[g_idx] == 0 {
-                    continue;
-                }
-                let x: usize = min_x + gx - 1;
-                let base: usize = (y * w + x) * 4;
-                for (ch, sol) in solutions_f32.iter().enumerate() {
-                    out_raw[base + ch] = sanitize_finite_f32(base_raw[base + ch]) + sol[g_idx];
+        if maybe_f32.iter().all(|s: &Option<Vec<f32>>| s.is_some()) {
+            for gy in 1..=bh {
+                let y: usize = min_y + gy - 1;
+                let g_row: usize = gy * stride;
+                for gx in 1..=bw {
+                    let g_idx: usize = g_row + gx;
+                    if fine.active[g_idx] == 0 {
+                        continue;
+                    }
+                    let x: usize = min_x + gx - 1;
+                    let base: usize = (y * w + x) * 4;
+                    for (ch, opt_sol) in maybe_f32.iter().enumerate() {
+                        if let Some(sol) = opt_sol {
+                            out_raw[base + ch] =
+                                sanitize_finite_f32(base_raw[base + ch]) + sol[g_idx];
+                        }
+                    }
                 }
             }
+        } else {
+            need_f64 = true;
         }
-    } else {
+    }
+    if need_f64 {
+        let owned_f64: Option<Vec<PoissonLevel>> = if use_f32 {
+            Some(build_poisson_hierarchy(
+                mask,
+                (w, h, min_x, min_y, bw, bh),
+                false,
+            ))
+        } else {
+            None
+        };
+        let levels_f64: &[PoissonLevel] = match &owned_f64 {
+            Some(v) => v,
+            None => &levels,
+        };
         let solutions: Vec<Vec<f64>> = [0_usize, 1, 2]
             .into_par_iter()
             .map(|ch: usize| {
                 solve_poisson_channel(
                     raw_t,
                     raw_s,
-                    &levels,
+                    levels_f64,
                     (w, h, min_x, min_y, ch),
                     mixed_gradients,
                     pure_neumann,

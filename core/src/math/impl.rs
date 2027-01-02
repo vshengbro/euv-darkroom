@@ -900,7 +900,7 @@ impl ImageMath {
         warp_lens_distortion_rgba_inner(image, (k1, k2, k3, p1, p2), bicubic)
     }
 
-    /// Seamlessly blend `source` into `target` inside `mask` via a V-cycle multi-grid Red-Black SOR Poisson solver.
+    /// Seamlessly blend `source` into `target` inside `mask` via a 2x2 Galerkin W-cycle MGCG Poisson solver.
     ///
     /// # Arguments
     ///

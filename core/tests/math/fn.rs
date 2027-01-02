@@ -2758,6 +2758,89 @@ fn solve_poisson_blend_rgba_converges_on_full_canvas_mixed_and_single_anchor_mas
 }
 
 #[test]
+fn solve_poisson_blend_rgba_is_scale_invariant_across_dark_sdr_faint_and_hdr() {
+    let dw: u32 = if cfg!(debug_assertions) { 128 } else { 1024 };
+    let dh: u32 = if cfg!(debug_assertions) { 64 } else { 512 };
+    let dark_tgt: Rgba32FImage = Rgba32FImage::from_pixel(dw, dh, Rgba([0.01, 0.01, 0.01, 1.0]));
+    let dark_src: Rgba32FImage = Rgba32FImage::from_fn(dw, dh, |x: u32, _: u32| {
+        let v: f32 = (0.01 + 0.005 * (consts::PI * (x as f64 + 0.5) / dw as f64).cos()) as f32;
+        Rgba([v, v, v, 1.0])
+    });
+    let dark_mask: Vec<bool> = vec![true; (dw * dh) as usize];
+    let dark_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&dark_tgt, &dark_src, &dark_mask, true).unwrap();
+    let mut max_dark_err: f32 = 0.0;
+    for (p_got, p_exp) in dark_out.pixels().zip(dark_src.pixels()) {
+        for c in 0..3 {
+            max_dark_err = max_dark_err.max((p_got.0[c] - p_exp.0[c]).abs());
+        }
+    }
+    assert!(
+        max_dark_err < 1.0e-5,
+        "dark-shadow SDR smooth cosine mismatch: {max_dark_err}"
+    );
+    let fw: u32 = 64;
+    let fh: u32 = 64;
+    let mut pin_mask: Vec<bool> = vec![true; (fw * fh) as usize];
+    pin_mask[0] = false;
+    let mut box_mask: Vec<bool> = vec![false; (fw * fh) as usize];
+    for y in 12..52 {
+        for x in 12..52 {
+            box_mask[y * fw as usize + x] = true;
+        }
+    }
+    for scale in [1.0e-7_f32, 1.0e-5_f32] {
+        let f_tgt: Rgba32FImage =
+            Rgba32FImage::from_pixel(fw, fh, Rgba([scale, scale, scale, 1.0]));
+        let f_src: Rgba32FImage = Rgba32FImage::from_fn(fw, fh, |x: u32, y: u32| {
+            let fx: f32 = x as f32 / fw as f32;
+            let fy: f32 = y as f32 / fh as f32;
+            let mod_v: f32 = 2.0 + 0.3 * (fx * 8.0).sin() * (fy * 6.0).cos();
+            Rgba([scale * 2.0, scale * mod_v, scale * (1.5 + 0.5 * fx), 1.0])
+        });
+        for (mask_ref, is_pin) in [(&pin_mask, true), (&box_mask, false)] {
+            for mixed in [false, true] {
+                let f_out: Rgba32FImage =
+                    ImageMath::solve_poisson_blend_rgba(&f_tgt, &f_src, mask_ref, mixed).unwrap();
+                let rel_res: f64 =
+                    oracle_poisson_max_residual(&f_tgt, &f_src, &f_out, mask_ref, mixed)
+                        / f64::from(scale);
+                assert!(
+                    rel_res < 1.0e-4,
+                    "faint linear (scale={scale:e}, pin={is_pin}, mixed={mixed}) rel_res={rel_res}"
+                );
+                if is_pin && !mixed {
+                    let center_r: f32 = f_out.get_pixel(fw / 2, fh / 2).0[0];
+                    let rel_err: f32 = (center_r - scale).abs() / scale;
+                    assert!(
+                        rel_err < 1.0e-3,
+                        "faint pin shift error (scale={scale:e}): got={center_r:e} exp={scale:e} rel={rel_err}"
+                    );
+                }
+            }
+        }
+    }
+    let hdr_scale: f32 = 1.0e20;
+    let h_tgt: Rgba32FImage =
+        Rgba32FImage::from_pixel(fw, fh, Rgba([hdr_scale, hdr_scale, hdr_scale, 1.0]));
+    let h_src: Rgba32FImage = Rgba32FImage::from_fn(fw, fh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / fw as f32;
+        let fy: f32 = y as f32 / fh as f32;
+        let v: f32 = hdr_scale * (1.2 + 0.3 * (fx * 10.0).sin() * (fy * 8.0).cos());
+        Rgba([v, hdr_scale * (0.8 + 0.4 * fx), hdr_scale * 1.5, 1.0])
+    });
+    let h_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&h_tgt, &h_src, &box_mask, false).unwrap();
+    assert!(h_out.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let hdr_rel_res: f64 = oracle_poisson_max_residual(&h_tgt, &h_src, &h_out, &box_mask, false)
+        / f64::from(hdr_scale);
+    assert!(
+        hdr_rel_res < 1.0e-5,
+        "extreme HDR 1e20 Poisson rel_res={hdr_rel_res}"
+    );
+}
+
+#[test]
 fn math_wave6_perf_benchmark() {
     let (w4, h4): (usize, usize) = if cfg!(debug_assertions) {
         (128, 72)
