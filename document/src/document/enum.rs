@@ -397,9 +397,9 @@ pub enum Edit {
     MinimumFilter(u32),
     /// Applies O(1) Van Herk rectangular Maximum morphological filter (`radius` in `0..=64`).
     MaximumFilter(u32),
-    /// Warps the active layer from canvas corners to a 4-corner perspective quad with zero-halo resampling.
+    /// Warps the active layer from pixel-center canvas corners `[(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]` to `quad` with zero-halo resampling.
     PerspectiveWarp {
-        /// Target destination corners `[top_left, top_right, bottom_right, bottom_left]` in pixels.
+        /// Target destination corners `[top_left, top_right, bottom_right, bottom_left]` in pixel-center coordinates (`0..=w-1`, `0..=h-1`).
         quad: [(f32, f32); 4],
         /// Reconstruction resampling kernel.
         filter: ResampleFilter,

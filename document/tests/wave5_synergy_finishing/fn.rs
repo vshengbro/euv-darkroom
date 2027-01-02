@@ -41,6 +41,7 @@ fn brute_force_disk_mask(mask: &[f32], w: usize, h: usize, radius: i32, dilate: 
 
 fn brute_force_rect_morph(img: &Rgba32FImage, radius: i32, dilate: bool) -> Rgba32FImage {
     let (w, h): (u32, u32) = img.dimensions();
+    let all_opaque: bool = img.pixels().all(|p: &Rgba<f32>| p.0[3] == 1.0);
     let mut out: Rgba32FImage = Rgba32FImage::new(w, h);
     for y in 0..h as i32 {
         for x in 0..w as i32 {
@@ -56,16 +57,33 @@ fn brute_force_rect_morph(img: &Rgba32FImage, radius: i32, dilate: bool) -> Rgba
             for sy in y0..=y1 {
                 for sx in x0..=x1 {
                     let px: [f32; 4] = img.get_pixel(sx as u32, sy as u32).0;
+                    let sample: [f32; 4] = if all_opaque {
+                        px
+                    } else {
+                        [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]]
+                    };
                     for c in 0..4 {
                         best[c] = if dilate {
-                            best[c].max(px[c])
+                            best[c].max(sample[c])
                         } else {
-                            best[c].min(px[c])
+                            best[c].min(sample[c])
                         };
                     }
                 }
             }
-            out.put_pixel(x as u32, y as u32, Rgba(best));
+            let res: [f32; 4] = if all_opaque {
+                [best[0], best[1], best[2], 1.0]
+            } else if best[3] <= 1.0e-6 {
+                [0.0; 4]
+            } else {
+                [
+                    best[0] / best[3],
+                    best[1] / best[3],
+                    best[2] / best[3],
+                    best[3].clamp(0.0, 1.0),
+                ]
+            };
+            out.put_pixel(x as u32, y as u32, Rgba(res));
         }
     }
     out
@@ -434,6 +452,50 @@ fn minimum_and_maximum_filters_match_brute_force_rect_oracle_and_smart_v4() {
     let mut bad: Document = Document::new(img).unwrap();
     assert!(bad.edit(Edit::MinimumFilter(65)).is_err());
     assert!(bad.edit(Edit::MaximumFilter(65)).is_err());
+}
+
+#[test]
+fn minimum_and_maximum_filters_ignore_hidden_rgb_under_transparent_pixels() {
+    let fg: [f32; 4] = [0.3, 0.05, 0.05, 1.0];
+    let hidden_cases: [[f32; 4]; 2] = [[1.0, 1.0, 1.0, 0.0], [0.1, 0.95, 0.85, 0.0]];
+    for hidden_bg in hidden_cases {
+        let img: Rgba32FImage = Rgba32FImage::from_fn(48, 48, |x: u32, y: u32| {
+            if (12..36).contains(&x) && (12..36).contains(&y) {
+                Rgba(fg)
+            } else {
+                Rgba(hidden_bg)
+            }
+        });
+        for radius in [1_u32, 2, 8] {
+            for is_max in [false, true] {
+                let mut doc: Document = Document::new(img.clone()).unwrap();
+                let edit: Edit = if is_max {
+                    Edit::MaximumFilter(radius)
+                } else {
+                    Edit::MinimumFilter(radius)
+                };
+                doc.edit(edit).unwrap();
+                let mut max_dev: f32 = 0.0;
+                let mut visible_count: usize = 0;
+                for px in doc.active_image().pixels() {
+                    assert!((0.0..=1.0).contains(&px.0[3]));
+                    if px.0[3] > 1.0e-6 {
+                        visible_count += 1;
+                        for c in 0..3 {
+                            max_dev = max_dev.max((px.0[c] - fg[c]).abs());
+                        }
+                    } else {
+                        assert_eq!(px.0, [0.0; 4]);
+                    }
+                }
+                assert!(visible_count > 0);
+                assert!(
+                    max_dev < 1.0e-5,
+                    "hidden RGB leak is_max={is_max} r={radius} bg={hidden_bg:?} max_dev={max_dev}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -1091,24 +1091,29 @@ fn smart_morph_rect(img: &Rgba32FImage, radius: u32, dilate: bool) -> Rgba32FIma
     let h_usize: usize = h as usize;
     let n: usize = w_usize * h_usize;
     let src: &[[f32; 4]] = img.as_raw().as_chunks::<4>().0;
+    let all_opaque: bool = src
+        .iter()
+        .all(|&p: &[f32; 4]| sanitize_smart_px(p)[3] == 1.0);
     let mut pr: Vec<f32> = vec![0.0; n];
     let mut pg: Vec<f32> = vec![0.0; n];
     let mut pb: Vec<f32> = vec![0.0; n];
-    let mut pa: Vec<f32> = vec![0.0; n];
-    let mut all_opaque: bool = true;
+    let mut pa: Vec<f32> = if all_opaque { Vec::new() } else { vec![0.0; n] };
     for (i, &p) in src.iter().enumerate() {
         let s: [f32; 4] = sanitize_smart_px(p);
-        pr[i] = s[0];
-        pg[i] = s[1];
-        pb[i] = s[2];
-        pa[i] = s[3];
-        if s[3] < 1.0 {
-            all_opaque = false;
+        if all_opaque {
+            pr[i] = s[0];
+            pg[i] = s[1];
+            pb[i] = s[2];
+        } else {
+            let a: f64 = f64::from(s[3]);
+            pr[i] = saturate_f64_to_f32(f64::from(s[0]) * a);
+            pg[i] = saturate_f64_to_f32(f64::from(s[1]) * a);
+            pb[i] = saturate_f64_to_f32(f64::from(s[2]) * a);
+            pa[i] = s[3];
         }
     }
     let r: usize = radius as usize;
-    let alpha_in: Vec<f32> = if all_opaque { Vec::new() } else { pa };
-    let mut morphed: Vec<Vec<f32>> = [pr, pg, pb, alpha_in]
+    let mut morphed: Vec<Vec<f32>> = [pr, pg, pb, pa]
         .into_par_iter()
         .map(|plane: Vec<f32>| {
             if plane.is_empty() {
@@ -1131,12 +1136,22 @@ fn smart_morph_rect(img: &Rgba32FImage, radius: u32, dilate: bool) -> Rgba32FIma
         .par_iter_mut()
         .enumerate()
         .for_each(|(i, dst): (usize, &mut [f32; 4])| {
-            let a_val: f32 = if all_opaque {
-                1.0
+            if all_opaque {
+                *dst = [mr[i], mg[i], mb[i], 1.0];
             } else {
-                ma[i].clamp(0.0, 1.0)
-            };
-            *dst = [mr[i], mg[i], mb[i], a_val];
+                let raw_a: f64 = f64::from(ma[i]);
+                if !raw_a.is_finite() || raw_a <= 1.0e-6 {
+                    *dst = [0.0; 4];
+                } else {
+                    let inv_a: f64 = 1.0 / raw_a;
+                    *dst = [
+                        saturate_f64_to_f32(f64::from(mr[i]) * inv_a),
+                        saturate_f64_to_f32(f64::from(mg[i]) * inv_a),
+                        saturate_f64_to_f32(f64::from(mb[i]) * inv_a),
+                        raw_a.clamp(0.0, 1.0) as f32,
+                    ];
+                }
+            }
         });
     out
 }
