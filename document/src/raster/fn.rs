@@ -266,6 +266,7 @@ fn preview_value(sample: f32, before: f32, after: f32, weight: f32) -> f32 {
 /// - `&Rgba32FImage` - Raw proxy.
 /// - `&Rgba32FImage` - Filter response measured on the proxy.
 /// - `Option<&[f32]>` - Original soft selection in source coordinates.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -275,11 +276,13 @@ pub(crate) fn reduce_filtered_layer(
     before: &Rgba32FImage,
     after: &Rgba32FImage,
     selection: Option<&[f32]>,
+    doc_id: u64,
 ) -> Rgba32FImage {
     let curves: Option<[Tone; 4]> = layer.tone_table();
     reduce_layer(
         layer,
         before.dimensions(),
+        doc_id,
         |pixel: usize, i: usize, raw: &[f32]| {
             let weight: f32 = selection.map_or(1.0, |values: &[f32]| values[i]);
             let mut adjusted: [f32; 3] = [0.0; 3];
@@ -302,18 +305,24 @@ pub(crate) fn reduce_filtered_layer(
 ///
 /// - `&Layer` - Layer to reduce, including its optional mask.
 /// - `(u32, u32)` - Display dimensions.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 /// - `F` - Per-sample mapping given target index, source index and straight RGB.
 ///
 /// # Returns
 ///
 /// - `Rgba32FImage` - Reduced straight-alpha samples.
-pub(crate) fn reduce_layer<F>(layer: &Layer, target: (u32, u32), map: F) -> Rgba32FImage
+pub(crate) fn reduce_layer<F>(
+    layer: &Layer,
+    target: (u32, u32),
+    doc_id: u64,
+    map: F,
+) -> Rgba32FImage
 where
     F: Fn(usize, usize, &[f32]) -> [f32; 3] + Sync,
 {
     let source: (u32, u32) = layer.get_image().dimensions();
     let area: f64 = f64::from(source.0) * f64::from(source.1);
-    let mask_owned: Option<Vec<f32>> = layer.effective_mask_plane(source);
+    let mask_owned: Option<Vec<f32>> = layer.effective_mask_plane_for_doc(doc_id, source);
     let mask: Option<&[f32]> = mask_owned.as_deref();
     let raw: &[f32] = layer.get_image().as_raw();
     let mut output: Rgba32FImage = Rgba32FImage::new(target.0, target.1);

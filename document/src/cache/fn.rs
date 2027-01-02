@@ -209,6 +209,55 @@ fn evict_oldest_for_doc(cache: &ShardedRenderCache, shard: &mut CacheShard, doc_
     false
 }
 
+/// Drains every cached entry across all 16 shards as evictions when the global budget reaches zero.
+///
+/// # Arguments
+///
+/// - `&ShardedRenderCache` - Global sharded cache.
+fn drain_all_cached_entries_as_evictions(cache: &ShardedRenderCache) {
+    for shard_lock in &cache.shards {
+        if let Ok(mut shard) = shard_lock.lock() {
+            let drained_bytes: usize = shard.shard_bytes;
+            let drained_entries: usize = shard.shard_entries;
+            let mut drained_active: usize = 0;
+            for st in shard.doc_stats.values_mut() {
+                if st.bytes > 0 {
+                    drained_active = drained_active.saturating_add(1);
+                }
+                st.bytes = 0;
+                st.entries = 0;
+            }
+            shard.vector_masks.clear();
+            shard.feathered_masks.clear();
+            shard.shapes.clear();
+            shard.texts.clear();
+            shard.smarts.clear();
+            shard.style_halos.clear();
+            shard.composites.clear();
+            shard.shard_bytes = 0;
+            shard.shard_entries = 0;
+            if drained_bytes > 0 {
+                cache
+                    .global_bytes
+                    .fetch_sub(drained_bytes, Ordering::Relaxed);
+            }
+            if drained_entries > 0 {
+                cache
+                    .global_entries
+                    .fetch_sub(drained_entries, Ordering::Relaxed);
+                cache
+                    .global_evictions
+                    .fetch_add(drained_entries as u64, Ordering::Relaxed);
+            }
+            if drained_active > 0 {
+                cache
+                    .active_docs
+                    .fetch_sub(drained_active, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Evicts oldest entries from the globally largest consuming documents until total footprint fits the budget.
 ///
 /// Implements work-conserving max-min water-filling fairness across all 16 shards while acquiring at most
@@ -219,48 +268,100 @@ fn evict_oldest_for_doc(cache: &ShardedRenderCache, shard: &mut CacheShard, doc_
 /// - `&ShardedRenderCache` - Global sharded cache.
 /// - `Option<u64>` - Document identifier preferred as tie-breaker when multiple documents share the maximum footprint.
 fn evict_over_quota_globally(cache: &ShardedRenderCache, prefer_doc_id: Option<u64>) {
-    let mut steps: usize = 0;
-    while steps < 4096 {
-        steps += 1;
+    let mut consecutive_misses: usize = 0;
+    loop {
         let budget: usize = cache.budget_bytes.load(Ordering::Relaxed);
+        if budget == 0 {
+            drain_all_cached_entries_as_evictions(cache);
+            return;
+        }
         if cache.global_bytes.load(Ordering::Relaxed) <= budget {
             return;
         }
-        let mut victim: Option<(usize, u64, usize)> = None;
-        for (s_idx, shard_lock) in cache.shards.iter().enumerate() {
+        let mut max_bytes: usize = 0;
+        let mut max_count: usize = 0;
+        let mut second_max_bytes: usize = 0;
+        for shard_lock in &cache.shards {
             if let Ok(shard) = shard_lock.lock() {
-                for (&id, st) in &shard.doc_stats {
-                    if st.bytes == 0 {
-                        continue;
-                    }
-                    let replace: bool = match victim {
-                        None => true,
-                        Some((_, _, best_bytes)) if st.bytes > best_bytes => true,
-                        Some((_, _, best_bytes))
-                            if st.bytes == best_bytes && prefer_doc_id == Some(id) =>
-                        {
-                            true
-                        }
-                        _ => false,
-                    };
-                    if replace {
-                        victim = Some((s_idx, id, st.bytes));
+                for st in shard.doc_stats.values() {
+                    if st.bytes > max_bytes {
+                        second_max_bytes = max_bytes;
+                        max_bytes = st.bytes;
+                        max_count = 1;
+                    } else if st.bytes == max_bytes && max_bytes > 0 {
+                        max_count = max_count.saturating_add(1);
+                    } else if st.bytes < max_bytes && st.bytes > second_max_bytes {
+                        second_max_bytes = st.bytes;
                     }
                 }
             }
         }
-        let Some((s_idx, target_id, _)) = victim else {
+        if max_bytes == 0 {
             return;
+        }
+        let target_floor: usize = if max_count > 1 {
+            max_bytes.saturating_sub(1)
+        } else {
+            second_max_bytes
         };
-        let evicted: bool =
-            cache.shards[s_idx]
-                .lock()
-                .ok()
-                .is_some_and(|mut shard: MutexGuard<'_, CacheShard>| {
-                    evict_oldest_for_doc(cache, &mut shard, target_id)
-                });
-        if !evicted {
-            return;
+        let start_shard: usize = prefer_doc_id.map_or(0, shard_index);
+        let mut evicted_any: bool = false;
+        for offset in 0..RENDER_CACHE_SHARDS {
+            let cur_budget: usize = cache.budget_bytes.load(Ordering::Relaxed);
+            if cur_budget == 0 {
+                drain_all_cached_entries_as_evictions(cache);
+                return;
+            }
+            if cache.global_bytes.load(Ordering::Relaxed) <= cur_budget {
+                return;
+            }
+            let s_idx: usize = (start_shard + offset) & (RENDER_CACHE_SHARDS - 1);
+            if let Ok(mut shard) = cache.shards[s_idx].lock() {
+                let mut victims: Vec<u64> = shard
+                    .doc_stats
+                    .iter()
+                    .filter_map(|(&id, st): (&u64, &DocCacheStats)| {
+                        (st.bytes >= max_bytes).then_some(id)
+                    })
+                    .collect();
+                if let Some(pref) = prefer_doc_id
+                    && let Some(pos) = victims.iter().position(|&id: &u64| id == pref)
+                {
+                    victims.swap(0, pos);
+                }
+                for id in victims {
+                    let mut doc_evicted: bool = false;
+                    while cache.global_bytes.load(Ordering::Relaxed)
+                        > cache.budget_bytes.load(Ordering::Relaxed)
+                    {
+                        let cur_doc_bytes: usize = shard
+                            .doc_stats
+                            .get(&id)
+                            .map_or(0, |st: &DocCacheStats| st.bytes);
+                        if cur_doc_bytes == 0 || (doc_evicted && cur_doc_bytes <= target_floor) {
+                            break;
+                        }
+                        if !evict_oldest_for_doc(cache, &mut shard, id) {
+                            break;
+                        }
+                        doc_evicted = true;
+                        evicted_any = true;
+                    }
+                    if cache.global_bytes.load(Ordering::Relaxed)
+                        <= cache.budget_bytes.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        if evicted_any {
+            consecutive_misses = 0;
+        } else {
+            consecutive_misses += 1;
+            if consecutive_misses >= RENDER_CACHE_SHARDS {
+                return;
+            }
         }
     }
 }

@@ -1395,6 +1395,59 @@ impl Layer {
         }
     }
 
+    /// Compute the effective full-canvas mask plane using the sharded render cache partition for `doc_id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Owning document identifier.
+    /// - `(u32, u32)` - Layer dimensions `(width, height)`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<f32>>` - Effective mask weights when an enabled mask exists.
+    pub(crate) fn effective_mask_plane_for_doc(
+        &self,
+        doc_id: u64,
+        dims: (u32, u32),
+    ) -> Option<Vec<f32>> {
+        let raster_plane: Option<Vec<f32>> = self
+            .mask
+            .as_ref()
+            .filter(|_: &&Arc<[f32]>| self.get_mask_enabled())
+            .map(|raw_arc: &Arc<[f32]>| {
+                let feather: f32 = self.get_mask_feather();
+                let density: f32 = self.get_mask_density();
+                let mut plane: Vec<f32> = if feather > 0.0 {
+                    cached_feathered_mask(doc_id, raw_arc, dims, feather).to_vec()
+                } else {
+                    raw_arc.to_vec()
+                };
+                if density != 1.0 {
+                    plane
+                        .par_iter_mut()
+                        .for_each(|v: &mut f32| *v = apply_mask_density(*v, density));
+                }
+                plane
+            });
+        let vec_plane: Option<Vec<f32>> = self
+            .get_vector_mask()
+            .filter(|vm: &&VectorMask| vm.get_enabled())
+            .map(|vm: &VectorMask| cached_vector_mask(doc_id, vm, dims).to_vec());
+        match (raster_plane, vec_plane) {
+            (None, None) => None,
+            (Some(r), None) => Some(r),
+            (None, Some(v)) => Some(v),
+            (Some(mut r), Some(v)) => {
+                r.par_iter_mut()
+                    .zip(v.par_iter())
+                    .for_each(|(dst, &vm): (&mut f32, &f32)| {
+                        *dst *= vm;
+                    });
+                Some(r)
+            }
+        }
+    }
+
     /// Returns the layer name without cloning it.
     ///
     /// # Returns
@@ -1571,15 +1624,6 @@ impl Slice {
 
 /// Validates and mutates individual document snapshots.
 impl State {
-    /// Render all visible layers including hierarchical groups, non-destructive adjustments, layer styles, and 27 blend modes.
-    ///
-    /// # Returns
-    ///
-    /// - `Rgba32FImage` - Rendered straight-alpha linear HDR image.
-    pub(crate) fn render_all(&self) -> Rgba32FImage {
-        self.render_all_for_doc(SHARED_ANON_DOC_ID)
-    }
-
     /// Render all visible layers using the sharded render cache partition owned by `doc_id`.
     ///
     /// # Arguments
@@ -2146,35 +2190,44 @@ impl State {
                 self.get_mut_layers()[active].set_group_id(group_id);
             }
             Edit::SpotHeal(center, radius, hardness) => {
-                apply_spot_heal(self, center, radius, hardness)?
+                apply_spot_heal(self, doc_id, center, radius, hardness)?
             }
             Edit::HealBrush(source, path, radius, hardness, strength, sample_all) => {
-                apply_heal_brush(self, source, &path, radius, hardness, strength, sample_all)?
+                apply_heal_brush(
+                    self,
+                    doc_id,
+                    source,
+                    &path,
+                    (radius, hardness, strength),
+                    sample_all,
+                )?
             }
             Edit::RetouchStroke(points, radius, hardness, flow, color, brush) => {
                 apply_retouch_stroke(self, &points, radius, hardness, flow, color, brush)?
             }
             Edit::CloneStampAll(source, path, radius, hardness, opacity) => {
-                apply_clone_stamp_composite(self, source, &path, radius, hardness, opacity)?
+                apply_clone_stamp_composite(self, source, &path, radius, hardness, opacity, doc_id)?
             }
             Edit::FreeTransform(translate, scale, rotate_deg, skew_deg, filter) => {
-                apply_free_transform(self, translate, scale, rotate_deg, skew_deg, filter)?
+                apply_free_transform(self, translate, scale, rotate_deg, skew_deg, filter, doc_id)?
             }
-            Edit::PerspectiveTransform(matrix, filter) => apply_homography(self, matrix, filter)?,
+            Edit::PerspectiveTransform(matrix, filter) => {
+                apply_homography(self, matrix, filter, doc_id)?
+            }
             Edit::Liquify(points, radius, strength, mode) => {
                 apply_liquify(self, &points, radius, strength, mode)?
             }
             Edit::CanvasSize(w, h, anchor, fill_color) => {
-                apply_canvas_size(self, w, h, anchor, fill_color)?;
+                apply_canvas_size(self, w, h, anchor, fill_color, doc_id)?;
                 self.get_mut_channels().clear();
             }
             Edit::ResizeFiltered(w, h, filter) => {
-                apply_resize_filtered(self, w, h, filter)?;
+                apply_resize_filtered(self, w, h, filter, doc_id)?;
                 self.get_mut_channels().clear();
             }
             Edit::Lasso(vertices, op) => apply_lasso(self, &vertices, op)?,
             Edit::MagicWand(seed, tolerance, contiguous, sample_all, op) => {
-                apply_magic_wand(self, seed, tolerance, contiguous, sample_all, op)?
+                apply_magic_wand(self, seed, tolerance, contiguous, sample_all, op, doc_id)?
             }
             Edit::SmoothSelection(radius) => {
                 if radius > 0 {
@@ -2348,11 +2401,11 @@ impl State {
             Edit::PatternStamp(points, preset, tw, th, pixels, scale, offset) => {
                 apply_pattern_stamp(self, &points, &preset, (tw, th), &pixels, scale, offset)?;
             }
-            Edit::EdgeDecontaminate(amount) => apply_edge_decontaminate(self, amount)?,
+            Edit::EdgeDecontaminate(amount) => apply_edge_decontaminate(self, amount, doc_id)?,
             Edit::QuickSelect(points, radius, op) => {
-                apply_quick_select(self, &points, radius, op)?;
+                apply_quick_select(self, &points, radius, op, doc_id)?;
             }
-            Edit::SelectSubject => apply_select_subject(self)?,
+            Edit::SelectSubject => apply_select_subject(self, doc_id)?,
             Edit::MeshWarp(cols, rows, control_points, filter) => {
                 apply_mesh_warp(self, cols, rows, &control_points, filter)?;
             }
@@ -2429,19 +2482,21 @@ impl State {
                 apply_save_layer_comp(self, name, comment, vis, pos, app)?;
             }
             Edit::ApplyLayerComp(name) => {
-                apply_restore_layer_comp(self, &name)?;
+                apply_restore_layer_comp(self, &name, doc_id)?;
             }
             Edit::RemoveLayerComp(name) => {
                 apply_remove_layer_comp(self, &name)?;
             }
             Edit::SelectColorRange(target_rgb, fuzziness, op) => {
-                apply_select_color_range(self, target_rgb, fuzziness, op)?;
+                apply_select_color_range(self, target_rgb, fuzziness, op, doc_id)?;
             }
             Edit::SelectLuminosityRange(low_in, low_out, high_in, high_out, op) => {
-                apply_select_luminosity_range(self, low_in, low_out, high_in, high_out, op)?;
+                apply_select_luminosity_range(
+                    self, low_in, low_out, high_in, high_out, op, doc_id,
+                )?;
             }
             Edit::SelectFocusArea(threshold, softness, op) => {
-                apply_select_focus_area(self, threshold, softness, op)?;
+                apply_select_focus_area(self, threshold, softness, op, doc_id)?;
             }
             Edit::HighPass(radius) => {
                 apply_commercial_filter(self, &SmartFilterKind::HighPass { radius })?;
@@ -2480,10 +2535,10 @@ impl State {
                 apply_liquify_strokes(self, &strokes, filter)?;
             }
             Edit::CloneStampStroke(strokes, cfg) => {
-                apply_clone_stamp_stroke(self, &strokes, &cfg)?;
+                apply_clone_stamp_stroke(self, &strokes, &cfg, doc_id)?;
             }
             Edit::HealingBrushStroke(strokes, cfg) => {
-                apply_healing_brush_stroke(self, &strokes, &cfg)?;
+                apply_healing_brush_stroke(self, &strokes, &cfg, doc_id)?;
             }
             Edit::GradientFillPro(opts) => {
                 apply_gradient_fill_pro(self, &opts)?;

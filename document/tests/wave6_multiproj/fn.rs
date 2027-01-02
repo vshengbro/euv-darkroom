@@ -238,6 +238,7 @@ fn memory_footprint_bytes_deduplicates_shared_arcs_and_compact_history_to_budget
 
 #[test]
 fn render_batch_parallel_and_render_region_batch_parallel_match_sequential_bit_exact() {
+    let _guard: MutexGuard<'_, ()> = CACHE_TEST_LOCK.lock().unwrap();
     let docs: Vec<Document> = (0..8_u32)
         .map(|i: u32| build_multi_layer_project(64, 48, i))
         .collect();
@@ -327,4 +328,186 @@ fn concurrent_8_project_editing_rendering_and_eviction_stress_and_benchmark() {
     println!(
         "[ps-engine w6 multiproj {w}x{h} x8] seq={seq_ms:.2}ms par_batch={par_ms:.2}ms ({speedup:.2}x) 8-thread_stress={stress_ms:.2}ms"
     );
+}
+
+#[test]
+fn all_document_edits_attribute_cache_to_doc_id_with_zero_shard0_leak() {
+    let _guard: MutexGuard<'_, ()> = CACHE_TEST_LOCK.lock().unwrap();
+    let orig_budget: usize = Document::render_cache_budget_bytes();
+    Document::set_render_cache_budget_bytes(1024 * 1024 * 1024);
+    Document::clear_render_cache();
+    let mut doc: Document = build_multi_layer_project(48, 48, 5);
+    let vm: VectorMask = VectorMask::from_path(VectorPath::rect(4.0, 4.0, 40.0, 40.0));
+    doc.edit(Edit::SetVectorMask(Some(vm))).unwrap();
+    doc.evict_render_cache();
+    doc.edit(Edit::SelectSubject).unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::MagicWand(
+        (16, 16),
+        0.25,
+        true,
+        true,
+        SelectionOp::Replace,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::SelectFocusArea(0.2, 0.2, SelectionOp::Replace))
+        .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::SelectColorRange(
+        [0.5, 0.3, 0.2],
+        0.4,
+        SelectionOp::Replace,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::SelectLuminosityRange(
+        0.1,
+        0.2,
+        0.8,
+        0.9,
+        SelectionOp::Replace,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::QuickSelect(
+        vec![(16.0, 16.0)],
+        4.0,
+        SelectionOp::Replace,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::CloneStampAll((8, 8), vec![(20, 20)], 4.0, 0.5, 1.0))
+        .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::HealBrush((8, 8), vec![(24, 24)], 4.0, 0.5, 1.0, true))
+        .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    let stamp_cfg: StampStrokeConfig =
+        StampStrokeConfig::new((8.0, 8.0), 4.0, 0.5, 1.0, 0.5, true, true);
+    doc.evict_render_cache();
+    doc.edit(Edit::CloneStampStroke(vec![vec![(20.0, 20.0)]], stamp_cfg))
+        .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::HealingBrushStroke(
+        vec![vec![(22.0, 22.0)]],
+        stamp_cfg,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::EdgeDecontaminate(0.5)).unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.edit(Edit::LayerSelection(
+        SelectionSource::Alpha,
+        SelectionOp::Replace,
+    ))
+    .unwrap();
+    doc.edit(Edit::ConvertToSmartObject).unwrap();
+    doc.edit(Edit::SaveLayerComp(
+        "Init".into(),
+        String::new(),
+        true,
+        true,
+        true,
+    ))
+    .unwrap();
+    doc.edit(Edit::Move(3, 2)).unwrap();
+    doc.evict_render_cache();
+    doc.edit(Edit::ApplyLayerComp("Init".into())).unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::FreeTransform(
+        (2.0, 1.0),
+        (1.0, 1.0),
+        5.0,
+        (0.0, 0.0),
+        ResampleFilter::Bilinear,
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::CanvasSize(
+        56,
+        56,
+        CanvasAnchor::Center,
+        [0.0, 0.0, 0.0, 1.0],
+    ))
+    .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    doc.evict_render_cache();
+    doc.edit(Edit::ResizeFiltered(48, 48, ResampleFilter::Bilinear))
+        .unwrap();
+    assert!(doc.render_cache_stats().get_doc_bytes() > 0);
+    let wait_live: Instant = Instant::now();
+    let mut live_st: RenderCacheStats = doc.render_cache_stats();
+    while (live_st.get_global_bytes() != live_st.get_doc_bytes()
+        || live_st.get_active_documents() > 1)
+        && wait_live.elapsed().as_millis() < 1_000
+    {
+        thread::yield_now();
+        live_st = doc.render_cache_stats();
+    }
+    assert_eq!(live_st.get_global_bytes(), live_st.get_doc_bytes());
+    assert!(live_st.get_active_documents() <= 1);
+    doc.evict_render_cache();
+    drop(doc);
+    let probe: Document =
+        Document::new(Rgba32FImage::from_pixel(4, 4, Rgba([0.0, 0.0, 0.0, 1.0]))).unwrap();
+    let wait_drop: Instant = Instant::now();
+    let mut after: RenderCacheStats = probe.render_cache_stats();
+    while (after.get_global_bytes() != 0
+        || after.get_global_entries() != 0
+        || after.get_active_documents() != 0)
+        && wait_drop.elapsed().as_millis() < 1_000
+    {
+        thread::yield_now();
+        after = probe.render_cache_stats();
+    }
+    assert_eq!(after.get_global_bytes(), 0);
+    assert_eq!(after.get_global_entries(), 0);
+    assert_eq!(after.get_active_documents(), 0);
+    Document::set_render_cache_budget_bytes(orig_budget);
+}
+
+#[test]
+fn set_render_cache_budget_zero_evicts_over_4500_cached_docs() {
+    let _guard: MutexGuard<'_, ()> = CACHE_TEST_LOCK.lock().unwrap();
+    let orig_budget: usize = Document::render_cache_budget_bytes();
+    Document::set_render_cache_budget_bytes(1024 * 1024 * 1024);
+    Document::clear_render_cache();
+    let tiny: Rgba32FImage = Rgba32FImage::from_pixel(4, 4, Rgba([0.2, 0.4, 0.6, 1.0]));
+    let mut docs: Vec<Document> = Vec::with_capacity(4_500);
+    for _ in 0..4_500_usize {
+        let d: Document = Document::new(tiny.clone()).unwrap();
+        let _: Rgba32FImage = d.render();
+        docs.push(d);
+    }
+    let before: RenderCacheStats = docs[0].render_cache_stats();
+    assert!(before.get_global_entries() >= 4_500);
+    assert!(before.get_active_documents() >= 4_500);
+    assert!(before.get_global_bytes() >= 4_500 * 4 * 4 * 16);
+    let small_cap: usize = 10 * 4 * 4 * 16;
+    Document::set_render_cache_budget_bytes(small_cap);
+    let mid: RenderCacheStats = docs[0].render_cache_stats();
+    assert!(mid.get_global_bytes() <= small_cap);
+    assert!(mid.get_global_entries() <= 10);
+    assert!(mid.get_active_documents() <= 10);
+    assert!(mid.get_global_evictions() >= 4_490);
+    Document::set_render_cache_budget_bytes(0);
+    let after: RenderCacheStats = docs[0].render_cache_stats();
+    assert_eq!(after.get_global_bytes(), 0);
+    assert_eq!(after.get_global_entries(), 0);
+    assert_eq!(after.get_active_documents(), 0);
+    assert!(after.get_global_evictions() >= 4_500);
+    drop(docs);
+    Document::set_render_cache_budget_bytes(orig_budget);
 }

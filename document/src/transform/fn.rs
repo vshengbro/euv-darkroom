@@ -10,6 +10,7 @@ use super::*;
 /// - `f64` - Clockwise rotation angle in degrees.
 /// - `(f64, f64)` - Horizontal and vertical skew angles in degrees.
 /// - `ResampleFilter` - Reconstruction kernel.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -21,6 +22,7 @@ pub(crate) fn apply_free_transform(
     rotate_deg: f64,
     skew_deg: (f64, f64),
     filter: ResampleFilter,
+    doc_id: u64,
 ) -> Result<(), String> {
     if !translate.0.is_finite()
         || !translate.1.is_finite()
@@ -38,7 +40,7 @@ pub(crate) fn apply_free_transform(
     let pivot: (f64, f64) = (f64::from(w) * 0.5, f64::from(h) * 0.5);
     let mat: [[f64; 3]; 3] =
         Resampler::affine_matrix(pivot, translate, scale, rotate_deg, skew_deg);
-    apply_homography(state, mat, filter)
+    apply_homography(state, mat, filter, doc_id)
 }
 
 /// Apply an arbitrary 3x3 projective homography to the active layer and its optional mask.
@@ -48,6 +50,7 @@ pub(crate) fn apply_free_transform(
 /// - `&mut State` - Target document state.
 /// - `[[f64; 3]; 3]` - Forward projective homography matrix.
 /// - `ResampleFilter` - Reconstruction kernel.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -56,6 +59,7 @@ pub(crate) fn apply_homography(
     state: &mut State,
     forward: [[f64; 3]; 3],
     filter: ResampleFilter,
+    doc_id: u64,
 ) -> Result<(), String> {
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
@@ -67,7 +71,7 @@ pub(crate) fn apply_homography(
             let combined: [[f64; 3]; 3] = mat3_mul(forward, smart.get_transform());
             smart.set_transform(combined);
             smart.set_resample_filter(filter);
-            smart.render_to_canvas((w, h))?
+            smart.render_to_canvas_for_doc(doc_id, (w, h))?
         } else {
             Resampler::warp_homography(
                 state.get_layers()[active].source_image(),
@@ -1044,6 +1048,7 @@ pub(crate) fn apply_liquify_strokes(
 /// - `u32` - New canvas height.
 /// - `CanvasAnchor` - Anchor alignment for existing pixels.
 /// - `[f32; 4]` - Fill color for newly revealed areas on the bottom layer (transparent for upper layers).
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -1054,6 +1059,7 @@ pub(crate) fn apply_canvas_size(
     new_h: u32,
     anchor: CanvasAnchor,
     fill: [f32; 4],
+    doc_id: u64,
 ) -> Result<(), String> {
     validate_color(fill)?;
     if new_w == 0 || new_h == 0 || u64::from(new_w) * u64::from(new_h) > MAX_PIXELS {
@@ -1088,7 +1094,7 @@ pub(crate) fn apply_canvas_size(
         let out: Rgba32FImage = if let Some(smart) = layer.smart_object.as_mut() {
             let combined: [[f64; 3]; 3] = mat3_mul(shift_mat, smart.get_transform());
             smart.set_transform(combined);
-            smart.render_to_canvas((new_w, new_h))?
+            smart.render_to_canvas_for_doc(doc_id, (new_w, new_h))?
         } else {
             let bg: Rgba<f32> = if layer_idx == 0 {
                 Rgba(fill)
@@ -1164,6 +1170,7 @@ pub(crate) fn apply_canvas_size(
 /// - `u32` - Target width.
 /// - `u32` - Target height.
 /// - `ResampleFilter` - Reconstruction filter kernel.
+/// - `u64` - Owning document identifier for sharded cache lookups.
 ///
 /// # Returns
 ///
@@ -1173,6 +1180,7 @@ pub(crate) fn apply_resize_filtered(
     width: u32,
     height: u32,
     filter: ResampleFilter,
+    doc_id: u64,
 ) -> Result<(), String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ERROR_CANVAS_SIZE.to_owned());
@@ -1190,7 +1198,7 @@ pub(crate) fn apply_resize_filtered(
             let combined: [[f64; 3]; 3] = mat3_mul(scale_mat, smart.get_transform());
             smart.set_transform(combined);
             smart.set_resample_filter(filter);
-            smart.render_to_canvas((width, height))?
+            smart.render_to_canvas_for_doc(doc_id, (width, height))?
         } else {
             Resampler::resize(layer.source_image(), width, height, filter)?
         };
