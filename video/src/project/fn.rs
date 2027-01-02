@@ -1,5 +1,29 @@
 use super::*;
 
+/// Returns the default opaque black stroke color for serde backwards compatibility.
+///
+/// # Returns
+/// - `[f32; 4]` - Opaque black RGBA color.
+pub(crate) fn default_stroke_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+/// Returns the default multi-line text line-height multiplier for serde compatibility.
+///
+/// # Returns
+/// - `f32` - Default line height (`1.25`).
+pub(crate) fn default_line_height() -> f32 {
+    1.25
+}
+
+/// Returns the default normalized wrapping width fraction for serde compatibility.
+///
+/// # Returns
+/// - `f32` - Default max width fraction (`0.9`).
+pub(crate) fn default_max_width_frac() -> f32 {
+    0.9
+}
+
 /// Parses a legacy `.dcut` key=value project file into a modern [`TimelineProject`].
 ///
 /// # Arguments

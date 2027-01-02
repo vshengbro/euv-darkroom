@@ -1,5 +1,79 @@
 use super::*;
 
+/// Evaluates cubic Bezier, smoothstep, linear or step-hold easing for normalized progress `raw_t`.
+///
+/// # Arguments
+/// - `KeyframeInterp` - Selected interpolation curve.
+/// - `f32` - Normalized segment progress in `0..=1`.
+///
+/// # Returns
+/// - `f32` - Eased blend weight (exact `0.0` at `0.0` and `1.0` at `1.0` for continuous curves).
+pub(crate) fn eval_keyframe_easing(interp: KeyframeInterp, raw_t: f32) -> f32 {
+    let x: f32 = raw_t.clamp(0.0, 1.0);
+    match interp {
+        KeyframeInterp::Hold => 0.0,
+        KeyframeInterp::Linear => x,
+        KeyframeInterp::Smooth => {
+            if x <= 0.0 {
+                return 0.0;
+            }
+            if x >= 1.0 {
+                return 1.0;
+            }
+            x * x * (3.0 - 2.0 * x)
+        }
+        KeyframeInterp::Bezier {
+            out_x,
+            out_y,
+            in_x,
+            in_y,
+        } => {
+            if x <= 0.0 {
+                return 0.0;
+            }
+            if x >= 1.0 {
+                return 1.0;
+            }
+            let x1: f64 = f64::from(out_x.clamp(0.0, 1.0));
+            let y1: f64 = f64::from(out_y);
+            let x2: f64 = f64::from(in_x.clamp(0.0, 1.0));
+            let y2: f64 = f64::from(in_y);
+            let target_x: f64 = f64::from(x);
+            let cx: f64 = 3.0 * x1;
+            let bx: f64 = 3.0 * (x2 - x1) - cx;
+            let ax: f64 = 1.0 - cx - bx;
+            let cy: f64 = 3.0 * y1;
+            let by: f64 = 3.0 * (y2 - y1) - cy;
+            let ay: f64 = 1.0 - cy - by;
+            let mut lo: f64 = 0.0;
+            let mut hi: f64 = 1.0;
+            let mut u: f64 = target_x;
+            for _ in 0..8usize {
+                let xu: f64 = ((ax * u + bx) * u + cx) * u;
+                let err: f64 = xu - target_x;
+                if err.abs() < 1.0e-7 {
+                    break;
+                }
+                if err < 0.0 {
+                    lo = u;
+                } else {
+                    hi = u;
+                }
+                let dx: f64 = (3.0 * ax * u + 2.0 * bx) * u + cx;
+                if dx.abs() > 1.0e-6 {
+                    let next: f64 = u - err / dx;
+                    if next > lo && next < hi {
+                        u = next;
+                        continue;
+                    }
+                }
+                u = 0.5 * (lo + hi);
+            }
+            (((ay * u + by) * u + cy) * u) as f32
+        }
+    }
+}
+
 /// Interpolates a sorted slice of [`MaskKeyframe`]s at `time_sec`.
 ///
 /// # Arguments
@@ -25,11 +99,7 @@ pub(crate) fn sample_mask_keyframe(keys: &[MaskKeyframe], time_sec: f64) -> Mask
         if time_sec >= a.get_time_sec() && time_sec <= b.get_time_sec() {
             let span: f64 = (b.get_time_sec() - a.get_time_sec()).max(1.0e-9);
             let raw_t: f32 = ((time_sec - a.get_time_sec()) / span).clamp(0.0, 1.0) as f32;
-            let t: f32 = match a.get_interp() {
-                KeyframeInterp::Hold => 0.0,
-                KeyframeInterp::Linear => raw_t,
-                KeyframeInterp::Smooth => raw_t * raw_t * (3.0 - 2.0 * raw_t),
-            };
+            let t: f32 = a.get_interp().evaluate(raw_t);
             return MaskKeyframe {
                 time_sec,
                 tx: lerp(a.get_tx(), b.get_tx(), t),

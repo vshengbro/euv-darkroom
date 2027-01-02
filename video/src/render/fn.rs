@@ -1,13 +1,13 @@
 use super::*;
 
-/// Renders the composited multi-track RGBA32F timeline frame at `time_sec`.
+/// Renders the composited multi-track RGBA32F timeline frame at `time_sec`, including animated keyframes, retiming and subtitles.
 ///
 /// # Arguments
-/// - `&mut VideoSession` - Session holding timeline project, memory bank and LRU cache.
+/// - `&mut VideoSession` - Session holding timeline project, memory bank, streaming pipes and LRU cache.
 /// - `f64` - Timeline timestamp in seconds.
 ///
 /// # Returns
-/// `Result<Rgba32FImage, String>` - Rendered linear straight-alpha RGBA32F frame.
+/// - `Result<Rgba32FImage, String>` - Rendered linear straight-alpha RGBA32F frame.
 pub(crate) fn render_timeline_frame(
     session: &mut VideoSession,
     time_sec: f64,
@@ -19,6 +19,7 @@ pub(crate) fn render_timeline_frame(
     let height: u32 = session.get_project().get_height();
     let fps: f64 = session.get_project().get_fps();
     let tracks: Vec<VideoTrack> = session.get_project().get_video_tracks().clone();
+    let subtitle_tracks: Vec<SubtitleTrack> = session.get_project().get_subtitle_tracks().clone();
     let mut canvas: Rgba32FImage =
         Rgba32FImage::from_pixel(width, height, Rgba([0.0, 0.0, 0.0, 1.0]));
     for track in &tracks {
@@ -28,31 +29,35 @@ pub(crate) fn render_timeline_frame(
         let track_opacity: f32 = track.get_opacity().clamp(0.0, 1.0);
         if track.get_adjustment_track() {
             for clip in track.get_clips() {
-                if clip.source_time_at(time_sec).is_some() && !clip.get_grade().is_neutral() {
-                    let cached_lut: Option<Arc<CubeLut>> =
-                        resolve_cached_lut(session, clip.get_grade().lut_cube());
-                    let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
-                        &canvas,
-                        clip.get_grade(),
-                        None,
-                        None,
-                        cached_lut.as_deref(),
-                    );
-                    let mask_weights: Option<Vec<f32>> =
-                        combine_masks(clip.get_masks(), &mut graded, time_sec, false);
-                    let eff_op: f32 = (clip.get_opacity() * track_opacity).clamp(0.0, 1.0);
-                    let adj_blend: BlendMode = if clip.get_blend() != BlendMode::Normal {
-                        clip.get_blend()
-                    } else {
-                        track.get_blend()
-                    };
-                    blend_masked_grade(
-                        &mut canvas,
-                        &graded,
-                        mask_weights.as_deref(),
-                        eff_op,
-                        adj_blend,
-                    );
+                if clip.source_time_at(time_sec).is_some() {
+                    let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
+                    if !eff_grade.is_neutral() {
+                        let cached_lut: Option<Arc<CubeLut>> =
+                            resolve_cached_lut(session, eff_grade.lut_cube());
+                        let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
+                            &canvas,
+                            &eff_grade,
+                            None,
+                            None,
+                            cached_lut.as_deref(),
+                        );
+                        let mask_weights: Option<Vec<f32>> =
+                            combine_masks(clip.get_masks(), &mut graded, time_sec, false);
+                        let eff_op: f32 =
+                            (clip.effective_opacity_at(time_sec) * track_opacity).clamp(0.0, 1.0);
+                        let adj_blend: BlendMode = if clip.get_blend() != BlendMode::Normal {
+                            clip.get_blend()
+                        } else {
+                            track.get_blend()
+                        };
+                        blend_masked_grade(
+                            &mut canvas,
+                            &graded,
+                            mask_weights.as_deref(),
+                            eff_op,
+                            adj_blend,
+                        );
+                    }
                 }
             }
             continue;
@@ -61,16 +66,14 @@ pub(crate) fn render_timeline_frame(
             let Some(src_time) = clip.source_time_at(time_sec) else {
                 continue;
             };
+            let eff_crop: CropRect = clip.effective_crop_at(time_sec);
+            let eff_transform: ClipTransform = clip.effective_transform_at(time_sec);
+            let eff_grade: VideoPsGrade = clip.effective_grade_at(time_sec);
             let raw_frame: Arc<Rgba32FImage> =
-                fetch_clip_frame(session, clip, src_time, width, height)?;
-            let mut placed: Rgba32FImage = crop_and_transform(
-                &raw_frame,
-                width,
-                height,
-                clip.get_crop(),
-                clip.get_transform(),
-            );
-            let temporal_strength: f32 = clip.get_grade().get_temporal_denoise();
+                fetch_retimed_clip_frame(session, clip, src_time, width, height)?;
+            let mut placed: Rgba32FImage =
+                crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform);
+            let temporal_strength: f32 = eff_grade.get_temporal_denoise();
             let (prev_frame, next_frame): (Option<Rgba32FImage>, Option<Rgba32FImage>) =
                 if temporal_strength > 0.0 {
                     let step: f64 = 1.0 / fps.max(1.0);
@@ -80,36 +83,24 @@ pub(crate) fn render_timeline_frame(
                         fetch_clip_frame(session, clip, prev_t, width, height)
                             .ok()
                             .map(|f: Arc<Rgba32FImage>| {
-                                crop_and_transform(
-                                    &f,
-                                    width,
-                                    height,
-                                    clip.get_crop(),
-                                    clip.get_transform(),
-                                )
+                                crop_and_transform(&f, width, height, eff_crop, eff_transform)
                             });
                     let n: Option<Rgba32FImage> =
                         fetch_clip_frame(session, clip, next_t, width, height)
                             .ok()
                             .map(|f: Arc<Rgba32FImage>| {
-                                crop_and_transform(
-                                    &f,
-                                    width,
-                                    height,
-                                    clip.get_crop(),
-                                    clip.get_transform(),
-                                )
+                                crop_and_transform(&f, width, height, eff_crop, eff_transform)
                             });
                     (p, n)
                 } else {
                     (None, None)
                 };
-            if !clip.get_grade().is_neutral() {
+            if !eff_grade.is_neutral() {
                 let cached_lut: Option<Arc<CubeLut>> =
-                    resolve_cached_lut(session, clip.get_grade().lut_cube());
+                    resolve_cached_lut(session, eff_grade.lut_cube());
                 let mut graded: Rgba32FImage = apply_video_ps_grade_with_lut(
                     &placed,
-                    clip.get_grade(),
+                    &eff_grade,
                     prev_frame.as_ref(),
                     next_frame.as_ref(),
                     cached_lut.as_deref(),
@@ -135,13 +126,28 @@ pub(crate) fn render_timeline_frame(
             let (trans_frame, trans_opacity): (Rgba32FImage, f32) =
                 apply_clip_transitions(placed, clip, time_sec);
             let final_opacity: f32 =
-                (clip.get_opacity() * track_opacity * trans_opacity).clamp(0.0, 1.0);
+                (clip.effective_opacity_at(time_sec) * track_opacity * trans_opacity)
+                    .clamp(0.0, 1.0);
             let blend: BlendMode = if clip.get_blend() != BlendMode::Normal {
                 clip.get_blend()
             } else {
                 track.get_blend()
             };
             composite_over(&mut canvas, &trans_frame, final_opacity, blend);
+        }
+    }
+    for sub_track in &subtitle_tracks {
+        if !sub_track.get_visible() {
+            continue;
+        }
+        for cue in sub_track.active_cues_at(time_sec) {
+            let mut style: TextStyle = cue
+                .style_override()
+                .cloned()
+                .unwrap_or_else(|| sub_track.get_style().clone());
+            style.set_text(cue.get_text().clone());
+            let overlay: Rgba32FImage = render_text_overlay(&style, width, height);
+            composite_over(&mut canvas, &overlay, 1.0, BlendMode::Normal);
         }
     }
     Ok(canvas)
@@ -155,7 +161,7 @@ pub(crate) fn render_timeline_frame(
 /// - `f64` - Timeline timestamp in seconds.
 ///
 /// # Returns
-/// `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame.
+/// - `Result<Rgba32FImage, String>` - Isolated linear RGBA32F frame.
 pub(crate) fn render_single_clip_frame(
     session: &mut VideoSession,
     clip_id: u64,
@@ -177,24 +183,17 @@ pub(crate) fn render_single_clip_frame(
     let src_time: f64 = clip
         .source_time_at(clamped_t)
         .unwrap_or_else(|| clip.get_source_in_sec());
-    let raw_frame: Arc<Rgba32FImage> = fetch_clip_frame(session, &clip, src_time, width, height)?;
-    let mut placed: Rgba32FImage = crop_and_transform(
-        &raw_frame,
-        width,
-        height,
-        clip.get_crop(),
-        clip.get_transform(),
-    );
-    if !clip.get_grade().is_neutral() {
-        let cached_lut: Option<Arc<CubeLut>> =
-            resolve_cached_lut(session, clip.get_grade().lut_cube());
-        placed = apply_video_ps_grade_with_lut(
-            &placed,
-            clip.get_grade(),
-            None,
-            None,
-            cached_lut.as_deref(),
-        );
+    let eff_crop: CropRect = clip.effective_crop_at(clamped_t);
+    let eff_transform: ClipTransform = clip.effective_transform_at(clamped_t);
+    let eff_grade: VideoPsGrade = clip.effective_grade_at(clamped_t);
+    let raw_frame: Arc<Rgba32FImage> =
+        fetch_retimed_clip_frame(session, &clip, src_time, width, height)?;
+    let mut placed: Rgba32FImage =
+        crop_and_transform(&raw_frame, width, height, eff_crop, eff_transform);
+    if !eff_grade.is_neutral() {
+        let cached_lut: Option<Arc<CubeLut>> = resolve_cached_lut(session, eff_grade.lut_cube());
+        placed =
+            apply_video_ps_grade_with_lut(&placed, &eff_grade, None, None, cached_lut.as_deref());
     }
     Ok(placed)
 }
@@ -206,7 +205,7 @@ pub(crate) fn render_single_clip_frame(
 /// - `Option<&str>` - Optional inline `.cube` text.
 ///
 /// # Returns
-/// `Option<Arc<CubeLut>>` - Parsed shared LUT table if present and valid.
+/// - `Option<Arc<CubeLut>>` - Parsed shared LUT table if present and valid.
 fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Option<Arc<CubeLut>> {
     let text: &str = cube_text?;
     if let Some(cached) = session.get_lut_cache().get(text) {
@@ -223,7 +222,380 @@ fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Op
     Some(parsed)
 }
 
-/// Fetches a raw linear source frame for one clip using the LRU cache when applicable.
+/// Fetches a clip frame honoring [`RetimingMode`] (`Nearest`, `FrameBlend`, `OpticalFlow`).
+///
+/// # Arguments
+/// - `&mut VideoSession` - Active timeline session.
+/// - `&VideoClip` - Clip being evaluated.
+/// - `f64` - Continuous source media timestamp in seconds.
+/// - `u32` - Timeline canvas width.
+/// - `u32` - Timeline canvas height.
+///
+/// # Returns
+/// - `Result<Arc<Rgba32FImage>, String>` - Raw or temporally interpolated source frame.
+fn fetch_retimed_clip_frame(
+    session: &mut VideoSession,
+    clip: &VideoClip,
+    src_time: f64,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<Arc<Rgba32FImage>, String> {
+    let mode: RetimingMode = clip.get_retiming();
+    if mode == RetimingMode::Nearest {
+        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+    }
+    let src_fps: Option<f64> = match clip.get_kind() {
+        ClipKind::MemoryFrames { fps, .. } => Some(if fps.is_finite() && *fps > 0.0 {
+            *fps
+        } else {
+            DEFAULT_FPS
+        }),
+        ClipKind::VideoFile { .. } => Some(session.get_project().get_fps().max(1.0)),
+        _ => None,
+    };
+    let Some(rate) = src_fps else {
+        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+    };
+    let exact: f64 = src_time.max(0.0) * rate;
+    let f0: f64 = exact.floor();
+    let frac: f32 = (exact - f0).clamp(0.0, 1.0) as f32;
+    if frac <= 1.0e-3 || frac >= 1.0 - 1.0e-3 {
+        return fetch_clip_frame(session, clip, src_time, canvas_w, canvas_h);
+    }
+    let t0: f64 = (f0 / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
+    let t1: f64 = ((f0 + 1.0) / rate).clamp(clip.get_source_in_sec(), clip.get_source_out_sec());
+    let frame_a: Arc<Rgba32FImage> = fetch_clip_frame(session, clip, t0, canvas_w, canvas_h)?;
+    let frame_b: Arc<Rgba32FImage> = fetch_clip_frame(session, clip, t1, canvas_w, canvas_h)?;
+    if frame_a.dimensions() != frame_b.dimensions() {
+        return Ok(frame_a);
+    }
+    let blended: Rgba32FImage = match mode {
+        RetimingMode::Nearest => return Ok(frame_a),
+        RetimingMode::FrameBlend => blend_frames_linear(&frame_a, &frame_b, frac),
+        RetimingMode::OpticalFlow => interpolate_optical_flow(&frame_a, &frame_b, frac),
+    };
+    Ok(Arc::new(blended))
+}
+
+/// Linearly blends two equal-sized frames by fractional weight `alpha` in `0..=1`.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - First bracketing frame (`alpha = 0`).
+/// - `&Rgba32FImage` - Second bracketing frame (`alpha = 1`).
+/// - `f32` - Blend fraction in `0..=1`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Linearly cross-blended frame.
+fn blend_frames_linear(a: &Rgba32FImage, b: &Rgba32FImage, alpha: f32) -> Rgba32FImage {
+    let (w, h): (u32, u32) = a.dimensions();
+    let inv: f32 = 1.0 - alpha;
+    let raw_a: &[f32] = a.as_raw();
+    let raw_b: &[f32] = b.as_raw();
+    let mut out_raw: Vec<f32> = vec![0.0; raw_a.len()];
+    out_raw
+        .par_chunks_exact_mut(4)
+        .zip(raw_a.par_chunks_exact(4).zip(raw_b.par_chunks_exact(4)))
+        .for_each(|(dst, (pa, pb)): (&mut [f32], (&[f32], &[f32]))| {
+            dst[0] = pa[0] * inv + pb[0] * alpha;
+            dst[1] = pa[1] * inv + pb[1] * alpha;
+            dst[2] = pa[2] * inv + pb[2] * alpha;
+            dst[3] = pa[3] * inv + pb[3] * alpha;
+        });
+    Rgba32FImage::from_raw(w, h, out_raw).unwrap_or_else(|| a.clone())
+}
+
+/// Extracts a parallel row-major luminance plane from an RGBA32F image.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Source linear RGBA32F frame.
+///
+/// # Returns
+/// - `Vec<f32>` - Row-major linear luminance buffer of length `width * height`.
+fn extract_luma_plane(img: &Rgba32FImage) -> Vec<f32> {
+    img.as_raw()
+        .as_chunks::<4>()
+        .0
+        .par_iter()
+        .map(|p: &[f32; 4]| ColorMath::luminance([p[0], p[1], p[2]]))
+        .collect()
+}
+
+/// Evaluates regularized Sum of Absolute Differences for one block shifted by `(dx, dy)`.
+///
+/// # Arguments
+/// - `&[f32]` - Source frame luminance plane.
+/// - `&[f32]` - Destination frame luminance plane.
+/// - `(usize, usize)` - Frame dimensions `(width, height)`.
+/// - `(usize, usize, usize, usize)` - Block bounds `(bx, by, bw, bh)`.
+/// - `(isize, isize)` - Candidate displacement `(dx, dy)`.
+///
+/// # Returns
+/// - `f32` - Normalized SAD cost with weak zero-motion preference.
+fn compute_block_sad(
+    src_luma: &[f32],
+    dst_luma: &[f32],
+    dims: (usize, usize),
+    rect: (usize, usize, usize, usize),
+    disp: (isize, isize),
+) -> f32 {
+    let (w, h): (usize, usize) = dims;
+    let (bx, by, bw, bh): (usize, usize, usize, usize) = rect;
+    let (dx, dy): (isize, isize) = disp;
+    let area: f32 = (bw * bh).max(1) as f32;
+    let mut acc: f32 = 0.0;
+    for py in 0..bh {
+        let sy: usize = by + py;
+        let ty: usize = (sy as isize + dy).clamp(0, h as isize - 1) as usize;
+        let s_row: usize = sy * w + bx;
+        let t_row: usize = ty * w;
+        for px in 0..bw {
+            let sx: usize = bx + px;
+            let tx: usize = (sx as isize + dx).clamp(0, w as isize - 1) as usize;
+            acc += (src_luma[s_row + px] - dst_luma[t_row + tx]).abs();
+        }
+    }
+    acc / area + 1.0e-4 * (dx * dx + dy * dy) as f32
+}
+
+/// Estimates per-block motion vectors from `src_luma` to `dst_luma` via SAD block matching.
+///
+/// # Arguments
+/// - `&[f32]` - Source frame luminance plane.
+/// - `&[f32]` - Destination frame luminance plane.
+/// - `usize` - Frame width in pixels.
+/// - `usize` - Frame height in pixels.
+/// - `usize` - Square block size in pixels.
+/// - `isize` - Maximum search radius in pixels along each axis.
+///
+/// # Returns
+/// - `Vec<(f32, f32, f32)>` - Per-block `(vx, vy, energy)` tuples across `(gw * gh)` blocks.
+fn estimate_block_flow(
+    src_luma: &[f32],
+    dst_luma: &[f32],
+    w: usize,
+    h: usize,
+    block: usize,
+    radius: isize,
+) -> Vec<(f32, f32, f32)> {
+    let gw: usize = w.div_ceil(block);
+    let gh: usize = h.div_ceil(block);
+    let step: isize = if radius > 10 { 2 } else { 1 };
+    (0..gw * gh)
+        .into_par_iter()
+        .map(|idx: usize| {
+            let bx: usize = (idx % gw) * block;
+            let by: usize = (idx / gw) * block;
+            let bw: usize = block.min(w - bx);
+            let bh: usize = block.min(h - by);
+            let mut mean: f32 = 0.0;
+            let mut sum_abs: f32 = 0.0;
+            let area: f32 = (bw * bh).max(1) as f32;
+            for py in 0..bh {
+                let row: usize = (by + py) * w + bx;
+                for px in 0..bw {
+                    let v: f32 = src_luma[row + px];
+                    mean += v;
+                    sum_abs += v.abs();
+                }
+            }
+            mean /= area;
+            let mut contrast: f32 = 0.0;
+            for py in 0..bh {
+                let row: usize = (by + py) * w + bx;
+                for px in 0..bw {
+                    contrast += (src_luma[row + px] - mean).abs();
+                }
+            }
+            let energy: f32 = (contrast + sum_abs * 0.25) / area;
+            let rect: (usize, usize, usize, usize) = (bx, by, bw, bh);
+            let mut best_dx: isize = 0;
+            let mut best_dy: isize = 0;
+            let mut best_cost: f32 = compute_block_sad(src_luma, dst_luma, (w, h), rect, (0, 0));
+            let mut dy: isize = -radius;
+            while dy <= radius {
+                let mut dx: isize = -radius;
+                while dx <= radius {
+                    let cost: f32 = compute_block_sad(src_luma, dst_luma, (w, h), rect, (dx, dy));
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_dx = dx;
+                        best_dy = dy;
+                    }
+                    dx += step;
+                }
+                dy += step;
+            }
+            if step > 1 {
+                let cx: isize = best_dx;
+                let cy: isize = best_dy;
+                for rdy in -1..=1isize {
+                    for rdx in -1..=1isize {
+                        let ndx: isize = (cx + rdx).clamp(-radius, radius);
+                        let ndy: isize = (cy + rdy).clamp(-radius, radius);
+                        let cost: f32 =
+                            compute_block_sad(src_luma, dst_luma, (w, h), rect, (ndx, ndy));
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_dx = ndx;
+                            best_dy = ndy;
+                        }
+                    }
+                }
+            }
+            (best_dx as f32, best_dy as f32, energy)
+        })
+        .collect()
+}
+
+/// Synthesizes an intermediate frame at fraction `alpha` using bidirectional block-matching optical flow with occlusion awareness.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Earlier bracketing frame (`alpha = 0`).
+/// - `&Rgba32FImage` - Later bracketing frame (`alpha = 1`).
+/// - `f32` - Interpolation timestamp fraction in `0..=1`.
+///
+/// # Returns
+/// - `Rgba32FImage` - Motion-compensated interpolated frame.
+fn interpolate_optical_flow(a: &Rgba32FImage, b: &Rgba32FImage, alpha: f32) -> Rgba32FImage {
+    let (w_u32, h_u32): (u32, u32) = a.dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    let block: usize = if w.max(h) >= 640 { 16 } else { 8 };
+    let radius: isize = if w.max(h) >= 640 { 16 } else { 14 };
+    let luma_a: Vec<f32> = extract_luma_plane(a);
+    let luma_b: Vec<f32> = extract_luma_plane(b);
+    let fwd_flow: Vec<(f32, f32, f32)> = estimate_block_flow(&luma_a, &luma_b, w, h, block, radius);
+    let bwd_flow: Vec<(f32, f32, f32)> = estimate_block_flow(&luma_b, &luma_a, w, h, block, radius);
+    let gw: usize = w.div_ceil(block);
+    let gh: usize = h.div_ceil(block);
+    let mut mid_vx: Vec<f32> = vec![0.0; w * h];
+    let mut mid_vy: Vec<f32> = vec![0.0; w * h];
+    let mut mid_prio: Vec<f32> = vec![-1.0; w * h];
+    let mut fwd_moving: Vec<bool> = vec![false; w * h];
+    let mut bwd_moving: Vec<bool> = vec![false; w * h];
+    for by_idx in 0..gh {
+        for bx_idx in 0..gw {
+            let (vx, vy, energy): (f32, f32, f32) = fwd_flow[by_idx * gw + bx_idx];
+            let mag: f32 = vx.hypot(vy);
+            let is_moving: bool = mag >= FLOW_MOTION_EPS;
+            let sx0: usize = bx_idx * block;
+            let sy0: usize = by_idx * block;
+            let sx1: usize = (sx0 + block).min(w);
+            let sy1: usize = (sy0 + block).min(h);
+            let prio: f32 = if is_moving {
+                10.0 + energy + mag * 0.05
+            } else {
+                energy * 0.1
+            };
+            let shift_x: isize = (alpha * vx).round() as isize;
+            let shift_y: isize = (alpha * vy).round() as isize;
+            for sy in sy0..sy1 {
+                let dy: isize = sy as isize + shift_y;
+                for sx in sx0..sx1 {
+                    if is_moving {
+                        fwd_moving[sy * w + sx] = true;
+                    }
+                    let dx: isize = sx as isize + shift_x;
+                    if dx >= 0 && dx < w as isize && dy >= 0 && dy < h as isize {
+                        let di: usize = dy as usize * w + dx as usize;
+                        if prio > mid_prio[di] {
+                            mid_prio[di] = prio;
+                            mid_vx[di] = vx;
+                            mid_vy[di] = vy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let inv_alpha: f32 = 1.0 - alpha;
+    for by_idx in 0..gh {
+        for bx_idx in 0..gw {
+            let (bvx, bvy, energy): (f32, f32, f32) = bwd_flow[by_idx * gw + bx_idx];
+            let vx: f32 = -bvx;
+            let vy: f32 = -bvy;
+            let mag: f32 = vx.hypot(vy);
+            let is_moving: bool = mag >= FLOW_MOTION_EPS;
+            let sx0: usize = bx_idx * block;
+            let sy0: usize = by_idx * block;
+            let sx1: usize = (sx0 + block).min(w);
+            let sy1: usize = (sy0 + block).min(h);
+            let prio: f32 = if is_moving {
+                10.0 + energy + mag * 0.05
+            } else {
+                energy * 0.1
+            };
+            let shift_x: isize = (inv_alpha * bvx).round() as isize;
+            let shift_y: isize = (inv_alpha * bvy).round() as isize;
+            for sy in sy0..sy1 {
+                let dy: isize = sy as isize + shift_y;
+                for sx in sx0..sx1 {
+                    if is_moving {
+                        bwd_moving[sy * w + sx] = true;
+                    }
+                    let dx: isize = sx as isize + shift_x;
+                    if dx >= 0 && dx < w as isize && dy >= 0 && dy < h as isize {
+                        let di: usize = dy as usize * w + dx as usize;
+                        if prio > mid_prio[di] {
+                            mid_prio[di] = prio;
+                            mid_vx[di] = vx;
+                            mid_vy[di] = vy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Rgba32FImage = Rgba32FImage::new(w_u32, h_u32);
+    let stride: usize = w * 4;
+    out.as_mut()
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            for x in 0..w {
+                let idx: usize = y * w + x;
+                let vx: f32 = mid_vx[idx];
+                let vy: f32 = mid_vy[idx];
+                let ax: f32 = (x as f32 - alpha * vx).clamp(0.0, (w - 1) as f32);
+                let ay: f32 = (y as f32 - alpha * vy).clamp(0.0, (h - 1) as f32);
+                let bx: f32 = (x as f32 + inv_alpha * vx).clamp(0.0, (w - 1) as f32);
+                let by: f32 = (y as f32 + inv_alpha * vy).clamp(0.0, (h - 1) as f32);
+                let sa: [f32; 4] = Resampler::sample(a, ax, ay, ResampleFilter::Bilinear, true);
+                let sb: [f32; 4] = Resampler::sample(b, bx, by, ResampleFilter::Bilinear, true);
+                let la: f32 = ColorMath::luminance([sa[0], sa[1], sa[2]]);
+                let lb: f32 = ColorMath::luminance([sb[0], sb[1], sb[2]]);
+                let pixel: [f32; 4] = if (la - lb).abs() > FLOW_OCCLUSION_DIFF
+                    && vx.hypot(vy) < FLOW_MOTION_EPS
+                {
+                    let a_moved: bool = fwd_moving[ay.round() as usize * w + ax.round() as usize];
+                    let b_moved: bool = bwd_moving[by.round() as usize * w + bx.round() as usize];
+                    if a_moved && !b_moved {
+                        sb
+                    } else if b_moved && !a_moved {
+                        sa
+                    } else {
+                        [
+                            sa[0] * inv_alpha + sb[0] * alpha,
+                            sa[1] * inv_alpha + sb[1] * alpha,
+                            sa[2] * inv_alpha + sb[2] * alpha,
+                            sa[3] * inv_alpha + sb[3] * alpha,
+                        ]
+                    }
+                } else {
+                    [
+                        sa[0] * inv_alpha + sb[0] * alpha,
+                        sa[1] * inv_alpha + sb[1] * alpha,
+                        sa[2] * inv_alpha + sb[2] * alpha,
+                        sa[3] * inv_alpha + sb[3] * alpha,
+                    ]
+                };
+                row[x * 4..x * 4 + 4].copy_from_slice(&pixel);
+            }
+        });
+    out
+}
+
+/// Fetches a raw linear source frame for one clip using the LRU cache and persistent [`StreamingDecoderPool`].
 ///
 /// # Arguments
 /// - `&mut VideoSession` - Active editing session.
@@ -233,7 +605,7 @@ fn resolve_cached_lut(session: &mut VideoSession, cube_text: Option<&str>) -> Op
 /// - `u32` - Timeline canvas height.
 ///
 /// # Returns
-/// `Result<Arc<Rgba32FImage>, String>` - Shared source RGBA32F frame.
+/// - `Result<Arc<Rgba32FImage>, String>` - Shared source RGBA32F frame.
 fn fetch_clip_frame(
     session: &mut VideoSession,
     clip: &VideoClip,
@@ -285,11 +657,13 @@ fn fetch_clip_frame(
             {
                 return Ok(cached);
             }
-            let frame: Arc<Rgba32FImage> = Arc::new(VideoIo::decode_frame_from_file(
-                path,
-                src_time,
-                Some((canvas_w, canvas_h)),
-            )?);
+            let frame: Arc<Rgba32FImage> = {
+                let mut pool: MutexGuard<'_, StreamingDecoderPool> =
+                    session.get_stream_pool().lock().unwrap_or_else(
+                        |e: PoisonError<MutexGuard<'_, StreamingDecoderPool>>| e.into_inner(),
+                    );
+                pool.decode_frame(path, src_time, fps, canvas_w, canvas_h)?
+            };
             session
                 .get_mut_frame_cache()
                 .insert(path.clone(), frame_idx, Arc::clone(&frame));
@@ -304,7 +678,7 @@ fn fetch_clip_frame(
 /// - `&str` - Path to image file.
 ///
 /// # Returns
-/// `Result<Rgba32FImage, String>` - Decoded linear RGBA32F image.
+/// - `Result<Rgba32FImage, String>` - Decoded linear RGBA32F image.
 fn load_image_clip(path: &str) -> Result<Rgba32FImage, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -333,7 +707,7 @@ fn load_image_clip(path: &str) -> Result<Rgba32FImage, String> {
 /// - `ClipTransform` - 2D translation, scale and rotation.
 ///
 /// # Returns
-/// `Rgba32FImage` - Placed frame of dimensions `(out_w, out_h)`.
+/// - `Rgba32FImage` - Placed frame of dimensions `(out_w, out_h)`.
 fn crop_and_transform(
     src: &Rgba32FImage,
     out_w: u32,
@@ -399,7 +773,7 @@ fn crop_and_transform(
 /// - `Option<&CubeLut>` - Optional pre-parsed cached LUT table.
 ///
 /// # Returns
-/// `Rgba32FImage` - Graded linear frame.
+/// - `Rgba32FImage` - Graded linear frame.
 fn apply_video_ps_grade_with_lut(
     source: &Rgba32FImage,
     grade: &VideoPsGrade,
@@ -457,7 +831,7 @@ fn apply_video_ps_grade_with_lut(
 /// - `f32` - Strength in `0..=1`.
 ///
 /// # Returns
-/// `Rgba32FImage` - Temporally denoised frame preserving moving edges and scene cuts.
+/// - `Rgba32FImage` - Temporally denoised frame preserving moving edges and scene cuts.
 fn apply_temporal_denoise(
     curr: &Rgba32FImage,
     prev: Option<&Rgba32FImage>,
@@ -510,7 +884,7 @@ fn apply_temporal_denoise(
 /// - `usize` - Blur radius in pixels.
 ///
 /// # Returns
-/// `Rgba32FImage` - Blurred image.
+/// - `Rgba32FImage` - Blurred image.
 fn apply_rgba_box_blur(src: &Rgba32FImage, radius: usize) -> Rgba32FImage {
     let (w_u32, h_u32): (u32, u32) = src.dimensions();
     let w: usize = w_u32 as usize;
@@ -577,7 +951,7 @@ fn apply_rgba_box_blur(src: &Rgba32FImage, radius: usize) -> Rgba32FImage {
 /// - `u32` - Mosaic block size in pixels.
 ///
 /// # Returns
-/// `Rgba32FImage` - Pixelated frame.
+/// - `Rgba32FImage` - Pixelated frame.
 fn apply_pixelate(src: &Rgba32FImage, block: u32) -> Rgba32FImage {
     let (w, h): (u32, u32) = src.dimensions();
     let step: u32 = block.clamp(2, 128);
@@ -603,7 +977,7 @@ fn apply_pixelate(src: &Rgba32FImage, block: u32) -> Rgba32FImage {
 /// - `f32` - Glitch intensity in `0..=1`.
 ///
 /// # Returns
-/// `Rgba32FImage` - Glitch-stylized frame.
+/// - `Rgba32FImage` - Glitch-stylized frame.
 fn apply_glitch(src: &Rgba32FImage, amount: f32) -> Rgba32FImage {
     let (w, h): (u32, u32) = src.dimensions();
     let shift: i32 = (amount.clamp(0.0, 1.0) * (w as f32 * 0.03).max(2.0)).round() as i32;
@@ -636,7 +1010,7 @@ fn apply_glitch(src: &Rgba32FImage, amount: f32) -> Rgba32FImage {
 /// - `bool` - Filter for alpha-cutting vs effect-scoping masks.
 ///
 /// # Returns
-/// `Option<Vec<f32>>` - Combined coverage plane if any matching masks exist.
+/// - `Option<Vec<f32>>` - Combined coverage plane if any matching masks exist.
 fn combine_masks(
     masks: &[VideoMask],
     frame: &mut Rgba32FImage,
@@ -712,7 +1086,7 @@ fn blend_masked_grade(
 /// - `f64` - Timeline timestamp in seconds.
 ///
 /// # Returns
-/// `(Rgba32FImage, f32)` - Transition-modified frame and alpha multiplier.
+/// - `(Rgba32FImage, f32)` - Transition-modified frame and alpha multiplier.
 fn apply_clip_transitions(
     mut frame: Rgba32FImage,
     clip: &VideoClip,
@@ -752,7 +1126,7 @@ fn apply_clip_transitions(
 /// - `f32` - Visibility progress in `0..=1`.
 ///
 /// # Returns
-/// `(Rgba32FImage, f32)` - Transformed frame and global opacity multiplier.
+/// - `(Rgba32FImage, f32)` - Transformed frame and global opacity multiplier.
 fn apply_single_transition(
     mut frame: Rgba32FImage,
     kind: TransitionKind,
@@ -853,6 +1227,38 @@ fn composite_over(canvas: &mut Rgba32FImage, layer: &Rgba32FImage, opacity: f32,
     let width: usize = canvas.width() as usize;
     let dst: &mut [[f32; 4]] = canvas.as_mut().as_chunks_mut::<4>().0;
     let src: &[[f32; 4]] = layer.as_raw().as_chunks::<4>().0;
+    if blend == BlendMode::Normal {
+        let row_px: usize = width.max(1);
+        dst.par_chunks_mut(row_px)
+            .zip(src.par_chunks(row_px))
+            .for_each(|(d_row, s_row): (&mut [[f32; 4]], &[[f32; 4]])| {
+                for (d, s_raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    let sa: f32 = (s_raw[3] * opacity).clamp(0.0, 1.0);
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    if sa >= 1.0 - 1.0e-6 {
+                        *d = [s_raw[0], s_raw[1], s_raw[2], 1.0];
+                        continue;
+                    }
+                    let da: f32 = d[3].clamp(0.0, 1.0);
+                    let out_a: f32 = sa + da * (1.0 - sa);
+                    if out_a <= 1.0e-6 {
+                        *d = [0.0; 4];
+                    } else {
+                        let inv_out: f32 = 1.0 / out_a;
+                        let w_dst: f32 = da * (1.0 - sa);
+                        *d = [
+                            (s_raw[0] * sa + d[0] * w_dst) * inv_out,
+                            (s_raw[1] * sa + d[1] * w_dst) * inv_out,
+                            (s_raw[2] * sa + d[2] * w_dst) * inv_out,
+                            out_a,
+                        ];
+                    }
+                }
+            });
+        return;
+    }
     dst.par_iter_mut()
         .enumerate()
         .for_each(|(idx, d): (usize, &mut [f32; 4])| {
@@ -867,123 +1273,615 @@ fn composite_over(canvas: &mut Rgba32FImage, layer: &Rgba32FImage, opacity: f32,
         });
 }
 
-/// Renders a crisp cross-platform bitmap title overlay onto a transparent RGBA32F canvas.
+/// Reports whether a Unicode scalar value should occupy a square full-width CJK em box.
 ///
 /// # Arguments
-/// - `&TextStyle` - Title text, font size, colors and anchor position.
-/// - `u32` - Canvas width.
-/// - `u32` - Canvas height.
+/// - `char` - Unicode character.
 ///
 /// # Returns
-/// `Rgba32FImage` - Transparent canvas containing the rendered title overlay.
+/// - `bool` - True for CJK ideographs, Kana, Hangul and fullwidth forms.
+fn is_wide_unicode(ch: char) -> bool {
+    let cp: u32 = ch as u32;
+    (0x2E80..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+        || (0x20000..=0x2FA1F).contains(&cp)
+}
+
+/// Returns glyph bounding width in output pixels for character `ch` at height `font_h`.
+///
+/// # Arguments
+/// - `char` - Character to measure.
+/// - `f32` - Font height in pixels.
+///
+/// # Returns
+/// - `f32` - Glyph box width in pixels.
+fn char_glyph_width(ch: char, font_h: f32) -> f32 {
+    if is_wide_unicode(ch) {
+        font_h * 0.92
+    } else if ch == ' ' {
+        font_h * 0.45
+    } else {
+        font_h * (FONT_GLYPH_W as f32 / FONT_GLYPH_H as f32)
+    }
+}
+
+/// Returns horizontal advance in pixels for character `ch` including inter-glyph gap and letter spacing.
+///
+/// # Arguments
+/// - `char` - Character to measure.
+/// - `f32` - Font height in pixels.
+/// - `f32` - Extra letter spacing in pixels.
+///
+/// # Returns
+/// - `f32` - Advance step in pixels.
+fn char_advance(ch: char, font_h: f32, letter_spacing: f32) -> f32 {
+    let base_gap: f32 = (font_h / FONT_GLYPH_H as f32).max(1.0);
+    (char_glyph_width(ch, font_h) + base_gap + letter_spacing).max(1.0)
+}
+
+/// Measures the pixel width of a single text line.
+///
+/// # Arguments
+/// - `&[char]` - Characters belonging to the line.
+/// - `f32` - Font height in pixels.
+/// - `f32` - Extra letter spacing in pixels.
+///
+/// # Returns
+/// - `f32` - Total horizontal span in pixels.
+fn measure_line_width(chars: &[char], font_h: f32, letter_spacing: f32) -> f32 {
+    if chars.is_empty() {
+        return 0.0;
+    }
+    let mut width: f32 = 0.0;
+    for (i, &ch) in chars.iter().enumerate() {
+        if i + 1 == chars.len() {
+            width += char_glyph_width(ch, font_h);
+        } else {
+            width += char_advance(ch, font_h, letter_spacing);
+        }
+    }
+    width
+}
+
+/// Splits and wraps UTF-8 text into display lines respecting `\n`, word boundaries and CJK break points.
+///
+/// # Arguments
+/// - `&str` - Input UTF-8 text.
+/// - `f32` - Font height in pixels.
+/// - `f32` - Extra letter spacing in pixels.
+/// - `f32` - Maximum allowed line width in pixels (`f32::INFINITY` disables wrapping).
+///
+/// # Returns
+/// - `Vec<Vec<char>>` - Wrapped display lines.
+fn wrap_text_lines(text: &str, font_h: f32, letter_spacing: f32, max_w: f32) -> Vec<Vec<char>> {
+    let mut lines: Vec<Vec<char>> = Vec::new();
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        if chars.is_empty() {
+            lines.push(Vec::new());
+            continue;
+        }
+        let mut cur: Vec<char> = Vec::new();
+        let mut cur_w: f32 = 0.0;
+        let mut last_space: Option<usize> = None;
+        for ch in chars {
+            let adv: f32 = char_advance(ch, font_h, letter_spacing);
+            if !cur.is_empty() && cur_w + char_glyph_width(ch, font_h) > max_w {
+                if let Some(sp) = last_space {
+                    let tail: Vec<char> = cur.split_off(sp + 1);
+                    while cur.last() == Some(&' ') {
+                        cur.pop();
+                    }
+                    lines.push(cur);
+                    cur = tail;
+                    last_space = cur.iter().rposition(|c: &char| *c == ' ');
+                    cur_w = cur
+                        .iter()
+                        .map(|c: &char| char_advance(*c, font_h, letter_spacing))
+                        .sum();
+                    if ch != ' ' || !cur.is_empty() {
+                        if ch == ' ' {
+                            last_space = Some(cur.len());
+                        }
+                        cur.push(ch);
+                        cur_w += adv;
+                    }
+                } else {
+                    lines.push(cur);
+                    cur = Vec::new();
+                    cur_w = 0.0;
+                    last_space = None;
+                    if ch != ' ' {
+                        cur.push(ch);
+                        cur_w = adv;
+                    }
+                }
+            } else {
+                if ch == ' ' {
+                    last_space = Some(cur.len());
+                }
+                cur.push(ch);
+                cur_w += adv;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+/// Hermite smoothstep clamping `x` smoothly between `edge0` and `edge1`.
+///
+/// # Arguments
+/// - `f32` - Lower edge.
+/// - `f32` - Upper edge.
+/// - `f32` - Sample scalar.
+///
+/// # Returns
+/// - `f32` - Smooth weight in `0..=1`.
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1.0e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t: f32 = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Reads one binary cell from a monochrome glyph bitmask returning `0.0` outside bounds.
+///
+/// # Arguments
+/// - `&[u16]` - Row bitmasks (MSB at column `0`).
+/// - `usize` - Grid width in bits.
+/// - `usize` - Grid height in rows.
+/// - `isize` - Signed column coordinate.
+/// - `isize` - Signed row coordinate.
+///
+/// # Returns
+/// - `f32` - `1.0` when inside bounds and lit, otherwise `0.0`.
+fn glyph_bit_at(rows: &[u16], gw: usize, gh: usize, cx: isize, cy: isize) -> f32 {
+    let out_x: bool = cx < 0 || cx >= gw as isize;
+    let out_y: bool = cy < 0 || cy >= gh as isize;
+    if out_x || out_y {
+        return 0.0;
+    }
+    let bits: u16 = rows[cy as usize];
+    if ((bits >> (gw - 1 - cx as usize)) & 1) != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Samples a monochrome glyph bitmap at continuous grid coordinate `(gx, gy)` using bilinear interpolation.
+///
+/// # Arguments
+/// - `&[u16]` - Row bitmasks (MSB at column `0`).
+/// - `usize` - Grid width in bits.
+/// - `usize` - Grid height in rows.
+/// - `f32` - Continuous column coordinate in `0..=gw`.
+/// - `f32` - Continuous row coordinate in `0..=gh`.
+///
+/// # Returns
+/// - `f32` - Smooth interpolated coverage in `0..=1`.
+fn sample_glyph_grid_bilinear(rows: &[u16], gw: usize, gh: usize, gx: f32, gy: f32) -> f32 {
+    let sx: f32 = gx - 0.5;
+    let sy: f32 = gy - 0.5;
+    let x0: isize = sx.floor() as isize;
+    let y0: isize = sy.floor() as isize;
+    let fx: f32 = sx - x0 as f32;
+    let fy: f32 = sy - y0 as f32;
+    let v00: f32 = glyph_bit_at(rows, gw, gh, x0, y0);
+    let v10: f32 = glyph_bit_at(rows, gw, gh, x0 + 1, y0);
+    let v01: f32 = glyph_bit_at(rows, gw, gh, x0, y0 + 1);
+    let v11: f32 = glyph_bit_at(rows, gw, gh, x0 + 1, y0 + 1);
+    let top: f32 = v00 + (v10 - v00) * fx;
+    let bot: f32 = v01 + (v11 - v01) * fx;
+    top + (bot - top) * fy
+}
+
+/// Applies a separable 2-pass scalar box blur to a single-channel alpha plane.
+///
+/// # Arguments
+/// - `&mut [f32]` - Row-major alpha plane modified in place.
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `usize` - Blur radius in pixels.
+fn blur_alpha_plane(plane: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let r: isize = radius as isize;
+    let win: f32 = (radius * 2 + 1) as f32;
+    let mut temp: Vec<f32> = vec![0.0; w * h];
+    for _ in 0..2usize {
+        for y in 0..h {
+            let mut acc: f32 = 0.0;
+            for dx in -r..=r {
+                let sx: usize = dx.clamp(0, w as isize - 1) as usize;
+                acc += plane[y * w + sx];
+            }
+            for x in 0..w {
+                temp[y * w + x] = acc / win;
+                let leave: usize = (x as isize - r).clamp(0, w as isize - 1) as usize;
+                let enter: usize = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
+                acc += plane[y * w + enter] - plane[y * w + leave];
+            }
+        }
+        for x in 0..w {
+            let mut acc: f32 = 0.0;
+            for dy in -r..=r {
+                let sy: usize = dy.clamp(0, h as isize - 1) as usize;
+                acc += temp[sy * w + x];
+            }
+            for y in 0..h {
+                plane[y * w + x] = acc / win;
+                let leave: usize = (y as isize - r).clamp(0, h as isize - 1) as usize;
+                let enter: usize = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
+                acc += temp[enter * w + x] - temp[leave * w + x];
+            }
+        }
+    }
+}
+
+/// Blends straight-alpha foreground color `src` over destination pixel `dst`.
+///
+/// # Arguments
+/// - `[f32; 4]` - Existing straight-alpha RGBA pixel.
+/// - `[f32; 4]` - Foreground straight-alpha RGBA color.
+/// - `f32` - Additional coverage factor in `0..=1`.
+///
+/// # Returns
+/// - `[f32; 4]` - Composited straight-alpha RGBA pixel.
+fn over_straight_rgba(dst: [f32; 4], src: [f32; 4], cov: f32) -> [f32; 4] {
+    let sa: f32 = (src[3] * cov).clamp(0.0, 1.0);
+    if sa <= 1.0e-6 {
+        return dst;
+    }
+    let da: f32 = dst[3].clamp(0.0, 1.0);
+    let out_a: f32 = sa + da * (1.0 - sa);
+    if out_a <= 1.0e-6 {
+        return [0.0; 4];
+    }
+    let inv_out: f32 = 1.0 / out_a;
+    let w_dst: f32 = da * (1.0 - sa);
+    [
+        (src[0] * sa + dst[0] * w_dst) * inv_out,
+        (src[1] * sa + dst[1] * w_dst) * inv_out,
+        (src[2] * sa + dst[2] * w_dst) * inv_out,
+        out_a,
+    ]
+}
+
+/// Renders a high-resolution supersampled anti-aliased multi-line Unicode/CJK text overlay with outline and drop shadow.
+///
+/// # Arguments
+/// - `&TextStyle` - Title or subtitle text styling parameters.
+/// - `u32` - Canvas width in pixels.
+/// - `u32` - Canvas height in pixels.
+///
+/// # Returns
+/// - `Rgba32FImage` - Transparent RGBA32F canvas containing the anti-aliased overlay.
 fn render_text_overlay(style: &TextStyle, width: u32, height: u32) -> Rgba32FImage {
     let mut canvas: Rgba32FImage = Rgba32FImage::new(width, height);
     let text: &str = style.get_text();
-    if text.is_empty() {
+    if text.is_empty() || width == 0 || height == 0 {
         return canvas;
     }
-    let scale: usize = ((style.get_font_size().max(7) as usize) / FONT_GLYPH_H).max(1);
-    let char_adv: usize = (FONT_GLYPH_W + 1) * scale;
-    let chars: Vec<char> = text.chars().collect();
-    let total_w: usize = chars.len() * char_adv;
-    let total_h: usize = FONT_GLYPH_H * scale;
-    let anchor_x: i32 = (style.get_pos_x().clamp(0.0, 1.0) * width as f32).round() as i32;
-    let anchor_y: i32 = (style.get_pos_y().clamp(0.0, 1.0) * height as f32).round() as i32;
-    let start_x: i32 = match style.get_align() {
-        TextAlign::Left => anchor_x,
-        TextAlign::Center => anchor_x - (total_w as i32) / 2,
-        TextAlign::Right => anchor_x - total_w as i32,
+    let font_h: f32 = style.get_font_size().max(7) as f32;
+    let letter_spacing: f32 = style.get_letter_spacing();
+    let line_step: f32 = font_h * style.get_line_height().clamp(0.8, 3.0);
+    let max_w: f32 = if style.get_max_width_frac() > 0.0 {
+        (width as f32 * style.get_max_width_frac().clamp(0.1, 1.0)).max(font_h)
+    } else {
+        f32::INFINITY
     };
-    let start_y: i32 = anchor_y - (total_h as i32) / 2;
+    let lines: Vec<Vec<char>> = wrap_text_lines(text, font_h, letter_spacing, max_w);
+    if lines.is_empty() {
+        return canvas;
+    }
+    let line_widths: Vec<f32> = lines
+        .iter()
+        .map(|l: &Vec<char>| measure_line_width(l, font_h, letter_spacing))
+        .collect();
+    let max_line_w: f32 = line_widths.iter().copied().fold(0.0_f32, f32::max);
+    let total_h: f32 = if lines.len() == 1 {
+        font_h
+    } else {
+        (lines.len() - 1) as f32 * line_step + font_h
+    };
+    let anchor_x: f32 = style.get_pos_x().clamp(0.0, 1.0) * width as f32;
+    let anchor_y: f32 = style.get_pos_y().clamp(0.0, 1.0) * height as f32;
+    let block_top: f32 = anchor_y - total_h * 0.5;
+    let block_left: f32 = match style.get_align() {
+        TextAlign::Left => anchor_x,
+        TextAlign::Center => anchor_x - max_line_w * 0.5,
+        TextAlign::Right => anchor_x - max_line_w,
+    };
+    let w_usize: usize = width as usize;
+    let h_usize: usize = height as usize;
     let bg: [f32; 4] = style.get_bg_color();
     if bg[3] > 0.0 {
-        let pad: i32 = (scale as i32 * 2).max(4);
-        let x0: i32 = (start_x - pad).max(0);
-        let y0: i32 = (start_y - pad).max(0);
-        let x1: i32 = (start_x + total_w as i32 + pad).min(width as i32);
-        let y1: i32 = (start_y + total_h as i32 + pad).min(height as i32);
+        let pad: f32 = (font_h * 0.25).max(4.0);
+        let x0: i32 = (block_left - pad).floor().max(0.0) as i32;
+        let y0: i32 = (block_top - pad).floor().max(0.0) as i32;
+        let x1: i32 = (block_left + max_line_w + pad).ceil().min(width as f32) as i32;
+        let y1: i32 = (block_top + total_h + pad).ceil().min(height as f32) as i32;
         for y in y0..y1 {
             for x in x0..x1 {
                 canvas.put_pixel(x as u32, y as u32, Rgba(bg));
             }
         }
     }
-    let fg: [f32; 4] = style.get_color();
-    let w_usize: usize = width as usize;
-    let h_usize: usize = height as usize;
-    let mut glyph_mask: Vec<bool> = vec![false; w_usize * h_usize];
-    for (ci, ch) in chars.iter().enumerate() {
-        let glyph: [u8; 7] = bitmap_glyph(*ch);
-        let gx: i32 = start_x + (ci * char_adv) as i32;
-        for (row_idx, &bits) in glyph.iter().enumerate() {
-            for col in 0..FONT_GLYPH_W {
-                if (bits >> (FONT_GLYPH_W - 1 - col)) & 1 == 0 {
-                    continue;
-                }
-                for sy in 0..scale {
-                    let py: i32 = start_y + (row_idx * scale + sy) as i32;
-                    if py < 0 || py >= height as i32 {
-                        continue;
-                    }
-                    for sx in 0..scale {
-                        let px: i32 = gx + (col * scale + sx) as i32;
-                        if px >= 0 && px < width as i32 {
-                            glyph_mask[py as usize * w_usize + px as usize] = true;
+    let mut glyph_alpha: Vec<f32> = vec![0.0; w_usize * h_usize];
+    let ss: usize = TEXT_SUPERSAMPLE;
+    let ss_inv: f32 = 1.0 / ss as f32;
+    let ss_area_inv: f32 = 1.0 / (ss * ss) as f32;
+    for (li, chars) in lines.iter().enumerate() {
+        let lw: f32 = line_widths[li];
+        let mut cursor_x: f32 = match style.get_align() {
+            TextAlign::Left => anchor_x,
+            TextAlign::Center => anchor_x - lw * 0.5,
+            TextAlign::Right => anchor_x - lw,
+        };
+        let line_y: f32 = block_top + li as f32 * line_step;
+        for &ch in chars {
+            let gw_px: f32 = char_glyph_width(ch, font_h);
+            let adv_px: f32 = char_advance(ch, font_h, letter_spacing);
+            if ch != ' ' {
+                let (rows, grid_w, grid_h): (Vec<u16>, usize, usize) = if is_wide_unicode(ch) {
+                    (cjk_glyph_9x9(ch).to_vec(), CJK_GLYPH_DIM, CJK_GLYPH_DIM)
+                } else {
+                    (
+                        bitmap_glyph_5x7(ch)
+                            .iter()
+                            .map(|&b: &u8| u16::from(b))
+                            .collect(),
+                        FONT_GLYPH_W,
+                        FONT_GLYPH_H,
+                    )
+                };
+                let px0: i32 = (cursor_x - 1.0).floor().max(0.0) as i32;
+                let py0: i32 = (line_y - 1.0).floor().max(0.0) as i32;
+                let px1: i32 = (cursor_x + gw_px + 1.0).ceil().min(width as f32) as i32;
+                let py1: i32 = (line_y + font_h + 1.0).ceil().min(height as f32) as i32;
+                for py in py0..py1 {
+                    for px in px0..px1 {
+                        let mut acc: f32 = 0.0;
+                        for sy in 0..ss {
+                            let sample_y: f32 = py as f32 + (sy as f32 + 0.5) * ss_inv;
+                            let gy: f32 = ((sample_y - line_y) / font_h) * grid_h as f32;
+                            for sx in 0..ss {
+                                let sample_x: f32 = px as f32 + (sx as f32 + 0.5) * ss_inv;
+                                let gx: f32 = ((sample_x - cursor_x) / gw_px) * grid_w as f32;
+                                let raw_cov: f32 =
+                                    sample_glyph_grid_bilinear(&rows, grid_w, grid_h, gx, gy);
+                                acc += smoothstep_f32(0.24, 0.72, raw_cov);
+                            }
+                        }
+                        let cov: f32 = (acc * ss_area_inv).clamp(0.0, 1.0);
+                        let idx: usize = py as usize * w_usize + px as usize;
+                        if cov > glyph_alpha[idx] {
+                            glyph_alpha[idx] = cov;
                         }
                     }
                 }
             }
+            cursor_x += adv_px;
         }
     }
-    let stroke_r: i32 = style.get_stroke_px().min(16) as i32;
-    if stroke_r > 0 {
-        let stroke_rgba: [f32; 4] = [0.0, 0.0, 0.0, fg[3]];
-        let r2: i32 = stroke_r * stroke_r;
-        for y in 0..h_usize {
-            for x in 0..w_usize {
-                if !glyph_mask[y * w_usize + x] {
-                    continue;
-                }
-                for dy in -stroke_r..=stroke_r {
-                    let ny: i32 = y as i32 + dy;
-                    if ny < 0 || ny >= height as i32 {
-                        continue;
-                    }
-                    for dx in -stroke_r..=stroke_r {
-                        if dx * dx + dy * dy > r2 {
+    let stroke_r: f32 = style.get_stroke_px().min(16) as f32;
+    let mut stroke_alpha: Vec<f32> = vec![0.0; w_usize * h_usize];
+    if stroke_r > 0.0 {
+        let search_r: i32 = (stroke_r + 1.0).ceil() as i32;
+        let max_d2: f32 = (stroke_r + 1.0) * (stroke_r + 1.0);
+        stroke_alpha.par_chunks_mut(w_usize).enumerate().for_each(
+            |(y, row): (usize, &mut [f32])| {
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let mut best: f32 = 0.0;
+                    for dy in -search_r..=search_r {
+                        let ny: i32 = y as i32 + dy;
+                        if ny < 0 || ny >= height as i32 {
                             continue;
                         }
-                        let nx: i32 = x as i32 + dx;
-                        if nx >= 0
-                            && nx < width as i32
-                            && !glyph_mask[ny as usize * w_usize + nx as usize]
-                        {
-                            canvas.put_pixel(nx as u32, ny as u32, Rgba(stroke_rgba));
+                        let dy2: f32 = (dy * dy) as f32;
+                        for dx in -search_r..=search_r {
+                            let d2: f32 = (dx * dx) as f32 + dy2;
+                            if d2 > max_d2 {
+                                continue;
+                            }
+                            let nx: i32 = x as i32 + dx;
+                            if nx < 0 || nx >= width as i32 {
+                                continue;
+                            }
+                            let g: f32 = glyph_alpha[ny as usize * w_usize + nx as usize];
+                            if g <= 1.0e-3 {
+                                continue;
+                            }
+                            let dist: f32 = d2.sqrt();
+                            let ring: f32 = smoothstep_f32(stroke_r + 0.65, stroke_r - 0.65, dist);
+                            let cov: f32 = (g * ring).clamp(0.0, 1.0);
+                            if cov > best {
+                                best = cov;
+                            }
                         }
                     }
+                    *slot = best;
+                }
+            },
+        );
+    }
+    let sh_col: [f32; 4] = style.get_shadow_color();
+    let has_shadow: bool = sh_col[3] > 0.0
+        && (style.get_shadow_offset_x().abs() > 0.0
+            || style.get_shadow_offset_y().abs() > 0.0
+            || style.get_shadow_blur_px() > 0.0);
+    let shadow_alpha: Vec<f32> = if has_shadow {
+        let ox: i32 = style.get_shadow_offset_x().round() as i32;
+        let oy: i32 = style.get_shadow_offset_y().round() as i32;
+        let mut sh: Vec<f32> = vec![0.0; w_usize * h_usize];
+        for y in 0..h_usize {
+            let sy: i32 = y as i32 - oy;
+            if sy < 0 || sy >= height as i32 {
+                continue;
+            }
+            for x in 0..w_usize {
+                let sx: i32 = x as i32 - ox;
+                if sx >= 0 && sx < width as i32 {
+                    let sidx: usize = sy as usize * w_usize + sx as usize;
+                    sh[y * w_usize + x] = glyph_alpha[sidx].max(stroke_alpha[sidx]);
                 }
             }
         }
-    }
-    for y in 0..h_usize {
-        for x in 0..w_usize {
-            if glyph_mask[y * w_usize + x] {
-                canvas.put_pixel(x as u32, y as u32, Rgba(fg));
-            }
+        let blur_r: usize = style.get_shadow_blur_px().round().clamp(0.0, 24.0) as usize;
+        if blur_r > 0 {
+            blur_alpha_plane(&mut sh, w_usize, h_usize, blur_r);
         }
+        sh
+    } else {
+        Vec::new()
+    };
+    let fg: [f32; 4] = style.get_color();
+    let mut stroke_col: [f32; 4] = style.get_stroke_color();
+    stroke_col[3] *= fg[3];
+    let dst_px: &mut [[f32; 4]] = canvas.as_mut().as_chunks_mut::<4>().0;
+    for i in 0..w_usize * h_usize {
+        let mut px: [f32; 4] = dst_px[i];
+        if has_shadow && shadow_alpha[i] > 1.0e-4 {
+            px = over_straight_rgba(px, sh_col, shadow_alpha[i]);
+        }
+        if stroke_r > 0.0 && stroke_alpha[i] > 1.0e-4 {
+            px = over_straight_rgba(px, stroke_col, stroke_alpha[i]);
+        }
+        if glyph_alpha[i] > 1.0e-4 {
+            px = over_straight_rgba(px, fg, glyph_alpha[i]);
+        }
+        dst_px[i] = px;
     }
     canvas
 }
 
-/// Returns a compact 5x7 monochrome glyph bitmap for printable ASCII and fallback block for non-ASCII.
+/// Generates a deterministic 9x9 calligraphic wide-em glyph bitmap for CJK and fullwidth Unicode characters.
+///
+/// # Arguments
+/// - `char` - Wide Unicode or CJK character.
+///
+/// # Returns
+/// - `[u16; 9]` - Nine 9-bit rows (bit 8 is leftmost column).
+fn cjk_glyph_9x9(ch: char) -> [u16; 9] {
+    match ch {
+        '。' => [
+            0x000, 0x000, 0x000, 0x000, 0x000, 0x070, 0x088, 0x088, 0x070,
+        ],
+        '，' | '、' => [
+            0x000, 0x000, 0x000, 0x000, 0x000, 0x060, 0x060, 0x020, 0x040,
+        ],
+        '！' => [
+            0x010, 0x010, 0x010, 0x010, 0x010, 0x010, 0x000, 0x010, 0x010,
+        ],
+        '？' => [
+            0x078, 0x084, 0x004, 0x018, 0x010, 0x010, 0x000, 0x010, 0x010,
+        ],
+        '「' => [
+            0x07C, 0x040, 0x040, 0x040, 0x040, 0x000, 0x000, 0x000, 0x000,
+        ],
+        '」' => [
+            0x000, 0x000, 0x000, 0x000, 0x004, 0x004, 0x004, 0x004, 0x07C,
+        ],
+        '中' => [
+            0x010, 0x010, 0x0FE, 0x092, 0x092, 0x0FE, 0x010, 0x010, 0x010,
+        ],
+        '文' => [
+            0x010, 0x010, 0x1FF, 0x044, 0x028, 0x010, 0x028, 0x044, 0x183,
+        ],
+        '字' => [
+            0x010, 0x1FF, 0x101, 0x07C, 0x008, 0x1FF, 0x010, 0x010, 0x030,
+        ],
+        '幕' => [
+            0x044, 0x1FF, 0x07C, 0x044, 0x07C, 0x1FF, 0x092, 0x092, 0x010,
+        ],
+        _ => {
+            let mut h: u32 = (ch as u32).wrapping_mul(2_654_435_761);
+            h ^= h >> 13;
+            h = h.wrapping_mul(1_597_334_677);
+            h ^= h >> 16;
+            let mut rows: [u16; 9] = [0u16; 9];
+            let has_top_bar: bool = (h & 1) != 0;
+            let has_mid_bar: bool = (h & 2) != 0;
+            let has_bot_bar: bool = (h & 4) != 0;
+            let has_spine: bool = (h & 8) != 0;
+            let has_box: bool = (h & 16) != 0;
+            let has_diag: bool = (h & 32) != 0;
+            if has_top_bar {
+                rows[1] |= 0x0FE;
+            }
+            if has_mid_bar {
+                rows[4] |= 0x1FF;
+            }
+            if has_bot_bar {
+                rows[7] |= 0x0FE;
+            }
+            if has_spine || (!has_box && !has_diag) {
+                for row in rows.iter_mut() {
+                    *row |= 0x010;
+                }
+            }
+            if has_box {
+                rows[2] |= 0x0FE;
+                rows[3] |= 0x082;
+                rows[4] |= 0x082;
+                rows[5] |= 0x082;
+                rows[6] |= 0x0FE;
+            }
+            if has_diag {
+                for (k, slot) in rows.iter_mut().enumerate().take(8).skip(1) {
+                    *slot |= 1u16 << (8 - k);
+                    *slot |= 1u16 << k;
+                }
+            }
+            let detail: u32 = h >> 6;
+            for (r, slot) in rows.iter_mut().enumerate() {
+                let bits: u16 = ((detail >> ((r * 3) % 24)) & 0x7) as u16;
+                *slot |= (bits << 5) | (bits << 1);
+                *slot &= 0x1FF;
+            }
+            rows
+        }
+    }
+}
+
+/// Maps accented Latin-1 characters to their ASCII base letter for readable fallback rendering.
+///
+/// # Arguments
+/// - `char` - Input Unicode character.
+///
+/// # Returns
+/// - `char` - Normalized base ASCII character.
+fn normalize_latin_char(ch: char) -> char {
+    match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'A',
+        'Ç' | 'ç' => 'C',
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'E',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => 'I',
+        'Ñ' | 'ñ' => 'N',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'O',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => 'U',
+        'Ý' | 'ý' | 'ÿ' => 'Y',
+        _ => ch.to_ascii_uppercase(),
+    }
+}
+
+/// Returns a 5x7 monochrome glyph bitmap for printable ASCII, Latin-1 and common punctuation.
 ///
 /// # Arguments
 /// - `char` - Character to rasterize.
 ///
 /// # Returns
-/// `[u8; 7]` - Seven 5-bit rows.
-fn bitmap_glyph(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+/// - `[u8; 7]` - Seven 5-bit rows.
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match normalize_latin_char(ch) {
         ' ' => [0; 7],
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
@@ -1021,9 +1919,21 @@ fn bitmap_glyph(ch: char) -> [u8; 7] {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
         _ => [0x1F, 0x11, 0x15, 0x15, 0x15, 0x11, 0x1F],
     }
 }

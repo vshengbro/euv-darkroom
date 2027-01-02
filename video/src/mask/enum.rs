@@ -54,8 +54,8 @@ pub enum MaskShape {
     },
 }
 
-/// Interpolation curve between adjacent mask keyframes.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+/// Interpolation curve between adjacent keyframes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub enum KeyframeInterp {
     /// Linear interpolation between keyframes.
     #[default]
@@ -64,4 +64,15 @@ pub enum KeyframeInterp {
     Smooth,
     /// Step hold until the next keyframe timestamp.
     Hold,
+    /// Cubic Bezier easing curve with normalized handle coordinates `(out_x, out_y)` and `(in_x, in_y)`.
+    Bezier {
+        /// Outgoing tangent handle X in `0..=1`.
+        out_x: f32,
+        /// Outgoing tangent handle Y (may exceed `0..=1` for overshoot).
+        out_y: f32,
+        /// Incoming tangent handle X in `0..=1`.
+        in_x: f32,
+        /// Incoming tangent handle Y (may exceed `0..=1` for overshoot).
+        in_y: f32,
+    },
 }

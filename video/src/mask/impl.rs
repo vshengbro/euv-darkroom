@@ -1,5 +1,19 @@
 use super::*;
 
+/// Inherent implementation of [`KeyframeInterp`].
+impl KeyframeInterp {
+    /// Evaluates this interpolation curve at normalized segment progress `raw_t` in `0..=1`.
+    ///
+    /// # Arguments
+    /// - `f32` - Normalized segment progress in `0..=1`.
+    ///
+    /// # Returns
+    /// - `f32` - Eased interpolation weight.
+    pub fn evaluate(self, raw_t: f32) -> f32 {
+        eval_keyframe_easing(self, raw_t)
+    }
+}
+
 /// Default identity keyframe at time zero.
 impl Default for MaskKeyframe {
     /// Creates an identity keyframe at `t = 0`.
