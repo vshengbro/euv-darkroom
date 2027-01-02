@@ -13,236 +13,462 @@ use super::*;
 /// - `Rgba32FImage` - Filtered RGB image with bit-preserved source alpha.
 pub(crate) fn apply_wavelets(image: &Rgba32FImage, gains: [f32; 6], denoise: f32) -> Rgba32FImage {
     let (width, height): (u32, u32) = image.dimensions();
-    let mut current: Rgb32FImage = Rgb32FImage::new(width, height);
-    for (output, source) in current.pixels_mut().zip(image.pixels()) {
-        *output = Rgb([source.0[0], source.0[1], source.0[2]]);
+    if width == 0 || height == 0 {
+        return Rgba32FImage::new(width, height);
     }
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    let count: usize = w * h;
+    let stride: usize = w * 3;
+    let src_pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
+    let mut current: Vec<f32> = vec![0.0; count * 3];
+    current
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let base: usize = y * w;
+            for x in 0..w {
+                let p: [f32; 4] = src_pixels[base + x];
+                let dst: usize = x * 3;
+                row[dst] = p[0];
+                row[dst + 1] = p[1];
+                row[dst + 2] = p[2];
+            }
+        });
+    let mut smooth: Vec<f32> = vec![0.0; count * 3];
+    let mut horiz: Vec<f32> = vec![0.0; count * 3];
+    let mut accum: Vec<f32> = vec![0.0; count * 3];
     if denoise > 0.0 {
-        reject_impulses(&mut current);
+        reject_impulses(&mut current, &mut smooth, w, h);
     }
-    let mut details: Vec<Vec<[f32; 3]>> = Vec::with_capacity(LEVELS);
+    let mut detail_buf: Vec<f32> = if denoise > 0.0 {
+        vec![0.0; count * 3]
+    } else {
+        Vec::new()
+    };
+    let threshold: f32 = denoise.max(0.0) * THRESHOLD;
     let mut dilation: usize = 1;
-    for _level in 0..LEVELS {
-        let smooth: Rgb32FImage = atrous(&current, dilation);
-        let mut detail: Vec<[f32; 3]> = vec![[0.0; 3]; width as usize * height as usize];
-        if width > 0 && height > 0 {
-            let threshold: f32 = denoise.max(0.0) * THRESHOLD;
-            detail.par_chunks_mut(width as usize).enumerate().for_each(
-                |(y, output_row): (usize, &mut [[f32; 3]])| {
-                    for (x, output) in output_row.iter_mut().enumerate() {
-                        let fine: Rgb<f32> = *current.get_pixel(x as u32, y as u32);
-                        let coarse: Rgb<f32> = *smooth.get_pixel(x as u32, y as u32);
-                        let mut values: [f32; 3] = [0.0; 3];
-                        for channel in 0..3 {
-                            let coefficient: f32 = fine.0[channel] - coarse.0[channel];
-                            values[channel] = if coefficient.abs() > threshold {
-                                coefficient.signum() * (coefficient.abs() - threshold)
-                            } else {
-                                0.0
-                            };
-                        }
-                        *output = values;
-                    }
-                },
+    for &raw_gain in gains.iter().take(LEVELS) {
+        let gain: f32 = 1.0 + raw_gain.clamp(-1.0, 32.0);
+        atrous_horizontal(&current, &mut horiz, w, h, dilation);
+        if denoise > 0.0 {
+            atrous_vertical_detail(
+                &horiz,
+                &current,
+                &mut smooth,
+                &mut detail_buf,
+                (w, h),
+                dilation,
+                threshold,
+            );
+            reject_isolated_accum(&detail_buf, &mut accum, w, h, dilation, gain);
+        } else {
+            atrous_vertical_accum(
+                &horiz,
+                &current,
+                &mut smooth,
+                &mut accum,
+                (w, h),
+                dilation,
+                gain,
             );
         }
-        if denoise > 0.0 {
-            reject_isolated(&mut detail, width as usize, height as usize, dilation);
-        }
-        details.push(detail);
-        current = smooth;
+        swap(&mut current, &mut smooth);
         dilation *= 2;
     }
     let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
-    for (pixel, (filtered, source)) in output
-        .pixels_mut()
-        .zip(current.pixels().zip(image.pixels()))
-    {
-        *pixel = Rgba([filtered.0[0], filtered.0[1], filtered.0[2], source.0[3]]);
-    }
-    while let Some(detail) = details.pop() {
-        let level: usize = details.len();
-        let gain: f32 = 1.0 + gains[level].clamp(-1.0, 32.0);
-        for (pixel, coefficients) in output.pixels_mut().zip(detail.iter()) {
-            for channel in 0..3 {
-                pixel.0[channel] += gain * coefficients[channel];
+    let dst_pixels: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    dst_pixels
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [[f32; 4]])| {
+            let base_p: usize = y * w;
+            let base_c: usize = y * stride;
+            for x in 0..w {
+                let c_idx: usize = base_c + x * 3;
+                out_row[x] = [
+                    current[c_idx] + accum[c_idx],
+                    current[c_idx + 1] + accum[c_idx + 1],
+                    current[c_idx + 2] + accum[c_idx + 2],
+                    src_pixels[base_p + x][3],
+                ];
             }
-        }
-    }
+        });
     output
 }
 
-/// Replaces isolated RGB impulses with their local median.
+/// Computes the exact median of nine floats via a 19-comparator sorting network.
 ///
 /// # Arguments
 ///
-/// - `&mut Rgb32FImage` - Linear RGB image modified in place.
-fn reject_impulses(image: &mut Rgb32FImage) {
-    let source: Rgb32FImage = image.clone();
-    let (width, height): (u32, u32) = source.dimensions();
-    if width == 0 || height == 0 {
-        return;
-    }
-    let width_usize: usize = width as usize;
-    let height_i64: i64 = height as i64;
-    let width_i64: i64 = width as i64;
-    let stride: usize = width_usize * 3;
-    let source_raw: &[f32] = source.as_raw();
-    image.as_mut().par_chunks_mut(stride).enumerate().for_each(
-        |(y, output_row): (usize, &mut [f32])| {
-            for x in 0..width_usize {
-                for channel in 0..3 {
-                    let value: f32 = source_raw[(y * width_usize + x) * 3 + channel];
-                    let mut neighbors: [f32; 9] = [0.0; 9];
-                    let mut count: usize = 0;
-                    for oy in -1_i32..=1 {
-                        for ox in -1_i32..=1 {
-                            let sx: u32 = (x as i64 + ox as i64).clamp(0, width_i64 - 1) as u32;
-                            let sy: usize =
-                                (y as i64 + oy as i64).clamp(0, height_i64 - 1) as usize;
-                            neighbors[count] =
-                                source_raw[(sy * width_usize + sx as usize) * 3 + channel];
-                            count += 1;
-                        }
-                    }
-                    neighbors.sort_by(f32::total_cmp);
-                    let median: f32 = neighbors[4];
-                    let mut deviation: f32 = neighbors
-                        .iter()
-                        .map(|sample: &f32| (*sample - median).abs())
-                        .sum::<f32>()
+/// - `[f32; 9]` - Unsorted nine-element neighborhood.
+///
+/// # Returns
+///
+/// - `f32` - Exact fifth order statistic.
+fn median9(mut v: [f32; 9]) -> f32 {
+    let sort2: fn(&mut [f32; 9], usize, usize) = |arr: &mut [f32; 9], a: usize, b: usize| {
+        if arr[a] > arr[b] {
+            arr.swap(a, b);
+        }
+    };
+    sort2(&mut v, 1, 2);
+    sort2(&mut v, 4, 5);
+    sort2(&mut v, 7, 8);
+    sort2(&mut v, 0, 1);
+    sort2(&mut v, 3, 4);
+    sort2(&mut v, 6, 7);
+    sort2(&mut v, 1, 2);
+    sort2(&mut v, 4, 5);
+    sort2(&mut v, 7, 8);
+    sort2(&mut v, 0, 3);
+    sort2(&mut v, 5, 8);
+    sort2(&mut v, 4, 7);
+    sort2(&mut v, 3, 6);
+    sort2(&mut v, 1, 4);
+    sort2(&mut v, 2, 5);
+    sort2(&mut v, 4, 7);
+    sort2(&mut v, 4, 2);
+    sort2(&mut v, 6, 4);
+    sort2(&mut v, 4, 2);
+    v[4]
+}
+
+/// Replaces isolated RGB impulses with their local 3x3 median.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Interleaved RGB image modified in place.
+/// - `&mut [f32]` - Reusable scratch copy of the source RGB plane.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+fn reject_impulses(image: &mut [f32], scratch: &mut [f32], width: usize, height: usize) {
+    scratch.copy_from_slice(image);
+    let stride: usize = width * 3;
+    let source: &[f32] = scratch;
+    image
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let ym: usize = y.saturating_sub(1) * stride;
+            let y0: usize = y * stride;
+            let yp: usize = (y + 1).min(height - 1) * stride;
+            let r_top: &[f32] = &source[ym..ym + stride];
+            let r_mid: &[f32] = &source[y0..y0 + stride];
+            let r_bot: &[f32] = &source[yp..yp + stride];
+            for x in 0..width {
+                let xm: usize = x.saturating_sub(1) * 3;
+                let x0: usize = x * 3;
+                let xp: usize = (x + 1).min(width - 1) * 3;
+                for ch in 0..3 {
+                    let n: [f32; 9] = [
+                        r_top[xm + ch],
+                        r_top[x0 + ch],
+                        r_top[xp + ch],
+                        r_mid[xm + ch],
+                        r_mid[x0 + ch],
+                        r_mid[xp + ch],
+                        r_bot[xm + ch],
+                        r_bot[x0 + ch],
+                        r_bot[xp + ch],
+                    ];
+                    let value: f32 = n[4];
+                    let med: f32 = median9(n);
+                    let dev: f32 = ((n[0] - med).abs()
+                        + (n[1] - med).abs()
+                        + (n[2] - med).abs()
+                        + (n[3] - med).abs()
+                        + (n[4] - med).abs()
+                        + (n[5] - med).abs()
+                        + (n[6] - med).abs()
+                        + (n[7] - med).abs()
+                        + (n[8] - med).abs())
                         / 9.0;
-                    deviation = deviation.max(THRESHOLD);
-                    if (value - median).abs() > 4.0 * deviation {
-                        output_row[x * 3 + channel] = median;
+                    let limit: f32 = 4.0 * dev.max(THRESHOLD);
+                    if (value - med).abs() > limit {
+                        out_row[x0 + ch] = med;
                     }
                 }
             }
-        },
-    );
+        });
 }
 
-/// Zeros detail coefficients whose magnitude exceeds the local median limit.
+/// Computes the horizontal five-tap symmetric B3 a-trous pass into a scratch buffer.
 ///
 /// # Arguments
 ///
-/// - `&mut [[f32; 3]]` - Flat RGB detail image modified in place.
+/// - `&[f32]` - Interleaved RGB source plane.
+/// - `&mut [f32]` - Interleaved RGB horizontal scratch destination.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Image height in pixels.
+/// - `usize` - Current tap spacing.
+fn atrous_horizontal(
+    source: &[f32],
+    horiz: &mut [f32],
+    width: usize,
+    height: usize,
+    dilation: usize,
+) {
+    let _h: usize = height;
+    let stride: usize = width * 3;
+    let d1: usize = dilation;
+    let d2: usize = dilation * 2;
+    let d1_c: usize = d1 * 3;
+    let d2_c: usize = d2 * 3;
+    let w_i64: i64 = width as i64;
+    let d_i64: i64 = dilation as i64;
+    let left_end: usize = d2.min(width);
+    let right_start: usize = width.saturating_sub(d2).max(left_end);
+    horiz
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, out_row): (usize, &mut [f32])| {
+            let src_row: &[f32] = &source[y * stride..(y + 1) * stride];
+            for x in 0..left_end {
+                let xi: i64 = x as i64;
+                let xm2: usize = (xi - 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let xm1: usize = (xi - d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let x0: usize = x * 3;
+                let xp1: usize = (xi + d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let xp2: usize = (xi + 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                for ch in 0..3 {
+                    out_row[x0 + ch] = K0 * (src_row[xm2 + ch] + src_row[xp2 + ch])
+                        + K1 * (src_row[xm1 + ch] + src_row[xp1 + ch])
+                        + K2 * src_row[x0 + ch];
+                }
+            }
+            if left_end < right_start {
+                let start_c: usize = left_end * 3;
+                let end_c: usize = right_start * 3;
+                let s_m2: &[f32] = &src_row[start_c - d2_c..end_c - d2_c];
+                let s_m1: &[f32] = &src_row[start_c - d1_c..end_c - d1_c];
+                let s_0: &[f32] = &src_row[start_c..end_c];
+                let s_p1: &[f32] = &src_row[start_c + d1_c..end_c + d1_c];
+                let s_p2: &[f32] = &src_row[start_c + d2_c..end_c + d2_c];
+                let dst: &mut [f32] = &mut out_row[start_c..end_c];
+                for i in 0..dst.len() {
+                    dst[i] = K0 * (s_m2[i] + s_p2[i]) + K1 * (s_m1[i] + s_p1[i]) + K2 * s_0[i];
+                }
+            }
+            for x in right_start..width {
+                let xi: i64 = x as i64;
+                let xm2: usize = (xi - 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let xm1: usize = (xi - d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let x0: usize = x * 3;
+                let xp1: usize = (xi + d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                let xp2: usize = (xi + 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3;
+                for ch in 0..3 {
+                    out_row[x0 + ch] = K0 * (src_row[xm2 + ch] + src_row[xp2 + ch])
+                        + K1 * (src_row[xm1 + ch] + src_row[xp1 + ch])
+                        + K2 * src_row[x0 + ch];
+                }
+            }
+        });
+}
+
+/// Computes the vertical B3 pass and fuses weighted detail accumulation in one sweep.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Horizontally filtered RGB scratch plane.
+/// - `&[f32]` - Fine-scale RGB plane before smoothing.
+/// - `&mut [f32]` - Coarse-scale RGB output plane.
+/// - `&mut [f32]` - Running weighted detail accumulator.
+/// - `(usize, usize)` - Image `(width, height)` in pixels.
+/// - `usize` - Current tap spacing.
+/// - `f32` - Band reconstruction gain multiplier.
+fn atrous_vertical_accum(
+    horiz: &[f32],
+    current: &[f32],
+    smooth: &mut [f32],
+    accum: &mut [f32],
+    dims: (usize, usize),
+    dilation: usize,
+    gain: f32,
+) {
+    let (width, height): (usize, usize) = dims;
+    let stride: usize = width * 3;
+    let h_i64: i64 = height as i64;
+    let d_i64: i64 = dilation as i64;
+    smooth
+        .par_chunks_mut(stride)
+        .zip(accum.par_chunks_mut(stride))
+        .enumerate()
+        .for_each(
+            |(y, (sm_row, acc_row)): (usize, (&mut [f32], &mut [f32]))| {
+                let yi: i64 = y as i64;
+                let ym2: usize = (yi - 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let ym1: usize = (yi - d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let y0: usize = y * stride;
+                let yp1: usize = (yi + d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let yp2: usize = (yi + 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let r_m2: &[f32] = &horiz[ym2..ym2 + stride];
+                let r_m1: &[f32] = &horiz[ym1..ym1 + stride];
+                let r_0: &[f32] = &horiz[y0..y0 + stride];
+                let r_p1: &[f32] = &horiz[yp1..yp1 + stride];
+                let r_p2: &[f32] = &horiz[yp2..yp2 + stride];
+                let cur_row: &[f32] = &current[y0..y0 + stride];
+                for i in 0..stride {
+                    let s: f32 = K0 * (r_m2[i] + r_p2[i]) + K1 * (r_m1[i] + r_p1[i]) + K2 * r_0[i];
+                    sm_row[i] = s;
+                    acc_row[i] += gain * (cur_row[i] - s);
+                }
+            },
+        );
+}
+
+/// Computes the vertical B3 pass and soft-thresholded detail coefficients in one sweep.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Horizontally filtered RGB scratch plane.
+/// - `&[f32]` - Fine-scale RGB plane.
+/// - `&mut [f32]` - Coarse-scale RGB output plane.
+/// - `&mut [f32]` - Soft-thresholded detail plane.
+/// - `(usize, usize)` - Image `(width, height)` in pixels.
+/// - `usize` - Current tap spacing.
+/// - `f32` - Soft-threshold magnitude.
+fn atrous_vertical_detail(
+    horiz: &[f32],
+    current: &[f32],
+    smooth: &mut [f32],
+    detail: &mut [f32],
+    dims: (usize, usize),
+    dilation: usize,
+    threshold: f32,
+) {
+    let (width, height): (usize, usize) = dims;
+    let stride: usize = width * 3;
+    let h_i64: i64 = height as i64;
+    let d_i64: i64 = dilation as i64;
+    smooth
+        .par_chunks_mut(stride)
+        .zip(detail.par_chunks_mut(stride))
+        .enumerate()
+        .for_each(
+            |(y, (sm_row, det_row)): (usize, (&mut [f32], &mut [f32]))| {
+                let yi: i64 = y as i64;
+                let ym2: usize = (yi - 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let ym1: usize = (yi - d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let y0: usize = y * stride;
+                let yp1: usize = (yi + d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let yp2: usize = (yi + 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                let r_m2: &[f32] = &horiz[ym2..ym2 + stride];
+                let r_m1: &[f32] = &horiz[ym1..ym1 + stride];
+                let r_0: &[f32] = &horiz[y0..y0 + stride];
+                let r_p1: &[f32] = &horiz[yp1..yp1 + stride];
+                let r_p2: &[f32] = &horiz[yp2..yp2 + stride];
+                let cur_row: &[f32] = &current[y0..y0 + stride];
+                for i in 0..stride {
+                    let s: f32 = K0 * (r_m2[i] + r_p2[i]) + K1 * (r_m1[i] + r_p1[i]) + K2 * r_0[i];
+                    sm_row[i] = s;
+                    let coeff: f32 = cur_row[i] - s;
+                    let mag: f32 = coeff.abs();
+                    det_row[i] = if mag > threshold {
+                        coeff.signum() * (mag - threshold)
+                    } else {
+                        0.0
+                    };
+                }
+            },
+        );
+}
+
+/// Filters isolated detail spikes and accumulates surviving band energy directly.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Interleaved RGB detail coefficients.
+/// - `&mut [f32]` - Running weighted detail accumulator.
 /// - `usize` - Image width in pixels.
 /// - `usize` - Image height in pixels.
 /// - `usize` - Current wavelet dilation.
-fn reject_isolated(detail: &mut [[f32; 3]], width: usize, height: usize, dilation: usize) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let source: Vec<[f32; 3]> = detail.to_vec();
-    let height_i64: i64 = height as i64;
-    let width_i64: i64 = width as i64;
-    detail.par_chunks_mut(width).enumerate().for_each(
-        |(y, output_row): (usize, &mut [[f32; 3]])| {
-            let mut source_rows: [usize; 5] = [0; 5];
-            for (index, source_row) in source_rows.iter_mut().enumerate() {
-                let sy: i64 = (y as i64 + (index as i32 - 2) as i64 * dilation as i64)
-                    .clamp(0, height_i64 - 1);
-                *source_row = sy as usize * width;
-            }
+/// - `f32` - Band reconstruction gain multiplier.
+fn reject_isolated_accum(
+    detail: &[f32],
+    accum: &mut [f32],
+    width: usize,
+    height: usize,
+    dilation: usize,
+    gain: f32,
+) {
+    let stride: usize = width * 3;
+    let h_i64: i64 = height as i64;
+    let w_i64: i64 = width as i64;
+    let d_i64: i64 = dilation as i64;
+    let margin: usize = (dilation * 2).min(width);
+    let right_start: usize = width.saturating_sub(dilation * 2).max(margin);
+    let d1_c: usize = dilation * 3;
+    let d2_c: usize = dilation * 6;
+    accum
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(y, acc_row): (usize, &mut [f32])| {
+            let yi: i64 = y as i64;
+            let rows: [&[f32]; 5] = [
+                {
+                    let r: usize = (yi - 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                    &detail[r..r + stride]
+                },
+                {
+                    let r: usize = (yi - d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                    &detail[r..r + stride]
+                },
+                &detail[y * stride..(y + 1) * stride],
+                {
+                    let r: usize = (yi + d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                    &detail[r..r + stride]
+                },
+                {
+                    let r: usize = (yi + 2 * d_i64).clamp(0, h_i64 - 1) as usize * stride;
+                    &detail[r..r + stride]
+                },
+            ];
             for x in 0..width {
-                let mut source_columns: [usize; 5] = [0; 5];
-                for (index, source_column) in source_columns.iter_mut().enumerate() {
-                    let sx: i64 = (x as i64 + (index as i32 - 2) as i64 * dilation as i64)
-                        .clamp(0, width_i64 - 1);
-                    *source_column = sx as usize;
-                }
-                for channel in 0..3 {
-                    let coefficient: f32 = source[y * width + x][channel];
-                    let magnitude: f32 = coefficient.abs();
-                    if magnitude <= THRESHOLD {
+                let x0: usize = x * 3;
+                let cols: [usize; 5] = if x >= margin && x < right_start {
+                    [x0 - d2_c, x0 - d1_c, x0, x0 + d1_c, x0 + d2_c]
+                } else {
+                    let xi: i64 = x as i64;
+                    [
+                        (xi - 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3,
+                        (xi - d_i64).clamp(0, w_i64 - 1) as usize * 3,
+                        x0,
+                        (xi + d_i64).clamp(0, w_i64 - 1) as usize * 3,
+                        (xi + 2 * d_i64).clamp(0, w_i64 - 1) as usize * 3,
+                    ]
+                };
+                for ch in 0..3 {
+                    let coeff: f32 = rows[2][x0 + ch];
+                    let mag: f32 = coeff.abs();
+                    if mag <= THRESHOLD {
+                        acc_row[x0 + ch] += gain * coeff;
                         continue;
                     }
-                    let mut below_limit: usize = 0;
-                    let mut at_or_above_limit: usize = 0;
-                    'neighbors: for source_row in source_rows {
-                        for source_column in source_columns {
-                            let neighbor: f32 = source[source_row + source_column][channel].abs();
-                            if neighbor < magnitude && neighbor * 8.0 + THRESHOLD < magnitude {
-                                below_limit += 1;
-                                if below_limit == 13 {
-                                    output_row[x][channel] = 0.0;
-                                    break 'neighbors;
+                    let limit: f32 = (mag - THRESHOLD) * 0.125;
+                    let mut below: usize = 0;
+                    let mut keep: usize = 0;
+                    let mut rejected: bool = false;
+                    'scan: for row in rows {
+                        for col in cols {
+                            if row[col + ch].abs() < limit {
+                                below += 1;
+                                if below == 13 {
+                                    rejected = true;
+                                    break 'scan;
                                 }
                             } else {
-                                at_or_above_limit += 1;
-                                if at_or_above_limit == 13 {
-                                    break 'neighbors;
+                                keep += 1;
+                                if keep == 13 {
+                                    break 'scan;
                                 }
                             }
                         }
                     }
-                }
-            }
-        },
-    );
-}
-
-/// Computes one separable five-tap B3 a-trous scale for RGB channels.
-///
-/// # Arguments
-///
-/// - `&Rgb32FImage` - Source linear RGB image.
-/// - `usize` - Dilation between adjacent kernel taps.
-///
-/// # Returns
-///
-/// - `Rgb32FImage` - Filtered RGB image at the requested scale.
-fn atrous(image: &Rgb32FImage, dilation: usize) -> Rgb32FImage {
-    let (width, height): (u32, u32) = image.dimensions();
-    if width == 0 || height == 0 {
-        return Rgb32FImage::new(width, height);
-    }
-    let width_usize: usize = width as usize;
-    let height_i64: i64 = height as i64;
-    let width_i64: i64 = width as i64;
-    let stride: usize = width_usize * 3;
-    let source_raw: &[f32] = image.as_raw();
-    let mut horizontal: Rgb32FImage = Rgb32FImage::new(width, height);
-    horizontal
-        .as_mut()
-        .par_chunks_mut(stride)
-        .enumerate()
-        .for_each(|(y, output_row): (usize, &mut [f32])| {
-            for x in 0..width_usize {
-                let mut values: [f32; 3] = [0.0; 3];
-                for (tap, kernel) in KERNEL.iter().enumerate() {
-                    let offset: i32 = (tap as i32 - 2) * dilation as i32;
-                    let sx: u32 = (x as i64 + offset as i64).clamp(0, width_i64 - 1) as u32;
-                    let source_index: usize = (y * width_usize + sx as usize) * 3;
-                    for channel in 0..3 {
-                        values[channel] += *kernel * source_raw[source_index + channel];
+                    if !rejected {
+                        acc_row[x0 + ch] += gain * coeff;
                     }
-                }
-                for channel in 0..3 {
-                    output_row[x * 3 + channel] = values[channel];
                 }
             }
         });
-    let horizontal_raw: &[f32] = horizontal.as_raw();
-    let mut output: Rgb32FImage = Rgb32FImage::new(width, height);
-    output.as_mut().par_chunks_mut(stride).enumerate().for_each(
-        |(y, output_row): (usize, &mut [f32])| {
-            for x in 0..width_usize {
-                let mut values: [f32; 3] = [0.0; 3];
-                for (tap, kernel) in KERNEL.iter().enumerate() {
-                    let offset: i32 = (tap as i32 - 2) * dilation as i32;
-                    let sy: u32 = (y as i64 + offset as i64).clamp(0, height_i64 - 1) as u32;
-                    let source_index: usize = (sy as usize * width_usize + x) * 3;
-                    for channel in 0..3 {
-                        values[channel] += *kernel * horizontal_raw[source_index + channel];
-                    }
-                }
-                for channel in 0..3 {
-                    output_row[x * 3 + channel] = values[channel];
-                }
-            }
-        },
-    );
-    output
 }

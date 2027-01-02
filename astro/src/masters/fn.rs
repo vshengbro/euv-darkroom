@@ -316,39 +316,50 @@ fn inspect_star(
     if !value.is_finite() {
         return None;
     }
+    let left: f64 = luma[center_idx - 1];
+    let right: f64 = luma[center_idx + 1];
+    let up: f64 = luma[center_idx - width];
+    let down: f64 = luma[center_idx + width];
+    let fail_h: bool = value <= left || value < right;
+    let fail_v: bool = value <= up || value < down;
+    if fail_h || fail_v {
+        return None;
+    }
     for oy in -2_i32..=2 {
+        let row_base: usize = ((y as i32 + oy) as usize) * width;
         for ox in -2_i32..=2 {
             if ox == 0 && oy == 0 {
                 continue;
             }
-            let idx: usize = ((y as i32 + oy) as usize) * width + ((x as i32 + ox) as usize);
+            let idx: usize = row_base + ((x as i32 + ox) as usize);
             let other: f64 = luma[idx];
-            let invalid: bool = !other.is_finite();
-            let stronger: bool = other > value;
-            let earlier_tie: bool = other == value && idx < center_idx;
-            if invalid {
+            if !other.is_finite() {
                 return None;
             }
-            if stronger || earlier_tie {
+            let earlier_tie: bool = other == value && idx < center_idx;
+            if other > value || earlier_tie {
                 return None;
             }
         }
     }
-    let mut ring: Vec<f64> = Vec::with_capacity(64);
+    let mut ring: [f64; 64] = [0.0; 64];
+    let mut ring_len: usize = 0;
     for dy in -7_i32..=7 {
+        let dy2: i32 = dy * dy;
+        let row_base: usize = ((y as i32 + dy) as usize) * width;
         for dx in -7_i32..=7 {
-            let r2: i32 = dx * dx + dy * dy;
+            let r2: i32 = dx * dx + dy2;
             if (36..=49).contains(&r2) {
-                let sample: f64 =
-                    luma[((y as i32 + dy) as usize) * width + ((x as i32 + dx) as usize)];
+                let sample: f64 = luma[row_base + ((x as i32 + dx) as usize)];
                 if !sample.is_finite() {
                     return None;
                 }
-                ring.push(sample);
+                ring[ring_len] = sample;
+                ring_len += 1;
             }
         }
     }
-    let local_sky: f64 = combine::median(&mut ring);
+    let local_sky: f64 = combine::median(&mut ring[..ring_len]);
     let peak: f64 = value - local_sky;
     if peak <= threshold {
         return None;

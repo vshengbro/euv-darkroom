@@ -542,6 +542,69 @@ fn within_bounds(sample: &[f32; 4], bounds: &[(f64, f64); COLOR_CHANNELS]) -> bo
 /// - `f64` - Median without a full sort or a second allocation.
 pub(crate) fn median(values: &mut [f64]) -> f64 {
     let n: usize = values.len();
+    if n == 1 {
+        return values[0];
+    }
+    if n == 2 {
+        return values[0].midpoint(values[1]);
+    }
+    if n == 3 {
+        let mut a: f64 = values[0];
+        let mut b: f64 = values[1];
+        let mut c: f64 = values[2];
+        if a > b {
+            swap(&mut a, &mut b);
+        }
+        if b > c {
+            swap(&mut b, &mut c);
+        }
+        if a > b {
+            swap(&mut a, &mut b);
+        }
+        return b;
+    }
+    if n == 4 {
+        let mut a: f64 = values[0];
+        let mut b: f64 = values[1];
+        let mut c: f64 = values[2];
+        let mut d: f64 = values[3];
+        if a > b {
+            swap(&mut a, &mut b);
+        }
+        if c > d {
+            swap(&mut c, &mut d);
+        }
+        if a > c {
+            swap(&mut a, &mut c);
+        }
+        if b > d {
+            swap(&mut b, &mut d);
+        }
+        return b.midpoint(c);
+    }
+    if n == 5 {
+        let mut v: [f64; 5] = [values[0], values[1], values[2], values[3], values[4]];
+        if v[0] > v[1] {
+            v.swap(0, 1);
+        }
+        if v[3] > v[4] {
+            v.swap(3, 4);
+        }
+        if v[0] > v[3] {
+            v.swap(0, 3);
+            v.swap(1, 4);
+        }
+        if v[2] > v[1] {
+            if v[1] < v[3] {
+                return v[2].min(v[3]);
+            }
+            return v[1].min(v[4]);
+        }
+        if v[2] < v[3] {
+            return v[1].min(v[3]);
+        }
+        return v[2].min(v[4]);
+    }
     let (lower, middle, _): (&mut [f64], &mut f64, &mut [f64]) =
         values.select_nth_unstable_by(n / 2, f64::total_cmp);
     if n.is_multiple_of(2) {

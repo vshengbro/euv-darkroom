@@ -74,3 +74,39 @@ pub enum MasterKind {
     /// Multiplicatively normalized flat-field master scaled to unit channel median.
     Flat,
 }
+
+/// HDR-safe blending rule used by [`Astro::recompose_stars`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum StarRecomposeMode {
+    /// SDR screen blend `1 - (1 - a) * (1 - b)` with linear highlight extension above `1.0`.
+    #[default]
+    Screen,
+    /// Direct physical linear flux addition `starless + strength * stars`.
+    LinearAdd,
+    /// Background-compensated HDR-safe unscreen blend `a + s / (1 + a)`.
+    Unscreen,
+}
+
+/// Target color channel suppressed by [`Astro::scnr`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ScnrChannel {
+    /// Red channel.
+    Red,
+    /// Green channel, standard for astrophotography green-cast removal.
+    #[default]
+    Green,
+    /// Blue channel.
+    Blue,
+}
+
+/// Neutral protection method used by [`Astro::scnr`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ScnrMethod {
+    /// Caps the target channel at the mean of the other two channels.
+    #[default]
+    AverageNeutral,
+    /// Caps the target channel at the maximum of the other two channels.
+    MaximumNeutral,
+    /// Caps the target channel at the minimum of the other two channels.
+    MinimumNeutral,
+}

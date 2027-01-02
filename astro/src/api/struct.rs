@@ -197,3 +197,154 @@ pub struct StarFieldReport {
     /// Individual star measurements sorted by descending flux.
     pub(crate) stars: Vec<StarMetric>,
 }
+
+/// Controls multi-scale starless extraction and smooth background inpainting.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct StarlessOptions {
+    /// Star detection threshold in robust sky noise sigmas, in `2.0..=12.0`.
+    #[get(type(copy))]
+    pub(crate) sigma: f32,
+    /// Number of a-trous B3 wavelet scales analyzed for star extraction, in `2..=6`.
+    #[get(type(copy))]
+    pub(crate) scales: u32,
+    /// Morphological mask dilation radius in pixels covering star halos, in `1..=8`.
+    #[get(type(copy))]
+    pub(crate) dilation: u32,
+    /// Smooth harmonic diffusion iterations filling removed star footprints, in `2..=32`.
+    #[get(type(copy))]
+    pub(crate) inpaint_iters: u32,
+}
+
+/// Controls Generalized Hyperbolic Stretch (GHS) non-linear tone mapping.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct GhsOptions {
+    /// Stretch factor `D` in `0.0..=20.0`, where `0.0` is identity.
+    #[get(type(copy))]
+    pub(crate) stretch_factor: f32,
+    /// Local intensity parameter `b` in `-5.0..=15.0`.
+    #[get(type(copy))]
+    pub(crate) local_intensity: f32,
+    /// Symmetry point `SP` in `0.0..=1.0`, concentrating peak stretch slope.
+    #[get(type(copy))]
+    pub(crate) symmetry_point: f32,
+    /// Highlight protection point `HP` in `SP..=1.0`.
+    #[get(type(copy))]
+    pub(crate) highlight_protect: f32,
+    /// Shadow protection point `LP` in `0.0..=SP`.
+    #[get(type(copy))]
+    pub(crate) shadow_protect: f32,
+    /// Stretch luminance and preserve RGB chroma ratios when true.
+    #[get(type(copy))]
+    pub(crate) color_stretch: bool,
+}
+
+/// Controls automatic Screen Transfer Function (STF) background stretching.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct AutoStfOptions {
+    /// Target median background brightness after stretch, in `0.01..=0.5`.
+    #[get(type(copy))]
+    pub(crate) target_background: f32,
+    /// Shadow clip offset in MAD sigma units below median, in `-10.0..=0.0`.
+    #[get(type(copy))]
+    pub(crate) shadows_clip: f32,
+    /// Share one stretch across RGB channels when true, or fit independently per channel.
+    #[get(type(copy))]
+    pub(crate) linked: bool,
+}
+
+/// Controls Photometric Color Calibration (PCC) via detected field stars.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct PccOptions {
+    /// Reference white blackbody temperature in Kelvin, in `2500.0..=15000.0`.
+    #[get(type(copy))]
+    pub(crate) white_reference_kelvin: f32,
+    /// Star detection threshold in sky noise sigmas, in `2.0..=12.0`.
+    #[get(type(copy))]
+    pub(crate) star_sigma: f32,
+    /// Upper unsaturated pixel threshold; brighter stars are excluded, in `0.05..=1.0e6`.
+    #[get(type(copy))]
+    pub(crate) saturation_limit: f32,
+    /// Iterative outlier rejection threshold in robust color-ratio sigmas, in `1.0..=5.0`.
+    #[get(type(copy))]
+    pub(crate) outlier_sigma: f32,
+    /// Neutralize sky background color cast before applying photometric gains.
+    #[get(type(copy))]
+    pub(crate) neutralize_background: bool,
+}
+
+/// Controls hot/cold pixel, defect-map, and bad-column/row cosmetic repair.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct CosmeticOptions {
+    /// Hot pixel auto-detection threshold in local MAD sigmas (`0.0` disables), in `0.0..=20.0`.
+    #[get(type(copy))]
+    pub(crate) hot_sigma: f32,
+    /// Cold pixel auto-detection threshold in local MAD sigmas (`0.0` disables), in `0.0..=20.0`.
+    #[get(type(copy))]
+    pub(crate) cold_sigma: f32,
+    /// Optional row-major defect mask marking defective sensor pixels.
+    pub(crate) defect_map: Option<Vec<bool>>,
+    /// Known defective sensor column indices repaired by horizontal interpolation.
+    pub(crate) bad_columns: Vec<u32>,
+    /// Known defective sensor row indices repaired by vertical interpolation.
+    pub(crate) bad_rows: Vec<u32>,
+}
+
+/// Controls automatic dark-current scaling optimization and pedestal calibration.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct CalibrationOptions {
+    /// Automatically solve optimal dark-current scale factor minimizing residual noise.
+    #[get(type(copy))]
+    pub(crate) optimize_dark: bool,
+    /// Manual dark-current scale factor when `optimize_dark` is false, in `0.0..=10.0`.
+    #[get(type(copy))]
+    pub(crate) dark_scale: f32,
+    /// Lower search bound for dark-current scale optimization, in `0.0..=10.0`.
+    #[get(type(copy))]
+    pub(crate) dark_scale_min: f32,
+    /// Upper search bound for dark-current scale optimization, in `dark_scale_min..=10.0`.
+    #[get(type(copy))]
+    pub(crate) dark_scale_max: f32,
+    /// Read-noise pedestal subtracted from the light frame before calibration, in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) read_pedestal: f32,
+    /// Output pedestal added after calibration to prevent negative clipping, in `0.0..=1.0`.
+    #[get(type(copy))]
+    pub(crate) output_pedestal: f32,
+}
+
+/// Controls 2D local scale and additive gradient normalization between frames.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct LocalNormOptions {
+    /// Tile spacing scale in pixels, in `16..=512`.
+    #[get(type(copy))]
+    pub(crate) scale_px: u32,
+    /// Sigma rejection threshold excluding stars and transients per tile, in `1.5..=6.0`.
+    #[get(type(copy))]
+    pub(crate) reject_sigma: f32,
+    /// Fit multiplicative local transmission scale in addition to additive gradient.
+    #[get(type(copy))]
+    pub(crate) match_scale: bool,
+    /// Lower multiplicative scale clamp, in `0.1..=1.0`.
+    #[get(type(copy))]
+    pub(crate) min_scale: f32,
+    /// Upper multiplicative scale clamp, in `1.0..=10.0`.
+    #[get(type(copy))]
+    pub(crate) max_scale: f32,
+}
+
+/// Controls multi-panel astrophotography mosaic registration and blending.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct MosaicOptions {
+    /// Distance feather width in pixels along panel overlap borders, in `4.0..=512.0`.
+    #[get(type(copy))]
+    pub(crate) feather_px: f32,
+    /// Match linear sky gradients across panel overlaps before blending.
+    #[get(type(copy))]
+    pub(crate) match_background: bool,
+    /// Minimum matched star count required to accept an overlap edge, in `3..=64`.
+    #[get(type(copy))]
+    pub(crate) min_star_matches: usize,
+    /// Resampling kernel used when warping panels onto the mosaic canvas.
+    #[get(type(copy))]
+    pub(crate) resample: ResampleFilter,
+}
