@@ -21,6 +21,232 @@ pub(crate) fn handle_mcp_line_with_notifications(
             );
         }
     };
+    if let Value::Array(items) = parsed {
+        return handle_mcp_batch_on_engine(engine, &items);
+    }
+    handle_mcp_single_value(engine, &parsed)
+}
+
+/// Dispatches a JSON-RPC 2.0 batch array against [`AgentEngine`], parallelizing disjoint single-session calls.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Active stateful agent engine.
+/// - `&[Value]` - Ordered batch request array.
+///
+/// # Returns
+/// `(Vec<String>, Option<String>)` - Aggregated server notifications and optional serialized JSON array response.
+fn handle_mcp_batch_on_engine(
+    engine: &mut AgentEngine,
+    items: &[Value],
+) -> (Vec<String>, Option<String>) {
+    if items.is_empty() {
+        return (
+            Vec::new(),
+            Some(rpc_error(
+                Value::Null,
+                ERR_RPC_INVALID_REQ_CODE,
+                ERR_EMPTY_BATCH,
+            )),
+        );
+    }
+    let mut all_parallel_safe: bool = items.len() > 1;
+    let mut session_lanes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut stateless_indices: Vec<usize> = Vec::new();
+    if all_parallel_safe {
+        for (idx, item) in items.iter().enumerate() {
+            if !item.is_object() {
+                stateless_indices.push(idx);
+                continue;
+            }
+            let method: &str = item.get(KEY_METHOD).and_then(Value::as_str).unwrap_or("");
+            if item.get("id").is_none() || method == METHOD_INITIALIZED {
+                stateless_indices.push(idx);
+                continue;
+            }
+            if method == METHOD_CANCELLED || method == METHOD_LOGGING_SET_LEVEL {
+                all_parallel_safe = false;
+                break;
+            }
+            if matches!(
+                method,
+                METHOD_INITIALIZE
+                    | METHOD_PING
+                    | METHOD_TOOLS_LIST
+                    | METHOD_RESOURCES_TEMPLATES_LIST
+                    | METHOD_PROMPTS_LIST
+                    | METHOD_PROMPTS_GET
+            ) {
+                stateless_indices.push(idx);
+                continue;
+            }
+            if method == METHOD_TOOLS_CALL {
+                let params: &Value = item.get(KEY_PARAMS).unwrap_or(&Value::Null);
+                let tool_name: &str = params.get(KEY_NAME).and_then(Value::as_str).unwrap_or("");
+                let tool_args: Value = params
+                    .get(KEY_ARGUMENTS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let sid_opt: Option<&str> = tool_args.get(KEY_SESSION_ID).and_then(Value::as_str);
+                if let Some(sid) = sid_opt
+                    && engine.get_sessions().contains_key(sid)
+                    && !hub::tool_requires_hub_or_multi(tool_name, &tool_args)
+                {
+                    session_lanes.entry(sid.to_string()).or_default().push(idx);
+                    continue;
+                }
+            }
+            all_parallel_safe = false;
+            break;
+        }
+    }
+    if all_parallel_safe && session_lanes.len() >= 2 {
+        let mut extracted: Vec<(String, SessionEntry, Vec<usize>)> =
+            Vec::with_capacity(session_lanes.len());
+        for (sid, indices) in session_lanes {
+            if let Some(entry) = engine.get_mut_sessions().remove(&sid) {
+                extracted.push((sid, entry, indices));
+            }
+        }
+        let sandbox_snap: AgentSandboxConfig = engine.get_sandbox().clone();
+        let presets_snap: BTreeMap<String, AgentPreset> = engine.get_presets().clone();
+        let macros_snap: BTreeMap<String, AgentMacro> = engine.get_macros().clone();
+        let log_level: String = engine.mcp_log_level().to_string();
+        let ui_bridge: Arc<Mutex<Box<dyn AgentUiBridge>>> = Arc::clone(engine.get_ui_bridge());
+        let lane_results: Vec<hub::BatchSessionLaneResult> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                extracted
+                    .into_par_iter()
+                    .map(|lane: (String, SessionEntry, Vec<usize>)| {
+                        run_engine_batch_lane(
+                            lane,
+                            items,
+                            &sandbox_snap,
+                            &presets_snap,
+                            &macros_snap,
+                            &log_level,
+                            &ui_bridge,
+                        )
+                    })
+                    .collect()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                extracted
+                    .into_iter()
+                    .map(|lane: (String, SessionEntry, Vec<usize>)| {
+                        run_engine_batch_lane(
+                            lane,
+                            items,
+                            &sandbox_snap,
+                            &presets_snap,
+                            &macros_snap,
+                            &log_level,
+                            &ui_bridge,
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let mut ordered: Vec<(Vec<String>, Option<String>)> = vec![(Vec::new(), None); items.len()];
+        for (sid, updated_opt, outs) in lane_results {
+            engine.evict_scopes_for_session(&sid);
+            if let Some(entry) = updated_opt {
+                engine.get_mut_sessions().insert(sid, entry);
+            }
+            for (idx, ns, rep) in outs {
+                ordered[idx] = (ns, rep);
+            }
+        }
+        for idx in stateless_indices {
+            ordered[idx] = handle_mcp_single_value(engine, &items[idx]);
+        }
+        return collect_batch_replies(ordered);
+    }
+    let mut ordered: Vec<(Vec<String>, Option<String>)> = Vec::with_capacity(items.len());
+    for item in items {
+        ordered.push(handle_mcp_single_value(engine, item));
+    }
+    collect_batch_replies(ordered)
+}
+
+/// Executes one disjoint per-session lane inside a JSON-RPC 2.0 batch on standalone [`AgentEngine`].
+///
+/// # Arguments
+/// - `(String, SessionEntry, Vec<usize>)` - Session ID, owned session entry, and ordered batch item indices.
+/// - `&[Value]` - Full JSON-RPC batch request slice.
+/// - `&AgentSandboxConfig` - Cloned sandbox policy.
+/// - `&BTreeMap<String, AgentPreset>` - Preset snapshot.
+/// - `&BTreeMap<String, AgentMacro>` - Macro snapshot.
+/// - `&str` - Active MCP log level.
+/// - `&Arc<Mutex<Box<dyn AgentUiBridge>>>` - Shared Studio UI bridge.
+///
+/// # Returns
+/// `hub::BatchSessionLaneResult` - Updated session entry and ordered batch replies.
+fn run_engine_batch_lane(
+    lane: (String, SessionEntry, Vec<usize>),
+    items: &[Value],
+    sandbox_snap: &AgentSandboxConfig,
+    presets_snap: &BTreeMap<String, AgentPreset>,
+    macros_snap: &BTreeMap<String, AgentMacro>,
+    log_level: &str,
+    ui_bridge: &Arc<Mutex<Box<dyn AgentUiBridge>>>,
+) -> hub::BatchSessionLaneResult {
+    let (sid, entry, indices): (String, SessionEntry, Vec<usize>) = lane;
+    let mut worker: AgentEngine = AgentEngine::with_sandbox(sandbox_snap.clone());
+    worker.set_presets(presets_snap.clone());
+    worker.set_macros(macros_snap.clone());
+    worker.set_mcp_log_level(log_level.to_string());
+    *worker.get_mut_ui_bridge() = Arc::clone(ui_bridge);
+    worker.get_mut_sessions().insert(sid.clone(), entry);
+    worker.set_active_session(Some(sid.clone()));
+    let mut out: Vec<hub::BatchItemReply> = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let (ns, rep): (Vec<String>, Option<String>) =
+            handle_mcp_single_value(&mut worker, &items[idx]);
+        out.push((idx, ns, rep));
+    }
+    let updated: Option<SessionEntry> = worker.get_mut_sessions().remove(&sid);
+    (sid, updated, out)
+}
+
+/// Joins ordered per-item batch notifications and JSON-RPC responses into a JSON array reply.
+///
+/// # Arguments
+/// - `Vec<(Vec<String>, Option<String>)>` - Ordered per-item notification lists and optional JSON-RPC responses.
+///
+/// # Returns
+/// `(Vec<String>, Option<String>)` - Combined notifications and optional JSON array (`None` when all items were notifications).
+pub(crate) fn collect_batch_replies(
+    ordered: Vec<(Vec<String>, Option<String>)>,
+) -> (Vec<String>, Option<String>) {
+    let mut all_notifs: Vec<String> = Vec::new();
+    let mut replies: Vec<String> = Vec::new();
+    for (ns, rep_opt) in ordered {
+        all_notifs.extend(ns);
+        if let Some(rep) = rep_opt {
+            replies.push(rep);
+        }
+    }
+    if replies.is_empty() {
+        return (all_notifs, None);
+    }
+    let joined: String = format!("[{}]", replies.join(","));
+    (all_notifs, Some(joined))
+}
+
+/// Handles one parsed JSON-RPC 2.0 request object against [`AgentEngine`].
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Active stateful agent engine.
+/// - `&Value` - Parsed JSON-RPC value.
+///
+/// # Returns
+/// `(Vec<String>, Option<String>)` - Queued server notifications and optional JSON-RPC response.
+fn handle_mcp_single_value(
+    engine: &mut AgentEngine,
+    parsed: &Value,
+) -> (Vec<String>, Option<String>) {
     if !parsed.is_object() {
         return (
             Vec::new(),
@@ -115,7 +341,7 @@ pub(crate) fn format_progress_notification(
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response.
-fn handle_tools_list(req_id: Value) -> String {
+pub(crate) fn handle_tools_list(req_id: Value) -> String {
     let tools: Vec<Value> = ToolCatalog::all()
         .into_iter()
         .map(|def: ToolDefinition| {
@@ -169,7 +395,19 @@ fn handle_tools_call(engine: &mut AgentEngine, req_id: Value, params: &Value) ->
     engine.set_active_progress_token(progress_token);
     let resp: AgentResponse = engine.call(AgentRequest::new(name, session_id, args));
     engine.set_active_progress_token(None);
-    let text: String = to_string(&resp).unwrap_or_default();
+    format_tools_call_reply(req_id, &resp)
+}
+
+/// Formats an [`AgentResponse`] into an MCP 2025 `tools/call` JSON-RPC response with multimodal image blocks.
+///
+/// # Arguments
+/// - `Value` - Request ID.
+/// - `&AgentResponse` - Executed tool response envelope.
+///
+/// # Returns
+/// `String` - Serialized JSON-RPC response.
+pub(crate) fn format_tools_call_reply(req_id: Value, resp: &AgentResponse) -> String {
+    let text: String = to_string(resp).unwrap_or_default();
     let mut text_item: Map<String, Value> = Map::new();
     text_item.insert(KEY_TYPE.to_string(), Value::String(KEY_TEXT.to_string()));
     text_item.insert(KEY_TEXT.to_string(), Value::String(text));
@@ -263,7 +501,7 @@ fn handle_resources_list(engine: &AgentEngine, req_id: Value) -> String {
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response.
-fn handle_resource_templates_list(req_id: Value) -> String {
+pub(crate) fn handle_resource_templates_list(req_id: Value) -> String {
     let entries: [(&str, &str, &str, &str); 3] = [
         (
             RESOURCE_TEMPLATE_SUMMARY,
@@ -372,7 +610,7 @@ fn handle_resources_read(engine: &mut AgentEngine, req_id: Value, params: &Value
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response.
-fn rpc_blob_resource(req_id: Value, uri: &str, mime: &str, blob: String) -> String {
+pub(crate) fn rpc_blob_resource(req_id: Value, uri: &str, mime: &str, blob: String) -> String {
     let mut item: Map<String, Value> = Map::new();
     item.insert("uri".to_string(), Value::String(uri.to_string()));
     item.insert(KEY_MIME_TYPE.to_string(), Value::String(mime.to_string()));
@@ -392,7 +630,7 @@ fn rpc_blob_resource(req_id: Value, uri: &str, mime: &str, blob: String) -> Stri
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response.
-fn handle_prompts_list(req_id: Value) -> String {
+pub(crate) fn handle_prompts_list(req_id: Value) -> String {
     let prompts: Vec<Value> = vec![
         build_prompt_meta(
             PROMPT_RAW_PORTRAIT,
@@ -502,7 +740,7 @@ fn prompt_arg(args: &Value, key: &str) -> Option<String> {
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response.
-fn handle_prompts_get(req_id: Value, params: &Value) -> String {
+pub(crate) fn handle_prompts_get(req_id: Value, params: &Value) -> String {
     let name: &str = params.get(KEY_NAME).and_then(Value::as_str).unwrap_or("");
     let args: &Value = params.get(KEY_ARGUMENTS).unwrap_or(&Value::Null);
     let (description, body): (&str, String) = match name {
@@ -665,7 +903,11 @@ fn handle_logging_set_level(engine: &mut AgentEngine, req_id: Value, params: &Va
 ///
 /// # Returns
 /// `String` - Serialized JSON-RPC response containing `completion: {values, total, hasMore}`.
-fn handle_completion_complete(engine: &AgentEngine, req_id: Value, params: &Value) -> String {
+pub(crate) fn handle_completion_complete(
+    engine: &AgentEngine,
+    req_id: Value,
+    params: &Value,
+) -> String {
     let Some(ref_obj) = params.get("ref").and_then(Value::as_object) else {
         return rpc_error(req_id, ERR_RPC_PARAMS_CODE, ERR_INVALID_COMPLETION_PARAMS);
     };
@@ -831,6 +1073,11 @@ fn collect_tool_completion_candidates(
             | KEY_ARG_REF_CHECKPOINT
     ) || (arg_name == KEY_NAME
         && tool_name.starts_with(PREFIX_CHECKPOINT_DOT));
+    if arg_name == KEY_ARG_JOB_ID {
+        for jid in engine.get_job_manager().all_job_ids() {
+            out.insert(jid);
+        }
+    }
     if is_cp_arg {
         for entry in engine.get_sessions().values() {
             for cp_name in entry.get_checkpoints().keys() {
@@ -896,7 +1143,7 @@ fn extract_enum_strings(schema: &Value, out: &mut BTreeSet<String>) {
 ///
 /// # Returns
 /// `String` - Canonical key string.
-fn canonical_id_key(id: &Value) -> String {
+pub(crate) fn canonical_id_key(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -907,7 +1154,7 @@ fn canonical_id_key(id: &Value) -> String {
 ///
 /// # Returns
 /// `Value` - MCP protocol version, capabilities and serverInfo object.
-fn build_initialize_result() -> Value {
+pub(crate) fn build_initialize_result() -> Value {
     let mut tools_cap: Map<String, Value> = Map::new();
     tools_cap.insert(KEY_LIST_CHANGED.to_string(), Value::Bool(false));
     let mut res_cap: Map<String, Value> = Map::new();
@@ -948,7 +1195,7 @@ fn build_initialize_result() -> Value {
 ///
 /// # Returns
 /// `String` - Compact JSON string.
-fn rpc_ok(id: Value, result: Value) -> String {
+pub(crate) fn rpc_ok(id: Value, result: Value) -> String {
     let mut obj: Map<String, Value> = Map::new();
     obj.insert(
         KEY_JSONRPC.to_string(),
@@ -968,7 +1215,7 @@ fn rpc_ok(id: Value, result: Value) -> String {
 ///
 /// # Returns
 /// `String` - Compact JSON string.
-fn rpc_error(id: Value, code: i32, message: &str) -> String {
+pub(crate) fn rpc_error(id: Value, code: i32, message: &str) -> String {
     let mut err: Map<String, Value> = Map::new();
     err.insert(KEY_CODE.to_string(), Value::from(code));
     err.insert(KEY_MESSAGE.to_string(), Value::String(message.to_string()));

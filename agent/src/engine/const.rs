@@ -79,3 +79,13 @@ pub(crate) const KEY_CUMULATIVE_MS: &str = "cumulative_ms";
 pub(crate) const KEY_DURATION_MS: &str = "duration_ms";
 pub(crate) const KEY_MIN_MS: &str = "min_ms";
 pub(crate) const KEY_MAX_MS: &str = "max_ms";
+pub(crate) const KEY_ARG_TASKS: &str = "tasks";
+pub(crate) const KEY_ARG_FILES: &str = "files";
+pub(crate) const KEY_ARG_VIDEO: &str = "video";
+pub(crate) const KEY_ARG_PHOTO: &str = "photo";
+pub(crate) const ERR_JOB_CANCELLED: &str = "background job was cancelled";
+pub(crate) const ERR_RECURSIVE_JOB: &str =
+    "jobs.submit cannot wrap jobs.submit or jobs.await to prevent worker pool deadlocks";
+pub(crate) const VIDEO_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "mxf", "dvid", "dcut",
+];

@@ -5,10 +5,12 @@ mod wave3;
 mod wave4;
 mod wave5;
 mod wave6;
+mod wave7_parallel_hub;
 
 use darkroom_agent::{
-    AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, AgentUiBridge, InMemoryUiBridge,
-    McpServer, ToolAnnotations, ToolCatalog, ToolDefinition, UiBridgeEvent, UiViewState,
+    AgentEngine, AgentRequest, AgentResponse, AgentSandboxConfig, AgentUiBridge,
+    ConcurrentAgentHub, InMemoryUiBridge, McpServer, SharedMcpServer, ToolAnnotations, ToolCatalog,
+    ToolDefinition, UiBridgeEvent, UiViewState,
 };
 use darkroom_astro::{CometOptions, DeconvolveOptions, DrizzleOptions, StackOptions};
 use darkroom_core::ColorMath;
@@ -16,11 +18,11 @@ use darkroom_develop::{
     Adjustments, CameraCalibration, ColorGrade, DenoiseProfile, Develop, LensCorrection,
     ParametricCurve, ToneMapOperator,
 };
-use darkroom_document::{Document, Edit, LayerAdjustment, LayerStyle};
+use darkroom_document::{BlendIfConfig, Document, Edit, Layer, LayerAdjustment, LayerStyle};
 use darkroom_formats::{ExportOptions, Formats, RawDevelopOptions};
 use darkroom_video::{
     AudioClip, ClipKind, ClipTransform, ClipTransition, CropRect, TimelineProject, TrackPatch,
-    VideoClip, VideoExportOptions, VideoPsGrade, VideoSession,
+    VideoClip, VideoEffect, VideoExportOptions, VideoPsGrade, VideoSession,
 };
 use image::{DynamicImage, GenericImageView, Rgba, Rgba32FImage, load_from_memory};
 use serde_json::{Map, Value, from_str, json, to_value};
@@ -32,7 +34,11 @@ use std::{
     f32::consts::PI,
     fs::{self, DirEntry},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
+    sync::{
+        Arc, Barrier, BarrierWaitResult,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tempfile::{TempDir, tempdir};

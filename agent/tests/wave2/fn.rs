@@ -193,12 +193,12 @@ fn wave2_catalog_search_filters_by_category_keyword_and_schema() {
         "all search error: {:?}",
         all_resp.error()
     );
-    assert_eq!(all_resp.get_result()["total_catalog"].as_u64(), Some(276));
-    assert_eq!(all_resp.get_result()["matched"].as_u64(), Some(276));
+    assert_eq!(all_resp.get_result()["total_catalog"].as_u64(), Some(288));
+    assert_eq!(all_resp.get_result()["matched"].as_u64(), Some(288));
     let tools_all: &Vec<Value> = all_resp.get_result()["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools_all.len(), 276);
+    assert_eq!(tools_all.len(), 288);
     assert!(tools_all[0].get("input_schema").is_none());
     let astro_resp: AgentResponse = engine.call(AgentRequest::new(
         "catalog.search".to_string(),

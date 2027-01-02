@@ -78,6 +78,10 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_VIDEO_DETECT_BEATS
             | TOOL_VIDEO_AUDIT_HEALTH
             | TOOL_UI_GET_STATE
+            | TOOL_WORKSPACE_LIST_PROJECTS
+            | TOOL_WORKSPACE_MEMORY_STATS
+            | TOOL_JOBS_STATUS
+            | TOOL_JOBS_LIST
     );
     let destructive: bool = !read_only
         && matches!(
@@ -124,6 +128,10 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_VIDEO_GENERATE_PROXY
                 | TOOL_PIPELINE_RUN
                 | TOOL_MACRO_PLAY
+                | TOOL_PARALLEL_EXECUTE
+                | TOOL_PARALLEL_MAP_SESSIONS
+                | TOOL_JOBS_SUBMIT
+                | TOOL_JOBS_CANCEL
         );
     let idempotent: bool = read_only
         || matches!(
@@ -161,6 +169,8 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
                 | TOOL_UI_SELECT_TOOL
                 | TOOL_UI_SHOW_COMPARISON
                 | TOOL_PIPELINE_BENCHMARK
+                | TOOL_JOBS_AWAIT
+                | TOOL_JOBS_CANCEL
         );
     let open_world: bool = matches!(
         name,
@@ -213,6 +223,10 @@ pub(crate) fn classify_tool_annotations(name: &str) -> ToolAnnotations {
             | TOOL_VIDEO_MULTICAM_SWITCH
             | TOOL_VIDEO_RIPPLE_INSERT
             | TOOL_INSPECT_METADATA
+            | TOOL_PARALLEL_EXECUTE
+            | TOOL_PARALLEL_MAP_SESSIONS
+            | TOOL_WORKSPACE_OPEN_MANY
+            | TOOL_JOBS_SUBMIT
     );
     ToolAnnotations {
         read_only_hint: read_only,

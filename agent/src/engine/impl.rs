@@ -137,6 +137,8 @@ impl Default for AgentEngine {
             scopes_png_cache: BTreeMap::new(),
             cache_lru_tick: 0,
             call_depth: 0,
+            job_manager: Arc::new(JobManager::new()),
+            cancel_flag: None,
         }
     }
 }
@@ -214,6 +216,43 @@ impl AgentEngine {
     /// `&str` - Log level name such as `"info"` or `"debug"`.
     pub fn mcp_log_level(&self) -> &str {
         self.get_mcp_log_level().as_str()
+    }
+
+    /// Reports whether cooperative background job cancellation has been requested for this engine.
+    ///
+    /// # Returns
+    /// `bool` - `true` when an attached cancellation token has been triggered.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        let Self { cancel_flag, .. } = self;
+        cancel_flag
+            .as_ref()
+            .is_some_and(|flag: &Arc<AtomicBool>| flag.load(Ordering::SeqCst))
+    }
+
+    /// Clones the optional cooperative cancellation token attached to this engine.
+    ///
+    /// # Returns
+    /// `Option<Arc<AtomicBool>>` - Attached cancellation token when running inside a background job.
+    pub(crate) fn cancel_flag_arc(&self) -> Option<Arc<AtomicBool>> {
+        let Self { cancel_flag, .. } = self;
+        cancel_flag.as_ref().map(Arc::clone)
+    }
+
+    /// Attaches or clears the cooperative cancellation token checked during multi-step runs.
+    ///
+    /// # Arguments
+    /// - `Option<Arc<AtomicBool>>` - Optional atomic cancellation flag.
+    pub(crate) fn set_cancel_flag_arc(&mut self, flag: Option<Arc<AtomicBool>>) {
+        let Self { cancel_flag, .. } = self;
+        *cancel_flag = flag;
+    }
+
+    /// Replaces the shared [`JobManager`] handle bound to this engine.
+    ///
+    /// # Arguments
+    /// - `Arc<JobManager>` - Shared job manager handle.
+    pub(crate) fn set_job_manager_arc(&mut self, mgr: Arc<JobManager>) {
+        *self.get_mut_job_manager() = mgr;
     }
 
     /// Estimates total pixel-buffer memory usage across all open sessions and checkpoints.
@@ -1093,6 +1132,64 @@ impl AgentEngine {
                     );
                 }
             }
+            if step_tool == TOOL_PARALLEL_EXECUTE
+                && let Some(tasks) = step_args.get(KEY_ARG_TASKS).and_then(Value::as_array)
+            {
+                for task in tasks {
+                    let Some(task_tool) = task.get(KEY_TOOL).and_then(Value::as_str) else {
+                        return dry_run_failure(idx, current_sid, ERR_STEP_TOOL_NAME.to_string());
+                    };
+                    let task_args: Value = task
+                        .get(KEY_ARGS)
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if let Err(err) = ToolCatalog::validate_args(task_tool, &task_args) {
+                        return dry_run_failure(idx, current_sid, err);
+                    }
+                    let task_sid: Option<&str> = task
+                        .get(KEY_SESSION_ID)
+                        .and_then(Value::as_str)
+                        .or_else(|| task_args.get(KEY_SESSION_ID).and_then(Value::as_str));
+                    if let Some(sid_str) = task_sid
+                        && let Some(&is_photo) = session_is_photo.get(sid_str)
+                    {
+                        let exp_v: bool = tool_expects_video(task_tool, &task_args);
+                        let exp_p: bool = tool_expects_photo(task_tool, &task_args);
+                        if (exp_v && is_photo) || (exp_p && !is_photo) {
+                            return dry_run_failure(
+                                idx,
+                                Some(sid_str.to_string()),
+                                format!("{ERR_DOMAIN_MISMATCH}: {task_tool}"),
+                            );
+                        }
+                    }
+                }
+            }
+            if step_tool == TOOL_PARALLEL_MAP_SESSIONS
+                && let Some(inner_tool) = step_args.get(KEY_TOOL).and_then(Value::as_str)
+            {
+                let inner_args: Value = step_args
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                if let Err(err) = ToolCatalog::validate_args(inner_tool, &inner_args) {
+                    return dry_run_failure(idx, current_sid, err);
+                }
+            }
+            if step_tool == TOOL_JOBS_SUBMIT
+                && let Some(inner_tool) = step_args.get(KEY_TOOL).and_then(Value::as_str)
+            {
+                if inner_tool == TOOL_JOBS_SUBMIT || inner_tool == TOOL_JOBS_AWAIT {
+                    return dry_run_failure(idx, current_sid, ERR_RECURSIVE_JOB.to_string());
+                }
+                let inner_args: Value = step_args
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                if let Err(err) = ToolCatalog::validate_args(inner_tool, &inner_args) {
+                    return dry_run_failure(idx, current_sid, err);
+                }
+            }
             let step_sid: Option<String> = step_args
                 .get(KEY_SESSION_ID)
                 .and_then(Value::as_str)
@@ -1185,6 +1282,25 @@ impl AgentEngine {
         let mut current_sid: Option<String> = req_sid.clone();
         let mut final_rev: u64 = 0;
         for (idx, step) in steps.iter().enumerate() {
+            if self.is_cancelled() {
+                self.set_sessions(backup_sessions);
+                self.set_active_session(backup_active);
+                self.set_next_session_num(backup_next);
+                self.set_presets(backup_presets);
+                self.set_macros(backup_macros);
+                self.sync_external_ui_state(backup_ui_state);
+                self.clear_scopes_cache();
+                let mut err_obj: Map<String, Value> = Map::new();
+                err_obj.insert(KEY_STEP_INDEX.to_string(), Value::from(idx));
+                err_obj.insert(KEY_ROLLED_BACK.to_string(), Value::Bool(true));
+                let mut fail: AgentResponse = AgentResponse::failure(
+                    TOOL_PIPELINE_RUN.to_string(),
+                    current_sid,
+                    ERR_JOB_CANCELLED.to_string(),
+                );
+                fail.set_result(Value::Object(err_obj));
+                return fail;
+            }
             let Some(step_tool) = step.get(KEY_TOOL).and_then(Value::as_str) else {
                 self.set_sessions(backup_sessions);
                 self.set_active_session(backup_active);

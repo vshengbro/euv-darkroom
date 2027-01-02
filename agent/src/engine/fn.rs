@@ -137,6 +137,37 @@ pub(crate) fn validate_step_sandbox_paths(
             }
         }
     }
+    if tool == TOOL_WORKSPACE_OPEN_MANY
+        && let Some(files) = args.get(KEY_ARG_FILES).and_then(Value::as_array)
+    {
+        for entry in files {
+            if let Some(p) = entry.get(KEY_ARG_PATH).and_then(Value::as_str) {
+                let _: PathBuf = sandbox.validate_read_path(p)?;
+            }
+        }
+    }
+    if tool == TOOL_PARALLEL_EXECUTE
+        && let Some(tasks) = args.get(KEY_ARG_TASKS).and_then(Value::as_array)
+    {
+        for task in tasks {
+            if let Some(task_tool) = task.get(KEY_TOOL).and_then(Value::as_str) {
+                let task_args: Value = task
+                    .get(KEY_ARGS)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                validate_step_sandbox_paths(sandbox, task_tool, &task_args, depth + 1)?;
+            }
+        }
+    }
+    if (tool == TOOL_PARALLEL_MAP_SESSIONS || tool == TOOL_JOBS_SUBMIT)
+        && let Some(inner_tool) = args.get(KEY_TOOL).and_then(Value::as_str)
+    {
+        let inner_args: Value = args
+            .get(KEY_ARGS)
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        validate_step_sandbox_paths(sandbox, inner_tool, &inner_args, depth + 1)?;
+    }
     Ok(())
 }
 
@@ -354,6 +385,35 @@ pub(crate) fn register_dry_run_virtual_sessions(
         } else if target_is_video {
             let virtual_sid: String = format!("{PREFIX_PHOTO_SESSION}dry-{idx}");
             session_is_photo.insert(virtual_sid.clone(), true);
+            *current_sid = Some(virtual_sid);
+        }
+        return Ok(());
+    }
+    if step_tool == TOOL_WORKSPACE_OPEN_MANY
+        && let Some(files) = step_args.get(KEY_ARG_FILES).and_then(Value::as_array)
+    {
+        for (fidx, item) in files.iter().enumerate() {
+            let kind_opt: Option<&str> = item.get(KEY_ARG_KIND).and_then(Value::as_str);
+            let path_str: &str = item.get(KEY_ARG_PATH).and_then(Value::as_str).unwrap_or("");
+            let ext: String = path_str
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_video: bool = kind_opt == Some(KEY_ARG_VIDEO)
+                || (kind_opt != Some(KEY_ARG_PHOTO)
+                    && VIDEO_MEDIA_EXTENSIONS.contains(&ext.as_str()));
+            let prefix: &str = if is_video {
+                PREFIX_VIDEO_SESSION
+            } else {
+                PREFIX_PHOTO_SESSION
+            };
+            let virtual_sid: String = item
+                .get(KEY_SESSION_ID)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{prefix}dry-{idx}-{fidx}"));
+            session_is_photo.insert(virtual_sid.clone(), !is_video);
             *current_sid = Some(virtual_sid);
         }
         return Ok(());

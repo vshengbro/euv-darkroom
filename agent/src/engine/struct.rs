@@ -230,4 +230,10 @@ pub struct AgentEngine {
     /// Active nested dispatch recursion depth guard against cyclic pipelines or presets.
     #[get(type(copy))]
     pub(crate) call_depth: usize,
+    /// Shared bounded async background AI job manager for `jobs.*` tools.
+    #[set(skip)]
+    pub(crate) job_manager: Arc<JobManager>,
+    /// Optional cooperative cancellation flag checked between multi-step operations.
+    #[get(skip)]
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
 }
