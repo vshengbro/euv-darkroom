@@ -18,9 +18,10 @@ mod workflow;
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
+    darkroom_agent::ToolCatalog,
     darkroom_document::{Blend, Document, Edit, GradientShape, Layer, SelectionOp},
     darkroom_formats::{Formats, PsdBlend, PsdLayer},
-    darkroom_video::{ClipKind, TimelineProject, VideoClip, VideoSession},
+    darkroom_video::{ClipKind, TimelineProject, VideoClip, VideoSession, WorkspaceCacheStats},
     image::{ColorType, DynamicImage, ImageBuffer, ImageError, Rgba, Rgba32FImage, open},
     std::{
         fs,

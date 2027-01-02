@@ -26,8 +26,8 @@ pub(crate) struct DocumentTab {
     pub(crate) title: String,
     /// Photo document, history stack, and cached display textures (`Arc` O(1) switch).
     pub(crate) snapshot: Arc<Snapshot>,
-    /// Independent multi-track video session for Video tabs.
-    pub(crate) video: Option<VideoSession>,
+    /// Independent multi-track video session for Video tabs (`Arc` preserves stable cache identity).
+    pub(crate) video: Option<Arc<VideoSession>>,
     /// Cached rendered video playhead frame for instant `< 2ms` video tab switches.
     pub(crate) video_frame: Option<ImageBuffer>,
     /// Initial baseline texture for Before/After comparison.
@@ -151,6 +151,12 @@ pub(crate) struct StudioExtras {
     /// Active bilingual interface language (`Zh` or `En`).
     #[get(type(copy))]
     pub(crate) locale: Signal<StudioLocale>,
+    /// Shared 16-way sharded multi-project LRU frame cache (256 MiB global / 128 MiB per-project).
+    #[get(type(copy))]
+    pub(crate) video_cache: Signal<Arc<VideoWorkspaceCache>>,
+    /// Shared bounded streaming decoder pool reused across all open Video project tabs.
+    #[get(type(copy))]
+    pub(crate) video_pool: Signal<Arc<StreamingDecoderPool>>,
     /// Cross-platform multi-track video editing session.
     #[get(type(copy))]
     pub(crate) video: Signal<VideoSession>,
@@ -355,7 +361,7 @@ pub(crate) struct StudioExtras {
     /// Searchable query filter for the AI Agent `catalog.search` browser.
     #[get(type(copy))]
     pub(crate) agent_search: Signal<String>,
-    /// Selected index into the 19 commercial AI Agent Pro Recipes.
+    /// Selected index into the live commercial AI Agent Pro Recipes.
     #[get(type(copy))]
     pub(crate) agent_recipe: Signal<usize>,
     /// Dry-run preview flag for AI Agent Pro Recipes (`true` = plan without mutating).
@@ -388,13 +394,16 @@ pub(crate) struct StudioExtras {
     /// Shared thread-safe UI state bridge backing bidirectional `AgentUiBridge` calls.
     #[get(type(copy))]
     pub(crate) ui_bridge: Signal<Arc<Mutex<InMemoryUiBridge>>>,
-    /// Persistent session [`AgentEngine`] preserving macros and UI bridge state across calls.
+    /// Persistent concurrent [`ConcurrentAgentHub`] powering parallel multi-project tools and MCP.
     #[get(type(copy))]
-    pub(crate) agent_engine: Signal<Arc<Mutex<AgentEngine>>>,
+    pub(crate) agent_hub: Signal<Arc<ConcurrentAgentHub>>,
+    /// Last synced session revision per hub session ID so async `jobs.*` updates always reach Studio.
+    #[get(type(copy))]
+    pub(crate) hub_synced_revs: Signal<BTreeMap<String, u64>>,
     /// Live bidirectional UI bridge status badge displayed inside the Agent Console.
     #[get(type(copy))]
     pub(crate) ui_bridge_badge: Signal<Option<String>>,
-    /// Active macro recording state mirrored from the persistent [`AgentEngine`].
+    /// Active macro recording state mirrored from the persistent [`ConcurrentAgentHub`].
     #[get(type(copy))]
     pub(crate) macro_recording: Signal<bool>,
     /// Active macro name used by the Agent Console Record / Stop / Replay toolbar.
@@ -409,9 +418,12 @@ pub(crate) struct StudioExtras {
     /// Preview snippet of the most recently exported Video EDL / FCPXML / Chapters text.
     #[get(type(copy))]
     pub(crate) video_interchange_preview: Signal<String>,
-    /// Weak identity of the last photo [`Snapshot`] hydrated into [`AgentEngine`] for cache invalidation.
+    /// Weak identity of the last photo [`Snapshot`] hydrated into [`ConcurrentAgentHub`] for cache invalidation.
     #[get(type(copy))]
     pub(crate) hydrated_photo_snap: Signal<Option<Weak<Snapshot>>>,
+    /// Structural fingerprint of the last live [`VideoSession`] hydrated into [`ConcurrentAgentHub`].
+    #[get(type(copy))]
+    pub(crate) hydrated_video_fp: Signal<Option<VideoFingerprint>>,
     /// Whether Dual-Project Simultaneous Split View (`A | B`) is active in the canvas.
     #[get(type(copy))]
     pub(crate) dual_project: Signal<bool>,
@@ -424,6 +436,9 @@ pub(crate) struct StudioExtras {
     /// Per-tab weak [`Snapshot`] cache-invalidation anchors keyed by `DocumentTab::id`.
     #[get(type(copy))]
     pub(crate) hydrated_tab_snaps: Signal<BTreeMap<u64, Weak<Snapshot>>>,
+    /// Per-tab [`VideoFingerprint`] cache-invalidation anchors keyed by `DocumentTab::id`.
+    #[get(type(copy))]
+    pub(crate) hydrated_tab_video_fps: Signal<BTreeMap<u64, VideoFingerprint>>,
     /// Selected preset index for the Parallel Multi-Tab AI batch runner (`0..=2`).
     #[get(type(copy))]
     pub(crate) multi_ai_preset: Signal<usize>,

@@ -630,15 +630,12 @@ pub(crate) fn estimate_tab_ram_bytes(
 ) -> u64 {
     match kind {
         ProjectKind::Photo => {
-            let (w, h): (u32, u32) = snap.doc.active_image().dimensions();
-            let pixels: u64 = u64::from(w) * u64::from(h);
-            let layers: u64 = (snap.doc.layers().len() as u64).max(1);
-            let rgba32f: u64 = layers * pixels * 16;
+            let doc_bytes: u64 = snap.doc.memory_footprint_bytes() as u64;
             let disp: u64 = u64::from(snap.buffer.get_width())
                 * u64::from(snap.buffer.get_height())
                 * 4
                 * if snap.mapped.is_some() { 2 } else { 1 };
-            rgba32f + disp + 131_072
+            doc_bytes.saturating_add(disp)
         }
         ProjectKind::Video => {
             let frame_bytes: u64 = vframe_opt.map_or(0, |buf: &ImageBuffer| {
@@ -646,15 +643,14 @@ pub(crate) fn estimate_tab_ram_bytes(
             });
             let proj_bytes: u64 = video_opt.map_or(0, |vs: &VideoSession| {
                 let p: &TimelineProject = vs.get_project();
-                let canvas_px: u64 = u64::from(p.get_width()) * u64::from(p.get_height());
                 let clip_cnt: u64 = p
                     .get_video_tracks()
                     .iter()
                     .map(|tr: &VideoTrack| tr.get_clips().len() as u64)
                     .sum();
-                canvas_px * 16 + clip_cnt * 65_536 + 262_144
+                clip_cnt * 65_536 + 131_072
             });
-            frame_bytes + proj_bytes
+            frame_bytes.saturating_add(proj_bytes)
         }
     }
 }
