@@ -391,4 +391,35 @@ fn video_effects_small_blur_monotonic_dc_gain_and_nan_safety() {
     }
     let clean_blur: Rgba32FImage = VideoEffect::GaussianBlur { radius: 2.0 }.apply(&poisoned);
     assert!((clean_blur.get_pixel(28, 28).0[0] - 0.4).abs() < 0.02);
+    let radii_sweep: [f32; 12] = [
+        0.25, 0.5, 0.75, 1.0, 1.24, 1.25, 1.49, 1.5, 1.75, 2.0, 3.0, 4.0,
+    ];
+    let mut prev_peak: f32 = 1.0;
+    for r in radii_sweep {
+        let peak: f32 = VideoEffect::GaussianBlur { radius: r }
+            .apply(&impulse)
+            .get_pixel(16, 16)
+            .0[0];
+        assert!(
+            peak <= prev_peak + 1.0e-6,
+            "GaussianBlur peak jumped upward at r={r}: peak={peak} prev={prev_peak}"
+        );
+        prev_peak = peak;
+    }
+    let flat_64: Rgba32FImage = Rgba32FImage::from_pixel(64, 64, Rgba([0.8, 0.4, 0.2, 1.0]));
+    let trap: Rgba32FImage = VideoEffect::CornerPin {
+        top_left: [0.0, 0.2],
+        top_right: [0.5, 0.2],
+        bottom_right: [1.0, 0.4],
+        bottom_left: [0.0, 0.4],
+    }
+    .apply(&flat_64);
+    let lit_count: usize = trap
+        .pixels()
+        .filter(|p: &&Rgba<f32>| p.0[3] > 0.5 && p.0[0] > 0.7)
+        .count();
+    assert!(
+        (550..=700).contains(&lit_count),
+        "CornerPin trapezoid with vanishing line through origin failed: lit={lit_count}"
+    );
 }

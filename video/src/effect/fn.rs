@@ -405,11 +405,11 @@ fn convolve_row_small_gaussian(src: &[[f32; 4]], dst: &mut [[f32; 4]], half_weig
     }
 }
 
-/// Applies an exact small-sigma separable Gaussian kernel for sub-pixel and small radii (`sigma < 1.25`).
+/// Applies an exact small-sigma separable Gaussian kernel for sub-pixel and small radii (`sigma < 1.5`).
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Input frame.
-/// - `f32` - Positive Gaussian standard deviation `< 1.25`.
+/// - `f32` - Positive Gaussian standard deviation `< 1.5`.
 ///
 /// # Returns
 /// - `Rgba32FImage` - Smoothly blurred frame with exact monotonic sub-pixel response.
@@ -417,7 +417,7 @@ fn apply_small_gaussian_blur(src: &Rgba32FImage, sigma: f32) -> Rgba32FImage {
     let (w_u32, h_u32): (u32, u32) = src.dimensions();
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
-    let half: usize = (sigma * 2.5).ceil().clamp(1.0, 4.0) as usize;
+    let half: usize = (sigma * 3.0).ceil().clamp(1.0, 5.0) as usize;
     let inv_2s2: f64 = 1.0 / (2.0 * f64::from(sigma) * f64::from(sigma));
     let mut half_weights: Vec<f32> = Vec::with_capacity(half + 1);
     let mut sum: f64 = 1.0;
@@ -459,7 +459,7 @@ fn apply_small_gaussian_blur(src: &Rgba32FImage, sigma: f32) -> Rgba32FImage {
     out
 }
 
-/// Applies O(1)-per-pixel separable 3-pass Gaussian blur (with exact small-sigma kernel for `radius < 1.25`) to an RGBA32F image.
+/// Applies O(1)-per-pixel separable 3-pass Gaussian blur (with exact small-sigma kernel for `radius < 1.5`) to an RGBA32F image.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Input linear RGBA32F frame.
@@ -475,7 +475,7 @@ pub(crate) fn apply_gaussian_blur(src: &Rgba32FImage, radius: f32) -> Rgba32FIma
         return src.clone();
     }
     let clamped: f32 = radius.clamp(0.0, MAX_BLUR_RADIUS);
-    if clamped < 1.25 {
+    if clamped < 1.5 {
         return apply_small_gaussian_blur(src, clamped);
     }
     let radii: [usize; 3] = gaussian_box_radii(clamped);
@@ -1058,75 +1058,60 @@ fn apply_drop_shadow(
     out
 }
 
-/// Solves an 8x8 linear system `A * x = b` via Gaussian elimination with partial pivoting.
-///
-/// # Arguments
-/// - `&mut [[f64; 9]; 8]` - Augmented matrix `[A | b]`.
-///
-/// # Returns
-/// - `Option<[f64; 8]>` - Solution vector or `None` if matrix is singular.
-fn solve_linear_8x8(aug: &mut [[f64; 9]; 8]) -> Option<[f64; 8]> {
-    for col in 0..8 {
-        let mut pivot_row: usize = col;
-        let mut max_val: f64 = aug[col][col].abs();
-        for (row, entry) in aug.iter().enumerate().skip(col + 1) {
-            let v: f64 = entry[col].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = row;
-            }
-        }
-        if !max_val.is_finite() || max_val < HOMOGRAPHY_EPS {
-            return None;
-        }
-        if pivot_row != col {
-            aug.swap(col, pivot_row);
-        }
-        let diag: f64 = aug[col][col];
-        for val in aug[col].iter_mut().skip(col) {
-            *val /= diag;
-        }
-        for row in 0..8 {
-            if row == col {
-                continue;
-            }
-            let factor: f64 = aug[row][col];
-            if factor.abs() > 0.0 {
-                for c in col..9 {
-                    aug[row][c] -= factor * aug[col][c];
-                }
-            }
-        }
-    }
-    let mut x: [f64; 8] = [0.0; 8];
-    for (i, slot) in x.iter_mut().enumerate() {
-        *slot = aug[i][8];
-    }
-    Some(x)
-}
-
-/// Solves the inverse projective homography mapping destination quad corners to the unit source square.
+/// Computes the exact 3x3 adjugate inverse projective homography mapping destination quad coordinates to unit source `[0, 1]^2` without assuming `h8 != 0`.
 ///
 /// # Arguments
 /// - `[[f32; 2]; 4]` - Destination corners `[top_left, top_right, bottom_right, bottom_left]`.
 ///
 /// # Returns
-/// - `Option<[f64; 8]>` - Homography coefficients `[h0..h7]` with `h8 = 1.0`.
-fn compute_inverse_corner_homography(dst: [[f32; 2]; 4]) -> Option<[f64; 8]> {
-    let uv: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    let mut aug: [[f64; 9]; 8] = [[0.0; 9]; 8];
-    for i in 0..4 {
-        let x: f64 = f64::from(dst[i][0]);
-        let y: f64 = f64::from(dst[i][1]);
-        if !x.is_finite() || !y.is_finite() {
+/// - `Option<[f64; 9]>` - Row-major 3x3 inverse projective matrix `[m00..m22]` or `None` when degenerate.
+fn compute_inverse_corner_homography(dst: [[f32; 2]; 4]) -> Option<[f64; 9]> {
+    for pt in &dst {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
             return None;
         }
-        let u: f64 = uv[i][0];
-        let v: f64 = uv[i][1];
-        aug[i * 2] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
-        aug[i * 2 + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
     }
-    solve_linear_8x8(&mut aug)
+    let x0: f64 = f64::from(dst[0][0]);
+    let y0: f64 = f64::from(dst[0][1]);
+    let x1: f64 = f64::from(dst[1][0]);
+    let y1: f64 = f64::from(dst[1][1]);
+    let x2: f64 = f64::from(dst[2][0]);
+    let y2: f64 = f64::from(dst[2][1]);
+    let x3: f64 = f64::from(dst[3][0]);
+    let y3: f64 = f64::from(dst[3][1]);
+    let dx1: f64 = x1 - x2;
+    let dy1: f64 = y1 - y2;
+    let dx2: f64 = x3 - x2;
+    let dy2: f64 = y3 - y2;
+    let det_q: f64 = dx1 * dy2 - dx2 * dy1;
+    if !det_q.is_finite() || det_q.abs() < HOMOGRAPHY_EPS {
+        return None;
+    }
+    let sx: f64 = x0 - x1 + x2 - x3;
+    let sy: f64 = y0 - y1 + y2 - y3;
+    let g: f64 = (sx * dy2 - sy * dx2) / det_q;
+    let h: f64 = (dx1 * sy - dy1 * sx) / det_q;
+    let a: f64 = x1 - x0 + g * x1;
+    let b: f64 = x3 - x0 + h * x3;
+    let c: f64 = x0;
+    let d: f64 = y1 - y0 + g * y1;
+    let e: f64 = y3 - y0 + h * y3;
+    let f: f64 = y0;
+    let det_h: f64 = a * (e - f * h) - b * (d - f * g) + c * (d * h - e * g);
+    if !det_h.is_finite() || det_h.abs() < HOMOGRAPHY_EPS {
+        return None;
+    }
+    Some([
+        e - f * h,
+        c * h - b,
+        b * f - c * e,
+        f * g - d,
+        a - c * g,
+        c * d - a * f,
+        d * h - e * g,
+        b * g - a * h,
+        a * e - b * d,
+    ])
 }
 
 /// Applies four-point projective corner-pin warping onto the normalized destination quad.
@@ -1172,11 +1157,11 @@ fn apply_corner_pin(
             let ny: f64 = (y as f64 + 0.5) * inv_h;
             let row_u: f64 = hm[1] * ny + hm[2];
             let row_v: f64 = hm[4] * ny + hm[5];
-            let row_w: f64 = hm[7] * ny + 1.0;
+            let row_w: f64 = hm[7] * ny + hm[8];
             for (x, slot) in row.iter_mut().enumerate() {
                 let nx: f64 = (x as f64 + 0.5) * inv_w;
                 let denom: f64 = hm[6] * nx + row_w;
-                if denom.abs() < 1.0e-7 {
+                if denom.abs() < 1.0e-12 {
                     continue;
                 }
                 let u: f64 = (hm[0] * nx + row_u) / denom;
