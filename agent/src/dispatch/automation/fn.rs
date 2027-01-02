@@ -351,8 +351,8 @@ fn transfer_layer(
             lock_alpha: layer.get_lock_alpha(),
             lock_pixels: layer.get_lock_pixels(),
             curves: layer.curves(),
-            adjustment: layer.try_get_adjustment(),
-            style: layer.try_get_style(),
+            adjustment: layer.get_adjustment().cloned(),
+            style: layer.get_style().cloned(),
             mask: layer.mask().map(|m: &[f32]| m.to_vec()),
             mask_enabled: layer.get_mask_enabled(),
         }
