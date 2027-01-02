@@ -29,8 +29,12 @@ pub enum CanvasAnchor {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiquifyMode {
-    /// Forward warp pushing pixels along the brush trajectory.
+    /// Forward warp pushing pixels along the brush trajectory (alias for `ForwardWarp`).
     Push,
+    /// Forward warp pushing pixels smoothly along the brush trajectory.
+    ForwardWarp,
+    /// Local displacement-field relaxation restoring warped pixels toward original positions.
+    Reconstruct,
     /// Radial outward expansion from the stroke centers.
     Bloat,
     /// Radial inward contraction toward the stroke centers.

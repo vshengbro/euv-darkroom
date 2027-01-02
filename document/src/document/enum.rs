@@ -383,4 +383,12 @@ pub enum Edit {
     RadialBlur((f32, f32), f32, bool),
     /// Applies a 2-channel UV Displacement Map warp `(scale_x, scale_y, wrap, w, h, map_rg)` to the active layer.
     DisplacementMap(f32, f32, bool, u32, u32, Vec<[f32; 2]>),
+    /// Applies a multi-stroke commercial Liquify displacement session with explicit resampling filter.
+    ApplyLiquify(Vec<LiquifyStroke>, ResampleFilter),
+    /// Applies multi-dab aligned or non-aligned Clone Stamp strokes with spacing and source offset.
+    CloneStampStroke(Vec<Vec<(f32, f32)>>, StampStrokeConfig),
+    /// Applies multi-dab aligned or non-aligned Poisson seamless Healing Brush strokes.
+    HealingBrushStroke(Vec<Vec<(f32, f32)>>, StampStrokeConfig),
+    /// Applies a pro multi-stop gradient fill supporting OKLab/Linear interpolation and dithering.
+    GradientFillPro(GradientFillOptions),
 }

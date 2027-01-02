@@ -96,6 +96,33 @@ where
     }
 }
 
+/// Compares two shared RGBA32F images quickly via pointer identity or parallel chunk equality.
+///
+/// # Arguments
+///
+/// - `&Arc<Rgba32FImage>` - First image handle.
+/// - `&Arc<Rgba32FImage>` - Second image handle.
+///
+/// # Returns
+///
+/// - `bool` - `true` when dimensions and raw samples match.
+pub(crate) fn images_equal(a: &Arc<Rgba32FImage>, b: &Arc<Rgba32FImage>) -> bool {
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.dimensions() != b.dimensions() {
+        return false;
+    }
+    let ra: &[f32] = a.as_raw();
+    let rb: &[f32] = b.as_raw();
+    if ra.len() < 262_144 {
+        return ra == rb;
+    }
+    ra.par_chunks(32_768)
+        .zip(rb.par_chunks(32_768))
+        .all(|(ca, cb): (&[f32], &[f32])| ca == cb)
+}
+
 /// Validates image dimensions, finite samples, and alpha range.
 ///
 /// # Arguments
@@ -108,22 +135,60 @@ where
 pub(crate) fn validate_image(image: &Rgba32FImage) -> Result<(), String> {
     let (width, height): (u32, u32) = image.dimensions();
     if width == 0 || height == 0 {
-        return Err("image dimensions must be nonzero".into());
+        return Err(ERROR_IMAGE_ZERO_DIMS.into());
     }
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err("image exceeds the pixel limit".into());
+        return Err(ERROR_IMAGE_LIMIT.into());
     }
-    if image
-        .pixels()
-        .any(|pixel: &Rgba<f32>| pixel.0.iter().any(|value: &f32| !value.is_finite()))
-    {
-        return Err("image contains non-finite samples".into());
+    let pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let (bad_finite, bad_alpha): (bool, bool) = if pixels.len() >= 65_536 {
+        pixels
+            .par_chunks(8192)
+            .map(|chunk: &[[f32; 4]]| {
+                let mut nf: bool = false;
+                let mut ba: bool = false;
+                for p in chunk {
+                    if !p[0].is_finite()
+                        || !p[1].is_finite()
+                        || !p[2].is_finite()
+                        || !p[3].is_finite()
+                    {
+                        nf = true;
+                        break;
+                    }
+                    if !(0.0..=1.0).contains(&p[3]) {
+                        ba = true;
+                    }
+                }
+                (nf, ba)
+            })
+            .reduce(
+                || (false, false),
+                |a: (bool, bool), b: (bool, bool)| {
+                    let nf: bool = a.0 || b.0;
+                    let ba: bool = a.1 || b.1;
+                    (nf, ba)
+                },
+            )
+    } else {
+        let mut nf: bool = false;
+        let mut ba: bool = false;
+        for p in pixels {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || !p[3].is_finite() {
+                nf = true;
+                break;
+            }
+            if !(0.0..=1.0).contains(&p[3]) {
+                ba = true;
+            }
+        }
+        (nf, ba)
+    };
+    if bad_finite {
+        return Err(ERROR_IMAGE_NONFINITE.into());
     }
-    if image
-        .pixels()
-        .any(|pixel: &Rgba<f32>| !(0.0..=1.0).contains(&pixel.0[3]))
-    {
-        return Err("image alpha must be in 0..=1".into());
+    if bad_alpha {
+        return Err(ERROR_IMAGE_ALPHA.into());
     }
     Ok(())
 }
@@ -2378,6 +2443,10 @@ pub(crate) fn describe_edit(edit: &Edit) -> String {
         Edit::MotionBlur(_, _) => HISTORY_MOTION_BLUR.to_owned(),
         Edit::RadialBlur(_, _, _) => HISTORY_RADIAL_BLUR.to_owned(),
         Edit::DisplacementMap(_, _, _, _, _, _) => HISTORY_DISPLACEMENT_MAP.to_owned(),
+        Edit::ApplyLiquify(_, _) => HISTORY_LIQUIFY.to_owned(),
+        Edit::CloneStampStroke(_, _) => HISTORY_STAMP.to_owned(),
+        Edit::HealingBrushStroke(_, _) => HISTORY_HEAL.to_owned(),
+        Edit::GradientFillPro(_) => HISTORY_GRADIENT.to_owned(),
     }
 }
 
@@ -2486,4 +2555,161 @@ pub(crate) fn opaque_bounds(layer: &Layer) -> Result<(u32, u32, u32, u32), Strin
         return Err(NO_OPAQUE_PIXELS.into());
     }
     Ok(best)
+}
+
+/// Tests whether pixel `(x, y)` on a masked or fill layer has positive effective alpha.
+///
+/// # Arguments
+///
+/// - `usize` - Column index `x`.
+/// - `usize` - Row index `y`.
+/// - `&LayerAlphaScan<'_>` - Immutable layer alpha scan context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when finite effective alpha exceeds `0.0`.
+fn pixel_has_positive_alpha(x: usize, y: usize, scan: &LayerAlphaScan<'_>) -> bool {
+    let idx: usize = y * scan.dims.0 as usize + x;
+    let src_a: f32 = if let Some(adj) = scan.fill_adj {
+        sample_fill_layer(adj, x as u32, y as u32, scan.dims)[3]
+    } else {
+        scan.px_all[idx][3]
+    };
+    if !src_a.is_finite() || src_a <= 0.0 {
+        return false;
+    }
+    let mut m: f32 = 1.0;
+    if let Some(rm) = scan.raster_mask {
+        m *= apply_mask_density(rm[idx], scan.mask_density);
+    }
+    if let Some(vm) = scan.vector_mask {
+        m *= vm[idx];
+    }
+    m.is_finite() && (src_a * m) > 0.0
+}
+
+/// Scans one row from both left and right ends to find the leftmost and rightmost visible pixels.
+///
+/// # Arguments
+///
+/// - `usize` - Row index `y`.
+/// - `&LayerAlphaScan<'_>` - Immutable layer alpha scan context.
+///
+/// # Returns
+///
+/// - `Option<(usize, usize)>` - Inclusive `(first_x, last_x)` span or `None` when the row is transparent.
+fn scan_nontransparent_row(y: usize, scan: &LayerAlphaScan<'_>) -> Option<(usize, usize)> {
+    let w: usize = scan.dims.0 as usize;
+    if scan.simple_raster {
+        let row_off: usize = y * w;
+        let row: &[[f32; 4]] = &scan.px_all[row_off..row_off + w];
+        let first: usize = row
+            .iter()
+            .position(|p: &[f32; 4]| p[3].is_finite() && p[3] > 0.0)?;
+        let last: usize = row
+            .iter()
+            .rposition(|p: &[f32; 4]| p[3].is_finite() && p[3] > 0.0)?;
+        return Some((first, last));
+    }
+    let first: usize = (0..w).find(|&x: &usize| pixel_has_positive_alpha(x, y, scan))?;
+    let last: usize = (first..w)
+        .rev()
+        .find(|&x: &usize| pixel_has_positive_alpha(x, y, scan))?;
+    Some((first, last))
+}
+
+/// Computes the tight axis-aligned bounding box `(x, y, width, height)` of all pixels with positive effective alpha.
+///
+/// Scans each row from both left and right ends to skip opaque interiors in O(perimeter) time,
+/// parallelizing row chunks on large canvases and honoring enabled raster masks, feathering, density,
+/// vector masks, and fill adjustment layers.
+///
+/// # Arguments
+///
+/// - `&Layer` - Layer to inspect.
+///
+/// # Returns
+///
+/// - `Option<(u32, u32, u32, u32)>` - Tight `(min_x, min_y, width, height)` or `None` when fully transparent.
+pub(crate) fn layer_nontransparent_bounds(layer: &Layer) -> Option<(u32, u32, u32, u32)> {
+    let image: &Rgba32FImage = layer.get_image();
+    let dims: (u32, u32) = image.dimensions();
+    let w: usize = dims.0 as usize;
+    let h: usize = dims.1 as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let fill_adj: Option<&LayerAdjustment> = layer
+        .adjustment
+        .as_ref()
+        .filter(|adj: &&LayerAdjustment| adj.is_fill_layer());
+    let has_raster_mask: bool = layer.get_mask_enabled() && layer.mask.is_some();
+    let feathered_mask: Option<Arc<[f32]>> = if has_raster_mask && layer.get_mask_feather() > 0.0 {
+        layer
+            .mask
+            .as_ref()
+            .map(|arc: &Arc<[f32]>| cached_feathered_mask(arc, dims, layer.get_mask_feather()))
+    } else {
+        None
+    };
+    let raster_mask: Option<&[f32]> = if let Some(fm) = feathered_mask.as_deref() {
+        Some(fm)
+    } else if has_raster_mask {
+        layer.mask()
+    } else {
+        None
+    };
+    let vector_mask_arc: Option<Arc<[f32]>> = layer
+        .vector_mask
+        .as_ref()
+        .filter(|vm: &&VectorMask| vm.get_enabled())
+        .map(|vm: &VectorMask| cached_vector_mask(vm, dims));
+    let vector_mask: Option<&[f32]> = vector_mask_arc.as_deref();
+    let scan: LayerAlphaScan<'_> = LayerAlphaScan {
+        dims,
+        px_all: image.as_raw().as_chunks::<4>().0,
+        simple_raster: fill_adj.is_none() && raster_mask.is_none() && vector_mask.is_none(),
+        fill_adj,
+        raster_mask,
+        mask_density: layer.get_mask_density(),
+        vector_mask,
+    };
+    let empty: (usize, usize, usize, usize) = (usize::MAX, usize::MAX, 0, 0);
+    let (min_x, min_y, max_x, max_y): (usize, usize, usize, usize) = if w * h >= 65_536 {
+        (0..h)
+            .into_par_iter()
+            .fold(
+                || empty,
+                |acc: (usize, usize, usize, usize), y: usize| {
+                    if let Some((lx, rx)) = scan_nontransparent_row(y, &scan) {
+                        (acc.0.min(lx), acc.1.min(y), acc.2.max(rx), acc.3.max(y))
+                    } else {
+                        acc
+                    }
+                },
+            )
+            .reduce(
+                || empty,
+                |a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)| {
+                    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+                },
+            )
+    } else {
+        let mut acc: (usize, usize, usize, usize) = empty;
+        for y in 0..h {
+            if let Some((lx, rx)) = scan_nontransparent_row(y, &scan) {
+                acc = (acc.0.min(lx), acc.1.min(y), acc.2.max(rx), acc.3.max(y));
+            }
+        }
+        acc
+    };
+    if min_x == usize::MAX || min_y == usize::MAX {
+        return None;
+    }
+    Some((
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    ))
 }

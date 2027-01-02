@@ -16,3 +16,14 @@ pub enum GradientFillShape {
     /// Manhattan-diamond radial gradient.
     Diamond,
 }
+
+/// Color interpolation space used when evaluating multi-stop gradients.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientInterpolation {
+    /// Direct linear-light RGB channel interpolation.
+    #[default]
+    Linear,
+    /// Perceptually uniform OKLab interpolation preserving smooth lightness and chroma transitions.
+    Oklab,
+}

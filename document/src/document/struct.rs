@@ -48,6 +48,25 @@ pub(crate) struct RenderContext<'a> {
     pub(crate) doc_dims: (u32, u32),
 }
 
+/// Shared immutable scan parameters for tight non-transparent layer bounding-box queries.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerAlphaScan<'a> {
+    /// Full document dimensions `(width, height)`.
+    pub(crate) dims: (u32, u32),
+    /// Source RGBA pixel slice.
+    pub(crate) px_all: &'a [[f32; 4]],
+    /// Fast path when no mask or fill adjustment applies.
+    pub(crate) simple_raster: bool,
+    /// Optional fill adjustment descriptor.
+    pub(crate) fill_adj: Option<&'a LayerAdjustment>,
+    /// Optional raster mask plane (feathered or raw).
+    pub(crate) raster_mask: Option<&'a [f32]>,
+    /// Raster mask density in `0..=1`.
+    pub(crate) mask_density: f32,
+    /// Optional rasterized vector mask plane.
+    pub(crate) vector_mask: Option<&'a [f32]>,
+}
+
 /// Shared immutable context for single-pixel cached tree evaluation.
 #[derive(Clone, Copy)]
 pub(crate) struct PixelContext<'a> {

@@ -102,6 +102,291 @@ pub(crate) fn apply_homography(
     Ok(())
 }
 
+/// Sanitizes an RGBA pixel to finite double-precision values with clamped unit alpha.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Source straight-alpha RGBA pixel.
+///
+/// # Returns
+///
+/// - `[f64; 4]` - Finite RGBA pixel in `f64` with alpha in `0..=1`.
+fn sanitize_liquify_px(p: [f32; 4]) -> [f64; 4] {
+    [
+        if p[0].is_finite() {
+            f64::from(p[0])
+        } else {
+            0.0
+        },
+        if p[1].is_finite() {
+            f64::from(p[1])
+        } else {
+            0.0
+        },
+        if p[2].is_finite() {
+            f64::from(p[2])
+        } else {
+            0.0
+        },
+        if p[3].is_finite() {
+            f64::from(p[3]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    ]
+}
+
+/// Evaluates the four 1D Catmull-Rom cubic interpolation weights for fractional offset `t` in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `f64` - Fractional offset `t` in `[0, 1]`.
+///
+/// # Returns
+///
+/// - `[f64; 4]` - Weights for samples `[-1, 0, +1, +2]` summing to `1.0`.
+fn catmull_rom_weights_f64(t: f64) -> [f64; 4] {
+    let t2: f64 = t * t;
+    let t3: f64 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Samples a clamped-edge straight-alpha RGBA image using nearest, bilinear, or Catmull-Rom bicubic filtering in `f64`.
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Row-major source RGBA pixels.
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `f32` - Continuous X coordinate.
+/// - `f32` - Continuous Y coordinate.
+/// - `ResampleFilter` - Reconstruction kernel selection.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Finite straight-alpha RGBA sample.
+fn sample_liquify_px(
+    src: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    filter: ResampleFilter,
+) -> [f32; 4] {
+    let max_x: f64 = (w.saturating_sub(1)) as f64;
+    let max_y: f64 = (h.saturating_sub(1)) as f64;
+    let cx: f64 = if x.is_finite() {
+        f64::from(x).clamp(0.0, max_x)
+    } else {
+        0.0
+    };
+    let cy: f64 = if y.is_finite() {
+        f64::from(y).clamp(0.0, max_y)
+    } else {
+        0.0
+    };
+    match filter {
+        ResampleFilter::Nearest => {
+            let ix: usize = (cx.round() as usize).min(w - 1);
+            let iy: usize = (cy.round() as usize).min(h - 1);
+            let p: [f64; 4] = sanitize_liquify_px(src[iy * w + ix]);
+            [
+                saturate_f64_to_f32(p[0]),
+                saturate_f64_to_f32(p[1]),
+                saturate_f64_to_f32(p[2]),
+                p[3] as f32,
+            ]
+        }
+        ResampleFilter::Bilinear => {
+            let x0: usize = (cx.floor() as usize).min(w - 1);
+            let y0: usize = (cy.floor() as usize).min(h - 1);
+            let x1: usize = (x0 + 1).min(w - 1);
+            let y1: usize = (y0 + 1).min(h - 1);
+            let tx: f64 = cx - x0 as f64;
+            let ty: f64 = cy - y0 as f64;
+            let w00: f64 = (1.0 - tx) * (1.0 - ty);
+            let w10: f64 = tx * (1.0 - ty);
+            let w01: f64 = (1.0 - tx) * ty;
+            let w11: f64 = tx * ty;
+            let p00: [f64; 4] = sanitize_liquify_px(src[y0 * w + x0]);
+            let p10: [f64; 4] = sanitize_liquify_px(src[y0 * w + x1]);
+            let p01: [f64; 4] = sanitize_liquify_px(src[y1 * w + x0]);
+            let p11: [f64; 4] = sanitize_liquify_px(src[y1 * w + x1]);
+            let a00: f64 = p00[3] * w00;
+            let a10: f64 = p10[3] * w10;
+            let a01: f64 = p01[3] * w01;
+            let a11: f64 = p11[3] * w11;
+            let a: f64 = (a00 + a10 + a01 + a11).clamp(0.0, 1.0);
+            if a <= 1.0e-6 {
+                return [0.0; 4];
+            }
+            let inv_a: f64 = 1.0 / a;
+            [
+                saturate_f64_to_f32(
+                    (p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a,
+                ),
+                saturate_f64_to_f32(
+                    (p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_a,
+                ),
+                saturate_f64_to_f32(
+                    (p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a,
+                ),
+                a as f32,
+            ]
+        }
+        ResampleFilter::Bicubic | ResampleFilter::Lanczos3 => {
+            let x0: isize = cx.floor() as isize;
+            let y0: isize = cy.floor() as isize;
+            let wx: [f64; 4] = catmull_rom_weights_f64(cx - x0 as f64);
+            let wy: [f64; 4] = catmull_rom_weights_f64(cy - y0 as f64);
+            let max_xi: isize = (w - 1) as isize;
+            let max_yi: isize = (h - 1) as isize;
+            let mut acc: [f64; 4] = [0.0; 4];
+            for (j, &wj) in wy.iter().enumerate() {
+                let sy: usize = (y0 + j as isize - 1).clamp(0, max_yi) as usize;
+                let row_off: usize = sy * w;
+                let mut row_acc: [f64; 4] = [0.0; 4];
+                for (i, &wi) in wx.iter().enumerate() {
+                    let sx: usize = (x0 + i as isize - 1).clamp(0, max_xi) as usize;
+                    let p: [f64; 4] = sanitize_liquify_px(src[row_off + sx]);
+                    let pa: f64 = p[3] * wi;
+                    row_acc[0] += p[0] * pa;
+                    row_acc[1] += p[1] * pa;
+                    row_acc[2] += p[2] * pa;
+                    row_acc[3] += pa;
+                }
+                for c in 0..4 {
+                    acc[c] += row_acc[c] * wj;
+                }
+            }
+            let a: f64 = acc[3].clamp(0.0, 1.0);
+            if a <= 1.0e-6 {
+                return [0.0; 4];
+            }
+            let inv_a: f64 = 1.0 / a;
+            [
+                saturate_f64_to_f32(acc[0] * inv_a),
+                saturate_f64_to_f32(acc[1] * inv_a),
+                saturate_f64_to_f32(acc[2] * inv_a),
+                a as f32,
+            ]
+        }
+    }
+}
+
+/// Computes C1-smooth density-controlled Liquify radial falloff for distance `r < radius`.
+///
+/// # Arguments
+///
+/// - `f32` - Euclidean distance from dab center.
+/// - `f32` - Outer brush radius.
+/// - `f32` - Brush density concentration in `0..=1`.
+/// - `f32` - Brush pressure strength in `0..=1`.
+///
+/// # Returns
+///
+/// - `f32` - Falloff weight in `0..=1`.
+fn liquify_falloff(r: f32, radius: f32, density: f32, pressure: f32) -> f32 {
+    if r >= radius || pressure <= 0.0 {
+        return 0.0;
+    }
+    let u: f32 = (r / radius).clamp(0.0, 1.0);
+    let core: f32 = density * 0.65;
+    let t: f32 = if u <= core {
+        0.0
+    } else {
+        ((u - core) / (1.0 - core)).clamp(0.0, 1.0)
+    };
+    let s: f32 = 1.0 - t * t;
+    s * s * pressure
+}
+
+/// Applies one Liquify brush dab at `(cx, cy)` onto the tight dirty-bbox displacement field.
+///
+/// # Arguments
+///
+/// - `&mut [f32]` - Dirty-bbox horizontal displacement plane.
+/// - `&mut [f32]` - Dirty-bbox vertical displacement plane.
+/// - `(usize, usize, usize, usize)` - Dirty bbox `(bx0, by0, bw, bh)`.
+/// - `(f32, f32)` - Dab center `(cx, cy)`.
+/// - `(f32, f32)` - Step velocity `(vx, vy)` for forward warp.
+/// - `LiquifyMode` - Active Liquify mode.
+/// - `(f32, f32, f32, f32)` - `(radius, density, pressure, sub_scale)`.
+fn accumulate_liquify_dab(
+    disp_x: &mut [f32],
+    disp_y: &mut [f32],
+    bbox: (usize, usize, usize, usize),
+    center: (f32, f32),
+    vel: (f32, f32),
+    mode: LiquifyMode,
+    params: (f32, f32, f32, f32),
+) {
+    let (bx0, by0, bw, bh): (usize, usize, usize, usize) = bbox;
+    let (cx, cy): (f32, f32) = center;
+    let (vx, vy): (f32, f32) = vel;
+    let (radius, density, pressure, sub_scale): (f32, f32, f32, f32) = params;
+    let min_x: usize = ((cx - radius).floor().max(bx0 as f32) as usize).min(bx0 + bw);
+    let max_x: usize = ((cx + radius).ceil().min((bx0 + bw) as f32) as usize).max(min_x);
+    let min_y: usize = ((cy - radius).floor().max(by0 as f32) as usize).min(by0 + bh);
+    let max_y: usize = ((cy + radius).ceil().min((by0 + bh) as f32) as usize).max(min_y);
+    let r2_limit: f32 = radius * radius;
+    for py in min_y..max_y {
+        let ry: f32 = py as f32 - cy;
+        let ry2: f32 = ry * ry;
+        let row_off: usize = (py - by0) * bw;
+        for px in min_x..max_x {
+            let rx: f32 = px as f32 - cx;
+            let d2: f32 = rx * rx + ry2;
+            if d2 >= r2_limit {
+                continue;
+            }
+            let r: f32 = d2.sqrt();
+            let falloff: f32 = liquify_falloff(r, radius, density, pressure);
+            if falloff <= 0.0 {
+                continue;
+            }
+            let slot: usize = row_off + (px - bx0);
+            match mode {
+                LiquifyMode::Push | LiquifyMode::ForwardWarp => {
+                    disp_x[slot] -= vx * falloff;
+                    disp_y[slot] -= vy * falloff;
+                }
+                LiquifyMode::Reconstruct => {
+                    let keep: f32 = (1.0 - falloff).clamp(0.0, 1.0);
+                    disp_x[slot] *= keep;
+                    disp_y[slot] *= keep;
+                }
+                LiquifyMode::Bloat => {
+                    let k: f32 = falloff * sub_scale * 0.45;
+                    disp_x[slot] -= rx * k;
+                    disp_y[slot] -= ry * k;
+                }
+                LiquifyMode::Pucker => {
+                    let k: f32 = falloff * sub_scale * 0.45;
+                    disp_x[slot] += rx * k;
+                    disp_y[slot] += ry * k;
+                }
+                LiquifyMode::TwirlCw | LiquifyMode::TwirlCcw => {
+                    let sign: f32 = if mode == LiquifyMode::TwirlCw {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let angle: f32 = sign * falloff * sub_scale * 1.2;
+                    let (s, c): (f32, f32) = angle.sin_cos();
+                    disp_x[slot] += rx * c - ry * s - rx;
+                    disp_y[slot] += rx * s + ry * c - ry;
+                }
+            }
+        }
+    }
+}
+
 /// Apply a Photoshop Liquify warp stroke onto the active layer.
 ///
 /// # Arguments
@@ -122,97 +407,239 @@ pub(crate) fn apply_liquify(
     strength: f32,
     mode: LiquifyMode,
 ) -> Result<(), String> {
+    if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+        return Err(ERROR_LIQUIFY_PARAM.to_owned());
+    }
+    let stroke: LiquifyStroke = LiquifyStroke::new(points.to_vec(), mode, radius, 0.0, strength);
+    apply_liquify_strokes(state, &[stroke], ResampleFilter::Bilinear)
+}
+
+/// Warps one dirty row slice of `row` using backward displacement lookup and `ctx`.
+///
+/// # Arguments
+///
+/// - `usize` - Global row coordinate `y`.
+/// - `&mut [[f32; 4]]` - Output row slice of length `w`.
+/// - `(&[f32], &[f32])` - Row slices of `(disp_x, disp_y)` of length `bw`.
+/// - `&LiquifyWarpCtx<'_>` - Immutable warp context.
+fn warp_liquify_row(
+    y: usize,
+    row: &mut [[f32; 4]],
+    disp: (&[f32], &[f32]),
+    ctx: &LiquifyWarpCtx<'_>,
+) {
+    let (w, h): (usize, usize) = ctx.dims;
+    let (min_x, bw): (usize, usize) = ctx.span;
+    let (dx_row, dy_row): (&[f32], &[f32]) = disp;
+    let doc_row: usize = y * w;
+    for lx in 0..bw {
+        let x: usize = min_x + lx;
+        let raw_dx: f32 = dx_row[lx];
+        let raw_dy: f32 = dy_row[lx];
+        if raw_dx == 0.0 && raw_dy == 0.0 {
+            continue;
+        }
+        let sel: f32 = ctx
+            .sel_ref
+            .map_or(1.0, |s: &[f32]| s[doc_row + x].clamp(0.0, 1.0));
+        if sel <= 0.0 {
+            continue;
+        }
+        let sx: f32 = x as f32 + raw_dx * sel;
+        let sy: f32 = y as f32 + raw_dy * sel;
+        let mut px: [f32; 4] = sample_liquify_px(ctx.src_px, w, h, sx, sy, ctx.filter);
+        if ctx.lock_alpha {
+            px[3] = sanitize_liquify_px(ctx.src_px[doc_row + x])[3] as f32;
+        }
+        row[x] = px;
+    }
+}
+
+/// Applies a multi-stroke commercial Liquify displacement session onto the active layer using dirty-bbox tiled warping.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&[LiquifyStroke]` - Ordered Liquify brush strokes.
+/// - `ResampleFilter` - Backward warp interpolation filter.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_liquify_strokes(
+    state: &mut State,
+    strokes: &[LiquifyStroke],
+    filter: ResampleFilter,
+) -> Result<(), String> {
     let active: usize = state.get_active();
     if state.get_layers()[active].get_lock_pixels() {
         return Err(ERROR_PIXELS_LOCKED.to_owned());
     }
-    if !radius.is_finite()
-        || radius <= 0.0
-        || radius > MAX_RETOUCH_RADIUS
-        || !strength.is_finite()
-        || strength <= 0.0
-        || strength > 1.0
-        || points.is_empty()
-        || points.len() > MAX_STROKE_POINTS
-        || points
-            .iter()
-            .any(|p: &(f32, f32)| !p.0.is_finite() || !p.1.is_finite())
-    {
-        return Err(ERROR_LIQUIFY_PARAM.to_owned());
+    for stroke in strokes {
+        stroke.validate()?;
     }
     let (w, h): (u32, u32) = state.dimensions();
     let w_usize: usize = w as usize;
     let h_usize: usize = h as usize;
-    let mut disp_x: Vec<f32> = vec![0.0; w_usize * h_usize];
-    let mut disp_y: Vec<f32> = vec![0.0; w_usize * h_usize];
-    for (idx, &(cx, cy)) in points.iter().enumerate() {
-        let (vx, vy): (f32, f32) = if idx == 0 {
-            (0.0, 0.0)
-        } else {
-            (cx - points[idx - 1].0, cy - points[idx - 1].1)
-        };
-        let min_x: i32 = (cx - radius).floor().max(0.0) as i32;
-        let max_x: i32 = (cx + radius).ceil().min(w as f32) as i32;
-        let min_y: i32 = (cy - radius).floor().max(0.0) as i32;
-        let max_y: i32 = (cy + radius).ceil().min(h as f32) as i32;
-        for py in min_y..max_y {
-            for px in min_x..max_x {
-                let rx: f32 = px as f32 - cx;
-                let ry: f32 = py as f32 - cy;
-                let r: f32 = (rx * rx + ry * ry).sqrt();
-                if r >= radius {
-                    continue;
-                }
-                let falloff: f32 = (1.0 - r / radius).powi(2) * strength;
-                let slot: usize = py as usize * w_usize + px as usize;
-                match mode {
-                    LiquifyMode::Push => {
-                        disp_x[slot] -= vx * falloff;
-                        disp_y[slot] -= vy * falloff;
-                    }
-                    LiquifyMode::Bloat => {
-                        disp_x[slot] -= rx * falloff * 0.45;
-                        disp_y[slot] -= ry * falloff * 0.45;
-                    }
-                    LiquifyMode::Pucker => {
-                        disp_x[slot] += rx * falloff * 0.45;
-                        disp_y[slot] += ry * falloff * 0.45;
-                    }
-                    LiquifyMode::TwirlCw | LiquifyMode::TwirlCcw => {
-                        let sign: f32 = if mode == LiquifyMode::TwirlCw {
-                            1.0
-                        } else {
-                            -1.0
-                        };
-                        let angle: f32 = sign * falloff * 1.2;
-                        let (s, c): (f32, f32) = angle.sin_cos();
-                        let nx: f32 = rx * c - ry * s - rx;
-                        let ny: f32 = rx * s + ry * c - ry;
-                        disp_x[slot] += nx;
-                        disp_y[slot] += ny;
-                    }
-                }
-            }
+    if strokes.is_empty() || w_usize == 0 || h_usize == 0 {
+        return Ok(());
+    }
+    let mut min_x: usize = w_usize;
+    let mut min_y: usize = h_usize;
+    let mut max_x: usize = 0;
+    let mut max_y: usize = 0;
+    for stroke in strokes {
+        if stroke.get_pressure() <= 0.0 {
+            continue;
+        }
+        let r: f32 = stroke.get_radius();
+        for &(px, py) in stroke.get_points() {
+            let x0: usize = (px - r).floor().clamp(0.0, w as f32) as usize;
+            let y0: usize = (py - r).floor().clamp(0.0, h as f32) as usize;
+            let x1: usize = (px + r).ceil().clamp(0.0, w as f32) as usize;
+            let y1: usize = (py + r).ceil().clamp(0.0, h as f32) as usize;
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
         }
     }
-    let src: &Rgba32FImage = state.get_layers()[active].source_image();
-    let mut out_raw: Vec<f32> = vec![0.0; w_usize * h_usize * 4];
-    out_raw
-        .par_chunks_exact_mut(w_usize * 4)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let base: usize = y * w_usize;
-            for x in 0..w_usize {
-                let idx: usize = base + x;
-                let sx: f32 = x as f32 + disp_x[idx];
-                let sy: f32 = y as f32 + disp_y[idx];
-                let px: [f32; 4] = Resampler::sample(src, sx, sy, ResampleFilter::Bilinear, true);
-                row[x * 4..x * 4 + 4].copy_from_slice(&px);
-            }
-        });
-    if let Some(warped) = Rgba32FImage::from_raw(w, h, out_raw) {
-        state.get_mut_layers()[active].set_image(Arc::new(warped));
+    if min_x >= max_x || min_y >= max_y {
+        return Ok(());
     }
+    let bw: usize = max_x - min_x;
+    let bh: usize = max_y - min_y;
+    let bbox: (usize, usize, usize, usize) = (min_x, min_y, bw, bh);
+    let mut disp_x: Vec<f32> = vec![0.0; bw * bh];
+    let mut disp_y: Vec<f32> = vec![0.0; bw * bh];
+    for stroke in strokes {
+        let pressure: f32 = stroke.get_pressure();
+        if pressure <= 0.0 {
+            continue;
+        }
+        let mode: LiquifyMode = stroke.get_mode();
+        let radius: f32 = stroke.get_radius();
+        let density: f32 = stroke.get_density();
+        let pts: &[(f32, f32)] = stroke.get_points();
+        let step_px: f32 = (radius * 0.25).max(1.0);
+        if pts.len() == 1 {
+            accumulate_liquify_dab(
+                &mut disp_x,
+                &mut disp_y,
+                bbox,
+                pts[0],
+                (0.0, 0.0),
+                mode,
+                (radius, density, pressure, 1.0),
+            );
+            continue;
+        }
+        let max_seg_steps: usize = (w_usize.max(h_usize) * 4).clamp(64, 4096);
+        let mut total_steps: usize = 0;
+        for seg in pts.windows(2) {
+            let dx: f64 = f64::from(seg[1].0) - f64::from(seg[0].0);
+            let dy: f64 = f64::from(seg[1].1) - f64::from(seg[0].1);
+            let dist: f64 = (dx * dx + dy * dy).sqrt();
+            let seg_steps: usize = if dist.is_finite() {
+                ((dist / f64::from(step_px)).ceil().max(1.0) as usize).min(max_seg_steps)
+            } else {
+                1
+            };
+            total_steps = total_steps.saturating_add(seg_steps);
+        }
+        let sub_scale: f32 = if total_steps > 1 {
+            1.0 / (total_steps as f32).sqrt()
+        } else {
+            1.0
+        };
+        let r_f64: f64 = f64::from(radius);
+        let clip_x0: f64 = min_x as f64 - r_f64;
+        let clip_y0: f64 = min_y as f64 - r_f64;
+        let clip_x1: f64 = max_x as f64 + r_f64;
+        let clip_y1: f64 = max_y as f64 + r_f64;
+        let mut prev: (f32, f32) = pts[0];
+        for &next in &pts[1..] {
+            let dx: f64 = f64::from(next.0) - f64::from(prev.0);
+            let dy: f64 = f64::from(next.1) - f64::from(prev.1);
+            let dist: f64 = (dx * dx + dy * dy).sqrt();
+            if !dist.is_finite() {
+                prev = next;
+                continue;
+            }
+            let steps: usize =
+                ((dist / f64::from(step_px)).ceil().max(1.0) as usize).min(max_seg_steps);
+            let sdx: f32 = saturate_f64_to_f32(dx / steps as f64);
+            let sdy: f32 = saturate_f64_to_f32(dy / steps as f64);
+            for s in 1..=steps {
+                let frac: f64 = s as f64 / steps as f64;
+                let cx_f64: f64 = f64::from(prev.0) + dx * frac;
+                let cy_f64: f64 = f64::from(prev.1) + dy * frac;
+                let out_x: bool = cx_f64 < clip_x0 || cx_f64 > clip_x1;
+                let out_y: bool = cy_f64 < clip_y0 || cy_f64 > clip_y1;
+                if out_x || out_y {
+                    continue;
+                }
+                accumulate_liquify_dab(
+                    &mut disp_x,
+                    &mut disp_y,
+                    bbox,
+                    (cx_f64 as f32, cy_f64 as f32),
+                    (sdx, sdy),
+                    mode,
+                    (radius, density, pressure, sub_scale),
+                );
+            }
+            prev = next;
+        }
+    }
+    let has_dx: bool = disp_x.iter().any(|&v: &f32| v != 0.0);
+    let has_dy: bool = disp_y.iter().any(|&v: &f32| v != 0.0);
+    if !has_dx && !has_dy {
+        return Ok(());
+    }
+    let src_arc: Arc<Rgba32FImage> = Arc::clone(state.get_layers()[active].get_image());
+    let src_px: &[[f32; 4]] = src_arc.as_raw().as_chunks::<4>().0;
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    let sel_ref: Option<&[f32]> = selection.as_deref();
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let mut out_img: Rgba32FImage = src_arc.as_ref().clone();
+    let out_px: &mut [[f32; 4]] = out_img.as_mut().as_chunks_mut::<4>().0;
+    let dirty_slice: &mut [[f32; 4]] = &mut out_px[min_y * w_usize..max_y * w_usize];
+    let ctx: LiquifyWarpCtx<'_> = LiquifyWarpCtx {
+        src_px,
+        dims: (w_usize, h_usize),
+        span: (min_x, bw),
+        sel_ref,
+        filter,
+        lock_alpha,
+    };
+    if bw * bh >= 16_384 {
+        dirty_slice
+            .par_chunks_exact_mut(w_usize)
+            .enumerate()
+            .for_each(|(dy_idx, row): (usize, &mut [[f32; 4]])| {
+                let d_off: usize = dy_idx * bw;
+                warp_liquify_row(
+                    min_y + dy_idx,
+                    row,
+                    (&disp_x[d_off..d_off + bw], &disp_y[d_off..d_off + bw]),
+                    &ctx,
+                );
+            });
+    } else {
+        dirty_slice.chunks_exact_mut(w_usize).enumerate().for_each(
+            |(dy_idx, row): (usize, &mut [[f32; 4]])| {
+                let d_off: usize = dy_idx * bw;
+                warp_liquify_row(
+                    min_y + dy_idx,
+                    row,
+                    (&disp_x[d_off..d_off + bw], &disp_y[d_off..d_off + bw]),
+                    &ctx,
+                );
+            },
+        );
+    }
+    state.get_mut_layers()[active].set_image(Arc::new(out_img));
     Ok(())
 }
 

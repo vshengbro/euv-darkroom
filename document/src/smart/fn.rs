@@ -50,7 +50,7 @@ fn is_identity_matrix(mat: [[f64; 3]; 3]) -> bool {
 /// # Returns
 ///
 /// - `f32` - Saturated finite `f32` sample.
-fn saturate_f64_to_f32(v: f64) -> f32 {
+pub(crate) fn saturate_f64_to_f32(v: f64) -> f32 {
     if v.is_nan() {
         0.0
     } else {

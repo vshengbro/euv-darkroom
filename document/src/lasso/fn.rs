@@ -210,116 +210,9 @@ pub(crate) fn apply_gradient_fill(
     opacity: f32,
     blend: Blend,
 ) -> Result<(), String> {
-    let active: usize = state.get_active();
-    if state.get_layers()[active].get_lock_pixels() {
-        return Err(ERROR_PIXELS_LOCKED.to_owned());
-    }
-    let dx: f32 = end.0 - start.0;
-    let dy: f32 = end.1 - start.1;
-    let len_sq: f32 = dx * dx + dy * dy;
-    if !len_sq.is_finite()
-        || len_sq <= 1.0e-6
-        || !opacity.is_finite()
-        || !(0.0..=1.0).contains(&opacity)
-        || stops.len() < 2
-    {
-        return Err(ERROR_GRADIENT_FILL.to_owned());
-    }
-    for &(pos, color) in stops {
-        if !pos.is_finite() || !(0.0..=1.0).contains(&pos) {
-            return Err(ERROR_GRADIENT_FILL.to_owned());
-        }
-        validate_color(color)?;
-    }
-    let mut sorted: Vec<(f32, [f32; 4])> = stops.to_vec();
-    sorted.sort_by(|a: &(f32, [f32; 4]), b: &(f32, [f32; 4])| a.0.total_cmp(&b.0));
-    let len: f32 = len_sq.sqrt();
-    let base_angle: f32 = dy.atan2(dx);
-    let (w, _): (u32, u32) = state.dimensions();
-    let w_usize: usize = w as usize;
-    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
-    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
-    let mode: BlendMode = blend.to_core_mode();
-    let image: &mut Rgba32FImage = Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
-    image
-        .as_mut()
-        .par_chunks_exact_mut(w_usize * 4)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let py: f32 = y as f32 + 0.5;
-            for x in 0..w_usize {
-                let px: f32 = x as f32 + 0.5;
-                let rx: f32 = px - start.0;
-                let ry: f32 = py - start.1;
-                let t: f32 = match shape {
-                    GradientFillShape::Linear => ((rx * dx + ry * dy) / len_sq).clamp(0.0, 1.0),
-                    GradientFillShape::Radial => ((rx * rx + ry * ry).sqrt() / len).clamp(0.0, 1.0),
-                    GradientFillShape::Angle => {
-                        let a: f32 = (ry.atan2(rx) - base_angle).rem_euclid(TAU);
-                        a / TAU
-                    }
-                    GradientFillShape::Reflected => {
-                        ((rx * dx + ry * dy) / len_sq).abs().clamp(0.0, 1.0)
-                    }
-                    GradientFillShape::Diamond => {
-                        let ux: f32 = (rx * dx + ry * dy).abs() / len_sq;
-                        let uy: f32 = (-rx * dy + ry * dx).abs() / len_sq;
-                        (ux + uy).clamp(0.0, 1.0)
-                    }
-                };
-                let mut src: [f32; 4] = sample_stops(&sorted, t);
-                let sel: f32 = selection
-                    .as_ref()
-                    .map_or(1.0, |s: &Arc<[f32]>| s[y * w_usize + x]);
-                src[3] *= opacity * sel;
-                if src[3] <= 0.0 {
-                    continue;
-                }
-                let base: usize = x * 4;
-                let dst: [f32; 4] = [row[base], row[base + 1], row[base + 2], row[base + 3]];
-                let mut out: [f32; 4] = mode.composite_pixel(dst, src, x as u32, y as u32);
-                if lock_alpha {
-                    out[3] = dst[3];
-                }
-                row[base..base + 4].copy_from_slice(&out);
-            }
-        });
-    Ok(())
-}
-
-/// Evaluate linear interpolation along a sorted gradient color ramp.
-///
-/// # Arguments
-///
-/// - `&[(f32, [f32; 4])]` - Sorted gradient color stops.
-/// - `f32` - Sample position in `[0, 1]`.
-///
-/// # Returns
-///
-/// - `[f32; 4]` - Interpolated straight-alpha RGBA color.
-fn sample_stops(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
-    if t <= stops[0].0 {
-        return stops[0].1;
-    }
-    let last: usize = stops.len() - 1;
-    if t >= stops[last].0 {
-        return stops[last].1;
-    }
-    for pair in stops.windows(2) {
-        let (p0, c0): (f32, [f32; 4]) = pair[0];
-        let (p1, c1): (f32, [f32; 4]) = pair[1];
-        if t >= p0 && t <= p1 {
-            let span: f32 = (p1 - p0).max(1.0e-6);
-            let u: f32 = ((t - p0) / span).clamp(0.0, 1.0);
-            return [
-                c0[0] + (c1[0] - c0[0]) * u,
-                c0[1] + (c1[1] - c0[1]) * u,
-                c0[2] + (c1[2] - c0[2]) * u,
-                c0[3] + (c1[3] - c0[3]) * u,
-            ];
-        }
-    }
-    stops[last].1
+    let opts: GradientFillOptions =
+        GradientFillOptions::new(start, end, shape, stops.to_vec(), opacity, blend);
+    apply_gradient_fill_pro(state, &opts)
 }
 
 /// Combine newly computed selection coverage with an existing selection using `SelectionOp`.
@@ -1407,5 +1300,280 @@ pub(crate) fn apply_select_focus_area(
         .collect();
     let merged: Vec<f32> = merge_selection_op(state.get_selection_ref(), final_sel, op)?;
     state.set_selection(Some(Arc::from(merged)));
+    Ok(())
+}
+
+/// Converts linear RGB to perceptual OKLab in double precision without extreme-HDR overflow.
+///
+/// # Arguments
+///
+/// - `[f64; 3]` - Linear sRGB triplet.
+///
+/// # Returns
+///
+/// - `[f64; 3]` - Perceptual OKLab `(L, a, b)`.
+fn linear_to_oklab_f64(rgb: [f64; 3]) -> [f64; 3] {
+    let l: f64 =
+        (0.412_221_470_8 * rgb[0] + 0.536_332_536_3 * rgb[1] + 0.051_445_992_9 * rgb[2]).cbrt();
+    let m: f64 =
+        (0.211_903_498_2 * rgb[0] + 0.680_699_545_1 * rgb[1] + 0.107_396_956_6 * rgb[2]).cbrt();
+    let s: f64 =
+        (0.088_302_461_9 * rgb[0] + 0.281_718_837_6 * rgb[1] + 0.629_978_700_5 * rgb[2]).cbrt();
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
+}
+
+/// Converts perceptual OKLab `(L, a, b)` back to linear sRGB in double precision.
+///
+/// # Arguments
+///
+/// - `[f64; 3]` - Perceptual OKLab triplet.
+///
+/// # Returns
+///
+/// - `[f64; 3]` - Linear sRGB triplet.
+fn oklab_to_linear_f64(lab: [f64; 3]) -> [f64; 3] {
+    let l_: f64 = lab[0] + 0.396_337_777_4 * lab[1] + 0.215_803_757_3 * lab[2];
+    let m_: f64 = lab[0] - 0.105_561_345_8 * lab[1] - 0.063_854_172_8 * lab[2];
+    let s_: f64 = lab[0] - 0.089_484_177_5 * lab[1] - 1.291_485_548_0 * lab[2];
+    let l: f64 = l_ * l_ * l_;
+    let m: f64 = m_ * m_ * m_;
+    let s: f64 = s_ * s_ * s_;
+    [
+        4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s,
+        -1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s,
+        -0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701_0 * s,
+    ]
+}
+
+/// Evaluates Jimenez Interleaved Gradient Noise in `[0, 1)` at floating coordinates `(fx, fy)`.
+///
+/// # Arguments
+///
+/// - `f64` - Horizontal coordinate.
+/// - `f64` - Vertical coordinate.
+///
+/// # Returns
+///
+/// - `f64` - High-frequency spatial noise sample in `[0, 1)`.
+fn interleaved_gradient_noise(fx: f64, fy: f64) -> f64 {
+    (52.982_918_9_f64 * (0.067_110_56_f64 * fx + 0.005_837_15_f64 * fy).fract()).fract()
+}
+
+/// Computes high-frequency zero-mean triangular-PDF spatial dither using Interleaved Gradient Noise.
+///
+/// # Arguments
+///
+/// - `u32` - Pixel column.
+/// - `u32` - Pixel row.
+/// - `u32` - RGB channel index (`0..3`).
+///
+/// # Returns
+///
+/// - `f64` - Zero-mean dither offset in `(-1/255, +1/255)`.
+fn gradient_tpdf_dither(x: u32, y: u32, channel: u32) -> f64 {
+    let n1: f64 = interleaved_gradient_noise(
+        f64::from(x) + f64::from(channel) * 3.0,
+        f64::from(y) + f64::from(channel) * 5.0,
+    );
+    let n2: f64 = interleaved_gradient_noise(
+        f64::from(x) + 17.0 + f64::from(channel) * 7.0,
+        f64::from(y) + 31.0 + f64::from(channel) * 13.0,
+    );
+    (n1 - n2) * (1.0 / 255.0)
+}
+
+/// Evaluates a sorted multi-stop gradient ramp using Linear or perceptual OKLab interpolation in `f64`.
+///
+/// # Arguments
+///
+/// - `&[(f32, [f32; 4])]` - Sorted gradient color stops.
+/// - `f32` - Sample position in `[0, 1]`.
+/// - `GradientInterpolation` - Color space for stop interpolation.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Interpolated finite straight-alpha RGBA sample.
+fn sample_stops_pro(
+    stops: &[(f32, [f32; 4])],
+    t: f32,
+    interpolation: GradientInterpolation,
+) -> [f32; 4] {
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    let last: usize = stops.len() - 1;
+    if t >= stops[last].0 {
+        return stops[last].1;
+    }
+    for pair in stops.windows(2) {
+        let (p0, c0): (f32, [f32; 4]) = pair[0];
+        let (p1, c1): (f32, [f32; 4]) = pair[1];
+        if t >= p0 && t <= p1 {
+            let span: f64 = (f64::from(p1) - f64::from(p0)).max(1.0e-6);
+            let u: f64 = ((f64::from(t) - f64::from(p0)) / span).clamp(0.0, 1.0);
+            if u <= 0.0 {
+                return c0;
+            }
+            if u >= 1.0 {
+                return c1;
+            }
+            let inv_u: f64 = 1.0 - u;
+            let a: f32 = (f64::from(c0[3]) * inv_u + f64::from(c1[3]) * u).clamp(0.0, 1.0) as f32;
+            return match interpolation {
+                GradientInterpolation::Linear => [
+                    saturate_f64_to_f32(f64::from(c0[0]) * inv_u + f64::from(c1[0]) * u),
+                    saturate_f64_to_f32(f64::from(c0[1]) * inv_u + f64::from(c1[1]) * u),
+                    saturate_f64_to_f32(f64::from(c0[2]) * inv_u + f64::from(c1[2]) * u),
+                    a,
+                ],
+                GradientInterpolation::Oklab => {
+                    let lab0: [f64; 3] =
+                        linear_to_oklab_f64([f64::from(c0[0]), f64::from(c0[1]), f64::from(c0[2])]);
+                    let lab1: [f64; 3] =
+                        linear_to_oklab_f64([f64::from(c1[0]), f64::from(c1[1]), f64::from(c1[2])]);
+                    let lab: [f64; 3] = [
+                        lab0[0] * inv_u + lab1[0] * u,
+                        lab0[1] * inv_u + lab1[1] * u,
+                        lab0[2] * inv_u + lab1[2] * u,
+                    ];
+                    let lin: [f64; 3] = oklab_to_linear_f64(lab);
+                    [
+                        saturate_f64_to_f32(lin[0]),
+                        saturate_f64_to_f32(lin[1]),
+                        saturate_f64_to_f32(lin[2]),
+                        a,
+                    ]
+                }
+            };
+        }
+    }
+    stops[last].1
+}
+
+/// Applies a pro multi-stop gradient fill supporting OKLab/Linear interpolation and triangular dithering.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `&GradientFillOptions` - Gradient geometry, stops, color space, dithering, and blending options.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation error.
+pub(crate) fn apply_gradient_fill_pro(
+    state: &mut State,
+    opts: &GradientFillOptions,
+) -> Result<(), String> {
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    opts.validate()?;
+    let start: (f32, f32) = opts.get_start();
+    let end: (f32, f32) = opts.get_end();
+    let shape: GradientType = opts.get_kind();
+    let opacity: f32 = opts.get_opacity();
+    let blend: Blend = opts.get_blend();
+    let interp: GradientInterpolation = opts.get_interpolation();
+    let dither: bool = opts.get_dither();
+    let mut sorted: Vec<(f32, [f32; 4])> = opts.get_stops().clone();
+    sorted.sort_by(|a: &(f32, [f32; 4]), b: &(f32, [f32; 4])| a.0.total_cmp(&b.0));
+    let dx: f64 = f64::from(end.0) - f64::from(start.0);
+    let dy: f64 = f64::from(end.1) - f64::from(start.1);
+    let len_sq: f64 = dx * dx + dy * dy;
+    let len: f64 = len_sq.sqrt();
+    let base_angle: f64 = dy.atan2(dx);
+    let tau_f64: f64 = f64::from(TAU);
+    let (w, _): (u32, u32) = state.dimensions();
+    let w_usize: usize = w as usize;
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
+    let mode: BlendMode = blend.to_core_mode();
+    let image: &mut Rgba32FImage = Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    image
+        .as_mut()
+        .par_chunks_exact_mut(w_usize * 4)
+        .enumerate()
+        .for_each(|(y, row): (usize, &mut [f32])| {
+            let py: f64 = y as f64 + 0.5;
+            let ry: f64 = py - f64::from(start.1);
+            for x in 0..w_usize {
+                let px: f64 = x as f64 + 0.5;
+                let rx: f64 = px - f64::from(start.0);
+                let t_f64: f64 = match shape {
+                    GradientFillShape::Linear => ((rx * dx + ry * dy) / len_sq).clamp(0.0, 1.0),
+                    GradientFillShape::Radial => ((rx * rx + ry * ry).sqrt() / len).clamp(0.0, 1.0),
+                    GradientFillShape::Angle => {
+                        let a: f64 = (ry.atan2(rx) - base_angle).rem_euclid(tau_f64);
+                        (a / tau_f64).clamp(0.0, 1.0)
+                    }
+                    GradientFillShape::Reflected => {
+                        ((rx * dx + ry * dy) / len_sq).abs().clamp(0.0, 1.0)
+                    }
+                    GradientFillShape::Diamond => {
+                        let ux: f64 = (rx * dx + ry * dy).abs() / len_sq;
+                        let uy: f64 = (-rx * dy + ry * dx).abs() / len_sq;
+                        (ux + uy).clamp(0.0, 1.0)
+                    }
+                };
+                let mut src: [f32; 4] = sample_stops_pro(&sorted, t_f64 as f32, interp);
+                if dither {
+                    for (c, slot) in src.iter_mut().enumerate().take(3) {
+                        let d_off: f64 = gradient_tpdf_dither(x as u32, y as u32, c as u32);
+                        let raw_c: f64 = f64::from(*slot) + d_off;
+                        let clamped: f64 = if *slot >= 0.0 { raw_c.max(0.0) } else { raw_c };
+                        *slot = saturate_f64_to_f32(clamped);
+                    }
+                }
+                let sel: f32 = selection
+                    .as_ref()
+                    .map_or(1.0, |s: &Arc<[f32]>| s[y * w_usize + x].clamp(0.0, 1.0));
+                src[3] = (src[3] * opacity * sel).clamp(0.0, 1.0);
+                if src[3] <= 0.0 {
+                    continue;
+                }
+                let base: usize = x * 4;
+                let dst: [f32; 4] = [
+                    if row[base].is_finite() {
+                        row[base]
+                    } else {
+                        0.0
+                    },
+                    if row[base + 1].is_finite() {
+                        row[base + 1]
+                    } else {
+                        0.0
+                    },
+                    if row[base + 2].is_finite() {
+                        row[base + 2]
+                    } else {
+                        0.0
+                    },
+                    if row[base + 3].is_finite() {
+                        row[base + 3].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                ];
+                let raw_out: [f32; 4] = mode.composite_pixel(dst, src, x as u32, y as u32);
+                let out: [f32; 4] = [
+                    saturate_f64_to_f32(f64::from(raw_out[0])),
+                    saturate_f64_to_f32(f64::from(raw_out[1])),
+                    saturate_f64_to_f32(f64::from(raw_out[2])),
+                    if lock_alpha {
+                        dst[3]
+                    } else if raw_out[3].is_finite() {
+                        raw_out[3].clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                ];
+                row[base..base + 4].copy_from_slice(&out);
+            }
+        });
     Ok(())
 }

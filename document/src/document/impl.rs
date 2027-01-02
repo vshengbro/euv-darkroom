@@ -565,6 +565,26 @@ impl Document {
         clear_global_render_cache();
     }
 
+    /// Computes the tight axis-aligned bounding box `(x, y, width, height)` of all non-transparent pixels on a layer.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Zero-based layer index.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<(u32, u32, u32, u32)>, String>` - Tight non-transparent bounds, `None` when fully transparent, or out-of-bounds error.
+    pub fn layer_opaque_bounds(
+        &self,
+        layer_index: usize,
+    ) -> Result<Option<(u32, u32, u32, u32)>, String> {
+        let layers: &[Layer] = self.get_state().get_layers();
+        let Some(layer) = layers.get(layer_index) else {
+            return Err(ERROR_LAYER_INDEX.to_owned());
+        };
+        Ok(layer_nontransparent_bounds(layer))
+    }
+
     /// Sample the visible composite without allocating a canvas or changing history.
     ///
     /// This uses the same straight-alpha blending and layer curves as `render`.
@@ -804,7 +824,7 @@ impl Document {
                         && smart_eq
                         && a.curves == b.curves
                         && coverage_eq(&a.mask, &b.mask)
-                        && (Arc::ptr_eq(&a.image, &b.image) || a.image == b.image)
+                        && images_equal(&a.image, &b.image)
                 })
         {
             return Ok(());
@@ -2178,6 +2198,18 @@ impl State {
                     map_rg,
                 };
                 apply_commercial_filter(self, &kind)?;
+            }
+            Edit::ApplyLiquify(strokes, filter) => {
+                apply_liquify_strokes(self, &strokes, filter)?;
+            }
+            Edit::CloneStampStroke(strokes, cfg) => {
+                apply_clone_stamp_stroke(self, &strokes, &cfg)?;
+            }
+            Edit::HealingBrushStroke(strokes, cfg) => {
+                apply_healing_brush_stroke(self, &strokes, &cfg)?;
+            }
+            Edit::GradientFillPro(opts) => {
+                apply_gradient_fill_pro(self, &opts)?;
             }
         }
         Ok(())
