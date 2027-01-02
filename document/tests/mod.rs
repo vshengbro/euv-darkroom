@@ -27,6 +27,7 @@ mod smart_objects;
 mod text_layers;
 mod vector_shapes;
 mod wave4_pro_tools;
+mod wave5_synergy_finishing;
 
 use std::{
     f64::consts::PI,

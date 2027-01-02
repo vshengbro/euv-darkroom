@@ -2109,3 +2109,848 @@ fn math_wave5_perf_benchmark() {
         unpre_ms,
     );
 }
+
+fn oracle_median_window(plane: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = vec![0.0; width * height];
+    let r_i: isize = radius as isize;
+    let w_last: isize = (width - 1) as isize;
+    let h_last: isize = (height - 1) as isize;
+    let mut win: Vec<f32> = Vec::with_capacity((2 * radius + 1) * (2 * radius + 1));
+    for y in 0..height {
+        for x in 0..width {
+            win.clear();
+            for dy in -r_i..=r_i {
+                let sy: usize = (y as isize + dy).clamp(0, h_last) as usize;
+                for dx in -r_i..=r_i {
+                    let sx: usize = (x as isize + dx).clamp(0, w_last) as usize;
+                    let v: f32 = plane[sy * width + sx];
+                    win.push(if v.is_finite() { v } else { 0.0 });
+                }
+            }
+            win.sort_by(|a: &f32, b: &f32| a.total_cmp(b));
+            out[y * width + x] = win[win.len() / 2];
+        }
+    }
+    out
+}
+
+fn oracle_poisson_max_residual(
+    target: &Rgba32FImage,
+    source: &Rgba32FImage,
+    blended: &Rgba32FImage,
+    mask: &[bool],
+    mixed: bool,
+) -> f64 {
+    let w: usize = target.width() as usize;
+    let h: usize = target.height() as usize;
+    let raw_t: &[f32] = target.as_raw();
+    let raw_s: &[f32] = source.as_raw();
+    let raw_f: &[f32] = blended.as_raw();
+    let mut max_res: f64 = 0.0;
+    for y in 0..h {
+        for x in 0..w {
+            let idx: usize = y * w + x;
+            if !mask[idx] {
+                continue;
+            }
+            for c in 0..3 {
+                let f_p: f64 = f64::from(raw_f[idx * 4 + c]);
+                let t_p: f64 = f64::from(raw_t[idx * 4 + c]);
+                let s_p: f64 = f64::from(raw_s[idx * 4 + c]);
+                let mut lhs: f64 = 0.0;
+                let mut rhs: f64 = 0.0;
+                for (nx_i, ny_i) in [
+                    (x as isize - 1, y as isize),
+                    (x as isize + 1, y as isize),
+                    (x as isize, y as isize - 1),
+                    (x as isize, y as isize + 1),
+                ] {
+                    if nx_i >= 0 && ny_i >= 0 && (nx_i as usize) < w && (ny_i as usize) < h {
+                        let q: usize = ny_i as usize * w + nx_i as usize;
+                        let f_q: f64 = f64::from(raw_f[q * 4 + c]);
+                        let dt: f64 = t_p - f64::from(raw_t[q * 4 + c]);
+                        let ds: f64 = s_p - f64::from(raw_s[q * 4 + c]);
+                        let g_pq: f64 = if mixed && dt.abs() > ds.abs() { dt } else { ds };
+                        lhs += f_p - f_q;
+                        rhs += g_pq;
+                    }
+                }
+                let res: f64 = (lhs - rhs).abs();
+                if res > max_res {
+                    max_res = res;
+                }
+            }
+        }
+    }
+    max_res
+}
+
+#[test]
+fn median_3x3_and_5x5_match_exact_sorted_oracles_and_01_principle() {
+    for bits in 0_u32..512 {
+        let mut pat: Vec<f32> = vec![0.0; 9];
+        for (i, slot) in pat.iter_mut().enumerate() {
+            *slot = if ((bits >> i) & 1) != 0 { 1.0 } else { 0.0 };
+        }
+        let got: Vec<f32> = ImageMath::median_3x3_plane(&pat, 3, 3).unwrap();
+        let exp: f32 = if bits.count_ones() >= 5 { 1.0 } else { 0.0 };
+        assert_eq!(got[4], exp, "0-1 principle failed for mask {bits:#011b}");
+    }
+    let specials: [f32; 8] = [
+        -1.0e38,
+        -0.5,
+        0.0,
+        0.25,
+        1.0e38,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (w, h) in [(1, 1), (1, 7), (7, 1), (2, 3), (5, 5), (17, 13), (64, 48)] {
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i: usize| {
+                if i.is_multiple_of(29) {
+                    specials[(i / 29) % specials.len()]
+                } else {
+                    (((i * 97 + 13) % 211) as f32 - 100.0) * 0.125
+                }
+            })
+            .collect();
+        let m3: Vec<f32> = ImageMath::median_3x3_plane(&plane, w, h).unwrap();
+        let o3: Vec<f32> = oracle_median_window(&plane, w, h, 1);
+        for (idx, (&g, &e)) in m3.iter().zip(o3.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "median3x3 ({w}x{h}) bit mismatch at {idx}: got={g} exp={e}"
+            );
+        }
+        let m5: Vec<f32> = ImageMath::median_5x5_plane(&plane, w, h).unwrap();
+        let o5: Vec<f32> = oracle_median_window(&plane, w, h, 2);
+        for (idx, (&g, &e)) in m5.iter().zip(o5.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "median5x5 ({w}x{h}) bit mismatch at {idx}: got={g} exp={e}"
+            );
+        }
+    }
+    assert!(ImageMath::median_3x3_plane(&[], 0, 0).unwrap().is_empty());
+    assert!(ImageMath::median_5x5_plane(&[], 0, 0).unwrap().is_empty());
+    assert!(ImageMath::median_3x3_plane(&[0.0; 5], 3, 3).is_err());
+    assert!(ImageMath::median_5x5_plane(&[0.0; 5], 3, 3).is_err());
+}
+
+#[test]
+fn clahe_plane_enhances_local_contrast_preserves_constants_and_bounds() {
+    let w: usize = 64;
+    let h: usize = 64;
+    for c_val in [0.5_f32, -12.3, 1.0e38] {
+        let flat: Vec<f32> = vec![c_val; w * h];
+        let out: Vec<f32> = ImageMath::clahe_plane(&flat, w, h, (4, 4), 2.5).unwrap();
+        assert!(
+            out.iter().all(|&v: &f32| (v - c_val).abs() == 0.0),
+            "constant field drifted for {c_val}"
+        );
+    }
+    let ramp: Vec<f32> = (0..w * h)
+        .map(|i: usize| (i % w) as f32 / (w - 1) as f32)
+        .collect();
+    let id_out: Vec<f32> = ImageMath::clahe_plane(&ramp, w, h, (4, 4), 1.0).unwrap();
+    for (i, (&g, &e)) in id_out.iter().zip(ramp.iter()).enumerate() {
+        assert!(
+            (g - e).abs() < 1.0e-3,
+            "clip_limit=1.0 should be near-identity at {i}: got={g} exp={e}"
+        );
+    }
+    let mut low_c: Vec<f32> = (0..w * h)
+        .map(|i: usize| 0.40 + 0.20 * ((i % w) as f32 / (w - 1) as f32))
+        .collect();
+    low_c[0] = 0.0;
+    low_c[w * h - 1] = 1.0;
+    let enh_global: Vec<f32> = ImageMath::clahe_plane(&low_c, w, h, (1, 1), 3.0).unwrap();
+    assert!(
+        enh_global
+            .iter()
+            .all(|&v: &f32| v.is_finite() && (0.0..=1.0).contains(&v))
+    );
+    let row_y: usize = 32;
+    let in_span: f32 = low_c[row_y * w + 56] - low_c[row_y * w + 8];
+    let out_span_g: f32 = enh_global[row_y * w + 56] - enh_global[row_y * w + 8];
+    assert!(
+        out_span_g > in_span * 2.0,
+        "global CLAHE failed to expand contrast: in_span={in_span} out_span={out_span_g}"
+    );
+    let enh_tiled: Vec<f32> = ImageMath::clahe_plane(&low_c, w, h, (4, 4), 3.0).unwrap();
+    assert!(
+        enh_tiled
+            .iter()
+            .all(|&v: &f32| v.is_finite() && (0.0..=1.0).contains(&v))
+    );
+    let mut local_tex: Vec<f32> = (0..w * h)
+        .map(|i: usize| {
+            let x: f32 = (i % w) as f32;
+            let y: f32 = (i / w) as f32;
+            0.45 + 0.05 * (x * 0.55).sin() * (y * 0.55).cos()
+        })
+        .collect();
+    local_tex[0] = 0.0;
+    local_tex[w * h - 1] = 1.0;
+    let enh_tex: Vec<f32> = ImageMath::clahe_plane(&local_tex, w, h, (4, 4), 3.0).unwrap();
+    let mut in_lo: f32 = f32::INFINITY;
+    let mut in_hi: f32 = f32::NEG_INFINITY;
+    let mut out_lo: f32 = f32::INFINITY;
+    let mut out_hi: f32 = f32::NEG_INFINITY;
+    for y in 16..48 {
+        for x in 16..48 {
+            let idx: usize = y * w + x;
+            in_lo = in_lo.min(local_tex[idx]);
+            in_hi = in_hi.max(local_tex[idx]);
+            out_lo = out_lo.min(enh_tex[idx]);
+            out_hi = out_hi.max(enh_tex[idx]);
+        }
+    }
+    assert!(
+        (out_hi - out_lo) > (in_hi - in_lo) * 2.2,
+        "tiled CLAHE failed to expand local texture contrast: in={} out={}",
+        in_hi - in_lo,
+        out_hi - out_lo
+    );
+    for x in 1..w {
+        assert!(
+            enh_global[row_y * w + x] + 1.0e-5 >= enh_global[row_y * w + x - 1],
+            "CLAHE broke ramp monotonicity at x={x}"
+        );
+    }
+    let mut max_step: f32 = 0.0;
+    for x in 1..w {
+        let d: f32 = (enh_tiled[row_y * w + x] - enh_tiled[row_y * w + x - 1]).abs();
+        if d > max_step {
+            max_step = d;
+        }
+    }
+    assert!(
+        max_step < 0.06,
+        "CLAHE tile boundary seam too harsh: {max_step}"
+    );
+    assert!(
+        ImageMath::clahe_plane(&[], 0, 0, (4, 4), 2.0)
+            .unwrap()
+            .is_empty()
+    );
+    let zero_grid: Vec<f32> = ImageMath::clahe_plane(&ramp, w, h, (0, 0), 2.0).unwrap();
+    assert_eq!(zero_grid.len(), w * h);
+    let tiny_span: Vec<f32> = ramp.iter().map(|&v: &f32| v * 1.0e-30).collect();
+    let tiny_out: Vec<f32> = ImageMath::clahe_plane(&tiny_span, w, h, (2, 2), 2.5).unwrap();
+    assert!(
+        tiny_out
+            .iter()
+            .all(|v: &f32| v.is_finite() && *v >= 0.0 && *v <= 1.0e-29)
+    );
+    for bad_clip in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
+        let out_c: Vec<f32> = ImageMath::clahe_plane(&ramp, w, h, (4, 4), bad_clip).unwrap();
+        assert!(out_c.iter().all(|v: &f32| v.is_finite()));
+    }
+    assert!(ImageMath::clahe_plane(&ramp[..10], w, h, (4, 4), 2.0).is_err());
+}
+
+#[test]
+fn warp_perspective_and_lens_distortion_match_oracles_with_zero_alpha_halo() {
+    let w: u32 = 64;
+    let h: u32 = 64;
+    let grad_img: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        Rgba([
+            x as f32 / w as f32,
+            y as f32 / h as f32,
+            0.25 + 0.5 * ((x + y) as f32 / (w + h) as f32),
+            1.0,
+        ])
+    });
+    let eye: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for bicubic in [false, true] {
+        let id_p: Rgba32FImage =
+            ImageMath::warp_perspective_rgba(&grad_img, eye, w, h, bicubic).unwrap();
+        let id_l: Rgba32FImage =
+            ImageMath::warp_lens_distortion_rgba(&grad_img, 0.0, 0.0, 0.0, 0.0, 0.0, bicubic)
+                .unwrap();
+        for (a, b) in id_p.as_raw().iter().zip(grad_img.as_raw().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in id_l.as_raw().iter().zip(grad_img.as_raw().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+    let h_proj: [[f64; 3]; 3] = [
+        [0.98, -0.05, 4.25],
+        [0.04, 0.96, -2.5],
+        [0.0012, -0.0008, 1.0],
+    ];
+    let c00: f64 = h_proj[1][1] * h_proj[2][2] - h_proj[1][2] * h_proj[2][1];
+    let c01: f64 = -(h_proj[1][0] * h_proj[2][2] - h_proj[1][2] * h_proj[2][0]);
+    let c02: f64 = h_proj[1][0] * h_proj[2][1] - h_proj[1][1] * h_proj[2][0];
+    let det_h: f64 = h_proj[0][0] * c00 + h_proj[0][1] * c01 + h_proj[0][2] * c02;
+    let c10: f64 = -(h_proj[0][1] * h_proj[2][2] - h_proj[0][2] * h_proj[2][1]);
+    let c11: f64 = h_proj[0][0] * h_proj[2][2] - h_proj[0][2] * h_proj[2][0];
+    let c12: f64 = -(h_proj[0][0] * h_proj[2][1] - h_proj[0][1] * h_proj[2][0]);
+    let c20: f64 = h_proj[0][1] * h_proj[1][2] - h_proj[0][2] * h_proj[1][1];
+    let c21: f64 = -(h_proj[0][0] * h_proj[1][2] - h_proj[0][2] * h_proj[1][0]);
+    let c22: f64 = h_proj[0][0] * h_proj[1][1] - h_proj[0][1] * h_proj[1][0];
+    let h_inv: [[f64; 3]; 3] = [
+        [c00 / det_h, c10 / det_h, c20 / det_h],
+        [c01 / det_h, c11 / det_h, c21 / det_h],
+        [c02 / det_h, c12 / det_h, c22 / det_h],
+    ];
+    for bicubic in [false, true] {
+        let wp: Rgba32FImage =
+            ImageMath::warp_perspective_rgba(&grad_img, h_proj, w, h, bicubic).unwrap();
+        for y in 12..(h - 12) {
+            for x in 12..(w - 12) {
+                let fx: f64 = x as f64;
+                let fy: f64 = y as f64;
+                let sw_d: f64 = h_inv[2][0] * fx + h_inv[2][1] * fy + h_inv[2][2];
+                let sx: f64 = (h_inv[0][0] * fx + h_inv[0][1] * fy + h_inv[0][2]) / sw_d;
+                let sy: f64 = (h_inv[1][0] * fx + h_inv[1][1] * fy + h_inv[1][2]) / sw_d;
+                let exp: [f32; 4] = [
+                    (sx / w as f64) as f32,
+                    (sy / h as f64) as f32,
+                    (0.25 + 0.5 * (sx + sy) / (w + h) as f64) as f32,
+                    1.0,
+                ];
+                let p_got: [f32; 4] = wp.get_pixel(x, y).0;
+                for c in 0..4 {
+                    assert!(
+                        (p_got[c] - exp[c]).abs() < 1.0e-5,
+                        "warp_perspective (bicubic={bicubic}) analytical mismatch at ({x},{y}) c={c}: got={} exp={}",
+                        p_got[c],
+                        exp[c]
+                    );
+                }
+            }
+        }
+    }
+    let solid_over_trans: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        if (16..48).contains(&x) && (16..48).contains(&y) {
+            Rgba([0.8, 0.4, 0.2, 1.0])
+        } else {
+            Rgba([1000.0, 0.0, 0.0, 0.0])
+        }
+    });
+    for bicubic in [false, true] {
+        let wp: Rgba32FImage =
+            ImageMath::warp_perspective_rgba(&solid_over_trans, h_proj, w, h, bicubic).unwrap();
+        let wl: Rgba32FImage = ImageMath::warp_lens_distortion_rgba(
+            &solid_over_trans,
+            -0.25,
+            0.08,
+            0.0,
+            0.01,
+            -0.01,
+            bicubic,
+        )
+        .unwrap();
+        for img in [&wp, &wl] {
+            for px in img.pixels() {
+                assert!(px.0.iter().all(|c: &f32| c.is_finite()));
+                assert!((0.0..=1.0).contains(&px.0[3]));
+                if px.0[3] > 0.01 {
+                    assert!(
+                        (px.0[0] - 0.8).abs() < 1.0e-4
+                            && (px.0[1] - 0.4).abs() < 1.0e-4
+                            && (px.0[2] - 0.2).abs() < 1.0e-4,
+                        "alpha ringing or hidden RGB bleed (bicubic={bicubic}): {:?}",
+                        px.0
+                    );
+                }
+            }
+        }
+    }
+    let sym_src: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let dx: f32 = x as f32 - 31.5;
+        let dy: f32 = y as f32 - 31.5;
+        let r: f32 = (dx * dx + dy * dy).sqrt() / 45.0;
+        Rgba([r, 1.0 - r, 0.5, 1.0])
+    });
+    let sym_out: Rgba32FImage =
+        ImageMath::warp_lens_distortion_rgba(&sym_src, -0.2, 0.05, -0.01, 0.0, 0.0, true).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let p0: [f32; 4] = sym_out.get_pixel(x, y).0;
+            let px: [f32; 4] = sym_out.get_pixel(w - 1 - x, y).0;
+            let py: [f32; 4] = sym_out.get_pixel(x, h - 1 - y).0;
+            for c in 0..4 {
+                assert!((p0[c] - px[c]).abs() < 1.0e-4);
+                assert!((p0[c] - py[c]).abs() < 1.0e-4);
+            }
+        }
+    }
+    let scaled_eye: [[f64; 3]; 3] = [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]];
+    let id_scaled: Rgba32FImage =
+        ImageMath::warp_perspective_rgba(&grad_img, scaled_eye, w, h, true).unwrap();
+    assert_eq!(id_scaled.as_raw(), grad_img.as_raw());
+    let horizon: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.05, 0.0, 1.0]];
+    let hor_out: Rgba32FImage =
+        ImageMath::warp_perspective_rgba(&grad_img, horizon, w, h, true).unwrap();
+    assert!(hor_out.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let rot90: [[f64; 3]; 3] = [
+        [0.0, -1.0, (w - 1) as f64],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let rot_out: Rgba32FImage =
+        ImageMath::warp_perspective_rgba(&grad_img, rot90, w, h, false).unwrap();
+    let p_rot: [f32; 4] = rot_out.get_pixel(w - 1 - 10, 20).0;
+    let p_orig: [f32; 4] = grad_img.get_pixel(20, 10).0;
+    for c in 0..4 {
+        assert!((p_rot[c] - p_orig[c]).abs() < 1.0e-5);
+    }
+    let singular: [[f64; 3]; 3] = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 0.0, 1.0]];
+    assert!(ImageMath::warp_perspective_rgba(&grad_img, singular, w, h, true).is_err());
+    assert!(ImageMath::warp_perspective_rgba(&grad_img, eye, 0, h, false).is_err());
+    assert!(
+        ImageMath::warp_lens_distortion_rgba(&grad_img, f64::NAN, 0.0, 0.0, 0.0, 0.0, false)
+            .is_err()
+    );
+}
+
+#[test]
+fn solve_poisson_blend_rgba_converges_below_1e4_residual_and_matches_analytical_oracles() {
+    let w: u32 = 64;
+    let h: u32 = 64;
+    let target: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / w as f32;
+        let fy: f32 = y as f32 / h as f32;
+        Rgba([
+            0.2 + 0.5 * fx * fx + 0.3 * fy,
+            0.4 + 0.2 * fx - 0.1 * fy * fy,
+            0.6 - 0.3 * fx * fy,
+            0.9,
+        ])
+    });
+    let shifted_src: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let p: [f32; 4] = target.get_pixel(x, y).0;
+        Rgba([p[0] + 0.35, p[1] - 0.2, p[2] + 0.5, 1.0])
+    });
+    let mut circ_mask: Vec<bool> = vec![false; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let dx: i32 = x as i32 - 32;
+            let dy: i32 = y as i32 - 32;
+            if dx * dx + dy * dy <= 18 * 18 {
+                circ_mask[y as usize * w as usize + x as usize] = true;
+            }
+        }
+    }
+    let exact_shift: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&target, &shifted_src, &circ_mask, false).unwrap();
+    for (p_got, p_exp) in exact_shift.pixels().zip(target.pixels()) {
+        for c in 0..4 {
+            assert!(
+                (p_got.0[c] - p_exp.0[c]).abs() < 1.0e-4,
+                "constant-shift Poisson oracle mismatch c={c}: got={} exp={}",
+                p_got.0[c],
+                p_exp.0[c]
+            );
+        }
+    }
+    let flat_target: Rgba32FImage = Rgba32FImage::from_pixel(w, h, Rgba([0.5, 0.4, 0.3, 1.0]));
+    let textured_src: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / w as f32;
+        let fy: f32 = y as f32 / h as f32;
+        Rgba([
+            0.8 + 0.3 * (fx * 12.0).sin() * (fy * 10.0).cos(),
+            0.2 + 0.4 * fx * (1.0 - fy),
+            0.9 - 0.3 * (fx - 0.5) * (fx - 0.5),
+            1.0,
+        ])
+    });
+    let blended: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&flat_target, &textured_src, &circ_mask, false)
+            .unwrap();
+    let res_circ: f64 =
+        oracle_poisson_max_residual(&flat_target, &textured_src, &blended, &circ_mask, false);
+    assert!(
+        res_circ < 1.0e-4,
+        "circular Poisson residual too high: {res_circ}"
+    );
+    let mut edge_mask: Vec<bool> = vec![false; (w * h) as usize];
+    for y in 0..24 {
+        for x in 0..24 {
+            edge_mask[y * w as usize + x] = true;
+        }
+    }
+    let edge_blend: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&flat_target, &textured_src, &edge_mask, false)
+            .unwrap();
+    let res_edge: f64 =
+        oracle_poisson_max_residual(&flat_target, &textured_src, &edge_blend, &edge_mask, false);
+    assert!(
+        res_edge < 1.0e-4,
+        "edge-touching Poisson residual too high: {res_edge}"
+    );
+    let striped_target: Rgba32FImage = Rgba32FImage::from_fn(w, h, |x: u32, _: u32| {
+        let v: f32 = if x == 32 { 0.95 } else { 0.2 };
+        Rgba([v, v, v, 1.0])
+    });
+    let smooth_src: Rgba32FImage = Rgba32FImage::from_pixel(w, h, Rgba([0.6, 0.6, 0.6, 1.0]));
+    let mixed_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&striped_target, &smooth_src, &circ_mask, true)
+            .unwrap();
+    let plain_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&striped_target, &smooth_src, &circ_mask, false)
+            .unwrap();
+    let mixed_stripe: f32 =
+        (mixed_out.get_pixel(32, 32).0[0] - mixed_out.get_pixel(30, 32).0[0]).abs();
+    let plain_stripe: f32 =
+        (plain_out.get_pixel(32, 32).0[0] - plain_out.get_pixel(30, 32).0[0]).abs();
+    assert!(
+        mixed_stripe > 0.4 && plain_stripe < 0.05,
+        "mixed gradients failed: mixed_stripe={mixed_stripe} plain_stripe={plain_stripe}"
+    );
+    let res_mixed: f64 =
+        oracle_poisson_max_residual(&striped_target, &smooth_src, &mixed_out, &circ_mask, true);
+    assert!(
+        res_mixed < 1.0e-4,
+        "mixed Poisson residual too high: {res_mixed}"
+    );
+    let empty_mask: Vec<bool> = vec![false; (w * h) as usize];
+    let untouched: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&target, &textured_src, &empty_mask, false).unwrap();
+    assert_eq!(untouched.as_raw(), target.as_raw());
+    let full_mask: Vec<bool> = vec![true; (w * h) as usize];
+    let full_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&target, &textured_src, &full_mask, false).unwrap();
+    assert!(full_out.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let full_mixed: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&target, &textured_src, &full_mask, true).unwrap();
+    assert!(full_mixed.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let mut two_islands: Vec<bool> = vec![false; (w * h) as usize];
+    for y in 6..18 {
+        for x in 6..18 {
+            two_islands[y * w as usize + x] = true;
+        }
+    }
+    for y in 42..56 {
+        for x in 42..56 {
+            two_islands[y * w as usize + x] = true;
+        }
+    }
+    let island_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&flat_target, &textured_src, &two_islands, false)
+            .unwrap();
+    let res_islands: f64 = oracle_poisson_max_residual(
+        &flat_target,
+        &textured_src,
+        &island_out,
+        &two_islands,
+        false,
+    );
+    assert!(
+        res_islands < 1.0e-4,
+        "disconnected island residual too high: {res_islands}"
+    );
+    let mut slit_mask: Vec<bool> = vec![false; (w * h) as usize];
+    for y in 8..56 {
+        for x in 8..56 {
+            if x != 32 {
+                slit_mask[y * w as usize + x] = true;
+            }
+        }
+    }
+    let slit_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&flat_target, &textured_src, &slit_mask, false)
+            .unwrap();
+    let res_slit: f64 =
+        oracle_poisson_max_residual(&flat_target, &textured_src, &slit_out, &slit_mask, false);
+    assert!(
+        res_slit < 1.0e-4,
+        "1px slit Poisson residual too high: {res_slit}"
+    );
+    let hdr_target: Rgba32FImage =
+        Rgba32FImage::from_pixel(32, 32, Rgba([500.0, 250.0, 100.0, 1.0]));
+    let hdr_src: Rgba32FImage = Rgba32FImage::from_fn(32, 32, |x: u32, y: u32| {
+        Rgba([520.0 + x as f32, 240.0 + y as f32, 110.0, 1.0])
+    });
+    let mut hdr_mask: Vec<bool> = vec![false; 32 * 32];
+    for y in 6..26 {
+        for x in 6..26 {
+            hdr_mask[y * 32 + x] = true;
+        }
+    }
+    let hdr_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&hdr_target, &hdr_src, &hdr_mask, false).unwrap();
+    let res_hdr: f64 =
+        oracle_poisson_max_residual(&hdr_target, &hdr_src, &hdr_out, &hdr_mask, false);
+    assert!(
+        res_hdr < 1.0e-4,
+        "HDR f64 Poisson residual too high: {res_hdr}"
+    );
+    let bad_img: Rgba32FImage = Rgba32FImage::from_pixel(8, 8, Rgba([0.0; 4]));
+    assert!(ImageMath::solve_poisson_blend_rgba(&target, &bad_img, &circ_mask, false).is_err());
+    assert!(
+        ImageMath::solve_poisson_blend_rgba(&target, &textured_src, &[true; 5], false).is_err()
+    );
+}
+
+#[test]
+fn solve_poisson_blend_rgba_converges_on_full_canvas_mixed_and_single_anchor_masks() {
+    let nw: u32 = 96;
+    let nh: u32 = 80;
+    let n_tgt: Rgba32FImage = Rgba32FImage::from_fn(nw, nh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / nw as f32;
+        let fy: f32 = y as f32 / nh as f32;
+        Rgba([
+            0.3 + 0.4 * (fx * 9.0).sin() * (fy * 7.0).cos(),
+            0.5 + 0.25 * fx - 0.15 * fy,
+            0.2 + 0.3 * fy * fy,
+            1.0,
+        ])
+    });
+    let n_src: Rgba32FImage = Rgba32FImage::from_fn(nw, nh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / nw as f32;
+        let fy: f32 = y as f32 / nh as f32;
+        Rgba([
+            0.6 + 0.25 * (fx * 13.0).cos() + 0.15 * (fy * 11.0).sin(),
+            0.2 + 0.35 * (fx + fy),
+            0.7 - 0.2 * (fx * 5.0).sin(),
+            1.0,
+        ])
+    });
+    let full_mask: Vec<bool> = vec![true; (nw * nh) as usize];
+    let full_mixed: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&n_tgt, &n_src, &full_mask, true).unwrap();
+    let res_full_mixed: f64 =
+        oracle_poisson_max_residual(&n_tgt, &n_src, &full_mixed, &full_mask, true);
+    assert!(
+        res_full_mixed < 1.0e-4,
+        "full-canvas mixed Poisson residual too high: {res_full_mixed}"
+    );
+    let mut one_pin_mask: Vec<bool> = vec![true; (nw * nh) as usize];
+    one_pin_mask[0] = false;
+    for mixed in [false, true] {
+        let pin_out: Rgba32FImage =
+            ImageMath::solve_poisson_blend_rgba(&n_tgt, &n_src, &one_pin_mask, mixed).unwrap();
+        let res_pin: f64 =
+            oracle_poisson_max_residual(&n_tgt, &n_src, &pin_out, &one_pin_mask, mixed);
+        assert!(
+            res_pin < 1.0e-4,
+            "all-but-one-pixel Poisson (mixed={mixed}) residual too high: {res_pin}"
+        );
+        if !mixed {
+            let pin_t: [f32; 4] = n_tgt.get_pixel(0, 0).0;
+            let pin_s: [f32; 4] = n_src.get_pixel(0, 0).0;
+            let mut max_shift_err: f32 = 0.0;
+            for y in 0..nh {
+                for x in 0..nw {
+                    let g: [f32; 4] = pin_out.get_pixel(x, y).0;
+                    let s: [f32; 4] = n_src.get_pixel(x, y).0;
+                    for c in 0..3 {
+                        let exp: f32 = s[c] + (pin_t[c] - pin_s[c]);
+                        max_shift_err = max_shift_err.max((g[c] - exp).abs());
+                    }
+                }
+            }
+            assert!(
+                max_shift_err < 1.0e-4,
+                "all-but-one-pixel exact source+const shift mismatch: {max_shift_err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn solve_poisson_blend_rgba_is_scale_invariant_across_dark_sdr_faint_and_hdr() {
+    let dw: u32 = if cfg!(debug_assertions) { 128 } else { 1024 };
+    let dh: u32 = if cfg!(debug_assertions) { 64 } else { 512 };
+    let dark_tgt: Rgba32FImage = Rgba32FImage::from_pixel(dw, dh, Rgba([0.01, 0.01, 0.01, 1.0]));
+    let dark_src: Rgba32FImage = Rgba32FImage::from_fn(dw, dh, |x: u32, _: u32| {
+        let v: f32 = (0.01 + 0.005 * (consts::PI * (x as f64 + 0.5) / dw as f64).cos()) as f32;
+        Rgba([v, v, v, 1.0])
+    });
+    let dark_mask: Vec<bool> = vec![true; (dw * dh) as usize];
+    let dark_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&dark_tgt, &dark_src, &dark_mask, true).unwrap();
+    let mut max_dark_err: f32 = 0.0;
+    for (p_got, p_exp) in dark_out.pixels().zip(dark_src.pixels()) {
+        for c in 0..3 {
+            max_dark_err = max_dark_err.max((p_got.0[c] - p_exp.0[c]).abs());
+        }
+    }
+    assert!(
+        max_dark_err < 1.0e-5,
+        "dark-shadow SDR smooth cosine mismatch: {max_dark_err}"
+    );
+    let fw: u32 = 64;
+    let fh: u32 = 64;
+    let mut pin_mask: Vec<bool> = vec![true; (fw * fh) as usize];
+    pin_mask[0] = false;
+    let mut box_mask: Vec<bool> = vec![false; (fw * fh) as usize];
+    for y in 12..52 {
+        for x in 12..52 {
+            box_mask[y * fw as usize + x] = true;
+        }
+    }
+    for scale in [1.0e-7_f32, 1.0e-5_f32] {
+        let f_tgt: Rgba32FImage =
+            Rgba32FImage::from_pixel(fw, fh, Rgba([scale, scale, scale, 1.0]));
+        let f_src: Rgba32FImage = Rgba32FImage::from_fn(fw, fh, |x: u32, y: u32| {
+            let fx: f32 = x as f32 / fw as f32;
+            let fy: f32 = y as f32 / fh as f32;
+            let mod_v: f32 = 2.0 + 0.3 * (fx * 8.0).sin() * (fy * 6.0).cos();
+            Rgba([scale * 2.0, scale * mod_v, scale * (1.5 + 0.5 * fx), 1.0])
+        });
+        for (mask_ref, is_pin) in [(&pin_mask, true), (&box_mask, false)] {
+            for mixed in [false, true] {
+                let f_out: Rgba32FImage =
+                    ImageMath::solve_poisson_blend_rgba(&f_tgt, &f_src, mask_ref, mixed).unwrap();
+                let rel_res: f64 =
+                    oracle_poisson_max_residual(&f_tgt, &f_src, &f_out, mask_ref, mixed)
+                        / f64::from(scale);
+                assert!(
+                    rel_res < 1.0e-4,
+                    "faint linear (scale={scale:e}, pin={is_pin}, mixed={mixed}) rel_res={rel_res}"
+                );
+                if is_pin && !mixed {
+                    let center_r: f32 = f_out.get_pixel(fw / 2, fh / 2).0[0];
+                    let rel_err: f32 = (center_r - scale).abs() / scale;
+                    assert!(
+                        rel_err < 1.0e-3,
+                        "faint pin shift error (scale={scale:e}): got={center_r:e} exp={scale:e} rel={rel_err}"
+                    );
+                }
+            }
+        }
+    }
+    let hdr_scale: f32 = 1.0e20;
+    let h_tgt: Rgba32FImage =
+        Rgba32FImage::from_pixel(fw, fh, Rgba([hdr_scale, hdr_scale, hdr_scale, 1.0]));
+    let h_src: Rgba32FImage = Rgba32FImage::from_fn(fw, fh, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / fw as f32;
+        let fy: f32 = y as f32 / fh as f32;
+        let v: f32 = hdr_scale * (1.2 + 0.3 * (fx * 10.0).sin() * (fy * 8.0).cos());
+        Rgba([v, hdr_scale * (0.8 + 0.4 * fx), hdr_scale * 1.5, 1.0])
+    });
+    let h_out: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&h_tgt, &h_src, &box_mask, false).unwrap();
+    assert!(h_out.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let hdr_rel_res: f64 = oracle_poisson_max_residual(&h_tgt, &h_src, &h_out, &box_mask, false)
+        / f64::from(hdr_scale);
+    assert!(
+        hdr_rel_res < 1.0e-5,
+        "extreme HDR 1e20 Poisson rel_res={hdr_rel_res}"
+    );
+}
+
+#[test]
+fn math_wave6_perf_benchmark() {
+    let (w4, h4): (usize, usize) = if cfg!(debug_assertions) {
+        (128, 72)
+    } else {
+        (3840, 2160)
+    };
+    let p_n: usize = if cfg!(debug_assertions) { 64 } else { 512 };
+    let n4: usize = w4 * h4;
+    let plane4: Vec<f32> = (0..n4)
+        .map(|i: usize| ((i * 37) % 1024) as f32 / 1024.0)
+        .collect();
+    let t0: Instant = Instant::now();
+    let m3: Vec<f32> = ImageMath::median_3x3_plane(black_box(&plane4), w4, h4).unwrap();
+    let m3_ms: f64 = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1: Instant = Instant::now();
+    let m5: Vec<f32> = ImageMath::median_5x5_plane(black_box(&plane4), w4, h4).unwrap();
+    let m5_ms: f64 = t1.elapsed().as_secs_f64() * 1000.0;
+    let t2: Instant = Instant::now();
+    let cl: Vec<f32> = ImageMath::clahe_plane(black_box(&plane4), w4, h4, (8, 8), 2.5).unwrap();
+    let cl_ms: f64 = t2.elapsed().as_secs_f64() * 1000.0;
+    let raw4: Vec<f32> = (0..n4 * 4)
+        .map(|i: usize| {
+            if i % 4 == 3 {
+                1.0
+            } else {
+                ((i * 29) % 256) as f32 / 255.0
+            }
+        })
+        .collect();
+    let img4: Rgba32FImage = Rgba32FImage::from_raw(w4 as u32, h4 as u32, raw4).unwrap();
+    let h_mat: [[f64; 3]; 3] = [
+        [0.98, -0.02, 24.0],
+        [0.015, 0.99, -12.0],
+        [1.5e-5, -1.0e-5, 1.0],
+    ];
+    let t3: Instant = Instant::now();
+    let wp_lin: Rgba32FImage =
+        ImageMath::warp_perspective_rgba(black_box(&img4), h_mat, w4 as u32, h4 as u32, false)
+            .unwrap();
+    let wp_lin_ms: f64 = t3.elapsed().as_secs_f64() * 1000.0;
+    let t4: Instant = Instant::now();
+    let wp_bic: Rgba32FImage =
+        ImageMath::warp_perspective_rgba(black_box(&img4), h_mat, w4 as u32, h4 as u32, true)
+            .unwrap();
+    let wp_bic_ms: f64 = t4.elapsed().as_secs_f64() * 1000.0;
+    let t5: Instant = Instant::now();
+    let wl_lin: Rgba32FImage = ImageMath::warp_lens_distortion_rgba(
+        black_box(&img4),
+        -0.18,
+        0.04,
+        -0.01,
+        0.002,
+        -0.001,
+        false,
+    )
+    .unwrap();
+    let wl_lin_ms: f64 = t5.elapsed().as_secs_f64() * 1000.0;
+    let t6: Instant = Instant::now();
+    let wl_bic: Rgba32FImage = ImageMath::warp_lens_distortion_rgba(
+        black_box(&img4),
+        -0.18,
+        0.04,
+        -0.01,
+        0.002,
+        -0.001,
+        true,
+    )
+    .unwrap();
+    let wl_bic_ms: f64 = t6.elapsed().as_secs_f64() * 1000.0;
+    let p_tgt: Rgba32FImage =
+        Rgba32FImage::from_pixel(p_n as u32, p_n as u32, Rgba([0.4, 0.5, 0.6, 1.0]));
+    let p_src: Rgba32FImage = Rgba32FImage::from_fn(p_n as u32, p_n as u32, |x: u32, y: u32| {
+        let fx: f32 = x as f32 / p_n as f32;
+        let fy: f32 = y as f32 / p_n as f32;
+        Rgba([
+            0.7 + 0.25 * (fx * 14.0).sin() * (fy * 12.0).cos(),
+            0.3 + 0.35 * fx,
+            0.8 - 0.3 * fy,
+            1.0,
+        ])
+    });
+    let mut p_mask: Vec<bool> = vec![false; p_n * p_n];
+    let pad: usize = p_n / 16;
+    for y in pad..(p_n - pad) {
+        for x in pad..(p_n - pad) {
+            p_mask[y * p_n + x] = true;
+        }
+    }
+    let t7: Instant = Instant::now();
+    let p_out: Rgba32FImage = ImageMath::solve_poisson_blend_rgba(
+        black_box(&p_tgt),
+        black_box(&p_src),
+        black_box(&p_mask),
+        false,
+    )
+    .unwrap();
+    let p_ms: f64 = t7.elapsed().as_secs_f64() * 1000.0;
+    let p_res: f64 = oracle_poisson_max_residual(&p_tgt, &p_src, &p_out, &p_mask, false);
+    assert!(p_res < 1.0e-4, "poisson({p_n}^2) residual={p_res}");
+    assert!(
+        m3[0].is_finite()
+            && m5[0].is_finite()
+            && cl[0].is_finite()
+            && wp_lin.as_raw()[0].is_finite()
+            && wp_bic.as_raw()[0].is_finite()
+            && wl_lin.as_raw()[0].is_finite()
+            && wl_bic.as_raw()[0].is_finite()
+    );
+    println!(
+        "[bench:math-w6] {}x{} med3: {:.2}ms | med5: {:.2}ms | clahe: {:.2}ms | persp(lin/bic): {:.2}/{:.2}ms | lens(lin/bic): {:.2}/{:.2}ms | poisson({}^2): {:.2}ms (res={:.2e})",
+        w4, h4, m3_ms, m5_ms, cl_ms, wp_lin_ms, wp_bic_ms, wl_lin_ms, wl_bic_ms, p_n, p_ms, p_res,
+    );
+}

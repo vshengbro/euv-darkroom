@@ -306,6 +306,178 @@ pub(crate) fn deconvolve_rl_regularized(
     Ok(output)
 }
 
+/// Deconvolves optical blur in O(N log N) time using frequency-domain FFT Wiener filtering.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Linear straight-alpha input image.
+/// - `&WienerDeconvolveOptions` - PSF kernel, regularization ratio, chroma and clamping settings.
+///
+/// # Returns
+///
+/// - `Result<Rgba32FImage, String>` - Wiener-deconvolved image or validation error.
+pub(crate) fn deconvolve_wiener_psf(
+    image: &Rgba32FImage,
+    options: &WienerDeconvolveOptions,
+) -> Result<Rgba32FImage, String> {
+    let (width, height): (u32, u32) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err(String::from(PSF_EMPTY_ERROR));
+    }
+    let sigma: f32 = options.get_psf_sigma();
+    if !sigma.is_finite() || !(0.4..=12.0).contains(&sigma) {
+        return Err(String::from(WIENER_SIGMA_ERROR));
+    }
+    let nsr: f32 = options.get_noise_to_signal();
+    if !nsr.is_finite() || !(0.0..=10.0).contains(&nsr) {
+        return Err(String::from(WIENER_NSR_ERROR));
+    }
+    let (kernel, ksize): (Vec<f32>, usize) =
+        resolve_psf_kernel(image, options.try_get_psf().as_ref(), sigma)?;
+    let w: usize = width as usize;
+    let h: usize = height as usize;
+    let count: usize = w * h;
+    let src_pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
+    let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
+    let dst_pixels: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
+    let strip: usize = (h / 16).clamp(8, 64);
+    let chunk: usize = w * strip;
+    let clamp_non_neg: bool = options.get_clamp_non_negative();
+    let max_f32: f64 = f64::from(f32::MAX);
+    if options.get_luma_only() {
+        let mut obs: Vec<f32> = vec![0.0; count];
+        obs.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(si, blk): (usize, &mut [f32])| {
+                let start: usize = si * chunk;
+                let s_blk: &[[f32; 4]] = &src_pixels[start..start + blk.len()];
+                for i in 0..blk.len() {
+                    let p: [f32; 4] = s_blk[i];
+                    let rgb_ok: bool = p[0].is_finite() && p[1].is_finite() && p[2].is_finite();
+                    if p[3] > 0.0 && p[3].is_finite() && rgb_ok {
+                        let y: f64 = (f64::from(p[0]).max(0.0) * 0.2126
+                            + f64::from(p[1]).max(0.0) * 0.7152
+                            + f64::from(p[2]).max(0.0) * 0.0722)
+                            .clamp(0.0, max_f32);
+                        blk[i] = y as f32;
+                    }
+                }
+            });
+        let est: Vec<f32> =
+            wiener_deconvolve_plane_safe(&obs, (w, h), &kernel, ksize, nsr, clamp_non_neg)?;
+        dst_pixels.par_chunks_mut(chunk).enumerate().for_each(
+            |(ci, dst_chunk): (usize, &mut [[f32; 4]])| {
+                let start: usize = ci * chunk;
+                let len: usize = dst_chunk.len();
+                let src_slice: &[[f32; 4]] = &src_pixels[start..start + len];
+                let obs_slice: &[f32] = &obs[start..start + len];
+                let est_slice: &[f32] = &est[start..start + len];
+                for i in 0..len {
+                    let src: [f32; 4] = src_slice[i];
+                    let finite_src: bool = src[0].is_finite()
+                        && src[1].is_finite()
+                        && src[2].is_finite()
+                        && src[3].is_finite();
+                    if !finite_src {
+                        dst_chunk[i] = [0.0; 4];
+                        continue;
+                    }
+                    let orig_y: f64 = f64::from(obs_slice[i]);
+                    if src[3] <= 0.0 || orig_y <= f64::from(FLOOR_EPSILON) {
+                        dst_chunk[i] = src;
+                        continue;
+                    }
+                    let new_y: f64 = if clamp_non_neg {
+                        f64::from(est_slice[i]).max(0.0)
+                    } else {
+                        f64::from(est_slice[i])
+                    };
+                    let linear_ratio: f64 = (new_y / orig_y).clamp(0.0, 16.0);
+                    let r0: f64 = f64::from(src[0]).max(0.0);
+                    let g0: f64 = f64::from(src[1]).max(0.0);
+                    let b0: f64 = f64::from(src[2]).max(0.0);
+                    let max_c: f64 = r0.max(g0).max(b0);
+                    let min_c: f64 = r0.min(g0).min(b0);
+                    if (linear_ratio - 1.0).abs() <= 1.0e-5 {
+                        dst_chunk[i] = [r0 as f32, g0 as f32, b0 as f32, src[3]];
+                        continue;
+                    }
+                    if max_c > 1.0e6 || max_c - min_c <= max_c * 1.0e-5 {
+                        dst_chunk[i] = [
+                            (r0 * linear_ratio).clamp(0.0, max_f32) as f32,
+                            (g0 * linear_ratio).clamp(0.0, max_f32) as f32,
+                            (b0 * linear_ratio).clamp(0.0, max_f32) as f32,
+                            src[3],
+                        ];
+                        continue;
+                    }
+                    let lab: [f32; 3] =
+                        ColorMath::linear_to_oklab([r0 as f32, g0 as f32, b0 as f32]);
+                    let ratio_f32: f32 = linear_ratio.cbrt() as f32;
+                    let chroma_scale: f32 = ratio_f32.min(1.0);
+                    let rgb: [f32; 3] = ColorMath::oklab_to_linear([
+                        (lab[0] * ratio_f32).max(0.0),
+                        lab[1] * chroma_scale,
+                        lab[2] * chroma_scale,
+                    ]);
+                    dst_chunk[i] = [
+                        rgb[0].clamp(0.0, f32::MAX),
+                        rgb[1].clamp(0.0, f32::MAX),
+                        rgb[2].clamp(0.0, f32::MAX),
+                        src[3],
+                    ];
+                }
+            },
+        );
+    } else {
+        let mut channels: Vec<Vec<f32>> = Vec::with_capacity(3);
+        let results: Vec<Result<Vec<f32>, String>> = (0..3_usize)
+            .into_par_iter()
+            .map(|ch: usize| {
+                let obs: Vec<f32> = src_pixels
+                    .iter()
+                    .map(|p: &[f32; 4]| {
+                        if p[3] > 0.0 && p[3].is_finite() && p[ch].is_finite() {
+                            p[ch]
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                wiener_deconvolve_plane_safe(&obs, (w, h), &kernel, ksize, nsr, clamp_non_neg)
+            })
+            .collect();
+        for res in results {
+            channels.push(res?);
+        }
+        dst_pixels.par_chunks_mut(chunk).enumerate().for_each(
+            |(ci, dst_chunk): (usize, &mut [[f32; 4]])| {
+                let start: usize = ci * chunk;
+                let len: usize = dst_chunk.len();
+                let src_slice: &[[f32; 4]] = &src_pixels[start..start + len];
+                let r_slice: &[f32] = &channels[0][start..start + len];
+                let g_slice: &[f32] = &channels[1][start..start + len];
+                let b_slice: &[f32] = &channels[2][start..start + len];
+                for i in 0..len {
+                    let src: [f32; 4] = src_slice[i];
+                    let rgb_bad: bool =
+                        !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite());
+                    if !src[3].is_finite() {
+                        dst_chunk[i] = [0.0; 4];
+                    } else if src[3] > 0.0 {
+                        dst_chunk[i] = [r_slice[i], g_slice[i], b_slice[i], src[3]];
+                    } else if rgb_bad {
+                        dst_chunk[i] = [0.0, 0.0, 0.0, src[3]];
+                    } else {
+                        dst_chunk[i] = src;
+                    }
+                }
+            },
+        );
+    }
+    Ok(output)
+}
+
 /// Resolves the active 2D unit-sum PSF kernel from options, auto-estimation or Gaussian fallback.
 ///
 /// # Arguments
@@ -320,7 +492,30 @@ fn resolve_kernel(
     image: &Rgba32FImage,
     options: &DeconvolveRegularizedOptions,
 ) -> Result<(Vec<f32>, usize), String> {
-    if let Some(psf) = options.try_get_psf() {
+    resolve_psf_kernel(
+        image,
+        options.try_get_psf().as_ref(),
+        options.get_psf_sigma(),
+    )
+}
+
+/// Resolves and normalizes a 2D PSF kernel from an optional [`MoffatPsf`], auto-fit or Gaussian sigma.
+///
+/// # Arguments
+///
+/// - `&Rgba32FImage` - Input image for automatic Moffat PSF estimation when `custom` is `None`.
+/// - `Option<&MoffatPsf>` - Optional caller-provided empirical PSF.
+/// - `f32` - Fallback Gaussian PSF sigma in pixels.
+///
+/// # Returns
+///
+/// - `Result<(Vec<f32>, usize), String>` - Unit-sum 2D kernel and odd side length.
+fn resolve_psf_kernel(
+    image: &Rgba32FImage,
+    custom: Option<&MoffatPsf>,
+    psf_sigma: f32,
+) -> Result<(Vec<f32>, usize), String> {
+    if let Some(psf) = custom {
         let ksize: usize = psf.get_kernel_size();
         let raw: &[f32] = psf.get_kernel();
         let size_bad: bool = ksize < 3 || ksize.is_multiple_of(2) || raw.len() != ksize * ksize;
@@ -348,7 +543,7 @@ fn resolve_kernel(
         let ksize: usize = auto_psf.get_kernel_size();
         return Ok((auto_psf.get_kernel().to_vec(), ksize));
     }
-    let half: Vec<f32> = deconvolution::gaussian_half_kernel(options.get_psf_sigma());
+    let half: Vec<f32> = deconvolution::gaussian_half_kernel(psf_sigma);
     let rad: usize = half.len().saturating_sub(1);
     let ksize: usize = rad * 2 + 1;
     let mut k1d: Vec<f32> = vec![0.0; ksize];
@@ -371,6 +566,312 @@ fn resolve_kernel(
         *v = (f64::from(*v) * inv) as f32;
     }
     Ok((k2d, ksize))
+}
+
+/// Executes HDR-safe FFT Wiener deconvolution on one scalar plane via `ImageMath::fft_wiener_deconvolve_2d`.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Observed blurred scalar plane.
+/// - `(usize, usize)` - Plane `(width, height)`.
+/// - `&[f32]` - Unit-sum 2D PSF kernel.
+/// - `usize` - Odd PSF side length.
+/// - `f32` - Noise-to-signal regularization ratio.
+/// - `bool` - Clamp negative undershoot to zero when `true`.
+///
+/// # Returns
+///
+/// - `Result<Vec<f32>, String>` - Finite deconvolved scalar plane or error.
+fn wiener_deconvolve_plane_safe(
+    obs: &[f32],
+    dims: (usize, usize),
+    kernel: &[f32],
+    ksize: usize,
+    nsr: f32,
+    clamp_non_neg: bool,
+) -> Result<Vec<f32>, String> {
+    let (w, h): (usize, usize) = dims;
+    let peak: f64 = obs.iter().copied().fold(0.0_f64, |acc: f64, v: f32| {
+        if v.is_finite() {
+            acc.max(f64::from(v).abs())
+        } else {
+            acc
+        }
+    });
+    let max_f32: f64 = f64::from(f32::MAX);
+    let mut out: Vec<f32> = if peak > FFT_HDR_SCALE_THRESHOLD {
+        let inv_peak: f64 = 1.0 / peak;
+        let scaled: Vec<f32> = obs
+            .iter()
+            .map(|&v: &f32| {
+                if v.is_finite() {
+                    (f64::from(v) * inv_peak) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut res: Vec<f32> =
+            ImageMath::fft_wiener_deconvolve_2d(&scaled, w, h, kernel, ksize, ksize, nsr)?;
+        for v in &mut res {
+            let unscaled: f64 = if v.is_finite() {
+                f64::from(*v) * peak
+            } else {
+                0.0
+            };
+            let lo: f64 = if clamp_non_neg { 0.0 } else { -max_f32 };
+            *v = unscaled.clamp(lo, max_f32) as f32;
+        }
+        res
+    } else {
+        let mut res: Vec<f32> =
+            ImageMath::fft_wiener_deconvolve_2d(obs, w, h, kernel, ksize, ksize, nsr)?;
+        for v in &mut res {
+            if !v.is_finite() || (clamp_non_neg && *v < 0.0) {
+                *v = 0.0;
+            }
+        }
+        res
+    };
+    if out.len() != w * h {
+        out.resize(w * h, 0.0);
+    }
+    Ok(out)
+}
+
+/// Executes HDR-safe 2D linear convolution via `ImageMath::fft_convolve_2d` for large non-separable PSFs.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `&mut [f32]` - Destination convolved scalar plane.
+/// - `(usize, usize)` - Plane `(width, height)`.
+/// - `&[f32]` - 2D convolution kernel.
+/// - `usize` - Odd kernel side length.
+fn convolve_2d_fft_safe(
+    src: &[f32],
+    dst: &mut [f32],
+    dims: (usize, usize),
+    kernel: &[f32],
+    ksize: usize,
+) {
+    let (w, h): (usize, usize) = dims;
+    let peak: f64 = src.iter().copied().fold(0.0_f64, |acc: f64, v: f32| {
+        if v.is_finite() {
+            acc.max(f64::from(v).abs())
+        } else {
+            acc
+        }
+    });
+    let max_f32: f64 = f64::from(f32::MAX);
+    if peak > FFT_HDR_SCALE_THRESHOLD {
+        let inv_peak: f64 = 1.0 / peak;
+        let scaled: Vec<f32> = src
+            .iter()
+            .map(|&v: &f32| {
+                if v.is_finite() {
+                    (f64::from(v) * inv_peak) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        if let Ok(conv) = ImageMath::fft_convolve_2d(&scaled, w, h, kernel, ksize, ksize) {
+            for (d, &c) in dst.iter_mut().zip(conv.iter()) {
+                let v: f64 = if c.is_finite() {
+                    f64::from(c) * peak
+                } else {
+                    0.0
+                };
+                *d = v.clamp(0.0, max_f32) as f32;
+            }
+            return;
+        }
+    } else if let Ok(conv) = ImageMath::fft_convolve_2d(src, w, h, kernel, ksize, ksize) {
+        dst.copy_from_slice(&conv);
+        return;
+    }
+    convolve_2d(src, dst, dims, kernel, ksize);
+}
+
+/// Precomputes forward and adjoint PSF 2D FFT spectra for multi-iteration non-separable RL.
+///
+/// # Arguments
+///
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `&[f32]` - Forward 2D PSF kernel.
+/// - `&[f32]` - 180-degree rotated adjoint 2D PSF kernel.
+/// - `usize` - Odd kernel side length.
+/// - `u32` - Total RL iteration count.
+///
+/// # Returns
+///
+/// - `Option<FftRlPlan>` - Precomputed spectra when `iterations > 1`, else `None`.
+fn build_fft_rl_plan(
+    w: usize,
+    h: usize,
+    kernel: &[f32],
+    kernel_t: &[f32],
+    ksize: usize,
+    iterations: u32,
+) -> Option<FftRlPlan> {
+    if iterations <= 1 {
+        return None;
+    }
+    let rad: usize = ksize / 2;
+    let padded_w: usize = w.checked_add(ksize - 1)?;
+    let padded_h: usize = h.checked_add(ksize - 1)?;
+    let fft_w: usize = padded_w.checked_next_power_of_two()?;
+    let fft_h: usize = padded_h.checked_next_power_of_two()?;
+    let total: usize = fft_w.checked_mul(fft_h)?;
+    let mut k_fwd_buf: Vec<f32> = vec![0.0; total];
+    let mut k_adj_buf: Vec<f32> = vec![0.0; total];
+    let r_i: isize = rad as isize;
+    for ky in 0..ksize {
+        let sy: usize = (ky as isize - r_i).rem_euclid(fft_h as isize) as usize;
+        for kx in 0..ksize {
+            let sx: usize = (kx as isize - r_i).rem_euclid(fft_w as isize) as usize;
+            k_fwd_buf[sy * fft_w + sx] += kernel[ky * ksize + kx];
+            k_adj_buf[sy * fft_w + sx] += kernel_t[ky * ksize + kx];
+        }
+    }
+    let (fwd_spec, fw1, fh1): (Vec<[f32; 2]>, usize, usize) =
+        ImageMath::fft_2d_real(&k_fwd_buf, fft_w, fft_h).ok()?;
+    let (adj_spec, fw2, fh2): (Vec<[f32; 2]>, usize, usize) =
+        ImageMath::fft_2d_real(&k_adj_buf, fft_w, fft_h).ok()?;
+    if fw1 != fft_w || fh1 != fft_h || fw2 != fft_w || fh2 != fft_h {
+        return None;
+    }
+    Some(FftRlPlan {
+        fft_w,
+        fft_h,
+        padded_w,
+        padded_h,
+        pad_l: rad,
+        pad_t: rad,
+        fwd_spec,
+        adj_spec,
+    })
+}
+
+/// Convolves a scalar plane with a cached PSF FFT spectrum reusing the clamp-to-edge scratch buffer.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Input scalar plane.
+/// - `&mut [f32]` - Output convolved plane.
+/// - `&mut [f32]` - Reusable real scratch buffer of size `fft_w * fft_h`.
+/// - `(usize, usize)` - Plane `(width, height)`.
+/// - `&FftRlPlan` - Precomputed forward/adjoint PSF spectra and padding geometry.
+/// - `bool` - Use adjoint PSF spectrum when `true`, forward PSF spectrum when `false`.
+fn convolve_fft_cached(
+    src: &[f32],
+    dst: &mut [f32],
+    pad_buf: &mut [f32],
+    dims: (usize, usize),
+    plan: &FftRlPlan,
+    adjoint: bool,
+) {
+    let (w, h): (usize, usize) = dims;
+    let peak: f64 = src.iter().copied().fold(0.0_f64, |acc: f64, v: f32| {
+        if v.is_finite() {
+            acc.max(f64::from(v).abs())
+        } else {
+            acc
+        }
+    });
+    let scale_down: bool = peak > FFT_HDR_SCALE_THRESHOLD;
+    let inv_peak: f64 = if scale_down { 1.0 / peak } else { 1.0 };
+    let fft_w: usize = plan.fft_w;
+    let fft_h: usize = plan.fft_h;
+    let pad_l: usize = plan.pad_l;
+    let pad_t: usize = plan.pad_t;
+    let padded_w: usize = plan.padded_w;
+    let padded_h: usize = plan.padded_h;
+    let w_last: isize = (w - 1) as isize;
+    let h_last: isize = (h - 1) as isize;
+    pad_buf.fill(0.0);
+    pad_buf[..padded_h * fft_w]
+        .par_chunks_mut(fft_w)
+        .enumerate()
+        .for_each(|(py, dst_row): (usize, &mut [f32])| {
+            let sy: usize = (py as isize - pad_t as isize).clamp(0, h_last) as usize;
+            let src_row: &[f32] = &src[sy * w..(sy + 1) * w];
+            for (px, slot) in dst_row.iter_mut().enumerate().take(padded_w) {
+                let sx: usize = (px as isize - pad_l as isize).clamp(0, w_last) as usize;
+                let v: f32 = src_row[sx];
+                *slot = if v.is_finite() {
+                    if scale_down {
+                        (f64::from(v) * inv_peak) as f32
+                    } else {
+                        v
+                    }
+                } else {
+                    0.0
+                };
+            }
+        });
+    let Ok((mut img_spec, _, _)) = ImageMath::fft_2d_real(pad_buf, fft_w, fft_h) else {
+        dst.copy_from_slice(src);
+        return;
+    };
+    let ker_spec: &[[f32; 2]] = if adjoint {
+        &plan.adj_spec
+    } else {
+        &plan.fwd_spec
+    };
+    let lim: f64 = 1.0e30;
+    img_spec
+        .par_chunks_mut(4096)
+        .zip(ker_spec.par_chunks(4096))
+        .for_each(|(ic, kc): (&mut [[f32; 2]], &[[f32; 2]])| {
+            for (a, b) in ic.iter_mut().zip(kc.iter()) {
+                let ar: f64 = f64::from(a[0]);
+                let ai: f64 = f64::from(a[1]);
+                let br: f64 = f64::from(b[0]);
+                let bi: f64 = f64::from(b[1]);
+                let re: f64 = ar * br - ai * bi;
+                let im: f64 = ar * bi + ai * br;
+                *a = [
+                    if re.is_finite() {
+                        re.clamp(-lim, lim) as f32
+                    } else {
+                        0.0
+                    },
+                    if im.is_finite() {
+                        im.clamp(-lim, lim) as f32
+                    } else {
+                        0.0
+                    },
+                ];
+            }
+        });
+    let Ok(spatial) = ImageMath::ifft_2d_real(&img_spec, fft_w, fft_h, padded_w, padded_h) else {
+        dst.copy_from_slice(src);
+        return;
+    };
+    let max_f32: f64 = f64::from(f32::MAX);
+    dst.par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, d_row): (usize, &mut [f32])| {
+            let s_off: usize = (y + pad_t) * padded_w + pad_l;
+            let s_row: &[f32] = &spatial[s_off..s_off + w];
+            if scale_down {
+                for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                    let v: f64 = if s.is_finite() {
+                        f64::from(s) * peak
+                    } else {
+                        0.0
+                    };
+                    *d = v.clamp(0.0, max_f32) as f32;
+                }
+            } else {
+                for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                    *d = if s.is_finite() { s.max(0.0) } else { 0.0 };
+                }
+            }
+        });
 }
 
 /// Extracts one sky-subtracted, peak-normalized subpixel-centered star stamp.
@@ -759,6 +1260,80 @@ fn run_regularized_rl_plane(
     let tv_eps: f32 = (sky_noise * 0.5).max(1.0e-4);
     let tv_lambda: f32 = reg_weight * 0.45;
     let dark_sky_floor: f32 = (sky_bg - 0.5 * sky_noise).max(0.0);
+    let use_fft_conv: bool = sep_psf.is_none() && should_use_fft_rl(w, h, ksize);
+    if use_fft_conv
+        && let Some(plan) =
+            build_fft_rl_plan(w, h, kernel, kernel_t, ksize, options.get_iterations())
+    {
+        let mut pad_buf: Vec<f32> = vec![0.0; plan.fft_w * plan.fft_h];
+        for _ in 0..options.get_iterations() {
+            convolve_fft_cached(&est, &mut blurred, &mut pad_buf, (w, h), &plan, false);
+            if use_wav {
+                wavelet_regularized_ratio(
+                    obs,
+                    &blurred,
+                    &mut ratio,
+                    (&mut wav_res, &mut wav_h, &mut wav_s1, &mut wav_s2),
+                    (w, h),
+                    reg_weight,
+                );
+            } else {
+                ratio.par_chunks_mut(chunk).enumerate().for_each(
+                    |(si, r_blk): (usize, &mut [f32])| {
+                        let start: usize = si * chunk;
+                        let len: usize = r_blk.len();
+                        let o_blk: &[f32] = &obs[start..start + len];
+                        let b_blk: &[f32] = &blurred[start..start + len];
+                        for i in 0..len {
+                            let b: f32 = b_blk[i];
+                            r_blk[i] = if b > FLOOR_EPSILON {
+                                (o_blk[i] / b).clamp(0.0, 10.0)
+                            } else {
+                                1.0
+                            };
+                        }
+                    },
+                );
+            }
+            convolve_fft_cached(&ratio, &mut corr, &mut pad_buf, (w, h), &plan, true);
+            if use_tv {
+                compute_tv_divergence_fused(&est, &mut tv_div, w, h, tv_eps);
+            }
+            est.par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(si, est_blk): (usize, &mut [f32])| {
+                    let start: usize = si * chunk;
+                    let len: usize = est_blk.len();
+                    let corr_blk: &[f32] = &corr[start..start + len];
+                    for i in 0..len {
+                        let idx: usize = start + i;
+                        let mut next: f32 = (est_blk[i] * corr_blk[i]).max(0.0);
+                        if use_tv {
+                            let denom: f32 = (1.0 - tv_lambda * tv_div[idx]).clamp(0.55, 2.0);
+                            next /= denom;
+                        }
+                        if use_dering {
+                            if dering_dark > 0.0 {
+                                let floor: f32 =
+                                    local_min[idx].max(ring_mask[idx] * dark_sky_floor);
+                                if next < floor {
+                                    next += dering_dark * (floor - next);
+                                }
+                            }
+                            if dering_bright > 0.0 {
+                                let cap: f32 =
+                                    local_max[idx] * (1.0 + 1.8 * (1.0 - dering_bright * 0.5));
+                                if next > cap {
+                                    next = cap + (next - cap) * (1.0 - dering_bright);
+                                }
+                            }
+                        }
+                        est_blk[i] = next.max(0.0);
+                    }
+                });
+        }
+        return est;
+    }
     for _ in 0..options.get_iterations() {
         if let Some(sep) = sep_psf {
             if use_wav {
@@ -801,7 +1376,11 @@ fn run_regularized_rl_plane(
             );
             continue;
         }
-        convolve_2d(&est, &mut blurred, (w, h), kernel, ksize);
+        if use_fft_conv {
+            convolve_2d_fft_safe(&est, &mut blurred, (w, h), kernel, ksize);
+        } else {
+            convolve_2d(&est, &mut blurred, (w, h), kernel_t, ksize);
+        }
         if use_wav {
             wavelet_regularized_ratio(
                 obs,
@@ -830,7 +1409,11 @@ fn run_regularized_rl_plane(
                     }
                 });
         }
-        convolve_2d(&ratio, &mut corr, (w, h), kernel_t, ksize);
+        if use_fft_conv {
+            convolve_2d_fft_safe(&ratio, &mut corr, (w, h), kernel_t, ksize);
+        } else {
+            convolve_2d(&ratio, &mut corr, (w, h), kernel, ksize);
+        }
         if use_tv {
             compute_tv_divergence_fused(&est, &mut tv_div, w, h, tv_eps);
         }
@@ -989,10 +1572,49 @@ fn decompose_separable_psf(kernel: &[f32], ksize: usize) -> Option<SepPsf> {
         let vf: Vec<f32> = v.iter().map(|&val: &f64| (val * dc_scale) as f32).collect();
         let ur: Vec<f32> = uf.iter().rev().copied().collect();
         let vr: Vec<f32> = vf.iter().rev().copied().collect();
-        fwd.push((uf, vf));
-        adj.push((ur, vr));
+        fwd.push((ur, vr));
+        adj.push((uf, vf));
     }
     Some(SepPsf { fwd, adj })
+}
+
+/// Evaluates whether 2D FFT convolution beats strip-vectorized spatial `convolve_2d` for RL.
+///
+/// # Arguments
+///
+/// - `usize` - Image width.
+/// - `usize` - Image height.
+/// - `usize` - Odd PSF kernel side length.
+///
+/// # Returns
+///
+/// - `bool` - `true` when padded FFT complexity strictly undercuts spatial `w * h * ksize^2` cost.
+fn should_use_fft_rl(w: usize, h: usize, ksize: usize) -> bool {
+    if ksize < FFT_RL_MIN_KSIZE || w.saturating_mul(h) < FFT_RL_MIN_PIXELS {
+        return false;
+    }
+    let Some(pw) = w.checked_add(ksize - 1) else {
+        return false;
+    };
+    let Some(ph) = h.checked_add(ksize - 1) else {
+        return false;
+    };
+    let Some(fw) = pw.checked_next_power_of_two() else {
+        return false;
+    };
+    let Some(fh) = ph.checked_next_power_of_two() else {
+        return false;
+    };
+    let Some(fft_n) = fw.checked_mul(fh) else {
+        return false;
+    };
+    let log2_n: u64 = u64::from(fft_n.trailing_zeros()).max(1);
+    let spatial_ops: u64 = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(ksize as u64)
+        .saturating_mul(ksize as u64);
+    let fft_ops: u64 = (fft_n as u64).saturating_mul(log2_n);
+    spatial_ops >= fft_ops.saturating_mul(FFT_RL_COST_RATIO)
 }
 
 /// Convolves one strip with a low-rank separable PSF using a preallocated horizontal scratch slice.
@@ -1616,27 +2238,23 @@ fn estimate_plane_sky(plane: &[f32]) -> (f32, f32) {
     if plane.is_empty() {
         return (0.0, 0.0);
     }
-    let step: usize = (plane.len() / SAMPLE_CAP).max(1);
-    let mut vals: Vec<f32> = Vec::with_capacity((plane.len() / step) + 1);
+    let bg: f32 = ImageMath::quantile_plane_fast(plane, &[0.5])[0];
+    let step: usize = (plane.len() / (SAMPLE_CAP * 4)).max(1);
+    let mut devs: Vec<f32> = Vec::with_capacity((plane.len() / step) + 1);
     let mut idx: usize = 0;
+    let max_f32: f64 = f64::from(f32::MAX);
     while idx < plane.len() {
         let v: f32 = plane[idx];
         if v.is_finite() {
-            vals.push(v);
+            devs.push((f64::from(v) - f64::from(bg)).abs().min(max_f32) as f32);
         }
         idx += step;
     }
-    if vals.is_empty() {
+    if devs.is_empty() {
         return (0.0, 0.0);
     }
-    let mid: usize = vals.len() / 2;
-    vals.select_nth_unstable_by(mid, f32::total_cmp);
-    let bg: f32 = vals[mid];
-    for v in &mut vals {
-        *v = (*v - bg).abs();
-    }
-    vals.select_nth_unstable_by(mid, f32::total_cmp);
-    (bg, vals[mid] * MAD_TO_SIGMA)
+    let mad: f32 = ImageMath::quantile_plane_fast(&devs, &[0.5])[0];
+    (bg, mad * MAD_TO_SIGMA)
 }
 
 /// Computes MAD-scaled standard deviation from a mutable sample buffer.
@@ -1652,14 +2270,12 @@ fn robust_mad_f32(vals: &mut [f32]) -> f32 {
     if vals.is_empty() {
         return 0.0;
     }
-    let mid: usize = vals.len() / 2;
-    vals.select_nth_unstable_by(mid, f32::total_cmp);
-    let med: f32 = vals[mid];
+    let med: f32 = ImageMath::quantile_plane_fast(vals, &[0.5])[0];
+    let max_f32: f64 = f64::from(f32::MAX);
     for v in vals.iter_mut() {
-        *v = (*v - med).abs();
+        *v = (f64::from(*v) - f64::from(med)).abs().min(max_f32) as f32;
     }
-    vals.select_nth_unstable_by(mid, f32::total_cmp);
-    vals[mid] * MAD_TO_SIGMA
+    ImageMath::quantile_plane_fast(vals, &[0.5])[0] * MAD_TO_SIGMA
 }
 
 /// Computes 3x3 neighborhood minimum and maximum bounds per pixel.

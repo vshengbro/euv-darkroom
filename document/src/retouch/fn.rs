@@ -2487,3 +2487,173 @@ pub(crate) fn apply_healing_brush_stroke(
     }
     Ok(())
 }
+
+/// Computes `(mean, std)` in perceptual OKLab `f64` over all visible pixels (`alpha > 1e-6`).
+///
+/// # Arguments
+///
+/// - `&[[f32; 4]]` - Row-major RGBA32F pixels.
+///
+/// # Returns
+///
+/// - `Option<([f64; 3], [f64; 3])>` - OKLab `(mean, std)` or `None` when no visible pixels exist.
+fn oklab_visible_stats(pixels: &[[f32; 4]]) -> Option<([f64; 3], [f64; 3])> {
+    let (sum, count): ([f64; 3], u64) = pixels
+        .par_chunks(4096)
+        .map(|chunk: &[[f32; 4]]| {
+            let mut local_sum: [f64; 3] = [0.0; 3];
+            let mut local_cnt: u64 = 0;
+            for &p in chunk {
+                let s: [f64; 4] = sanitize_retouch_px(p);
+                if s[3] <= 1.0e-6 {
+                    continue;
+                }
+                let lab: [f64; 3] = linear_to_oklab_f64([s[0], s[1], s[2]]);
+                local_sum[0] += lab[0];
+                local_sum[1] += lab[1];
+                local_sum[2] += lab[2];
+                local_cnt += 1;
+            }
+            (local_sum, local_cnt)
+        })
+        .reduce(
+            || ([0.0; 3], 0),
+            |a: ([f64; 3], u64), b: ([f64; 3], u64)| {
+                (
+                    [a.0[0] + b.0[0], a.0[1] + b.0[1], a.0[2] + b.0[2]],
+                    a.1 + b.1,
+                )
+            },
+        );
+    if count == 0 {
+        return None;
+    }
+    let inv_n: f64 = 1.0 / count as f64;
+    let mean: [f64; 3] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+    let var_sum: [f64; 3] = pixels
+        .par_chunks(4096)
+        .map(|chunk: &[[f32; 4]]| {
+            let mut local_var: [f64; 3] = [0.0; 3];
+            for &p in chunk {
+                let s: [f64; 4] = sanitize_retouch_px(p);
+                if s[3] <= 1.0e-6 {
+                    continue;
+                }
+                let lab: [f64; 3] = linear_to_oklab_f64([s[0], s[1], s[2]]);
+                let d0: f64 = lab[0] - mean[0];
+                let d1: f64 = lab[1] - mean[1];
+                let d2: f64 = lab[2] - mean[2];
+                local_var[0] += d0 * d0;
+                local_var[1] += d1 * d1;
+                local_var[2] += d2 * d2;
+            }
+            local_var
+        })
+        .reduce(
+            || [0.0; 3],
+            |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+        );
+    let std: [f64; 3] = [
+        (var_sum[0] * inv_n).max(0.0).sqrt(),
+        (var_sum[1] * inv_n).max(0.0).sqrt(),
+        (var_sum[2] * inv_n).max(0.0).sqrt(),
+    ];
+    Some((mean, std))
+}
+
+/// Transfers perceptual OKLab mean and standard deviation from `reference_layer` onto the active layer.
+///
+/// # Arguments
+///
+/// - `&mut State` - Target document state.
+/// - `usize` - Zero-based index of the reference layer.
+/// - `f32` - Luminance multiplier in `0..=2` (`1.0` neutral).
+/// - `f32` - Color intensity saturation multiplier in `0..=2` (`1.0` neutral).
+/// - `f32` - Fade back toward original active layer in `0..=1` (`0.0` full effect, `1.0` identity).
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Completion status or validation/lock error.
+pub(crate) fn apply_match_color(
+    state: &mut State,
+    reference_layer: usize,
+    luminance: f32,
+    color_intensity: f32,
+    fade: f32,
+) -> Result<(), String> {
+    let lum_ok: bool = luminance.is_finite() && (0.0..=2.0).contains(&luminance);
+    let ci_ok: bool = color_intensity.is_finite() && (0.0..=2.0).contains(&color_intensity);
+    let fade_ok: bool = fade.is_finite() && (0.0..=1.0).contains(&fade);
+    if !(lum_ok && ci_ok && fade_ok) {
+        return Err(ERROR_MATCH_COLOR_PARAM.to_owned());
+    }
+    let active: usize = state.get_active();
+    if state.get_layers()[active].get_lock_pixels() {
+        return Err(ERROR_PIXELS_LOCKED.to_owned());
+    }
+    if reference_layer >= state.get_layers().len() {
+        return Err(ERROR_LAYER_INDEX.to_owned());
+    }
+    if fade >= 1.0 {
+        return Ok(());
+    }
+    let ref_arc: Arc<Rgba32FImage> = Arc::clone(state.get_layers()[reference_layer].get_image());
+    let src_arc: Arc<Rgba32FImage> = Arc::clone(state.get_layers()[active].get_image());
+    let Some((ref_mean, ref_std)) = oklab_visible_stats(ref_arc.as_raw().as_chunks::<4>().0) else {
+        return Ok(());
+    };
+    let Some((src_mean, src_std)) = oklab_visible_stats(src_arc.as_raw().as_chunks::<4>().0) else {
+        return Ok(());
+    };
+    let ratio: [f64; 3] = [
+        if src_std[0] > 1.0e-6 {
+            (ref_std[0] / src_std[0]).clamp(0.25, 4.0)
+        } else {
+            1.0
+        },
+        if src_std[1] > 1.0e-6 {
+            (ref_std[1] / src_std[1]).clamp(0.25, 4.0)
+        } else {
+            1.0
+        },
+        if src_std[2] > 1.0e-6 {
+            (ref_std[2] / src_std[2]).clamp(0.25, 4.0)
+        } else {
+            1.0
+        },
+    ];
+    let lum_d: f64 = f64::from(luminance);
+    let ci_d: f64 = f64::from(color_intensity);
+    let strength: f64 = 1.0 - f64::from(fade);
+    let selection: Option<Arc<[f32]>> = state.get_selection_arc();
+    let sel_ref: Option<&[f32]> = selection.as_deref();
+    let target_img: &mut Rgba32FImage =
+        Arc::make_mut(state.get_mut_layers()[active].get_mut_image());
+    target_img
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst): (usize, &mut [f32; 4])| {
+            let s: [f64; 4] = sanitize_retouch_px(*dst);
+            if s[3] <= 1.0e-6 {
+                return;
+            }
+            let sel: f64 = sel_ref.map_or(1.0, |m: &[f32]| f64::from(m[i].clamp(0.0, 1.0)));
+            let eff: f64 = (strength * sel).clamp(0.0, 1.0);
+            if eff <= 0.0 {
+                return;
+            }
+            let lab: [f64; 3] = linear_to_oklab_f64([s[0], s[1], s[2]]);
+            let l_out: f64 = ((ref_mean[0] + (lab[0] - src_mean[0]) * ratio[0]) * lum_d).max(0.0);
+            let a_out: f64 = (ref_mean[1] + (lab[1] - src_mean[1]) * ratio[1]) * ci_d;
+            let b_out: f64 = (ref_mean[2] + (lab[2] - src_mean[2]) * ratio[2]) * ci_d;
+            let rgb: [f64; 3] = oklab_to_linear_f64([l_out, a_out, b_out]);
+            let inv_eff: f64 = 1.0 - eff;
+            dst[0] = saturate_f64_to_f32(s[0] * inv_eff + rgb[0] * eff);
+            dst[1] = saturate_f64_to_f32(s[1] * inv_eff + rgb[1] * eff);
+            dst[2] = saturate_f64_to_f32(s[2] * inv_eff + rgb[2] * eff);
+        });
+    Ok(())
+}

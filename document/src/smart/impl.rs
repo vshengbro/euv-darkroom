@@ -89,6 +89,28 @@ impl SmartFilterKind {
                     });
                 scales_ok && samples_ok
             }
+            Self::LensBlur {
+                radius,
+                blades,
+                rotation_deg,
+                specular_brightness,
+                specular_threshold,
+            } => {
+                let rad_ok: bool =
+                    radius.is_finite() && (0.0..=MAX_SMART_LENS_BLUR_RADIUS).contains(radius);
+                let blades_ok: bool =
+                    *blades == 0 || (3..=MAX_SMART_LENS_BLUR_BLADES).contains(blades);
+                let rot_ok: bool =
+                    rotation_deg.is_finite() && (-360.0..=360.0).contains(rotation_deg);
+                let spec_b_ok: bool =
+                    specular_brightness.is_finite() && (0.0..=1.0).contains(specular_brightness);
+                let spec_t_ok: bool = specular_threshold.is_finite()
+                    && (0.0..=MAX_SMART_SPECULAR_THRESHOLD).contains(specular_threshold);
+                rad_ok && blades_ok && rot_ok && spec_b_ok && spec_t_ok
+            }
+            Self::Minimum { radius } | Self::Maximum { radius } => {
+                *radius <= MAX_SMART_MORPH_RADIUS
+            }
         };
         if !valid {
             return Err(ERROR_SMART_FILTER_INVALID.to_owned());

@@ -193,12 +193,12 @@ fn wave2_catalog_search_filters_by_category_keyword_and_schema() {
         "all search error: {:?}",
         all_resp.error()
     );
-    assert_eq!(all_resp.get_result()["total_catalog"].as_u64(), Some(204));
-    assert_eq!(all_resp.get_result()["matched"].as_u64(), Some(204));
+    assert_eq!(all_resp.get_result()["total_catalog"].as_u64(), Some(237));
+    assert_eq!(all_resp.get_result()["matched"].as_u64(), Some(237));
     let tools_all: &Vec<Value> = all_resp.get_result()["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools_all.len(), 204);
+    assert_eq!(tools_all.len(), 237);
     assert!(tools_all[0].get("input_schema").is_none());
     let astro_resp: AgentResponse = engine.call(AgentRequest::new(
         "catalog.search".to_string(),
@@ -209,7 +209,7 @@ fn wave2_catalog_search_filters_by_category_keyword_and_schema() {
     let astro_tools: &Vec<Value> = astro_resp.get_result()["tools"]
         .as_array()
         .expect("astro tools");
-    assert_eq!(astro_tools.len(), 30);
+    assert_eq!(astro_tools.len(), 32);
     for item in astro_tools {
         assert_eq!(item["category"].as_str(), Some("astro"));
     }

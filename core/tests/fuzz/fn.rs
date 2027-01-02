@@ -232,6 +232,12 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
             ImageMath::optical_flow_pyramidal(&plane, &plane, w, h, 3, 2).unwrap();
         assert!(flow.get_dx().iter().all(|v: &f32| v.is_finite()));
         assert!(flow.get_dy().iter().all(|v: &f32| v.is_finite()));
+        let med3: Vec<f32> = ImageMath::median_3x3_plane(&plane, w, h).unwrap();
+        let med5: Vec<f32> = ImageMath::median_5x5_plane(&plane, w, h).unwrap();
+        let clh: Vec<f32> = ImageMath::clahe_plane(&plane, w, h, (3, 3), 2.5).unwrap();
+        assert!(med3.iter().all(|v: &f32| v.is_finite()));
+        assert!(med5.iter().all(|v: &f32| v.is_finite()));
+        assert!(clh.iter().all(|v: &f32| v.is_finite()));
         let img: Rgba32FImage = Rgba32FImage::from_fn(w as u32, h as u32, |x: u32, y: u32| {
             Rgba([
                 (x as f32 + 1.0) * subnormal,
@@ -279,6 +285,27 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
             assert!(mb_p.as_raw().iter().all(|v: &f32| v.is_finite()));
             let wf_p: Rgba32FImage = ImageMath::warp_rgba_by_flow(&poison_img, &flow).unwrap();
             assert!(wf_p.as_raw().iter().all(|v: &f32| v.is_finite()));
+            let eye_h: [[f64; 3]; 3] = [[1.0, 0.0, 0.25], [0.0, 1.0, -0.25], [0.0, 0.0, 1.0]];
+            for bic in [false, true] {
+                let wp_f: Rgba32FImage =
+                    ImageMath::warp_perspective_rgba(&poison_img, eye_h, w as u32, h as u32, bic)
+                        .unwrap();
+                let wl_f: Rgba32FImage = ImageMath::warp_lens_distortion_rgba(
+                    &poison_img,
+                    -0.3,
+                    0.1,
+                    -0.05,
+                    0.02,
+                    -0.02,
+                    bic,
+                )
+                .unwrap();
+                assert!(wp_f.as_raw().iter().all(|v: &f32| v.is_finite()));
+                assert!(wl_f.as_raw().iter().all(|v: &f32| v.is_finite()));
+            }
+            let pois_f: Rgba32FImage =
+                ImageMath::solve_poisson_blend_rgba(&img, &poison_img, &mask, true).unwrap();
+            assert!(pois_f.as_raw().iter().all(|v: &f32| v.is_finite()));
             for filter in [
                 ResampleFilter::Nearest,
                 ResampleFilter::Bilinear,
@@ -336,4 +363,27 @@ fn exhaustive_core_fuzz_handles_degenerate_dims_and_extreme_floats_without_panic
     assert!(ImageMath::reconstruct_laplacian_pyramid(&[(vec![], 0, 4)]).is_err());
     let small_img: Rgba32FImage = Rgba32FImage::from_pixel(4, 4, Rgba([0.5; 4]));
     assert!(ImageMath::warp_rgba_by_flow(&small_img, &flow_max).is_err());
+    let m3_max: Vec<f32> = ImageMath::median_3x3_plane(&solid_max, 16, 16).unwrap();
+    let m5_max: Vec<f32> = ImageMath::median_5x5_plane(&solid_neg, 16, 16).unwrap();
+    let cl_max: Vec<f32> = ImageMath::clahe_plane(&solid_max, 16, 16, (4, 4), 3.0).unwrap();
+    assert!(m3_max.iter().all(|v: &f32| v.is_finite()));
+    assert!(m5_max.iter().all(|v: &f32| v.is_finite()));
+    assert!(cl_max.iter().all(|v: &f32| v.is_finite()));
+    let alt_hdr: Vec<f32> = (0..16 * 16)
+        .map(|i: usize| if i.is_multiple_of(2) { 3.0e38 } else { -3.0e38 })
+        .collect();
+    let cl_alt: Vec<f32> = ImageMath::clahe_plane(&alt_hdr, 16, 16, (4, 4), 3.0).unwrap();
+    assert!(cl_alt.iter().all(|v: &f32| v.is_finite()));
+    let pois_max: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&max_img, &blk_img, &[true; 16 * 16], false).unwrap();
+    assert!(pois_max.as_raw().iter().all(|v: &f32| v.is_finite()));
+    let mut half_mask: Vec<bool> = vec![false; 16 * 16];
+    for y in 2..14 {
+        for x in 2..14 {
+            half_mask[y * 16 + x] = true;
+        }
+    }
+    let pois_hdr_patch: Rgba32FImage =
+        ImageMath::solve_poisson_blend_rgba(&blk_img, &max_img, &half_mask, true).unwrap();
+    assert!(pois_hdr_patch.as_raw().iter().all(|v: &f32| v.is_finite()));
 }

@@ -70,6 +70,21 @@ fn disk_extrema(
     radius: u32,
     maximize: bool,
 ) -> Vec<f32> {
+    let is_binary: bool = source.iter().all(|&v: &f32| v == 0.0 || v == 1.0);
+    if is_binary {
+        let mask: Vec<bool> = source.par_iter().map(|&v: &f32| v > 0.5).collect();
+        let res: Result<Vec<bool>, String> = if maximize {
+            ImageMath::dilate_disk_mask(&mask, width, height, radius as f32)
+        } else {
+            ImageMath::erode_disk_mask(&mask, width, height, radius as f32)
+        };
+        if let Ok(out_mask) = res {
+            return out_mask
+                .into_par_iter()
+                .map(|v: bool| if v { 1.0 } else { 0.0 })
+                .collect();
+        }
+    }
     let spans: [usize; MAX_SELECTION_RADIUS as usize + 1] = disk_spans(radius);
     let mut output: Vec<f32> = vec![0.0; source.len()];
     let rows_per_task: usize = MORPHOLOGY_MIN_TASK_PIXELS.div_ceil(width);

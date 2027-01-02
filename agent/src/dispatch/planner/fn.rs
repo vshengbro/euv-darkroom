@@ -69,6 +69,14 @@ fn plan_recipe(
                 Value::String(exp_path.to_string()),
             );
             steps.push(make_step(TOOL_VIDEO_EXPORT, Value::Object(exp_args)));
+        } else if goal == GOAL_RAW_TO_DNG_ARCHIVE {
+            let mut dng_args: Map<String, Value> = Map::new();
+            dng_args.insert(
+                K_OUTPUT_PATH.to_string(),
+                Value::String(exp_path.to_string()),
+            );
+            dng_args.insert(K_INHERIT_META_PLAN.to_string(), Value::Bool(true));
+            steps.push(make_step(TOOL_FORMATS_ENCODE_DNG, Value::Object(dng_args)));
         } else {
             let mut exp_args: Map<String, Value> = Map::new();
             exp_args.insert(K_PATH.to_string(), Value::String(exp_path.to_string()));
@@ -112,7 +120,11 @@ fn plan_recipe(
 /// # Returns
 /// `bool` - True for video goals.
 fn is_video_goal(goal: &str) -> bool {
-    goal == GOAL_VIDEO_SOCIAL || goal == GOAL_VIDEO_CINEMA_GRADE || goal == GOAL_VIDEO_SHORTS_9X16
+    goal == GOAL_VIDEO_SOCIAL
+        || goal == GOAL_VIDEO_CINEMA_GRADE
+        || goal == GOAL_VIDEO_SHORTS_9X16
+        || goal == GOAL_VIDEO_AUTO_JUMPCUT
+        || goal == GOAL_VIDEO_GRID_2X2
 }
 
 /// Populates deterministic `steps` and `rationale` for all 19 supported commercial and Wave 1 recipe goals.
@@ -626,9 +638,341 @@ fn build_recipe_steps(
             steps.push(make_step(TOOL_TRANSFORM_RESIZE, Value::Object(res_args)));
             rationale.push(Value::String(RATIONALE_SOCIAL_THUMBNAILS.to_string()));
         }
+        GOAL_FILM_PORTRA_PORTRAIT => {
+            plan_film_portra_portrait(intensity, median_luma, clipped_hi, steps, rationale);
+        }
+        GOAL_ASTRO_SHO_NARROWBAND => {
+            plan_astro_sho_narrowband(intensity, tel.get_layer_count(), steps, rationale);
+        }
+        GOAL_VIDEO_AUTO_JUMPCUT => {
+            plan_video_auto_jumpcut(intensity, tel, steps, rationale);
+        }
+        GOAL_VIDEO_GRID_2X2 => {
+            plan_video_grid_2x2(intensity, tel, steps, rationale);
+        }
+        GOAL_RAW_TO_DNG_ARCHIVE => {
+            plan_raw_to_dng_archive(
+                intensity,
+                median_luma,
+                clipped_hi,
+                args.get(K_EXPORT_PATH).is_some(),
+                steps,
+                rationale,
+            );
+        }
         _ => return Err(format!("{ERR_UNKNOWN_GOAL}: {goal}")),
     }
     Ok(())
+}
+
+/// Emits fused portrait shaping, Portra 400 emulation and subtle Orton highlight glow steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `f64` - Median luminance from live telemetry.
+/// - `u64` - Clipped highlight count.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_film_portra_portrait(
+    intensity: f64,
+    median_luma: f64,
+    clipped_hi: u64,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let exp_lift: f64 = if median_luma < 0.42 {
+        ((0.45 - median_luma) * 1.8 * intensity).clamp(0.08, 1.8)
+    } else if median_luma > 0.72 {
+        (-((median_luma - 0.65) * 1.4 * intensity)).clamp(-1.2, -0.05)
+    } else {
+        0.06 * intensity
+    };
+    let hi_rec: f64 = if clipped_hi > 0 {
+        (-0.35 * intensity).clamp(-1.0, 0.0)
+    } else {
+        (-0.14 * intensity).clamp(-0.6, 0.0)
+    };
+    let mut adj: Map<String, Value> = Map::new();
+    adj.insert(K_EXPOSURE.to_string(), Value::from(round3(exp_lift)));
+    adj.insert(K_HIGHLIGHTS.to_string(), Value::from(round3(hi_rec)));
+    adj.insert(
+        K_SHADOWS.to_string(),
+        Value::from(round3((0.18 * intensity).clamp(0.0, 1.0))),
+    );
+    adj.insert(
+        K_CLARITY.to_string(),
+        Value::from(round3((0.08 * intensity).clamp(0.0, 0.5))),
+    );
+    let mut grade: Map<String, Value> = Map::new();
+    grade.insert(K_TONE_MAP.to_string(), Value::String(V_FILMIC.to_string()));
+    let mut fused_args: Map<String, Value> = Map::new();
+    fused_args.insert(K_ADJUSTMENTS.to_string(), Value::Object(adj));
+    fused_args.insert(K_GRADE.to_string(), Value::Object(grade));
+    steps.push(make_step(
+        TOOL_DEVELOP_FUSED_GRADE,
+        Value::Object(fused_args),
+    ));
+    let mut film_args: Map<String, Value> = Map::new();
+    film_args.insert(
+        K_STOCK_PLAN.to_string(),
+        Value::String(V_PORTRA_400_PLAN.to_string()),
+    );
+    film_args.insert(
+        K_STRENGTH.to_string(),
+        Value::from(round3((0.75 * intensity).clamp(0.1, 1.0))),
+    );
+    steps.push(make_step(
+        TOOL_DEVELOP_FILM_EMULATION,
+        Value::Object(film_args),
+    ));
+    let mut orton_args: Map<String, Value> = Map::new();
+    orton_args.insert(K_RADIUS.to_string(), Value::from(10));
+    orton_args.insert(
+        K_STRENGTH.to_string(),
+        Value::from(round3((0.18 * intensity).clamp(0.05, 0.45))),
+    );
+    orton_args.insert(K_CONTRAST.to_string(), Value::from(0.65));
+    steps.push(make_step(
+        TOOL_DEVELOP_ORTON_GLOW,
+        Value::Object(orton_args),
+    ));
+    rationale.push(Value::String(RATIONALE_FILM_PORTRA_PORTRAIT.to_string()));
+}
+
+/// Emits narrowband SHO/HOO channel blending, adaptive Auto-STF stretch and SCNR green neutralization steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `usize` - Number of layers in the active photo document.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_astro_sho_narrowband(
+    intensity: f64,
+    layer_count: usize,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let mut nb_opts: Map<String, Value> = Map::new();
+    let mut nb_args: Map<String, Value> = Map::new();
+    if layer_count == 2 {
+        nb_opts.insert(
+            K_PALETTE_PLAN.to_string(),
+            Value::String(V_HOO_BICOLOR_PLAN.to_string()),
+        );
+        nb_args.insert(K_OIII_LAYER_IDX_PLAN.to_string(), Value::from(1));
+    } else {
+        nb_opts.insert(
+            K_PALETTE_PLAN.to_string(),
+            Value::String(V_SHO_HUBBLE_PLAN.to_string()),
+        );
+        let oiii_idx: usize = if layer_count >= 3 { 1 } else { 0 };
+        let sii_idx: usize = if layer_count >= 3 { 2 } else { 0 };
+        nb_args.insert(K_OIII_LAYER_IDX_PLAN.to_string(), Value::from(oiii_idx));
+        nb_args.insert(K_SII_LAYER_IDX_PLAN.to_string(), Value::from(sii_idx));
+    }
+    nb_opts.insert(K_HA_WEIGHT_PLAN.to_string(), Value::from(1.0));
+    nb_opts.insert(K_OIII_WEIGHT_PLAN.to_string(), Value::from(1.15));
+    nb_opts.insert(K_SII_WEIGHT_PLAN.to_string(), Value::from(1.05));
+    nb_opts.insert(K_CONTINUUM_SCALE_PLAN.to_string(), Value::from(1.0));
+    nb_opts.insert(
+        K_SCNR_AMOUNT_PLAN.to_string(),
+        Value::from(round3((0.45 * intensity).clamp(0.0, 1.0))),
+    );
+    nb_opts.insert(K_PRESERVE_STAR_COLOR_PLAN.to_string(), Value::Bool(false));
+    nb_args.insert(K_OPTIONS.to_string(), Value::Object(nb_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_BLEND_NARROWBAND,
+        Value::Object(nb_args),
+    ));
+    let mut stf_opts: Map<String, Value> = Map::new();
+    stf_opts.insert(K_TARGET_BG_PLAN.to_string(), Value::from(0.25));
+    stf_opts.insert(K_SHADOWS_CLIP_PLAN.to_string(), Value::from(-2.8));
+    stf_opts.insert(K_LINKED_PLAN.to_string(), Value::Bool(false));
+    let mut stf_args: Map<String, Value> = Map::new();
+    stf_args.insert(K_OPTIONS.to_string(), Value::Object(stf_opts));
+    steps.push(make_step(TOOL_ASTRO_AUTO_STF, Value::Object(stf_args)));
+    let mut scnr_args: Map<String, Value> = Map::new();
+    scnr_args.insert(
+        K_CHANNEL_PLAN.to_string(),
+        Value::String(V_GREEN_PLAN.to_string()),
+    );
+    scnr_args.insert(
+        K_METHOD.to_string(),
+        Value::String(V_AVERAGE_NEUTRAL_PLAN.to_string()),
+    );
+    scnr_args.insert(
+        K_AMOUNT.to_string(),
+        Value::from(round3((0.40 * intensity).clamp(0.0, 1.0))),
+    );
+    steps.push(make_step(TOOL_ASTRO_SCNR, Value::Object(scnr_args)));
+    rationale.push(Value::String(RATIONALE_ASTRO_SHO_NARROWBAND.to_string()));
+}
+
+/// Emits scene-cut analysis, atomic multi-timestamp clip splitting and clean editorial grading steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&PlannerTelemetry` - Live timeline telemetry.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_video_auto_jumpcut(
+    intensity: f64,
+    tel: &PlannerTelemetry,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let mut cut_args: Map<String, Value> = Map::new();
+    cut_args.insert(K_SAMPLE_FPS_PLAN.to_string(), Value::from(4.0));
+    cut_args.insert(
+        K_THRESHOLD.to_string(),
+        Value::from(round3((0.35 / intensity.max(0.5)).clamp(0.15, 0.7))),
+    );
+    steps.push(make_step(
+        TOOL_VIDEO_DETECT_SCENE_CUTS,
+        Value::Object(cut_args),
+    ));
+    let clip_id: u64 = tel.get_first_clip_id().unwrap_or(1);
+    let ts_vals: Vec<Value> = match tel.get_first_clip_span() {
+        Some((start_s, end_s)) if end_s - start_s > 0.05 => {
+            let dur: f64 = end_s - start_s;
+            vec![
+                Value::from(round3(start_s + dur / 3.0)),
+                Value::from(round3(start_s + (2.0 * dur) / 3.0)),
+            ]
+        }
+        _ => vec![Value::from(1.0), Value::from(2.0)],
+    };
+    let mut split_args: Map<String, Value> = Map::new();
+    split_args.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+    split_args.insert(K_TIMESTAMPS_PLAN.to_string(), Value::Array(ts_vals));
+    steps.push(make_step(
+        TOOL_VIDEO_SPLIT_AT_TIMESTAMPS,
+        Value::Object(split_args),
+    ));
+    let mut cg: Map<String, Value> = Map::new();
+    cg.insert(K_TONE_MAP.to_string(), Value::String(V_ACES.to_string()));
+    let mut vgrade: Map<String, Value> = Map::new();
+    vgrade.insert(K_COLOR_GRADE.to_string(), Value::Object(cg));
+    let mut grade_args: Map<String, Value> = Map::new();
+    grade_args.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+    grade_args.insert(K_GRADE.to_string(), Value::Object(vgrade));
+    steps.push(make_step(
+        TOOL_VIDEO_SET_CLIP_GRADE,
+        Value::Object(grade_args),
+    ));
+    rationale.push(Value::String(RATIONALE_VIDEO_AUTO_JUMPCUT.to_string()));
+}
+
+/// Emits atomic 2x2 split-screen grid layout positioning and balanced primary-feed grading steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&PlannerTelemetry` - Live timeline telemetry.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_video_grid_2x2(
+    intensity: f64,
+    tel: &PlannerTelemetry,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let ids: Vec<u64> = if tel.get_clip_ids().is_empty() {
+        vec![1, 2, 3, 4]
+    } else {
+        tel.get_clip_ids().iter().copied().take(4).collect()
+    };
+    let primary_id: u64 = ids[0];
+    let id_vals: Vec<Value> = ids.into_iter().map(Value::from).collect();
+    let mut layout_args: Map<String, Value> = Map::new();
+    layout_args.insert(K_CLIP_IDS_PLAN.to_string(), Value::Array(id_vals));
+    layout_args.insert(
+        K_LAYOUT_PLAN.to_string(),
+        Value::String(V_GRID_2X2_PLAN.to_string()),
+    );
+    steps.push(make_step(
+        TOOL_VIDEO_APPLY_LAYOUT_PRESET,
+        Value::Object(layout_args),
+    ));
+    let mut adj: Map<String, Value> = Map::new();
+    adj.insert(
+        K_CONTRAST.to_string(),
+        Value::from(round3((0.12 * intensity).clamp(0.0, 0.8))),
+    );
+    let mut cg: Map<String, Value> = Map::new();
+    cg.insert(K_TONE_MAP.to_string(), Value::String(V_ACES.to_string()));
+    let mut vgrade: Map<String, Value> = Map::new();
+    vgrade.insert(K_ADJUSTMENTS.to_string(), Value::Object(adj));
+    vgrade.insert(K_COLOR_GRADE.to_string(), Value::Object(cg));
+    let mut grade_args: Map<String, Value> = Map::new();
+    grade_args.insert(K_CLIP_ID.to_string(), Value::from(primary_id));
+    grade_args.insert(K_GRADE.to_string(), Value::Object(vgrade));
+    steps.push(make_step(
+        TOOL_VIDEO_SET_CLIP_GRADE,
+        Value::Object(grade_args),
+    ));
+    rationale.push(Value::String(RATIONALE_VIDEO_GRID_2X2.to_string()));
+}
+
+/// Emits neutral auto white balance, scene-linear fused highlight preservation and archival checkpoint/DNG steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `f64` - Median luminance from live telemetry.
+/// - `u64` - Clipped highlight count.
+/// - `bool` - Whether an explicit `export_path` DNG step will be appended by the caller.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_raw_to_dng_archive(
+    intensity: f64,
+    median_luma: f64,
+    clipped_hi: u64,
+    has_export_path: bool,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let mut wb_args: Map<String, Value> = Map::new();
+    wb_args.insert(K_APPLY.to_string(), Value::Bool(true));
+    wb_args.insert(K_PERCENTILE_PLAN.to_string(), Value::from(0.05));
+    steps.push(make_step(TOOL_DEVELOP_AUTO_WB, Value::Object(wb_args)));
+    let exp_adj: f64 = if median_luma < 0.25 {
+        ((0.30 - median_luma) * 1.2 * intensity).clamp(0.05, 1.0)
+    } else {
+        0.0
+    };
+    let hi_rec: f64 = if clipped_hi > 0 {
+        (-0.30 * intensity).clamp(-0.8, 0.0)
+    } else {
+        (-0.08 * intensity).clamp(-0.3, 0.0)
+    };
+    let mut adj: Map<String, Value> = Map::new();
+    adj.insert(K_EXPOSURE.to_string(), Value::from(round3(exp_adj)));
+    adj.insert(K_HIGHLIGHTS.to_string(), Value::from(round3(hi_rec)));
+    adj.insert(
+        K_SHADOWS.to_string(),
+        Value::from(round3((0.12 * intensity).clamp(0.0, 0.6))),
+    );
+    let mut grade: Map<String, Value> = Map::new();
+    grade.insert(
+        K_TONE_MAP.to_string(),
+        Value::String(V_NONE_PLAN.to_string()),
+    );
+    let mut fused_args: Map<String, Value> = Map::new();
+    fused_args.insert(K_ADJUSTMENTS.to_string(), Value::Object(adj));
+    fused_args.insert(K_GRADE.to_string(), Value::Object(grade));
+    steps.push(make_step(
+        TOOL_DEVELOP_FUSED_GRADE,
+        Value::Object(fused_args),
+    ));
+    if !has_export_path {
+        let mut cp_args: Map<String, Value> = Map::new();
+        cp_args.insert(
+            K_NAME.to_string(),
+            Value::String(V_DNG_ARCHIVE_CP.to_string()),
+        );
+        cp_args.insert(K_OVERWRITE.to_string(), Value::Bool(true));
+        steps.push(make_step(TOOL_CHECKPOINT_SAVE, Value::Object(cp_args)));
+    }
+    rationale.push(Value::String(RATIONALE_RAW_TO_DNG_ARCHIVE.to_string()));
 }
 
 /// Emits baseline telemetry-driven portrait exposure, highlight recovery and guided skin denoise steps.
@@ -996,6 +1340,8 @@ fn collect_session_telemetry(
             height: 720,
             layer_count: 2,
             first_clip_id: None,
+            clip_ids: Vec::new(),
+            first_clip_span: None,
             median_luma: 0.45,
             dynamic_range_ev: 6.0,
             clipped_highlights: 0,
@@ -1004,33 +1350,64 @@ fn collect_session_telemetry(
             rgb_dispersion: None,
         });
     };
-    let (is_video, w, h, layer_count, first_clip_id, rev): (
-        bool,
-        u32,
-        u32,
-        usize,
-        Option<u64>,
-        u64,
-    ) = {
+    let mut tel: PlannerTelemetry = {
         let entry: &SessionEntry = engine
             .get_sessions()
             .get(target_sid)
             .ok_or_else(|| ERR_NO_SESSION.to_string())?;
-        let r: u64 = entry.get_revision();
+        let rev: u64 = entry.get_revision();
         match entry.get_payload() {
             SessionPayload::Photo(doc) => {
                 let (dw, dh): (u32, u32) = doc.active_image().dimensions();
-                (false, dw, dh, doc.layers().len(), None, r)
+                PlannerTelemetry {
+                    json: Value::Null,
+                    is_video: false,
+                    width: dw,
+                    height: dh,
+                    layer_count: doc.layers().len(),
+                    first_clip_id: None,
+                    clip_ids: Vec::new(),
+                    first_clip_span: None,
+                    median_luma: 0.45,
+                    dynamic_range_ev: 6.0,
+                    clipped_highlights: 0,
+                    mean_chroma: 0.2,
+                    revision: rev,
+                    rgb_dispersion: None,
+                }
             }
             SessionPayload::Video(vs) => {
                 let proj: &TimelineProject = vs.get_project();
-                let first_id: Option<u64> = proj
+                let all_clips: Vec<&VideoClip> = proj
                     .get_video_tracks()
                     .iter()
                     .flat_map(|t: &VideoTrack| t.get_clips().iter())
-                    .next()
-                    .map(|c: &VideoClip| c.get_id());
-                (true, proj.get_width(), proj.get_height(), 0, first_id, r)
+                    .collect();
+                let first_id: Option<u64> = all_clips.first().map(|c: &&VideoClip| c.get_id());
+                let first_span: Option<(f64, f64)> = all_clips
+                    .first()
+                    .map(|c: &&VideoClip| (c.get_timeline_start_sec(), c.timeline_end_sec()));
+                let ids: Vec<u64> = all_clips
+                    .iter()
+                    .take(4)
+                    .map(|c: &&VideoClip| c.get_id())
+                    .collect();
+                PlannerTelemetry {
+                    json: Value::Null,
+                    is_video: true,
+                    width: proj.get_width(),
+                    height: proj.get_height(),
+                    layer_count: 0,
+                    first_clip_id: first_id,
+                    clip_ids: ids,
+                    first_clip_span: first_span,
+                    median_luma: 0.45,
+                    dynamic_range_ev: 6.0,
+                    clipped_highlights: 0,
+                    mean_chroma: 0.2,
+                    revision: rev,
+                    rgb_dispersion: None,
+                }
             }
         }
     };
@@ -1044,29 +1421,21 @@ fn collect_session_telemetry(
     let mut tmap: Map<String, Value> = Map::new();
     tmap.insert(
         K_KIND.to_string(),
-        Value::String(if is_video { K_VIDEO } else { K_PHOTO }.to_string()),
+        Value::String(if tel.get_is_video() { K_VIDEO } else { K_PHOTO }.to_string()),
     );
-    tmap.insert(K_WIDTH.to_string(), Value::from(w));
-    tmap.insert(K_HEIGHT.to_string(), Value::from(h));
+    tmap.insert(K_WIDTH.to_string(), Value::from(tel.get_width()));
+    tmap.insert(K_HEIGHT.to_string(), Value::from(tel.get_height()));
     tmap.insert(K_MEDIAN_LUMA.to_string(), Value::from(round3(median_luma)));
     tmap.insert(K_DYNAMIC_RANGE_EV.to_string(), Value::from(round3(dr_ev)));
     tmap.insert(K_CLIPPED_HIGHLIGHTS.to_string(), Value::from(clipped_hi));
     tmap.insert(K_CLIPPED_SHADOWS.to_string(), Value::from(clipped_lo));
     tmap.insert(K_MEAN_CHROMA.to_string(), Value::from(round3(mean_chroma)));
-    Ok(PlannerTelemetry {
-        json: Value::Object(tmap),
-        is_video,
-        width: w,
-        height: h,
-        layer_count,
-        first_clip_id,
-        median_luma,
-        dynamic_range_ev: dr_ev,
-        clipped_highlights: clipped_hi,
-        mean_chroma,
-        revision: rev,
-        rgb_dispersion: None,
-    })
+    tel.set_json(Value::Object(tmap))
+        .set_median_luma(median_luma)
+        .set_dynamic_range_ev(dr_ev)
+        .set_clipped_highlights(clipped_hi)
+        .set_mean_chroma(mean_chroma);
+    Ok(tel)
 }
 
 /// Constructs one `{tool, args}` pipeline step JSON object.

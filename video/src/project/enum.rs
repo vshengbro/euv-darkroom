@@ -198,3 +198,31 @@ pub enum TitlePreset {
     /// Bottom-to-top linearly scrolling end credits crawl.
     EndCrawl,
 }
+
+/// Severity level assigned to an issue detected by [`TimelineProject::audit_health`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum HealthSeverity {
+    /// Non-fatal editorial warning that may still export cleanly.
+    Warning,
+    /// Blocking defect that will prevent or corrupt export.
+    Error,
+}
+
+/// Classification of pre-export timeline defects reported by [`TimelineProject::audit_health`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum HealthIssueKind {
+    /// Project has no video or audio clips on any track.
+    EmptyTimeline,
+    /// Two clips on the same track overlap without an A-to-B transition spanning the overlap.
+    OverlappingClips,
+    /// A clip has zero, negative or non-finite source/timeline duration.
+    ZeroDurationClip,
+    /// A timeline marker is negative, non-finite or extends beyond total timeline duration.
+    OutOfRangeMarker,
+    /// A file-backed video, image, multicam or audio clip points to a missing or empty path.
+    MissingMediaFile,
+    /// A video clip configures a proxy path that is empty or missing on disk.
+    MissingProxyFile,
+    /// A clip contains a non-finite parameter, Bezier keyframe, mask keyframe or speed-ramp knot.
+    NonFiniteKeyframe,
+}

@@ -20,6 +20,11 @@ pub(crate) struct PlannerTelemetry {
     /// First clip ID discovered on a video timeline, if any.
     #[get(type(copy))]
     pub(crate) first_clip_id: Option<u64>,
+    /// Ordered video clip IDs discovered on the timeline (up to 4 for multi-clip layouts).
+    pub(crate) clip_ids: Vec<u64>,
+    /// Timeline `(start_sec, end_sec)` span of the first discovered video clip, if any.
+    #[get(type(copy))]
+    pub(crate) first_clip_span: Option<(f64, f64)>,
     /// Median sRGB luminance percentile (P50) in `0..=1`.
     #[get(type(copy))]
     pub(crate) median_luma: f64,

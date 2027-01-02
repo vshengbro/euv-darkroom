@@ -780,3 +780,115 @@ pub struct WcsSolution {
     /// Sparse inverse SIP `BP_p_q` polynomial terms as `(p, q, coeff)`.
     pub(crate) bp_coeffs: Vec<(u32, u32, f64)>,
 }
+
+/// Controls frequency-domain FFT Wiener PSF deconvolution.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct WienerDeconvolveOptions {
+    /// Optional explicit 2D point-spread function overriding automatic estimation.
+    pub(crate) psf: Option<MoffatPsf>,
+    /// Fallback Gaussian PSF sigma in pixels (`0.4..=12.0`) when `psf` is `None`.
+    #[get(type(copy))]
+    pub(crate) psf_sigma: f32,
+    /// Non-negative Wiener noise-to-signal regularization ratio in `0.0..=10.0`.
+    #[get(type(copy))]
+    pub(crate) noise_to_signal: f32,
+    /// Deconvolve luminance only (preserving OKLab chroma) when `true`, or RGB channels when `false`.
+    #[get(type(copy))]
+    pub(crate) luma_only: bool,
+    /// Clamp negative frequency-domain ringing undershoot to zero when `true`.
+    #[get(type(copy))]
+    pub(crate) clamp_non_negative: bool,
+}
+
+/// Controls PixInsight-grade HDR Multiscale Transform dynamic-range core compression.
+#[derive(Clone, Copy, Data, Debug, Deserialize, Serialize)]
+pub struct HdrMtOptions {
+    /// Number of à-trous B3 wavelet scales in `2..=8`.
+    #[get(type(copy))]
+    pub(crate) layers: u32,
+    /// Number of iterative dynamic-range compression passes in `1..=5`.
+    #[get(type(copy))]
+    pub(crate) iterations: u32,
+    /// Output blend strength with the input image in `0.0..=1.0` (`0.0` is exact identity).
+    #[get(type(copy))]
+    pub(crate) amount: f32,
+    /// Compression curve strength exponent in `0.2..=4.0`.
+    #[get(type(copy))]
+    pub(crate) gamma: f32,
+    /// Preserve exact linear RGB color ratios when `true`, or modulate OKLab lightness when `false`.
+    #[get(type(copy))]
+    pub(crate) preserve_hue: bool,
+    /// Apply a lightness mask protecting dark sky background from noise amplification.
+    #[get(type(copy))]
+    pub(crate) lightness_mask: bool,
+}
+
+/// Controls astrometric FITS WCS TAN+SIP mosaic reprojection and seam blending.
+#[derive(Clone, Data, Debug, Deserialize, Serialize)]
+pub struct WcsMosaicOptions {
+    /// Optional explicit output tangent-plane WCS; when `None`, auto-builds a North-up TAN canvas.
+    pub(crate) output_wcs: Option<WcsSolution>,
+    /// Explicit output width in pixels (`0` auto-computes bounding width from panel footprints).
+    #[get(type(copy))]
+    pub(crate) output_width: u32,
+    /// Explicit output height in pixels (`0` auto-computes bounding height from panel footprints).
+    #[get(type(copy))]
+    pub(crate) output_height: u32,
+    /// Distance-feather seam width in pixels in `4.0..=512.0`.
+    #[get(type(copy))]
+    pub(crate) feather_px: f32,
+    /// Match additive sky background offsets across overlapping panels when `true`.
+    #[get(type(copy))]
+    pub(crate) match_background: bool,
+    /// Subpixel interpolation kernel used when reprojecting panels.
+    #[get(type(copy))]
+    pub(crate) resample: ResampleFilter,
+}
+
+/// Celestial catalog object (Messier, NGC, IC or star) for WCS sky-to-pixel projection.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SkyCatalogEntry {
+    /// Catalog identifier such as `"M31"` or `"NGC 7000"`.
+    pub(crate) id: String,
+    /// Human-readable common name or object class label.
+    pub(crate) name: String,
+    /// Right Ascension (J2000) in degrees.
+    #[get(type(copy))]
+    pub(crate) ra_deg: f64,
+    /// Declination (J2000) in degrees in `-90.0..=90.0`.
+    #[get(type(copy))]
+    pub(crate) dec_deg: f64,
+    /// Apparent angular radius in arcminutes (`>= 0.0`).
+    #[get(type(copy))]
+    pub(crate) radius_arcmin: f64,
+    /// Apparent visual magnitude metadata carried into projected annotations.
+    #[get(type(copy))]
+    pub(crate) magnitude: f32,
+}
+
+/// Projected celestial catalog annotation in image pixel coordinates.
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AnnotatedObject {
+    /// Catalog identifier copied from [`SkyCatalogEntry`].
+    pub(crate) id: String,
+    /// Human-readable common name copied from [`SkyCatalogEntry`].
+    pub(crate) name: String,
+    /// Projected horizontal pixel coordinate.
+    #[get(type(copy))]
+    pub(crate) x: f64,
+    /// Projected vertical pixel coordinate.
+    #[get(type(copy))]
+    pub(crate) y: f64,
+    /// Projected angular radius in pixels computed from the local WCS scale.
+    #[get(type(copy))]
+    pub(crate) radius_px: f64,
+    /// Local astrometric plate scale in arcseconds per pixel at `(x, y)`.
+    #[get(type(copy))]
+    pub(crate) arcsec_per_px: f64,
+    /// Whether `(x, y)` lies within `[0, width) x [0, height)`.
+    #[get(type(copy))]
+    pub(crate) in_bounds: bool,
+    /// Apparent visual magnitude copied from [`SkyCatalogEntry`].
+    #[get(type(copy))]
+    pub(crate) magnitude: f32,
+}

@@ -685,15 +685,87 @@ pub(crate) fn sample_plane_bilinear(plane: &[f32], w: usize, h: usize, x: f32, y
     top + (bot - top) * fy
 }
 
-/// Estimate subpixel translation `(ox, oy)` aligning `mov_plane(x + ox, y + oy)` to `ref_plane(x, y)`.
+/// Compute fast strided overlap ZNCC between `ref_plane[y, x]` and `mov_plane[y + oy, x + ox]`.
 ///
 /// # Arguments
 ///
 /// - `&[f32]` - Reference scalar plane.
-/// - `&[f32]` - Moving scalar plane sharing dimensions.
-/// - `usize` - Width.
-/// - `usize` - Height.
-/// - `i32` - Maximum expected shift magnitude in pixels.
+/// - `&[f32]` - Moving scalar plane.
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `f32` - Horizontal shift `ox`.
+/// - `f32` - Vertical shift `oy`.
+///
+/// # Returns
+///
+/// - `f64` - Normalized cross-correlation in `[-1, 1]` (`-1.0` when overlap is insufficient).
+fn plane_shift_zncc(
+    ref_plane: &[f32],
+    mov_plane: &[f32],
+    w: usize,
+    h: usize,
+    ox: f32,
+    oy: f32,
+) -> f64 {
+    let x0: usize = (2.0_f32.max(-ox + 2.0)).ceil() as usize;
+    let y0: usize = (2.0_f32.max(-oy + 2.0)).ceil() as usize;
+    let x1: usize = ((w as f32 - 2.0).min(w as f32 - 2.0 - ox)).floor().max(0.0) as usize;
+    let y1: usize = ((h as f32 - 2.0).min(h as f32 - 2.0 - oy)).floor().max(0.0) as usize;
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return -1.0;
+    }
+    let step: usize = (w.max(h) / 96).max(1);
+    let mut sum_a: f64 = 0.0;
+    let mut sum_b: f64 = 0.0;
+    let mut sum_aa: f64 = 0.0;
+    let mut sum_bb: f64 = 0.0;
+    let mut sum_ab: f64 = 0.0;
+    let mut cnt: f64 = 0.0;
+    let mut y: usize = y0;
+    while y < y1 {
+        let mut x: usize = x0;
+        while x < x1 {
+            let a: f64 = f64::from(ref_plane[y * w + x]);
+            let b: f64 = f64::from(sample_plane_bilinear(
+                mov_plane,
+                w,
+                h,
+                x as f32 + ox,
+                y as f32 + oy,
+            ));
+            if a.is_finite() && b.is_finite() {
+                sum_a += a;
+                sum_b += b;
+                sum_aa += a * a;
+                sum_bb += b * b;
+                sum_ab += a * b;
+                cnt += 1.0;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if cnt < 16.0 {
+        return -1.0;
+    }
+    let va: f64 = (sum_aa - sum_a * sum_a / cnt).max(0.0);
+    let vb: f64 = (sum_bb - sum_b * sum_b / cnt).max(0.0);
+    let denom: f64 = (va * vb).sqrt();
+    if denom <= 1.0e-9 {
+        return 0.0;
+    }
+    (sum_ab - sum_a * sum_b / cnt) / denom
+}
+
+/// Estimate subpixel translation `(ox, oy)` aligning `mov_plane` onto `ref_plane` using `ImageMath::phase_correlate_subpixel` with pyramid ZNCC + Huber-IRLS fallback.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Reference luminance/irradiance plane.
+/// - `&[f32]` - Moving luminance/irradiance plane.
+/// - `usize` - Plane width.
+/// - `usize` - Plane height.
+/// - `i32` - Maximum shift search radius in pixels.
 ///
 /// # Returns
 ///
@@ -707,6 +779,22 @@ pub(crate) fn estimate_subpixel_shift(
 ) -> (f32, f32) {
     if w < 8 || h < 8 {
         return (0.0, 0.0);
+    }
+    let lim_full: f32 = max_shift.max(2) as f32;
+    if let Ok((dx, dy, peak)) = ImageMath::phase_correlate_subpixel(ref_plane, mov_plane, w, h)
+        && dx.is_finite()
+        && dy.is_finite()
+        && peak >= 0.025
+        && dx.abs() <= lim_full + 0.5
+        && dy.abs() <= lim_full + 0.5
+    {
+        let cx: f32 = dx.clamp(-lim_full, lim_full);
+        let cy: f32 = dy.clamp(-lim_full, lim_full);
+        let z_pc: f64 = plane_shift_zncc(ref_plane, mov_plane, w, h, cx, cy);
+        let z_zero: f64 = plane_shift_zncc(ref_plane, mov_plane, w, h, 0.0, 0.0);
+        if z_pc >= 0.55 && z_pc >= z_zero - 0.02 {
+            return (cx, cy);
+        }
     }
     let levels: usize = (((w.min(h) as f32 / 16.0).log2().floor() as usize) + 1).clamp(1, 4);
     let ref_pyr: Vec<(Vec<f32>, usize, usize)> = build_gaussian_pyramid(ref_plane, w, h, levels);

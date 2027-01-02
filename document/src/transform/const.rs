@@ -14,3 +14,6 @@ pub(crate) const ERROR_MESH_WARP_PARAM: &str =
 /// Error reported when puppet warp pins or stiffness are invalid.
 pub(crate) const ERROR_PUPPET_WARP_PARAM: &str =
     "puppet warp requires 1..=64 finite pins and stiffness in 0.5..=4.0";
+/// Error reported when perspective warp quad corners are non-finite, collinear, or self-intersecting.
+pub(crate) const ERROR_PERSPECTIVE_QUAD: &str =
+    "perspective warp quad must be finite, non-degenerate, and convex";

@@ -1,6 +1,73 @@
 use super::*;
 
-/// Tracks a normalized patch across consecutive frames using coarse-to-fine NCC.
+/// Validates that a normalized tracking patch has finite positive dimensions inside frame bounds.
+///
+/// # Arguments
+/// - `&TrackPatch` - Candidate tracking patch specification.
+///
+/// # Returns
+/// - `bool` - True when the patch geometry is finite and usable.
+fn is_valid_patch(patch: &TrackPatch) -> bool {
+    let x: f32 = patch.get_x();
+    let y: f32 = patch.get_y();
+    let pw: f32 = patch.get_width();
+    let ph: f32 = patch.get_height();
+    x.is_finite()
+        && y.is_finite()
+        && pw.is_finite()
+        && ph.is_finite()
+        && pw > 0.01
+        && ph > 0.01
+        && x >= 0.0
+        && y >= 0.0
+}
+
+/// Tracks a normalized target region between two frames using illumination-invariant FFT phase correlation.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Earlier reference frame.
+/// - `&Rgba32FImage` - Subsequent target frame of matching dimensions.
+/// - `&TrackPatch` - Normalized target patch geometry and search radius.
+///
+/// # Returns
+/// - `Result<TrackPoint, String>` - Subpixel normalized displacement and NCC verification confidence.
+pub(crate) fn track_region_pair(
+    prev: &Rgba32FImage,
+    curr: &Rgba32FImage,
+    patch: &TrackPatch,
+) -> Result<TrackPoint, String> {
+    let (w, h): (u32, u32) = prev.dimensions();
+    if w == 0 || h == 0 || curr.dimensions() != (w, h) {
+        return Err(ERR_TRACK_DIMS.to_string());
+    }
+    if !is_valid_patch(patch) {
+        return Err(ERR_TRACK_PATCH.to_string());
+    }
+    let prev_luma: Vec<f32> = frame_luma(prev);
+    let curr_luma: Vec<f32> = frame_luma(curr);
+    let px: i32 = (patch.get_x() * w as f32).round() as i32;
+    let py: i32 = (patch.get_y() * h as f32).round() as i32;
+    let pw: usize = (patch.get_width() * w as f32).round().max(4.0) as usize;
+    let ph: usize = (patch.get_height() * h as f32).round().max(4.0) as usize;
+    let search: i32 = patch.get_search_radius().clamp(2, 64);
+    let pad: usize = (search / 2).clamp(0, 16) as usize;
+    let (dx, dy, conf): (f32, f32, f32) = match_patch_fft_offset(
+        &prev_luma,
+        &curr_luma,
+        (w as usize, h as usize),
+        (px, py, pw, ph),
+        (0, 0),
+        (search, pad),
+    );
+    Ok(TrackPoint {
+        time_sec: 0.0,
+        dx: dx / w.max(1) as f32,
+        dy: dy / h.max(1) as f32,
+        confidence: conf,
+    })
+}
+
+/// Tracks a normalized patch across consecutive frames using subpixel FFT phase correlation.
 ///
 /// # Arguments
 /// - `&[Rgba32FImage]` - Input frames.
@@ -19,14 +86,13 @@ pub(crate) fn track_patch_sequence(
     if frames.is_empty() {
         return Err(ERR_TRACK_EMPTY.to_string());
     }
-    let valid_patch: bool = patch.get_width() > 0.01
-        && patch.get_height() > 0.01
-        && patch.get_x() >= 0.0
-        && patch.get_y() >= 0.0;
-    if !valid_patch {
+    if !is_valid_patch(patch) {
         return Err(ERR_TRACK_PATCH.to_string());
     }
     let (w, h): (u32, u32) = frames[0].dimensions();
+    if w == 0 || h == 0 {
+        return Err(ERR_TRACK_DIMS.to_string());
+    }
     let rate: f64 = if fps.is_finite() && fps > 0.0 {
         fps
     } else {
@@ -40,6 +106,7 @@ pub(crate) fn track_patch_sequence(
     let pw: usize = (patch.get_width() * w as f32).round().max(4.0) as usize;
     let ph: usize = (patch.get_height() * h as f32).round().max(4.0) as usize;
     let search: i32 = patch.get_search_radius().clamp(2, 64);
+    let pad: usize = (search / 2).clamp(0, 16) as usize;
     let mut points: Vec<TrackPoint> = Vec::with_capacity(frames.len());
     points.push(TrackPoint {
         time_sec: start_sec,
@@ -48,13 +115,16 @@ pub(crate) fn track_patch_sequence(
         confidence: 1.0,
     });
     for i in 1..frames.len() {
-        let (dx, dy, conf): (f32, f32, f32) = match_patch_ncc_offset(
+        if frames[i].dimensions() != (w, h) {
+            return Err(ERR_TRACK_DIMS.to_string());
+        }
+        let (dx, dy, conf): (f32, f32, f32) = match_patch_fft_offset(
             &lumas[i - 1],
             &lumas[i],
             (w as usize, h as usize),
             (cur_x.round() as i32, cur_y.round() as i32, pw, ph),
             (0, 0),
-            search,
+            (search, pad),
         );
         cur_x = (cur_x + dx).clamp(0.0, (w as f32 - pw as f32).max(0.0));
         cur_y = (cur_y + dy).clamp(0.0, (h as f32 - ph as f32).max(0.0));
@@ -96,7 +166,7 @@ pub(crate) fn estimate_4dof_pair(
     )
 }
 
-/// Estimates 4-DOF similarity motion from two pre-extracted luminance planes via two-stage 4-quadrant NCC + Procrustes fit.
+/// Estimates 4-DOF similarity motion from two pre-extracted luminance planes via two-stage FFT phase correlation + Procrustes fit.
 ///
 /// # Arguments
 /// - `&[f32]` - Previous frame luminance plane.
@@ -113,13 +183,13 @@ fn estimate_4dof_luma(
     search_radius: i32,
 ) -> Motion4Dof {
     let (w, h): (usize, usize) = dims;
-    let search: i32 = search_radius.clamp(2, 48);
-    let cpw: usize = (w / 2).max(8);
-    let cph: usize = (h / 2).max(8);
+    let search: i32 = search_radius.clamp(2, 64);
+    let cpw: usize = (w * 3 / 4).max(8).min(w);
+    let cph: usize = (h * 3 / 4).max(8).min(h);
     let cpx: i32 = ((w - cpw) / 2) as i32;
     let cpy: i32 = ((h - cph) / 2) as i32;
     let (base_dx, base_dy, base_conf): (f32, f32, f32) =
-        match_patch_ncc_offset(prev, curr, dims, (cpx, cpy, cpw, cph), (0, 0), search);
+        match_patch_fft_offset(prev, curr, dims, (cpx, cpy, cpw, cph), (0, 0), (search, 0));
     let init_shift: (i32, i32) = if base_conf > STAB_MIN_CONFIDENCE {
         (base_dx.round() as i32, base_dy.round() as i32)
     } else {
@@ -134,18 +204,22 @@ fn estimate_4dof_luma(
     let quads: [(i32, i32); 4] = [(qx0, qy0), (qx1, qy0), (qx0, qy1), (qx1, qy1)];
     let cx: f64 = w as f64 * 0.5;
     let cy: f64 = h as f64 * 0.5;
-    let mut pairs: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(4);
-    for &(px, py) in &quads {
-        let (dx, dy, conf): (f32, f32, f32) =
-            match_patch_ncc_offset(prev, curr, dims, (px, py, qw, qh), init_shift, search);
-        if conf > STAB_MIN_CONFIDENCE {
-            let ux: f64 = f64::from(px) + qw as f64 * 0.5 - cx;
-            let uy: f64 = f64::from(py) + qh as f64 * 0.5 - cy;
-            let vx: f64 = ux + f64::from(dx);
-            let vy: f64 = uy + f64::from(dy);
-            pairs.push((ux, uy, vx, vy, f64::from(conf.clamp(0.0, 1.0))));
-        }
-    }
+    let pairs: Vec<(f64, f64, f64, f64, f64)> = quads
+        .par_iter()
+        .filter_map(|&(px, py): &(i32, i32)| {
+            let (dx, dy, conf): (f32, f32, f32) =
+                match_patch_fft_offset(prev, curr, dims, (px, py, qw, qh), init_shift, (search, 0));
+            if conf > STAB_MIN_CONFIDENCE {
+                let ux: f64 = f64::from(px) + qw as f64 * 0.5 - cx;
+                let uy: f64 = f64::from(py) + qh as f64 * 0.5 - cy;
+                let vx: f64 = ux + f64::from(dx);
+                let vy: f64 = uy + f64::from(dy);
+                Some((ux, uy, vx, vy, f64::from(conf.clamp(0.0, 1.0))))
+            } else {
+                None
+            }
+        })
+        .collect();
     if pairs.len() < 2 {
         return Motion4Dof {
             tx: base_dx,
@@ -215,40 +289,51 @@ fn estimate_4dof_luma(
     }
 }
 
-/// Stabilizes camera translation, rotation and scale shake across a frame sequence via 4-DOF trajectory smoothing.
+/// Estimates per-frame 4-DOF stabilization compensation transforms across a frame sequence in parallel.
 ///
 /// # Arguments
-/// - `&[Rgba32FImage]` - Input video frames.
-/// - `usize` - Smoothing window half-width in frames.
-/// - `i32` - Search radius in pixels.
+/// - `&[Rgba32FImage]` - Input unstable video frames.
+/// - `usize` - Temporal smoothing window half-width in frames.
+/// - `i32` - Inter-frame search radius in pixels.
 ///
 /// # Returns
-/// - `Result<Vec<Rgba32FImage>, String>` - Stabilized frames.
-pub(crate) fn stabilize_frames(
+/// - `Result<Vec<Motion4Dof>, String>` - Per-frame stabilization compensation transforms.
+pub(crate) fn estimate_stabilization_trajectory(
     frames: &[Rgba32FImage],
     smooth_radius: usize,
     search_radius: i32,
-) -> Result<Vec<Rgba32FImage>, String> {
+) -> Result<Vec<Motion4Dof>, String> {
     if frames.is_empty() {
         return Err(ERR_TRACK_EMPTY.to_string());
     }
-    if frames.len() == 1 {
-        return Ok(vec![frames[0].clone()]);
+    let n: usize = frames.len();
+    if n == 1 {
+        return Ok(vec![Motion4Dof::default()]);
     }
     let (w_u32, h_u32): (u32, u32) = frames[0].dimensions();
     let w: usize = w_u32 as usize;
     let h: usize = h_u32 as usize;
     if w < 16 || h < 16 {
-        return Ok(frames.to_vec());
+        return Ok(vec![Motion4Dof::default(); n]);
     }
     let lumas: Vec<Vec<f32>> = frames.par_iter().map(frame_luma).collect();
-    let n: usize = frames.len();
+    let step_motions: Vec<Motion4Dof> = (1..n)
+        .into_par_iter()
+        .map(|i: usize| {
+            if frames[i].dimensions() == (w_u32, h_u32) {
+                estimate_4dof_luma(&lumas[i - 1], &lumas[i], (w, h), search_radius)
+            } else {
+                Motion4Dof::default()
+            }
+        })
+        .collect();
     let mut cum_tx: Vec<f64> = vec![0.0; n];
     let mut cum_ty: Vec<f64> = vec![0.0; n];
     let mut cum_rot: Vec<f64> = vec![0.0; n];
     let mut cum_lns: Vec<f64> = vec![0.0; n];
-    for i in 1..n {
-        let m: Motion4Dof = estimate_4dof_luma(&lumas[i - 1], &lumas[i], (w, h), search_radius);
+    let mut confs: Vec<f32> = vec![1.0; n];
+    for (idx, m) in step_motions.iter().enumerate() {
+        let i: usize = idx + 1;
         let (sin_d, cos_d): (f64, f64) = f64::from(m.get_rotation_deg()).to_radians().sin_cos();
         let sc: f64 = f64::from(m.get_scale()).max(0.1);
         let ptx: f64 = cum_tx[i - 1];
@@ -257,12 +342,10 @@ pub(crate) fn stabilize_frames(
         cum_ty[i] = sc * (sin_d * ptx + cos_d * pty) + f64::from(m.get_ty());
         cum_rot[i] = cum_rot[i - 1] + f64::from(m.get_rotation_deg());
         cum_lns[i] = cum_lns[i - 1] + sc.ln();
+        confs[i] = m.get_confidence();
     }
     let rad: usize = smooth_radius.max(1);
-    let mut sm_tx: Vec<f64> = vec![0.0; n];
-    let mut sm_ty: Vec<f64> = vec![0.0; n];
-    let mut sm_rot: Vec<f64> = vec![0.0; n];
-    let mut sm_lns: Vec<f64> = vec![0.0; n];
+    let mut trajectory: Vec<Motion4Dof> = Vec::with_capacity(n);
     for i in 0..n {
         let lo: usize = i.saturating_sub(rad);
         let hi: usize = (i + rad).min(n - 1);
@@ -277,10 +360,45 @@ pub(crate) fn stabilize_frames(
             ar += cum_rot[j];
             als += cum_lns[j];
         }
-        sm_tx[i] = ax * inv_cnt;
-        sm_ty[i] = ay * inv_cnt;
-        sm_rot[i] = ar * inv_cnt;
-        sm_lns[i] = als * inv_cnt;
+        let d_tx: f32 = (cum_tx[i] - ax * inv_cnt) as f32;
+        let d_ty: f32 = (cum_ty[i] - ay * inv_cnt) as f32;
+        let d_rot: f32 = (cum_rot[i] - ar * inv_cnt) as f32;
+        let d_scale: f32 = (cum_lns[i] - als * inv_cnt).exp().clamp(0.5, 2.0) as f32;
+        trajectory.push(Motion4Dof {
+            tx: d_tx,
+            ty: d_ty,
+            rotation_deg: d_rot,
+            scale: d_scale,
+            confidence: confs[i],
+        });
+    }
+    Ok(trajectory)
+}
+
+/// Stabilizes camera translation, rotation and scale shake across a frame sequence via FFT 4-DOF trajectory smoothing.
+///
+/// # Arguments
+/// - `&[Rgba32FImage]` - Input video frames.
+/// - `usize` - Smoothing window half-width in frames.
+/// - `i32` - Search radius in pixels.
+///
+/// # Returns
+/// - `Result<Vec<Rgba32FImage>, String>` - Stabilized frames.
+pub(crate) fn stabilize_frames(
+    frames: &[Rgba32FImage],
+    smooth_radius: usize,
+    search_radius: i32,
+) -> Result<Vec<Rgba32FImage>, String> {
+    let trajectory: Vec<Motion4Dof> =
+        estimate_stabilization_trajectory(frames, smooth_radius, search_radius)?;
+    if frames.len() <= 1 {
+        return Ok(frames.to_vec());
+    }
+    let (w_u32, h_u32): (u32, u32) = frames[0].dimensions();
+    let w: usize = w_u32 as usize;
+    let h: usize = h_u32 as usize;
+    if w < 16 || h < 16 {
+        return Ok(frames.to_vec());
     }
     let cx: f32 = w as f32 * 0.5;
     let cy: f32 = h as f32 * 0.5;
@@ -288,10 +406,14 @@ pub(crate) fn stabilize_frames(
         .par_iter()
         .enumerate()
         .map(|(i, frame): (usize, &Rgba32FImage)| {
-            let d_tx: f32 = (cum_tx[i] - sm_tx[i]) as f32;
-            let d_ty: f32 = (cum_ty[i] - sm_ty[i]) as f32;
-            let d_rot: f32 = (cum_rot[i] - sm_rot[i]) as f32;
-            let d_scale: f32 = (cum_lns[i] - sm_lns[i]).exp().clamp(0.5, 2.0) as f32;
+            if frame.dimensions() != (w_u32, h_u32) {
+                return frame.clone();
+            }
+            let comp: Motion4Dof = trajectory[i];
+            let d_tx: f32 = comp.get_tx();
+            let d_ty: f32 = comp.get_ty();
+            let d_rot: f32 = comp.get_rotation_deg();
+            let d_scale: f32 = comp.get_scale();
             let tiny_shift: bool = d_tx.abs() < 1.0e-3 && d_ty.abs() < 1.0e-3;
             let tiny_rs: bool = d_rot.abs() < 1.0e-3 && (d_scale - 1.0).abs() < 1.0e-4;
             if tiny_shift && tiny_rs {
@@ -326,24 +448,105 @@ pub(crate) fn stabilize_frames(
         .collect())
 }
 
-/// Computes Rec.709 luminance plane for fast NCC correlation.
+/// Computes sanitized Rec.709 luminance plane for FFT phase correlation and tracking.
 ///
 /// # Arguments
 /// - `&Rgba32FImage` - Linear frame.
 ///
 /// # Returns
-/// - `Vec<f32>` - Row-major luminance samples.
+/// - `Vec<f32>` - Row-major finite luminance samples.
 fn frame_luma(frame: &Rgba32FImage) -> Vec<f32> {
-    frame
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p: &[f32; 4]| ColorMath::luminance([p[0], p[1], p[2]]))
-        .collect()
+    let (w, h): (u32, u32) = frame.dimensions();
+    let count: usize = w as usize * h as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let px: &[[f32; 4]] = &frame.as_raw().as_chunks::<4>().0[..count];
+    if count >= 65_536 {
+        let mut out: Vec<f32> = vec![0.0; count];
+        let row_len: usize = w as usize;
+        out.par_chunks_mut(row_len)
+            .zip(px.par_chunks(row_len))
+            .for_each(|(d_row, s_row): (&mut [f32], &[[f32; 4]])| {
+                for (dst, &raw) in d_row.iter_mut().zip(s_row.iter()) {
+                    let p: [f32; 4] = sanitize_pixel(raw);
+                    *dst = ColorMath::luminance([p[0], p[1], p[2]]);
+                }
+            });
+        out
+    } else {
+        px.iter()
+            .map(|&raw: &[f32; 4]| {
+                let p: [f32; 4] = sanitize_pixel(raw);
+                ColorMath::luminance([p[0], p[1], p[2]])
+            })
+            .collect()
+    }
 }
 
-/// Finds the subpixel displacement of a template patch between two luminance planes around an initial shift hint.
+/// Extracts a box-downsampled rectangular luminance crop and computes its sample standard deviation.
+///
+/// # Arguments
+/// - `&[f32]` - Full-frame luminance plane.
+/// - `(usize, usize)` - Full-frame `(width, height)`.
+/// - `(usize, usize, usize, usize)` - Source rectangle `(x0, y0, width, height)`.
+/// - `usize` - Integer decimation step (`>= 1`).
+///
+/// # Returns
+/// - `(Vec<f32>, usize, usize, f64)` - Extracted plane, output `(ew, eh)` and standard deviation.
+fn extract_luma_crop(
+    plane: &[f32],
+    dims: (usize, usize),
+    rect: (usize, usize, usize, usize),
+    step: usize,
+) -> (Vec<f32>, usize, usize, f64) {
+    let (w, _h): (usize, usize) = dims;
+    let (x0, y0, rw, rh): (usize, usize, usize, usize) = rect;
+    let ds: usize = step.max(1);
+    let ew: usize = (rw / ds).max(1);
+    let eh: usize = (rh / ds).max(1);
+    let mut out: Vec<f32> = Vec::with_capacity(ew * eh);
+    let mut sum: f64 = 0.0;
+    let mut sum_sq: f64 = 0.0;
+    if ds == 1 {
+        for dy in 0..eh {
+            let row_off: usize = (y0 + dy) * w + x0;
+            let slice: &[f32] = &plane[row_off..row_off + ew];
+            for &v in slice {
+                let vd: f64 = f64::from(v);
+                sum += vd;
+                sum_sq += vd * vd;
+                out.push(v);
+            }
+        }
+    } else {
+        let inv_area: f32 = 1.0 / (ds * ds) as f32;
+        for dy in 0..eh {
+            let sy_base: usize = y0 + dy * ds;
+            for dx in 0..ew {
+                let sx_base: usize = x0 + dx * ds;
+                let mut acc: f32 = 0.0;
+                for ky in 0..ds {
+                    let row_off: usize = (sy_base + ky) * w + sx_base;
+                    for kx in 0..ds {
+                        acc += plane[row_off + kx];
+                    }
+                }
+                let avg: f32 = acc * inv_area;
+                let vd: f64 = f64::from(avg);
+                sum += vd;
+                sum_sq += vd * vd;
+                out.push(avg);
+            }
+        }
+    }
+    let n: f64 = out.len().max(1) as f64;
+    let mean: f64 = sum / n;
+    let var: f64 = (sum_sq / n - mean * mean).max(0.0);
+    (out, ew, eh, var.sqrt())
+}
+
+/// Finds the subpixel displacement of a patch between two luminance planes using `ImageMath::phase_correlate_subpixel`.
 ///
 /// # Arguments
 /// - `&[f32]` - Previous frame luminance.
@@ -351,90 +554,203 @@ fn frame_luma(frame: &Rgba32FImage) -> Vec<f32> {
 /// - `(usize, usize)` - Frame `(width, height)`.
 /// - `(i32, i32, usize, usize)` - Template `(px, py, pw, ph)`.
 /// - `(i32, i32)` - Initial coarse shift hint `(init_dx, init_dy)`.
-/// - `i32` - Search radius in pixels around the hint.
+/// - `(i32, usize)` - Tuple `(search_radius, context_pad_px)`.
 ///
 /// # Returns
-/// - `(f32, f32, f32)` - Subpixel `(dx, dy)` and peak NCC confidence.
-fn match_patch_ncc_offset(
+/// - `(f32, f32, f32)` - Subpixel `(dx, dy)` and normalized cross-correlation confidence.
+fn match_patch_fft_offset(
     prev: &[f32],
     curr: &[f32],
     dims: (usize, usize),
     patch: (i32, i32, usize, usize),
     init_shift: (i32, i32),
-    search: i32,
+    search_pad: (i32, usize),
 ) -> (f32, f32, f32) {
-    let (width, height): (usize, usize) = dims;
+    let (w, h): (usize, usize) = dims;
     let (px, py, pw, ph): (i32, i32, usize, usize) = patch;
     let (ix, iy): (i32, i32) = init_shift;
-    let stride: usize = ((pw.max(ph)) / 16).max(1);
-    let coords: Vec<(i32, i32)> = (-search..=search)
-        .flat_map(|dy: i32| (-search..=search).map(move |dx: i32| (ix + dx, iy + dy)))
-        .collect();
-    let best: (f64, i32, i32) = coords
-        .par_iter()
-        .map(|&(dx, dy): &(i32, i32)| {
-            let s: f64 = ncc_score(
-                prev,
-                curr,
-                (width, height),
-                (px, py, pw, ph),
-                (dx, dy),
-                stride,
-            );
-            (s, dx, dy)
-        })
-        .reduce(
-            || (f64::NEG_INFINITY, ix, iy),
-            |a: (f64, i32, i32), b: (f64, i32, i32)| if b.0 > a.0 { b } else { a },
-        );
-    if !best.0.is_finite() || best.0 < 0.1 {
+    let (search, pad): (i32, usize) = search_pad;
+    let min_x: i32 = 0.max(-ix);
+    let min_y: i32 = 0.max(-iy);
+    let max_x: i32 = (w as i32).min(w as i32 - ix);
+    let max_y: i32 = (h as i32).min(h as i32 - iy);
+    if max_x <= min_x || max_y <= min_y {
         return (0.0, 0.0, 0.0);
     }
-    let sc: f64 = ncc_score(
-        prev,
+    let pad_i: i32 = pad as i32;
+    let x0: i32 = (px - pad_i).clamp(min_x, max_x);
+    let y0: i32 = (py - pad_i).clamp(min_y, max_y);
+    let x1: i32 = (px + pw as i32 + pad_i).clamp(x0, max_x);
+    let y1: i32 = (py + ph as i32 + pad_i).clamp(y0, max_y);
+    let ww: usize = (x1 - x0) as usize;
+    let wh: usize = (y1 - y0) as usize;
+    if ww < FFT_MIN_PATCH_DIM || wh < FFT_MIN_PATCH_DIM {
+        return (0.0, 0.0, 0.0);
+    }
+    let ds: usize = if ww.max(wh) > FFT_MAX_WINDOW_DIM {
+        (ww.max(wh) / FFT_MAX_WINDOW_DIM).max(2)
+    } else {
+        1
+    };
+    let (ref_crop, ew, eh, std_r): (Vec<f32>, usize, usize, f64) =
+        extract_luma_crop(prev, dims, (x0 as usize, y0 as usize, ww, wh), ds);
+    let (tgt_crop, _, _, std_t): (Vec<f32>, usize, usize, f64) = extract_luma_crop(
         curr,
-        (width, height),
-        (px, py, pw, ph),
-        (best.1, best.2),
-        1,
+        dims,
+        ((x0 + ix) as usize, (y0 + iy) as usize, ww, wh),
+        ds,
     );
-    let sl: f64 = ncc_score(
-        prev,
-        curr,
-        (width, height),
-        (px, py, pw, ph),
-        (best.1 - 1, best.2),
-        1,
-    );
-    let sr: f64 = ncc_score(
-        prev,
-        curr,
-        (width, height),
-        (px, py, pw, ph),
-        (best.1 + 1, best.2),
-        1,
-    );
-    let su: f64 = ncc_score(
-        prev,
-        curr,
-        (width, height),
-        (px, py, pw, ph),
-        (best.1, best.2 - 1),
-        1,
-    );
-    let sd: f64 = ncc_score(
-        prev,
-        curr,
-        (width, height),
-        (px, py, pw, ph),
-        (best.1, best.2 + 1),
-        1,
-    );
-    let fx: f32 = parabolic_peak(sl, sc, sr);
-    let fy: f32 = parabolic_peak(su, sc, sd);
+    if std_r <= FFT_MIN_STD
+        || std_t <= FFT_MIN_STD
+        || ew < FFT_MIN_PATCH_DIM
+        || eh < FFT_MIN_PATCH_DIM
+    {
+        return (0.0, 0.0, 0.0);
+    }
+    let Ok((rdx, rdy, _peak)) = ImageMath::phase_correlate_subpixel(&ref_crop, &tgt_crop, ew, eh)
+    else {
+        return (0.0, 0.0, 0.0);
+    };
+    let mut rel_dx: f32 = rdx * ds as f32;
+    let mut rel_dy: f32 = rdy * ds as f32;
+    let max_shift: f32 = search as f32 + ds as f32 + 1.0;
+    if !rel_dx.is_finite()
+        || !rel_dy.is_finite()
+        || rel_dx.abs() > max_shift
+        || rel_dy.abs() > max_shift
+    {
+        return (0.0, 0.0, 0.0);
+    }
+    if ds > 1 {
+        let fine_ix: i32 = ix + rel_dx.round() as i32;
+        let fine_iy: i32 = iy + rel_dy.round() as i32;
+        let f_min_x: i32 = 0.max(-fine_ix);
+        let f_min_y: i32 = 0.max(-fine_iy);
+        let f_max_x: i32 = (w as i32).min(w as i32 - fine_ix);
+        let f_max_y: i32 = (h as i32).min(h as i32 - fine_iy);
+        let cx_p: i32 = x0 + ww as i32 / 2;
+        let cy_p: i32 = y0 + wh as i32 / 2;
+        let half_w: i32 = (FFT_REFINE_WINDOW as i32 / 2).min(ww as i32 / 2);
+        let half_h: i32 = (FFT_REFINE_WINDOW as i32 / 2).min(wh as i32 / 2);
+        let fx0: i32 = (cx_p - half_w).clamp(f_min_x, f_max_x);
+        let fy0: i32 = (cy_p - half_h).clamp(f_min_y, f_max_y);
+        let fx1: i32 = (cx_p + half_w).clamp(fx0, f_max_x);
+        let fy1: i32 = (cy_p + half_h).clamp(fy0, f_max_y);
+        let fw: usize = (fx1 - fx0) as usize;
+        let fh: usize = (fy1 - fy0) as usize;
+        if fw >= 16 && fh >= 16 {
+            let (fr, few, feh, fstd_r): (Vec<f32>, usize, usize, f64) =
+                extract_luma_crop(prev, dims, (fx0 as usize, fy0 as usize, fw, fh), 1);
+            let (ft, _, _, fstd_t): (Vec<f32>, usize, usize, f64) = extract_luma_crop(
+                curr,
+                dims,
+                ((fx0 + fine_ix) as usize, (fy0 + fine_iy) as usize, fw, fh),
+                1,
+            );
+            if fstd_r > FFT_MIN_STD
+                && fstd_t > FFT_MIN_STD
+                && let Ok((sdx, sdy, _)) = ImageMath::phase_correlate_subpixel(&fr, &ft, few, feh)
+                && sdx.is_finite()
+                && sdy.is_finite()
+                && sdx.abs() <= ds as f32 + 1.0
+                && sdy.abs() <= ds as f32 + 1.0
+            {
+                rel_dx = rel_dx.round() + sdx;
+                rel_dy = rel_dy.round() + sdy;
+            }
+        }
+    }
+    if rel_dx.abs() > search as f32 + 1.0 || rel_dy.abs() > search as f32 + 1.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let total_dx: f32 = ix as f32 + rel_dx;
+    let total_dy: f32 = iy as f32 + rel_dy;
+    let ncc_stride: usize = ((pw.max(ph)) / 24).max(1);
+    let cand_x: i32 = total_dx.round() as i32;
+    let cand_y: i32 = total_dy.round() as i32;
+    let conf_c: f64 = ncc_score(prev, curr, dims, patch, (cand_x, cand_y), ncc_stride);
+    let conf_l: f64 = ncc_score(prev, curr, dims, patch, (cand_x - 1, cand_y), ncc_stride);
+    let conf_r: f64 = ncc_score(prev, curr, dims, patch, (cand_x + 1, cand_y), ncc_stride);
+    let conf_u: f64 = ncc_score(prev, curr, dims, patch, (cand_x, cand_y - 1), ncc_stride);
+    let conf_d: f64 = ncc_score(prev, curr, dims, patch, (cand_x, cand_y + 1), ncc_stride);
+    let fft_is_local_max: bool = conf_c.is_finite()
+        && conf_c >= 0.35
+        && conf_c >= conf_l - 1.0e-4
+        && conf_c >= conf_r - 1.0e-4
+        && conf_c >= conf_u - 1.0e-4
+        && conf_c >= conf_d - 1.0e-4;
+    if fft_is_local_max {
+        return (total_dx, total_dy, conf_c.clamp(-1.0, 1.0) as f32);
+    }
+    let mut best_x: i32 = cand_x;
+    let mut best_y: i32 = cand_y;
+    let mut best_s: f64 = if conf_c.is_finite() {
+        conf_c
+    } else {
+        f64::NEG_INFINITY
+    };
+    let origin_s: f64 = ncc_score(prev, curr, dims, patch, (ix, iy), ncc_stride);
+    if origin_s.is_finite() && origin_s > best_s {
+        best_s = origin_s;
+        best_x = ix;
+        best_y = iy;
+    }
+    let lo_x: i32 = ix - search;
+    let hi_x: i32 = ix + search;
+    let lo_y: i32 = iy - search;
+    let hi_y: i32 = iy + search;
+    for step in [4_i32, 2, 1] {
+        if step > search {
+            continue;
+        }
+        for _ in 0..8 {
+            let mut improved: bool = false;
+            let cur_x: i32 = best_x;
+            let cur_y: i32 = best_y;
+            for oy in [-step, 0, step] {
+                for ox in [-step, 0, step] {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let nx: i32 = (cur_x + ox).clamp(lo_x, hi_x);
+                    let ny: i32 = (cur_y + oy).clamp(lo_y, hi_y);
+                    let sc: f64 = ncc_score(prev, curr, dims, patch, (nx, ny), ncc_stride);
+                    if sc.is_finite() && sc > best_s + 1.0e-6 {
+                        best_s = sc;
+                        best_x = nx;
+                        best_y = ny;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+    if !best_s.is_finite() || best_s < 0.1 {
+        return (0.0, 0.0, 0.0);
+    }
+    let sc: f64 = ncc_score(prev, curr, dims, patch, (best_x, best_y), 1);
+    let sl: f64 = ncc_score(prev, curr, dims, patch, (best_x - 1, best_y), 1);
+    let sr: f64 = ncc_score(prev, curr, dims, patch, (best_x + 1, best_y), 1);
+    let su: f64 = ncc_score(prev, curr, dims, patch, (best_x, best_y - 1), 1);
+    let sd: f64 = ncc_score(prev, curr, dims, patch, (best_x, best_y + 1), 1);
+    let denom_x: f64 = sl - 2.0 * sc + sr;
+    let denom_y: f64 = su - 2.0 * sc + sd;
+    let fx: f32 = if denom_x < -TRACK_EPSILON {
+        (0.5 * (sl - sr) / denom_x).clamp(-0.5, 0.5) as f32
+    } else {
+        0.0
+    };
+    let fy: f32 = if denom_y < -TRACK_EPSILON {
+        (0.5 * (su - sd) / denom_y).clamp(-0.5, 0.5) as f32
+    } else {
+        0.0
+    };
     (
-        best.1 as f32 + fx,
-        best.2 as f32 + fy,
+        best_x as f32 + fx,
+        best_y as f32 + fy,
         sc.clamp(-1.0, 1.0) as f32,
     )
 }
@@ -503,24 +819,6 @@ fn ncc_score(
         return -1.0;
     }
     (sab - sa * sb / n) / (va * vb).sqrt()
-}
-
-/// Estimates a bounded subpixel peak offset from three consecutive samples.
-///
-/// # Arguments
-/// - `f64` - Left sample.
-/// - `f64` - Center peak sample.
-/// - `f64` - Right sample.
-///
-/// # Returns
-/// - `f32` - Subpixel offset in `-0.5..=0.5`.
-fn parabolic_peak(left: f64, center: f64, right: f64) -> f32 {
-    let denom: f64 = left - 2.0 * center + right;
-    if denom >= -TRACK_EPSILON {
-        0.0
-    } else {
-        (0.5 * (left - right) / denom).clamp(-0.5, 0.5) as f32
-    }
 }
 
 /// Extracts a compact normalized RGB+luma histogram and 4x4 spatial luminance signature for one frame.

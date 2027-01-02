@@ -581,11 +581,28 @@ fn apply_mtf_channels(
     let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
     let mut output: Rgba32FImage = Rgba32FImage::new(width, height);
     let dst_px: &mut [[f32; 4]] = &mut output.as_mut().as_chunks_mut::<4>().0[..count];
-    let chunk: usize = (count / 32).clamp(2048, 16_384);
-    let inv_spans: [f64; 3] = [
-        1.0 / (highlights[0] - shadows[0]).max(EPSILON),
-        1.0 / (highlights[1] - shadows[1]).max(EPSILON),
-        1.0 / (highlights[2] - shadows[2]).max(EPSILON),
+    let chunk: usize = (count / 32).clamp(2048, 32_768);
+    let s_f32: [f32; 3] = [shadows[0] as f32, shadows[1] as f32, shadows[2] as f32];
+    let h_f32: [f32; 3] = [
+        highlights[0] as f32,
+        highlights[1] as f32,
+        highlights[2] as f32,
+    ];
+    let inv_spans: [f32; 3] = [
+        (1.0 / (highlights[0] - shadows[0]).max(EPSILON)) as f32,
+        (1.0 / (highlights[1] - shadows[1]).max(EPSILON)) as f32,
+        (1.0 / (highlights[2] - shadows[2]).max(EPSILON)) as f32,
+    ];
+    let m_f32: [f32; 3] = [midtones[0] as f32, midtones[1] as f32, midtones[2] as f32];
+    let a_f32: [f32; 3] = [
+        (midtones[0] - 1.0) as f32,
+        (midtones[1] - 1.0) as f32,
+        (midtones[2] - 1.0) as f32,
+    ];
+    let b_f32: [f32; 3] = [
+        (2.0 * midtones[0] - 1.0) as f32,
+        (2.0 * midtones[1] - 1.0) as f32,
+        (2.0 * midtones[2] - 1.0) as f32,
     ];
     dst_px
         .par_chunks_mut(chunk)
@@ -599,21 +616,20 @@ fn apply_mtf_channels(
                     dst_blk[i] = s;
                     continue;
                 }
-                let u0: f64 = (f64::from(s[0]) - shadows[0]) * inv_spans[0];
-                let u1: f64 = (f64::from(s[1]) - shadows[1]) * inv_spans[1];
-                let u2: f64 = (f64::from(s[2]) - shadows[2]) * inv_spans[2];
-                dst_blk[i] = [
-                    mtf_eval(midtones[0], u0) as f32,
-                    mtf_eval(midtones[1], u1) as f32,
-                    mtf_eval(midtones[2], u2) as f32,
-                    s[3],
-                ];
+                let u0: f32 = ((s[0].min(h_f32[0]) - s_f32[0]) * inv_spans[0]).clamp(0.0, 1.0);
+                let u1: f32 = ((s[1].min(h_f32[1]) - s_f32[1]) * inv_spans[1]).clamp(0.0, 1.0);
+                let u2: f32 = ((s[2].min(h_f32[2]) - s_f32[2]) * inv_spans[2]).clamp(0.0, 1.0);
+                let r: f32 = (((a_f32[0] * u0) / (b_f32[0] * u0 - m_f32[0])) + 0.0).clamp(0.0, 1.0);
+                let g: f32 = (((a_f32[1] * u1) / (b_f32[1] * u1 - m_f32[1])) + 0.0).clamp(0.0, 1.0);
+                let bv: f32 =
+                    (((a_f32[2] * u2) / (b_f32[2] * u2 - m_f32[2])) + 0.0).clamp(0.0, 1.0);
+                dst_blk[i] = [r, g, bv, s[3]];
             }
         });
     output
 }
 
-/// Computes stratified per-channel medians and MAD-scaled sigmas across visible pixels.
+/// Computes fast parallel per-channel medians and MAD sigmas via `ImageMath::quantile_plane_fast`.
 ///
 /// # Arguments
 ///
@@ -626,30 +642,67 @@ fn channel_median_and_mad(image: &Rgba32FImage) -> ([f64; 3], [f64; 3]) {
     let count: usize = image.width() as usize * image.height() as usize;
     let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..count];
     let step: usize = (count / SAMPLE_CAP).max(1);
-    let mut buf: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut idx: usize = 0;
-    while idx < count {
-        let p: [f32; 4] = pixels[idx];
-        if p[3] > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-            buf[0].push(f64::from(p[0]));
-            buf[1].push(f64::from(p[1]));
-            buf[2].push(f64::from(p[2]));
-        }
-        idx += step;
+    let n_chunks: usize = if count >= 65_536 { 16 } else { 1 };
+    let chunk_len: usize = count.div_ceil(n_chunks);
+    let parts: Vec<[Vec<f32>; 3]> = (0..n_chunks)
+        .into_par_iter()
+        .map(|ci: usize| {
+            let start: usize = ci * chunk_len;
+            let end: usize = (start + chunk_len).min(count);
+            let est: usize = (end.saturating_sub(start)) / step + 1;
+            let mut local: [Vec<f32>; 3] = [
+                Vec::with_capacity(est),
+                Vec::with_capacity(est),
+                Vec::with_capacity(est),
+            ];
+            let rem: usize = start % step;
+            let mut idx: usize = if rem == 0 {
+                start
+            } else {
+                start + (step - rem)
+            };
+            while idx < end {
+                let p: [f32; 4] = pixels[idx];
+                if p[3] > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    local[0].push(p[0]);
+                    local[1].push(p[1]);
+                    local[2].push(p[2]);
+                }
+                idx += step;
+            }
+            local
+        })
+        .collect();
+    let total_samples: usize = parts.iter().map(|p: &[Vec<f32>; 3]| p[0].len()).sum();
+    if total_samples == 0 {
+        return ([0.0; 3], [0.0; 3]);
     }
+    let mut planes: [Vec<f32>; 3] = [
+        Vec::with_capacity(total_samples),
+        Vec::with_capacity(total_samples),
+        Vec::with_capacity(total_samples),
+    ];
+    for part in parts {
+        planes[0].extend_from_slice(&part[0]);
+        planes[1].extend_from_slice(&part[1]);
+        planes[2].extend_from_slice(&part[2]);
+    }
+    let max_f32: f64 = f64::from(f32::MAX);
     let mut medians: [f64; 3] = [0.0; 3];
     let mut mads: [f64; 3] = [0.0; 3];
     for ch in 0..3 {
-        if buf[ch].is_empty() {
-            continue;
-        }
-        let med: f64 = combine::median(&mut buf[ch]);
-        for v in &mut buf[ch] {
-            *v = (*v - med).abs();
-        }
-        let mad: f64 = combine::median(&mut buf[ch]) * MAD_TO_SIGMA;
-        medians[ch] = med;
-        mads[ch] = mad;
+        let med_f32: f32 = ImageMath::quantile_plane_fast(&planes[ch], &[0.5])[0];
+        let med_f64: f64 = f64::from(med_f32);
+        planes[ch]
+            .par_chunks_mut(16_384)
+            .for_each(|blk: &mut [f32]| {
+                for v in blk.iter_mut() {
+                    *v = (f64::from(*v) - med_f64).abs().min(max_f32) as f32;
+                }
+            });
+        let mad_f32: f32 = ImageMath::quantile_plane_fast(&planes[ch], &[0.5])[0];
+        medians[ch] = med_f64;
+        mads[ch] = f64::from(mad_f32) * MAD_TO_SIGMA;
     }
     (medians, mads)
 }

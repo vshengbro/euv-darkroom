@@ -107,7 +107,8 @@ pub(crate) const COMPLETION_LOOKS: &[&str] = &[
 pub(crate) const COMPLETION_ASPECTS: &[&str] = &["free", "16:9", "9:16", "2.39:1", "4:3", "1:1"];
 pub(crate) const COMPLETION_TONE_MAPS: &[&str] = &["none", "reinhard", "aces", "ag_x", "filmic"];
 pub(crate) const COMPLETION_FORMATS: &[&str] = &[
-    "png", "jpeg", "tiff", "webp", "exr", "fits", "psd", "psb", "mp4", "mov",
+    "png", "jpeg", "tiff", "webp", "exr", "fits", "dng", "psd", "psb", "mp4", "mov", "edl",
+    "fcpxml",
 ];
 pub(crate) const COMPLETION_RECIPES: &[&str] = &[
     "portrait_retouch",
@@ -129,6 +130,11 @@ pub(crate) const COMPLETION_RECIPES: &[&str] = &[
     "print_soft_proof",
     "focus_macro_stack",
     "social_thumbnails",
+    "film_portra_portrait",
+    "astro_sho_narrowband",
+    "video_auto_jumpcut",
+    "video_grid_2x2",
+    "raw_to_dng_archive",
 ];
 pub(crate) const KEY_LIST_CHANGED: &str = "listChanged";
 pub(crate) const KEY_SUBSCRIBE: &str = "subscribe";

@@ -85,3 +85,31 @@ pub struct FlowField {
     /// Row-major vertical displacement (`target(x + dx, y + dy) ~= reference(x, y)`).
     pub(crate) dy: Vec<f32>,
 }
+
+/// One level of the 2x2 Galerkin aggregation multi-grid Poisson hierarchy padded with a 1-pixel zero sentinel border.
+pub(crate) struct PoissonLevel {
+    /// Active interior grid width (`stride = bw + 2`).
+    pub(crate) bw: usize,
+    /// Active interior grid height (`rows = bh + 2`).
+    pub(crate) bh: usize,
+    /// Total number of active cells on this level.
+    pub(crate) active_count: usize,
+    /// Linear index of the first active cell (used only to pin the coarsest level on pure-Neumann domains).
+    pub(crate) first_active: usize,
+    /// Per-cell active mask (`1` inside masked domain, `0` Dirichlet boundary or sentinel).
+    pub(crate) active: Vec<u8>,
+    /// Double-precision Galerkin diagonal `A_ii` (`empty` in `f32` fast-path mode).
+    pub(crate) deg: Vec<f64>,
+    /// Double-precision reciprocal diagonal `1 / A_ii` (`empty` in `f32` fast-path mode).
+    pub(crate) inv_deg: Vec<f64>,
+    /// Double-precision 4-neighbor Galerkin coupling weights `[w_l, w_r, w_u, w_d]` (`empty` on level 0 or `f32` mode).
+    pub(crate) weights: Vec<[f64; 4]>,
+    /// Single-precision Galerkin diagonal `A_ii` (`empty` in `f64` HDR mode).
+    pub(crate) deg_f32: Vec<f32>,
+    /// Single-precision reciprocal diagonal `1 / A_ii` (`empty` in `f64` HDR mode).
+    pub(crate) inv_deg_f32: Vec<f32>,
+    /// Single-precision 4-neighbor Galerkin coupling weights `[w_l, w_r, w_u, w_d]` (`empty` on level 0 or `f64` mode).
+    pub(crate) weights_f32: Vec<[f32; 4]>,
+    /// Per-row flag (`bh + 2`) set on level 0 when every cell `1..=bw` on the row is active with `deg == 4`.
+    pub(crate) full_interior_row: Vec<bool>,
+}

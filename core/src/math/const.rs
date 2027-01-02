@@ -91,3 +91,28 @@ pub(crate) const SSIM_HDR_RECOMPUTE_SQ: f64 = 1.0e6;
 pub(crate) const PSNR_IDENTICAL_DB: f32 = 999.0;
 /// Pixels per Rayon chunk for 4K planar/RGBA swizzles and premul/unpremul passes.
 pub(crate) const SWIZZLE_PAR_CHUNK: usize = 65_536;
+/// Error reported when a 3x3 projective homography matrix is singular or non-finite.
+pub(crate) const ERROR_SINGULAR_HOMOGRAPHY: &str =
+    "perspective homography matrix must be finite and invertible";
+/// Error reported when lens distortion parameters are non-finite.
+pub(crate) const ERROR_INVALID_LENS_PARAMS: &str = "lens distortion coefficients must be finite";
+/// Error reported when a warp output dimension is zero.
+pub(crate) const ERROR_ZERO_OUTPUT_DIM: &str = "output image dimensions must be positive";
+/// Strip height for L2-resident parallel sorting-network 3x3 and 5x5 median filters.
+pub(crate) const MEDIAN_STRIP_ROWS: usize = 32;
+/// Maximum number of CLAHE tiles per axis.
+pub(crate) const CLAHE_MAX_TILES: usize = 64;
+/// Number of histogram bins used by tiled CLAHE.
+pub(crate) const CLAHE_BINS: usize = 256;
+/// Row strip height for parallel perspective and lens-distortion RGBA warps.
+pub(crate) const WARP_STRIP_ROWS: usize = 16;
+/// Horizontal tile width for L1-cache-blocked perspective and lens-distortion warps.
+pub(crate) const WARP_TILE_COLS: usize = 64;
+/// Maximum preconditioned conjugate-gradient iterations run by the multi-grid Poisson solver.
+pub(crate) const POISSON_MAX_VCYCLES: usize = 48;
+/// Pre/post Red-Black Gauss-Seidel smoothing sweeps per W-cycle level.
+pub(crate) const POISSON_SMOOTH_ITERS: usize = 1;
+/// Coarsest-grid symmetric Red-Black Gauss-Seidel sweeps (`half` forward + `half` reverse).
+pub(crate) const POISSON_COARSE_ITERS: usize = 16;
+/// Brandt-Braess coarse-grid over-relaxation factor (`< 2.0`, preserving strict SPD) for 2x2 Galerkin aggregation.
+pub(crate) const POISSON_GALERKIN_SCALE: f64 = 1.6;

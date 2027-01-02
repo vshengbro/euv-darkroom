@@ -18,3 +18,11 @@ pub(crate) const SRGB_LUT_LEN: usize = 4096;
 pub(crate) const CHROMA_LUT_LEN: usize = 4097;
 /// Number of entries in the precomputed `ln_1p` density normalization table.
 pub(crate) const LOG1P_LUT_LEN: usize = 4096;
+/// Upper horizontal chromaticity bound for CIE 1931 xy gamut density plots.
+pub(crate) const CIE_XY_MAX_X: f32 = 0.8;
+/// Upper vertical chromaticity bound for CIE 1931 xy gamut density plots.
+pub(crate) const CIE_XY_MAX_Y: f32 = 0.9;
+/// Per-chunk pixel batch size fed into `ColorMath::cie_1931_xy_slice`.
+pub(crate) const CIE_XY_CHUNK_LEN: usize = 16_384;
+/// Peak linear channel ceiling above which RGB triplets are scale-normalized before CIE xy projection.
+pub(crate) const CIE_XY_HDR_SCALE_LIMIT: f32 = 1.0e12;

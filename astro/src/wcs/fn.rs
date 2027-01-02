@@ -135,7 +135,7 @@ pub(crate) fn wcs_sky_to_pixel(
 /// # Returns
 ///
 /// - `Result<f64, String>` - Nonsingular CD matrix determinant or validation error.
-fn validate_wcs(wcs: &WcsSolution) -> Result<f64, String> {
+pub(crate) fn validate_wcs(wcs: &WcsSolution) -> Result<f64, String> {
     let ref_ok: bool = wcs.get_crval1().is_finite()
         && wcs.get_crval2().is_finite()
         && wcs.get_crpix1().is_finite()
@@ -194,7 +194,7 @@ fn validate_sip_table(order: u32, coeffs: &[(u32, u32, f64)]) -> Result<(), Stri
 /// # Returns
 ///
 /// - `f64` - Polynomial distortion value.
-fn eval_sip_poly(u: f64, v: f64, coeffs: &[(u32, u32, f64)]) -> f64 {
+pub(crate) fn eval_sip_poly(u: f64, v: f64, coeffs: &[(u32, u32, f64)]) -> f64 {
     let mut u_pow: [f64; 10] = [1.0; 10];
     let mut v_pow: [f64; 10] = [1.0; 10];
     for k in 1..10 {
@@ -257,7 +257,7 @@ fn eval_sip_poly_and_derivs(u: f64, v: f64, coeffs: &[(u32, u32, f64)]) -> (f64,
 /// # Returns
 ///
 /// - `Result<(f64, f64), String>` - Converged `(u, v)` pixel offset or solver error.
-fn invert_forward_sip(
+pub(crate) fn invert_forward_sip(
     u_p: f64,
     v_p: f64,
     u0: f64,

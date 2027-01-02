@@ -34,6 +34,15 @@ pub(crate) fn dispatch_video_pro(
         TOOL_VIDEO_SLIDE_TRIM => Some(video_slide_trim(engine, sid, args)),
         TOOL_VIDEO_ROLL_TRIM => Some(video_roll_trim(engine, sid, args)),
         TOOL_VIDEO_RIPPLE_INSERT => Some(video_ripple_insert(engine, sid, args)),
+        TOOL_VIDEO_EXPORT_EDL => Some(video_export_edl(engine, sid, args)),
+        TOOL_VIDEO_IMPORT_EDL => Some(video_import_edl(engine, sid, args)),
+        TOOL_VIDEO_EXPORT_FCPXML => Some(video_export_fcpxml(engine, sid, args)),
+        TOOL_VIDEO_DETECT_SCENE_CUTS => Some(video_detect_scene_cuts(engine, sid, args)),
+        TOOL_VIDEO_DETECT_SILENCE_REGIONS => Some(video_detect_silence_regions(engine, args)),
+        TOOL_VIDEO_SPLIT_AT_TIMESTAMPS => Some(video_split_at_timestamps(engine, sid, args)),
+        TOOL_VIDEO_EXTRACT_FILMSTRIP => Some(video_extract_filmstrip(engine, args)),
+        TOOL_VIDEO_GENERATE_PROXY => Some(video_generate_proxy(engine, sid, args)),
+        TOOL_VIDEO_APPLY_LAYOUT_PRESET => Some(video_apply_layout_preset(engine, sid, args)),
         _ => None,
     }
 }
@@ -981,6 +990,486 @@ fn video_ripple_insert(
             K_DURATION_SEC.to_string(),
             Value::from(vs.get_project().duration_sec()),
         );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Exports the active video timeline as a standard CMX 3600 EDL document and optionally writes it to disk.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`output_path`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized EDL text, byte count and optional output path.
+fn video_export_edl(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let out_path_opt: Option<&str> = opt_str(args, K_OUTPUT_PATH);
+    if let Some(p) = out_path_opt {
+        let _: PathBuf = engine.get_sandbox().validate_write_path(p)?;
+    }
+    read_video(engine, sid, |vs: &VideoSession| {
+        let edl: String = vs.get_project().to_edl();
+        let bytes_len: usize = edl.len();
+        if let Some(p) = out_path_opt {
+            write_sandboxed_file(engine.get_sandbox(), p, edl.as_bytes())?;
+        }
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_EDL.to_string(), Value::String(edl));
+        out.insert(K_BYTES.to_string(), Value::from(bytes_len));
+        if let Some(p) = out_path_opt {
+            out.insert(K_OUTPUT_PATH.to_string(), Value::String(p.to_string()));
+        }
+        Ok(Value::Object(out))
+    })
+}
+
+/// Imports a CMX 3600 EDL from inline content or a sandboxed file path into a new multi-track video session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional explicit target session ID.
+/// - `&Value` - Arguments (`content` or `path`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Imported video session summary.
+fn video_import_edl(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let path_opt: Option<&str> = opt_str(args, K_PATH);
+    let text: String = if let Some(inline) = opt_str(args, K_CONTENT) {
+        inline.to_string()
+    } else if let Some(path) = path_opt {
+        let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
+        String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?
+    } else {
+        return Err(ERR_NO_EDL_INPUT.to_string());
+    };
+    let proj: TimelineProject = TimelineProject::from_edl(&text)?;
+    sandbox::validate_timeline_project_paths(engine.get_sandbox(), &proj)?;
+    let name: String = proj.get_name().clone();
+    let w: u32 = proj.get_width();
+    let h: u32 = proj.get_height();
+    let fps: f64 = proj.get_fps();
+    let dur: f64 = proj.duration_sec();
+    let clip_count: usize = proj
+        .get_video_tracks()
+        .iter()
+        .map(|t: &VideoTrack| t.get_clips().len())
+        .sum();
+    let audio_clip_count: usize = proj
+        .get_audio_tracks()
+        .iter()
+        .map(|t: &AudioTrack| t.get_clips().len())
+        .sum();
+    let marker_count: usize = proj.get_markers().len();
+    let vs: VideoSession = VideoSession::new(proj);
+    let target_sid: String = sid
+        .map(str::to_string)
+        .unwrap_or_else(|| engine.allocate_session_id(PREFIX_EDL_SESSION));
+    engine.check_session_budget(&target_sid, sandbox::estimate_video_bytes(&vs))?;
+    engine.attach_video(target_sid.clone(), vs);
+    if let Some(p) = path_opt
+        && let Some(entry) = engine.get_mut_sessions().get_mut(&target_sid)
+    {
+        entry.set_source_path(Some(p.to_string()));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        KEY_SESSION_ID.to_string(),
+        Value::String(target_sid.clone()),
+    );
+    out.insert(K_NAME.to_string(), Value::String(name));
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert("fps".to_string(), Value::from(fps));
+    out.insert(K_DURATION_SEC.to_string(), Value::from(dur));
+    out.insert(K_CLIP_COUNT.to_string(), Value::from(clip_count));
+    out.insert(
+        K_AUDIO_CLIP_COUNT.to_string(),
+        Value::from(audio_clip_count),
+    );
+    out.insert(K_MARKER_COUNT.to_string(), Value::from(marker_count));
+    Ok((Some(target_sid), 0, Value::Object(out)))
+}
+
+/// Exports the active video timeline as Final Cut Pro FCPXML 1.10 and optionally writes it to disk.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`output_path`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized FCPXML document, byte count and optional output path.
+fn video_export_fcpxml(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let out_path_opt: Option<&str> = opt_str(args, K_OUTPUT_PATH);
+    if let Some(p) = out_path_opt {
+        let _: PathBuf = engine.get_sandbox().validate_write_path(p)?;
+    }
+    read_video(engine, sid, |vs: &VideoSession| {
+        let xml: String = vs.get_project().to_fcpxml();
+        let bytes_len: usize = xml.len();
+        if let Some(p) = out_path_opt {
+            write_sandboxed_file(engine.get_sandbox(), p, xml.as_bytes())?;
+        }
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_FCPXML.to_string(), Value::String(xml));
+        out.insert(K_BYTES.to_string(), Value::from(bytes_len));
+        if let Some(p) = out_path_opt {
+            out.insert(K_OUTPUT_PATH.to_string(), Value::String(p.to_string()));
+        }
+        Ok(Value::Object(out))
+    })
+}
+
+/// Detects hard editorial scene cuts across an open video session or sandboxed local video file.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID when analyzing an open video timeline.
+/// - `&Value` - Arguments (`path`, `start_sec`, `end_sec`, `sample_fps`, `max_frames`, `threshold`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Detected cut list, scores and timestamps.
+fn video_detect_scene_cuts(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let start_sec: f64 = opt_f64(args, K_START_SEC, 0.0).max(0.0);
+    let end_sec_opt: Option<f64> = args.get(K_END_SEC).and_then(Value::as_f64);
+    let sample_fps: f64 = opt_f64(args, K_SAMPLE_FPS, 5.0).clamp(0.2, 60.0);
+    let max_frames: usize = opt_u32(args, K_MAX_FRAMES, 120).clamp(2, 600) as usize;
+    let threshold: f32 = opt_f32(args, K_THRESHOLD, 0.35).clamp(0.01, 1.0);
+    let (res_sid, rev, frames): (Option<String>, u64, Vec<Rgba32FImage>) =
+        if let Some(path) = opt_str(args, K_PATH) {
+            let resolved: PathBuf = engine.get_sandbox().validate_read_path(path)?;
+            let resolved_str: String = resolved.to_string_lossy().into_owned();
+            let mut dec: StreamingDecoder =
+                StreamingDecoder::open(&resolved_str, start_sec, sample_fps, Some((160, 90)))?;
+            let target_count: usize = match end_sec_opt {
+                Some(end_s) if end_s > start_sec => {
+                    (((end_s - start_sec) * sample_fps).ceil() as usize).clamp(2, max_frames)
+                }
+                _ => max_frames,
+            };
+            let mut collected: Vec<Rgba32FImage> = Vec::with_capacity(target_count);
+            while collected.len() < target_count {
+                match dec.next_frame()? {
+                    Some(frame) => collected.push(frame),
+                    None => break,
+                }
+            }
+            dec.close();
+            (None, 0, collected)
+        } else {
+            let target_sid: String = engine.resolve_session_id(sid)?;
+            let entry: &mut SessionEntry = engine
+                .get_mut_sessions()
+                .get_mut(&target_sid)
+                .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+            let r: u64 = entry.get_revision();
+            let vs: &mut VideoSession = match entry.get_mut_payload() {
+                SessionPayload::Video(v) => v,
+                SessionPayload::Photo(_) => return Err(ERR_NOT_VIDEO.to_string()),
+            };
+            let proj_dur: f64 = vs.get_project().duration_sec();
+            let end_s: f64 = end_sec_opt.unwrap_or(proj_dur).max(start_sec);
+            let span: f64 = (end_s - start_sec).max(0.0);
+            let count: usize = ((span * sample_fps).floor() as usize + 1).clamp(2, max_frames);
+            let step: f64 = 1.0 / sample_fps;
+            let mut collected: Vec<Rgba32FImage> = Vec::with_capacity(count);
+            for i in 0..count {
+                let t: f64 = start_sec + (i as f64) * step;
+                if t > end_s + 1.0e-6 {
+                    break;
+                }
+                collected.push(vs.render_frame_at(t)?);
+            }
+            (Some(target_sid), r, collected)
+        };
+    if frames.len() < 2 {
+        return Err(ERR_NO_SCENE_FRAMES.to_string());
+    }
+    let cuts: Vec<SceneCut> = VideoTracker::detect_scene_cuts(&frames, sample_fps, threshold);
+    let mut cut_objs: Vec<Value> = Vec::with_capacity(cuts.len());
+    let mut timestamps: Vec<Value> = Vec::with_capacity(cuts.len());
+    for cut in &cuts {
+        let abs_t: f64 = start_sec + cut.get_time_sec();
+        let mut m: Map<String, Value> = Map::new();
+        m.insert(K_TIME_SEC.to_string(), Value::from(abs_t));
+        m.insert(
+            K_FRAME_INDEX.to_string(),
+            Value::from(cut.get_frame_index()),
+        );
+        m.insert(K_SCORE.to_string(), Value::from(cut.get_score()));
+        cut_objs.push(Value::Object(m));
+        timestamps.push(Value::from(abs_t));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_FRAMES_ANALYZED.to_string(), Value::from(frames.len()));
+    out.insert(K_SAMPLE_FPS.to_string(), Value::from(sample_fps));
+    out.insert(K_THRESHOLD.to_string(), Value::from(threshold));
+    out.insert(K_CUT_COUNT.to_string(), Value::from(cuts.len()));
+    out.insert(K_CUTS.to_string(), Value::Array(cut_objs));
+    out.insert(K_TIMESTAMPS_SEC.to_string(), Value::Array(timestamps));
+    Ok((res_sid, rev, Value::Object(out)))
+}
+
+/// Detects contiguous audio silence intervals suitable for automated jump-cut editing.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `&Value` - Arguments (`pcm_samples` or `path`, `sample_rate`, `channels`, `threshold_db`, `min_duration_sec`, `bucket_count`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Silence spans and split boundary timestamps.
+fn video_detect_silence_regions(
+    engine: &AgentEngine,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let threshold_db: f32 = opt_f32(args, K_THRESHOLD_DB, -40.0);
+    let min_dur: f64 = opt_f64(args, K_MIN_DURATION_SEC, 0.35);
+    let spans: Vec<(f64, f64)> = if let Some(raw_pcm) = args.get(K_PCM_SAMPLES) {
+        let samples: Vec<f32> = validation::deserialize_at(raw_pcm, K_PCM_SAMPLES)?;
+        let channels: u16 = opt_u32(args, K_CHANNELS, 1).clamp(1, 16) as u16;
+        let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000).max(1);
+        AudioIo::detect_silence_regions(&samples, sample_rate, channels, threshold_db, min_dur)
+    } else if let Some(path) = opt_str(args, K_PATH) {
+        let resolved: PathBuf = engine.get_sandbox().validate_read_path(path)?;
+        let resolved_str: String = resolved.to_string_lossy().into_owned();
+        let buckets: usize = opt_u32(args, K_BUCKET_COUNT, 1000).clamp(16, 16384) as usize;
+        let peaks: WaveformPeaks = AudioIo::extract_waveform_peaks(&resolved_str, buckets)?;
+        let rms: &[f32] = peaks.get_rms_peaks();
+        let dur: f64 = peaks.get_duration_sec().max(1.0e-6);
+        let eff_sr: u32 = ((rms.len() as f64 / dur).round() as u32).max(1);
+        AudioIo::detect_silence_regions(rms, eff_sr, 1, threshold_db, min_dur)
+    } else {
+        return Err(ERR_NO_AUDIO_INPUT.to_string());
+    };
+    let mut regions: Vec<Value> = Vec::with_capacity(spans.len());
+    let mut splits: Vec<f64> = Vec::with_capacity(spans.len() * 2);
+    for &(start_s, end_s) in &spans {
+        let mut m: Map<String, Value> = Map::new();
+        m.insert(K_START_SEC.to_string(), Value::from(start_s));
+        m.insert(K_END_SEC.to_string(), Value::from(end_s));
+        m.insert(
+            K_DURATION_SEC.to_string(),
+            Value::from((end_s - start_s).max(0.0)),
+        );
+        regions.push(Value::Object(m));
+        if start_s > 1.0e-4 {
+            splits.push(start_s);
+        }
+        if end_s > start_s + 1.0e-4 {
+            splits.push(end_s);
+        }
+    }
+    let split_vals: Vec<Value> = splits.into_iter().map(Value::from).collect();
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_REGION_COUNT.to_string(), Value::from(regions.len()));
+    out.insert(K_THRESHOLD_DB.to_string(), Value::from(threshold_db));
+    out.insert(K_MIN_DURATION_SEC.to_string(), Value::from(min_dur));
+    out.insert(K_REGIONS.to_string(), Value::Array(regions));
+    out.insert(K_SPLIT_TIMESTAMPS_SEC.to_string(), Value::Array(split_vals));
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Splits a video clip across an array of timeline cut timestamps in one atomic undoable operation.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`clip_id`, `timestamps`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Resulting clip IDs and piece count.
+fn video_split_at_timestamps(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let clip_id: u64 = req_u64(args, K_CLIP_ID)?;
+    let raw_ts: &Value = args
+        .get(K_TIMESTAMPS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_TIMESTAMPS}"))?;
+    let timestamps: Vec<f64> = validation::deserialize_at(raw_ts, K_TIMESTAMPS)?;
+    mutate_video(engine, sid, |vs: &mut VideoSession| {
+        let clip_ids: Vec<u64> = vs.split_at_timestamps(clip_id, &timestamps)?;
+        let id_vals: Vec<Value> = clip_ids.iter().map(|&id: &u64| Value::from(id)).collect();
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+        out.insert(K_PIECE_COUNT.to_string(), Value::from(clip_ids.len()));
+        out.insert(K_CLIP_IDS.to_string(), Value::Array(id_vals));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Extracts evenly distributed filmstrip thumbnails from a sandboxed video file in one FFmpeg pipe pass.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `&Value` - Arguments (`path`, `count`, `thumb_width`, `thumb_height`, `include_base64`, `format`, `output_dir`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Extracted thumbnails metadata, base64 images and optional saved paths.
+fn video_extract_filmstrip(
+    engine: &AgentEngine,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let path: &str = req_str(args, K_PATH)?;
+    let resolved: PathBuf = engine.get_sandbox().validate_read_path(path)?;
+    let resolved_str: String = resolved.to_string_lossy().into_owned();
+    let count: usize = opt_u32(args, K_COUNT, 8).clamp(1, 256) as usize;
+    let thumb_w: u32 = opt_u32(args, K_THUMB_WIDTH, 160).clamp(16, 1920);
+    let thumb_h: u32 = opt_u32(args, K_THUMB_HEIGHT, 90).clamp(16, 1080);
+    let out_dir_opt: Option<&str> = opt_str(args, K_OUTPUT_DIR);
+    let include_b64: bool = opt_bool(args, K_INCLUDE_BASE64_V, out_dir_opt.is_none());
+    let fmt: String = opt_str(args, K_FORMAT)
+        .unwrap_or(V_JPEG)
+        .to_ascii_lowercase();
+    let is_png: bool = fmt == K_PNG_EXT;
+    let ext: &str = if is_png { K_PNG_EXT } else { V_JPEG };
+    let mime: &str = if is_png { MIME_PNG } else { MIME_JPEG };
+    if let Some(dir_str) = out_dir_opt {
+        for idx in 0..count {
+            let file_path: PathBuf =
+                Path::new(dir_str).join(format!("{PREFIX_FILMSTRIP_FILE}{idx:03}.{ext}"));
+            let _: PathBuf = engine
+                .get_sandbox()
+                .validate_write_path(&file_path.to_string_lossy())?;
+        }
+    }
+    let frames: Vec<Rgba32FImage> =
+        VideoIo::extract_filmstrip(&resolved_str, count, thumb_w, thumb_h)?;
+    let mut thumbs: Vec<Value> = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.iter().enumerate() {
+        let (fw, fh): (u32, u32) = frame.dimensions();
+        let mut item: Map<String, Value> = Map::new();
+        item.insert(K_INDEX.to_string(), Value::from(idx));
+        item.insert(K_WIDTH.to_string(), Value::from(fw));
+        item.insert(K_HEIGHT.to_string(), Value::from(fh));
+        if include_b64 || out_dir_opt.is_some() {
+            let (_, _, bytes): (u32, u32, Vec<u8>) =
+                encode_preview_image(frame, false, fw.max(fh), ext, 85, false, None)?;
+            if let Some(dir_str) = out_dir_opt {
+                let file_path: PathBuf =
+                    Path::new(dir_str).join(format!("{PREFIX_FILMSTRIP_FILE}{idx:03}.{ext}"));
+                let path_str: String = file_path.to_string_lossy().into_owned();
+                write_sandboxed_file(engine.get_sandbox(), &path_str, &bytes)?;
+                item.insert(K_OUTPUT_PATH.to_string(), Value::String(path_str));
+            }
+            if include_b64 {
+                item.insert(K_MIME_TYPE.to_string(), Value::String(mime.to_string()));
+                item.insert(
+                    K_DATA_BASE64.to_string(),
+                    Value::String(encode_base64(&bytes)),
+                );
+            }
+        }
+        thumbs.push(Value::Object(item));
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_PATH.to_string(), Value::String(path.to_string()));
+    out.insert(K_COUNT.to_string(), Value::from(frames.len()));
+    out.insert(K_THUMB_WIDTH.to_string(), Value::from(thumb_w));
+    out.insert(K_THUMB_HEIGHT.to_string(), Value::from(thumb_h));
+    out.insert(K_THUMBNAILS.to_string(), Value::Array(thumbs));
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Generates an ultrafast downscaled H.264 editing proxy video file and optionally attaches it to a timeline clip.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID when `attach_clip_id` is provided.
+/// - `&Value` - Arguments (`input_path`, `output_path`, `max_width`, `attach_clip_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Probed proxy metadata and optional attached clip ID.
+fn video_generate_proxy(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let input_path: &str = req_str(args, K_INPUT_PATH)?;
+    let output_path: &str = req_str(args, K_OUTPUT_PATH)?;
+    let resolved_in: PathBuf = engine.get_sandbox().validate_read_path(input_path)?;
+    let resolved_out: PathBuf = engine.get_sandbox().validate_write_path(output_path)?;
+    let max_width: u32 = opt_u32(args, K_MAX_WIDTH, 640).clamp(64, 1920);
+    let attach_cid: Option<u64> = args.get(K_ATTACH_CLIP_ID).and_then(Value::as_u64);
+    let in_str: String = resolved_in.to_string_lossy().into_owned();
+    let out_str: String = resolved_out.to_string_lossy().into_owned();
+    let probe: MediaProbe = VideoIo::generate_proxy(&in_str, &out_str, max_width)?;
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(
+        K_INPUT_PATH.to_string(),
+        Value::String(input_path.to_string()),
+    );
+    out.insert(
+        K_OUTPUT_PATH.to_string(),
+        Value::String(output_path.to_string()),
+    );
+    out.insert(K_MAX_WIDTH.to_string(), Value::from(max_width));
+    out.insert(K_PROBE.to_string(), to_value(probe).unwrap_or(Value::Null));
+    if let Some(cid) = attach_cid {
+        let (res_sid, rev, _): (Option<String>, u64, Value) =
+            mutate_video(engine, sid, |vs: &mut VideoSession| {
+                vs.mutate_clip(cid, |c: &mut VideoClip| {
+                    let _: &mut VideoClip = c.set_proxy_path(Some(output_path.to_string()));
+                })?;
+                vs.get_mut_project().set_use_proxies(true);
+                Ok(Value::Null)
+            })?;
+        out.insert(K_ATTACHED_CLIP_ID.to_string(), Value::from(cid));
+        return Ok((res_sid, rev, Value::Object(out)));
+    }
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Applies a commercial split-screen or Picture-in-Picture [`SplitLayout`] preset across target clips atomically.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`clip_ids`, `layout`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied layout name and clip IDs.
+fn video_apply_layout_preset(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_ids: &Value = args
+        .get(K_CLIP_IDS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CLIP_IDS}"))?;
+    let clip_ids: Vec<u64> = validation::deserialize_at(raw_ids, K_CLIP_IDS)?;
+    let raw_layout: &Value = args
+        .get(K_LAYOUT)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_LAYOUT}"))?;
+    let layout: SplitLayout = validation::deserialize_at(raw_layout, K_LAYOUT)?;
+    mutate_video(engine, sid, |vs: &mut VideoSession| {
+        vs.apply_layout_preset(&clip_ids, layout)?;
+        let id_vals: Vec<Value> = clip_ids.iter().map(|&id: &u64| Value::from(id)).collect();
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_LAYOUT.to_string(),
+            to_value(layout).unwrap_or(Value::Null),
+        );
+        out.insert(K_CLIP_COUNT.to_string(), Value::from(clip_ids.len()));
+        out.insert(K_CLIP_IDS.to_string(), Value::Array(id_vals));
         Ok(Value::Object(out))
     })
 }

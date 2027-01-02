@@ -20,3 +20,18 @@ pub(crate) const ERR_STARS_SOURCE: &str =
     "requires stars_session_id or valid stars_layer_index for astro.recompose_stars";
 pub(crate) const ERR_REF_SOURCE: &str =
     "requires reference_session_id or valid reference_layer_index for astro.local_normalize";
+pub(crate) const K_STACKED_SESSION_ID: &str = "stacked_session_id";
+pub(crate) const K_LOW_REJECTION_SESSION_ID: &str = "low_rejection_session_id";
+pub(crate) const K_HIGH_REJECTION_SESSION_ID: &str = "high_rejection_session_id";
+pub(crate) const K_HA_SESSION_ID: &str = "ha_session_id";
+pub(crate) const K_OIII_SESSION_ID: &str = "oiii_session_id";
+pub(crate) const K_SII_SESSION_ID: &str = "sii_session_id";
+pub(crate) const K_RGB_SESSION_ID: &str = "rgb_session_id";
+pub(crate) const K_OIII_LAYER_INDEX: &str = "oiii_layer_index";
+pub(crate) const K_SII_LAYER_INDEX: &str = "sii_layer_index";
+pub(crate) const K_RGB_LAYER_INDEX: &str = "rgb_layer_index";
+pub(crate) const K_PALETTE: &str = "palette";
+pub(crate) const PREFIX_REJECT_LOW: &str = "astro-reject-low-";
+pub(crate) const PREFIX_REJECT_HIGH: &str = "astro-reject-high-";
+pub(crate) const ERR_DUPLICATE_REJECTION_IDS: &str =
+    "stacked, low_rejection_session_id and high_rejection_session_id must be distinct";

@@ -38,6 +38,11 @@ pub(crate) fn dispatch_develop(
         TOOL_DEVELOP_DIAGNOSTIC_OVERLAY => Some(develop_diagnostic_overlay(engine, sid, args)),
         TOOL_DEVELOP_APPLY_LUT_FILE => Some(develop_apply_lut_file(engine, sid, args)),
         TOOL_DEVELOP_POST_CROP_VIGNETTE => Some(develop_post_crop_vignette(engine, sid, args)),
+        TOOL_DEVELOP_FUSED_GRADE => Some(develop_fused_grade(engine, sid, args)),
+        TOOL_DEVELOP_FILM_EMULATION => Some(develop_film_emulation(engine, sid, args)),
+        TOOL_DEVELOP_ORTON_GLOW => Some(develop_orton_glow(engine, sid, args)),
+        TOOL_DEVELOP_TILT_SHIFT_BLUR => Some(develop_tilt_shift_blur(engine, sid, args)),
+        TOOL_DEVELOP_BW_CHANNEL_MIXER => Some(develop_bw_channel_mixer(engine, sid, args)),
         _ => None,
     }
 }
@@ -854,6 +859,232 @@ fn develop_post_crop_vignette(
         doc.edit(Edit::Filter(out_img))?;
         let mut out: Map<String, Value> = Map::new();
         out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Parses an analog [`FilmStock`] preset from `FilmStock::key()`, PascalCase variant, or serde snake_case.
+///
+/// # Arguments
+/// - `&str` - Film stock identifier string.
+///
+/// # Returns
+/// `Result<FilmStock, String>` - Matched film stock or validation error.
+fn parse_film_stock(raw: &str) -> Result<FilmStock, String> {
+    if let Some(stock) = FilmStock::from_key(raw) {
+        return Ok(stock);
+    }
+    match raw {
+        V_STOCK_PORTRA400 => return Ok(FilmStock::Portra400),
+        V_STOCK_VELVIA50 => return Ok(FilmStock::Velvia50),
+        V_STOCK_KODACHROME64 => return Ok(FilmStock::Kodachrome64),
+        V_STOCK_CINESTILL800T => return Ok(FilmStock::Cinestill800T),
+        V_STOCK_TRIX400 => return Ok(FilmStock::TriX400),
+        V_STOCK_ILFORDHP5 => return Ok(FilmStock::IlfordHp5),
+        _ => {}
+    }
+    from_value::<FilmStock>(Value::String(raw.to_string()))
+        .map_err(|_| format!("{ERR_INVALID_FILM_STOCK}: {raw}"))
+}
+
+/// Executes single-pass fused 4K development combining adjustments, calibration, tone curves, grading, and optional LUT.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`adjustments`, `calibration`, `curve`, `grade`, `lut_cube`, `lut_path`, `lut_strength`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Active layer index and LUT usage flag.
+fn develop_fused_grade(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let adjustments: Adjustments = match args.get(K_ADJUSTMENTS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_ADJUSTMENTS)?,
+        None => Adjustments::default(),
+    };
+    let calibration: CameraCalibration = match args.get(K_CALIBRATION) {
+        Some(v) => validation::deserialize_with_defaults(v, K_CALIBRATION)?,
+        None => CameraCalibration::default(),
+    };
+    let curve: ParametricCurve = match args.get(K_CURVE) {
+        Some(v) => validation::deserialize_with_defaults(v, K_CURVE)?,
+        None => ParametricCurve::default(),
+    };
+    let grade: ColorGrade = match args.get(K_GRADE) {
+        Some(v) => validation::deserialize_with_defaults(v, K_GRADE)?,
+        None => ColorGrade::default(),
+    };
+    let lut_strength: f32 = opt_f32(args, K_LUT_STRENGTH, 1.0);
+    let lut_opt: Option<CubeLut> = if let Some(inline) = opt_str(args, K_LUT_CUBE) {
+        Some(CubeLut::parse_cube(inline)?)
+    } else if let Some(path) = opt_str(args, K_LUT_PATH) {
+        let bytes: Vec<u8> = read_sandboxed_file(engine.get_sandbox(), path)?;
+        let ext: String = Path::new(path)
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "3dl" {
+            let txt: String = String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?;
+            Some(CubeLut::parse_3dl(&txt)?)
+        } else if ext == V_CUBE || ext.is_empty() {
+            let txt: String = String::from_utf8(bytes).map_err(|_| ERR_INVALID_UTF8.to_string())?;
+            Some(CubeLut::parse_cube(&txt)?)
+        } else {
+            let frames: Vec<Rgba32FImage> = Formats::decode(&bytes, &ext)?;
+            let first: &Rgba32FImage =
+                frames.first().ok_or_else(|| ERR_EMPTY_FRAMES.to_string())?;
+            Some(CubeLut::from_hald_clut(first)?)
+        }
+    } else {
+        None
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let lut_pair: Option<(&CubeLut, f32)> =
+            lut_opt.as_ref().map(|lut: &CubeLut| (lut, lut_strength));
+        let out_img: Rgba32FImage = Develop::develop_and_grade_fused(
+            doc.active_image(),
+            &adjustments,
+            &calibration,
+            &curve,
+            &grade,
+            lut_pair,
+        );
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_USED_LUT.to_string(), Value::Bool(lut_opt.is_some()));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies calibrated analog [`FilmStock`] emulation to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`stock`, `strength`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied canonical stock key and strength.
+fn develop_film_emulation(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let stock_raw: &str = req_str(args, K_STOCK)?;
+    let stock: FilmStock = parse_film_stock(stock_raw)?;
+    let strength: f32 = opt_f32(args, K_STRENGTH, 1.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage =
+            Develop::apply_film_emulation(doc.active_image(), stock, strength);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_STOCK.to_string(), Value::String(stock.key().to_string()));
+        out.insert(K_STRENGTH.to_string(), Value::from(strength));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies dreamy Michael Orton highlight bloom to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`, `strength`, `contrast`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied Orton glow parameters.
+fn develop_orton_glow(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: u32 = opt_u32(args, K_RADIUS, 12);
+    let strength: f32 = opt_f32(args, K_STRENGTH, 0.35);
+    let contrast: f32 = opt_f32(args, K_CONTRAST, 0.8);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage =
+            Develop::orton_glow(doc.active_image(), radius, strength, contrast);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        out.insert(K_STRENGTH.to_string(), Value::from(strength));
+        out.insert(K_CONTRAST.to_string(), Value::from(contrast));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies linear tilt-shift variable depth-of-field miniature blur to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`center_y`, `band_width`, `transition`, `max_radius`, `bokeh_boost`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied tilt-shift parameters.
+fn develop_tilt_shift_blur(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let center_y: f32 = opt_f32(args, K_CENTER_Y, 0.5);
+    let band_width: f32 = opt_f32(args, K_BAND_WIDTH, 0.2);
+    let transition: f32 = opt_f32(args, K_TRANSITION, 0.15);
+    let max_radius: u32 = opt_u32(args, K_MAX_RADIUS, 12);
+    let bokeh_boost: f32 = opt_f32(args, K_BOKEH_BOOST, 0.25);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::tilt_shift_blur(
+            doc.active_image(),
+            center_y,
+            band_width,
+            transition,
+            max_radius,
+            bokeh_boost,
+        );
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_CENTER_Y.to_string(), Value::from(center_y));
+        out.insert(K_MAX_RADIUS.to_string(), Value::from(max_radius));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Converts the active layer to monochrome via 6-hue `[R,Y,G,C,B,M]` luminance filtering and optional split toning.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`weights`, `tint_hue`, `tint_sat`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied monochrome mixer confirmation.
+fn develop_bw_channel_mixer(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let weights: [f32; 6] = match args.get(K_WEIGHTS) {
+        Some(v) => validation::deserialize_at(v, K_WEIGHTS)?,
+        None => [0.0; 6],
+    };
+    let tint_hue: f32 = opt_f32(args, K_TINT_HUE, 0.0);
+    let tint_sat: f32 = opt_f32(args, K_TINT_SAT, 0.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage =
+            Develop::bw_channel_mixer(doc.active_image(), weights, tint_hue, tint_sat);
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_TINT_HUE.to_string(), Value::from(tint_hue));
+        out.insert(K_TINT_SAT.to_string(), Value::from(tint_sat));
         Ok(Value::Object(out))
     })
 }

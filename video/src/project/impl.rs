@@ -1381,6 +1381,14 @@ impl TimelineProject {
     pub fn export_ffmpeg_chapters_metadata(&self) -> String {
         export_project_ffmpeg_chapters(self)
     }
+
+    /// Audits this timeline project for pre-export structural, media, overlap, marker and keyframe issues.
+    ///
+    /// # Returns
+    /// - `ProjectHealthReport` - Structured diagnostic report suitable for pre-export and Agent QA gates.
+    pub fn audit_health(&self) -> ProjectHealthReport {
+        audit_project_health(self)
+    }
 }
 
 /// Default empty video editing session.
@@ -3090,6 +3098,225 @@ impl VideoSession {
         }
         Ok(())
     }
+
+    /// Shifts all timeline-keyed scalar and mask keyframes on `clip` forward by `delta_sec`.
+    ///
+    /// # Arguments
+    /// - `&mut VideoClip` - Target video clip whose keyframes should be shifted.
+    /// - `f64` - Positive timeline offset in seconds.
+    fn shift_clip_keyframes(clip: &mut VideoClip, delta_sec: f64) {
+        for track in clip.get_mut_keyframes().values_mut() {
+            for kf in track.get_mut_keyframes().iter_mut() {
+                let next_t: f64 = kf.get_time_sec() + delta_sec;
+                kf.set_time_sec(next_t);
+            }
+        }
+        for mask in clip.get_mut_masks().iter_mut() {
+            for mk in mask.get_mut_keyframes().iter_mut() {
+                let next_t: f64 = mk.get_time_sec() + delta_sec;
+                mk.set_time_sec(next_t);
+            }
+        }
+    }
+
+    /// Inserts an atomic undoable freeze-frame hold segment of `hold_sec` at `time_sec` on `clip_id`, rippling subsequent clips forward while preserving transitions and markers.
+    ///
+    /// # Arguments
+    /// - `u64` - Target video clip identifier.
+    /// - `f64` - Timeline timestamp in seconds inside `clip_id` to freeze.
+    /// - `f64` - Positive hold duration in seconds for the inserted freeze frame.
+    ///
+    /// # Returns
+    /// - `Result<u64, String>` - Newly allocated freeze-frame clip identifier or validation/lock error.
+    pub fn insert_freeze_frame(
+        &mut self,
+        clip_id: u64,
+        time_sec: f64,
+        hold_sec: f64,
+    ) -> Result<u64, String> {
+        let valid_args: bool = time_sec.is_finite() && hold_sec.is_finite() && hold_sec > 1.0e-4;
+        if !valid_args {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        let orig: VideoClip = self.get_project().get_video_tracks()[ti].get_clips()[ci].clone();
+        let start: f64 = orig.get_timeline_start_sec();
+        let end: f64 = orig.timeline_end_sec();
+        if time_sec < start - 1.0e-5 || time_sec > end + 1.0e-5 {
+            return Err(ERR_INVALID_RANGE.to_string());
+        }
+        let eval_t: f64 = time_sec.clamp(start, (end - 1.0e-6).max(start));
+        let frozen_src: f64 = orig
+            .source_time_at(eval_t)
+            .unwrap_or(orig.get_source_in_sec());
+        self.push_undo(UNDO_LABEL_FREEZE);
+        let freeze_id: u64 = self.get_mut_project().allocate_id();
+        let mut freeze_clip: VideoClip = orig.clone();
+        let freeze_name: String = format!("{}{FREEZE_CLIP_SUFFIX}", orig.get_name());
+        freeze_clip
+            .set_id(freeze_id)
+            .set_name(freeze_name)
+            .set_source_in_sec(frozen_src)
+            .set_source_out_sec(frozen_src + hold_sec)
+            .set_speed(1.0)
+            .set_speed_ramp(SpeedRamp::default())
+            .set_reversed(false)
+            .set_freeze_frame_sec(Some(frozen_src))
+            .set_muted(true)
+            .set_transition_in(ClipTransition::default())
+            .set_transition_out(ClipTransition::default())
+            .set_fade_in_sec(0.0)
+            .set_fade_out_sec(0.0);
+        freeze_clip.get_mut_keyframes().clear();
+        for mask in freeze_clip.get_mut_masks().iter_mut() {
+            mask.get_mut_keyframes().clear();
+        }
+        if time_sec <= start + 1.0e-4 {
+            freeze_clip.set_timeline_start_sec(start);
+            let clips: &mut Vec<VideoClip> =
+                self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx == ci || existing.get_timeline_start_sec() >= start - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
+            }
+            clips.push(freeze_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
+        } else if time_sec >= end - 1.0e-4 {
+            freeze_clip.set_timeline_start_sec(end);
+            let clips: &mut Vec<VideoClip> =
+                self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx != ci && existing.get_timeline_start_sec() >= end - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
+            }
+            clips.push(freeze_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
+        } else {
+            let right_id: u64 = self.get_mut_project().allocate_id();
+            let local_split: f64 = time_sec - start;
+            let delta_src: f64 = if orig.get_speed_ramp().is_empty() {
+                local_split * orig.get_speed().clamp(0.1, 16.0)
+            } else {
+                orig.get_speed_ramp()
+                    .integrate_source_offset(local_split, orig.get_speed())
+            };
+            let mut left_clip: VideoClip = orig.clone();
+            let mut right_clip: VideoClip = orig.clone();
+            left_clip
+                .set_transition_out(ClipTransition::default())
+                .set_fade_out_sec(0.0);
+            right_clip
+                .set_id(right_id)
+                .set_timeline_start_sec(time_sec + hold_sec)
+                .set_transition_in(ClipTransition::default())
+                .set_fade_in_sec(0.0);
+            if orig.get_reversed() {
+                let cut_src: f64 =
+                    (orig.get_source_out_sec() - delta_src).max(orig.get_source_in_sec());
+                left_clip.set_source_in_sec(cut_src);
+                right_clip.set_source_out_sec(cut_src);
+            } else {
+                let cut_src: f64 =
+                    (orig.get_source_in_sec() + delta_src).min(orig.get_source_out_sec());
+                left_clip.set_source_out_sec(cut_src);
+                right_clip.set_source_in_sec(cut_src);
+            }
+            if !orig.get_speed_ramp().is_empty() {
+                let (left_ramp, right_ramp): (SpeedRamp, SpeedRamp) = orig
+                    .get_speed_ramp()
+                    .split_at(local_split, orig.get_speed());
+                left_clip.set_speed_ramp(left_ramp);
+                right_clip.set_speed_ramp(right_ramp);
+            }
+            Self::split_mask_keyframes(&mut left_clip, &mut right_clip, time_sec);
+            Self::split_param_keyframes(
+                left_clip.get_mut_keyframes(),
+                right_clip.get_mut_keyframes(),
+                time_sec,
+            );
+            Self::shift_clip_keyframes(&mut right_clip, hold_sec);
+            freeze_clip.set_timeline_start_sec(time_sec);
+            let clips: &mut Vec<VideoClip> =
+                self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips();
+            for (idx, existing) in clips.iter_mut().enumerate() {
+                if idx != ci && existing.get_timeline_start_sec() >= time_sec - 1.0e-6 {
+                    let shifted: f64 = existing.get_timeline_start_sec() + hold_sec;
+                    existing.set_timeline_start_sec(shifted);
+                    Self::shift_clip_keyframes(existing, hold_sec);
+                }
+            }
+            clips[ci] = left_clip;
+            clips.push(freeze_clip);
+            clips.push(right_clip);
+            clips.sort_by(|a: &VideoClip, b: &VideoClip| {
+                a.get_timeline_start_sec()
+                    .total_cmp(&b.get_timeline_start_sec())
+            });
+        }
+        Ok(freeze_id)
+    }
+
+    /// Toggles reverse playback direction on `clip_id` atomically while preserving transitions, markers and speed-ramp duration.
+    ///
+    /// # Arguments
+    /// - `u64` - Target video clip identifier.
+    ///
+    /// # Returns
+    /// - `Result<bool, String>` - Updated `reversed` playback state or clip-not-found/locked error.
+    pub fn reverse_clip(&mut self, clip_id: u64) -> Result<bool, String> {
+        let mut found: Option<(usize, usize)> = None;
+        for (ti, track) in self.get_project().get_video_tracks().iter().enumerate() {
+            for (ci, clip) in track.get_clips().iter().enumerate() {
+                if clip.get_id() == clip_id {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+        }
+        let (ti, ci): (usize, usize) = found.ok_or_else(|| ERR_CLIP_NOT_FOUND.to_string())?;
+        if self.get_project().get_video_tracks()[ti].get_locked() {
+            return Err(ERR_TRACK_LOCKED.to_string());
+        }
+        self.push_undo(UNDO_LABEL_REVERSE);
+        let clip: &mut VideoClip =
+            &mut self.get_mut_project().get_mut_video_tracks()[ti].get_mut_clips()[ci];
+        let next_rev: bool = !clip.get_reversed();
+        if !clip.get_speed_ramp().is_empty() {
+            let dur: f64 = clip.timeline_duration_sec();
+            let mut mirrored: SpeedRamp = SpeedRamp::default();
+            for sk in clip.get_speed_ramp().get_keyframes() {
+                let mt: f64 = (dur - sk.get_time_sec()).clamp(0.0, dur);
+                mirrored.set_keyframe(mt, sk.get_speed());
+            }
+            clip.set_speed_ramp(mirrored);
+        }
+        clip.set_reversed(next_rev);
+        Ok(next_rev)
+    }
 }
 
 /// Inherent implementation of [`MultiCamAngle`].
@@ -3317,5 +3544,40 @@ impl VideoTrack {
             adjustment_track,
             clips: Vec::new(),
         }
+    }
+}
+
+/// Inherent implementation of [`HealthIssue`].
+impl HealthIssue {
+    /// Returns the optional clip, track or marker ID associated with this health issue.
+    ///
+    /// # Returns
+    /// - `Option<u64>` - Associated entity identifier if applicable.
+    pub fn get_entity_id(&self) -> Option<u64> {
+        self.entity_id
+    }
+}
+
+/// Inherent implementation of [`ProjectHealthReport`].
+impl ProjectHealthReport {
+    /// Reports whether the timeline has zero blocking export errors.
+    ///
+    /// # Returns
+    /// - `bool` - True when `error_count == 0`.
+    pub fn is_ready_for_export(&self) -> bool {
+        self.get_error_count() == 0
+    }
+
+    /// Reports whether this audit report contains at least one issue of category `kind`.
+    ///
+    /// # Arguments
+    /// - `HealthIssueKind` - Issue category to query.
+    ///
+    /// # Returns
+    /// - `bool` - True if any diagnostic entry matches `kind`.
+    pub fn has_issue(&self, kind: HealthIssueKind) -> bool {
+        self.get_issues()
+            .iter()
+            .any(|i: &HealthIssue| i.get_kind() == kind)
     }
 }

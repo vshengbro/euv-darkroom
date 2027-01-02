@@ -535,6 +535,108 @@ impl Document {
         self.get_state().get_slices()
     }
 
+    /// Renders every artboard region using [`Document::render_region`], applying optional artboard matte backgrounds.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(String, Rgba32FImage)>` - Ordered `(name, rendered_image)` pairs for all document artboards.
+    pub fn export_artboards(&self) -> Vec<(String, Rgba32FImage)> {
+        let (doc_w, doc_h): (u32, u32) = self.get_state().dimensions();
+        let dw_i64: i64 = i64::from(doc_w);
+        let dh_i64: i64 = i64::from(doc_h);
+        self.artboards()
+            .iter()
+            .map(|ab: &Artboard| {
+                let ab_w: u32 = ab.get_width();
+                let ab_h: u32 = ab.get_height();
+                let ax: i64 = i64::from(ab.get_x());
+                let ay: i64 = i64::from(ab.get_y());
+                let matte: Option<[f32; 4]> = ab.get_background();
+                let in_bounds: bool = ax >= 0
+                    && ay >= 0
+                    && ax + i64::from(ab_w) <= dw_i64
+                    && ay + i64::from(ab_h) <= dh_i64;
+                if in_bounds
+                    && matte.is_none()
+                    && let Ok(img) = self.render_region(ax as u32, ay as u32, ab_w, ab_h)
+                {
+                    return (ab.get_name().to_owned(), img);
+                }
+                let fill_px: [f32; 4] = matte.unwrap_or([0.0; 4]);
+                let mut out: Rgba32FImage = Rgba32FImage::from_pixel(ab_w, ab_h, Rgba(fill_px));
+                let ix0: i64 = ax.max(0);
+                let iy0: i64 = ay.max(0);
+                let ix1: i64 = (ax + i64::from(ab_w)).min(dw_i64);
+                let iy1: i64 = (ay + i64::from(ab_h)).min(dh_i64);
+                if ix0 < ix1
+                    && iy0 < iy1
+                    && let Ok(region) = self.render_region(
+                        ix0 as u32,
+                        iy0 as u32,
+                        (ix1 - ix0) as u32,
+                        (iy1 - iy0) as u32,
+                    )
+                {
+                    let dst_x0: u32 = (ix0 - ax) as u32;
+                    let dst_y0: u32 = (iy0 - ay) as u32;
+                    let rw: u32 = region.width();
+                    let rh: u32 = region.height();
+                    for ry in 0..rh {
+                        for rx in 0..rw {
+                            let src_px: [f32; 4] = region.get_pixel(rx, ry).0;
+                            let ox: u32 = dst_x0 + rx;
+                            let oy: u32 = dst_y0 + ry;
+                            let final_px: [f32; 4] = if matte.is_some() {
+                                BlendMode::Normal.composite_pixel(fill_px, src_px, ox, oy)
+                            } else {
+                                src_px
+                            };
+                            out.put_pixel(ox, oy, Rgba(final_px));
+                        }
+                    }
+                }
+                (ab.get_name().to_owned(), out)
+            })
+            .collect()
+    }
+
+    /// Renders every export slice region using [`Document::render_region`].
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<(String, Rgba32FImage)>` - Ordered `(name, rendered_image)` pairs for all document slices.
+    pub fn export_slices(&self) -> Vec<(String, Rgba32FImage)> {
+        let (doc_w, doc_h): (u32, u32) = self.get_state().dimensions();
+        self.slices()
+            .iter()
+            .map(|sl: &Slice| {
+                let sx: u32 = sl.get_x();
+                let sy: u32 = sl.get_y();
+                let sw: u32 = sl.get_width();
+                let sh: u32 = sl.get_height();
+                if sx.saturating_add(sw) <= doc_w
+                    && sy.saturating_add(sh) <= doc_h
+                    && let Ok(img) = self.render_region(sx, sy, sw, sh)
+                {
+                    return (sl.get_name().to_owned(), img);
+                }
+                let mut out: Rgba32FImage = Rgba32FImage::from_pixel(sw, sh, Rgba([0.0; 4]));
+                if sx < doc_w && sy < doc_h {
+                    let rw: u32 = sw.min(doc_w - sx);
+                    let rh: u32 = sh.min(doc_h - sy);
+                    if let Ok(region) = self.render_region(sx, sy, rw, rh) {
+                        for ry in 0..rh {
+                            for rx in 0..rw {
+                                out.put_pixel(rx, ry, *region.get_pixel(rx, ry));
+                            }
+                        }
+                    }
+                }
+                (sl.get_name().to_owned(), out)
+            })
+            .collect()
+    }
+
     /// Returns all named Photoshop Layer Comps stored in this document.
     ///
     /// # Returns
@@ -2210,6 +2312,41 @@ impl State {
             }
             Edit::GradientFillPro(opts) => {
                 apply_gradient_fill_pro(self, &opts)?;
+            }
+            Edit::LensBlur(
+                radius,
+                blades,
+                rotation_deg,
+                specular_brightness,
+                specular_threshold,
+            ) => {
+                apply_commercial_filter(
+                    self,
+                    &SmartFilterKind::LensBlur {
+                        radius,
+                        blades,
+                        rotation_deg,
+                        specular_brightness,
+                        specular_threshold,
+                    },
+                )?;
+            }
+            Edit::MinimumFilter(radius) => {
+                apply_commercial_filter(self, &SmartFilterKind::Minimum { radius })?;
+            }
+            Edit::MaximumFilter(radius) => {
+                apply_commercial_filter(self, &SmartFilterKind::Maximum { radius })?;
+            }
+            Edit::PerspectiveWarp { quad, filter } => {
+                apply_perspective_warp(self, quad, filter)?;
+            }
+            Edit::MatchColor {
+                reference_layer,
+                luminance,
+                color_intensity,
+                fade,
+            } => {
+                apply_match_color(self, reference_layer, luminance, color_intensity, fade)?;
             }
         }
         Ok(())

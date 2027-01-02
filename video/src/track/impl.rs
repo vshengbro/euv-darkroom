@@ -19,7 +19,24 @@ impl Default for Motion4Dof {
 
 /// Inherent implementation of [`VideoTracker`].
 impl VideoTracker {
-    /// Tracks a normalized target patch across a frame sequence using subpixel NCC.
+    /// Tracks a normalized target region between two consecutive frames via illumination-invariant FFT phase correlation.
+    ///
+    /// # Arguments
+    /// - `&Rgba32FImage` - Earlier reference frame.
+    /// - `&Rgba32FImage` - Subsequent target frame of matching dimensions.
+    /// - `&TrackPatch` - Normalized target region and pixel search radius.
+    ///
+    /// # Returns
+    /// - `Result<TrackPoint, String>` - Subpixel normalized displacement `(dx, dy)` and correlation confidence.
+    pub fn track_region(
+        prev: &Rgba32FImage,
+        curr: &Rgba32FImage,
+        patch: &TrackPatch,
+    ) -> Result<TrackPoint, String> {
+        track_region_pair(prev, curr, patch)
+    }
+
+    /// Tracks a normalized target patch across a frame sequence using subpixel FFT phase correlation.
     ///
     /// # Arguments
     /// - `&[Rgba32FImage]` - Ordered frame sequence of matching dimensions.
@@ -61,12 +78,12 @@ impl VideoTracker {
             .collect()
     }
 
-    /// Estimates 4-DOF similarity motion (translation, rotation and scale) between two consecutive frames.
+    /// Estimates illumination-invariant 4-DOF similarity motion (translation, rotation and scale) between two frames via FFT phase correlation.
     ///
     /// # Arguments
     /// - `&Rgba32FImage` - Earlier reference frame.
     /// - `&Rgba32FImage` - Subsequent target frame.
-    /// - `i32` - Inter-frame NCC search radius in pixels.
+    /// - `i32` - Inter-frame search radius in pixels.
     ///
     /// # Returns
     /// - `Motion4Dof` - Estimated similarity transform from `prev` to `curr`.
@@ -78,12 +95,29 @@ impl VideoTracker {
         estimate_4dof_pair(prev, curr, search_radius)
     }
 
-    /// Stabilizes camera translation, rotation and scale shake across a frame sequence via 4-DOF trajectory smoothing.
+    /// Computes per-frame 4-DOF stabilization compensation transforms across a frame sequence via parallel FFT phase correlation.
     ///
     /// # Arguments
     /// - `&[Rgba32FImage]` - Input unstable video frames.
     /// - `usize` - Temporal smoothing window half-radius in frames.
-    /// - `i32` - Inter-frame NCC search radius in pixels.
+    /// - `i32` - Inter-frame search radius in pixels.
+    ///
+    /// # Returns
+    /// - `Result<Vec<Motion4Dof>, String>` - Per-frame compensation similarity transforms aligning each frame to the smoothed camera path.
+    pub fn estimate_stabilization(
+        frames: &[Rgba32FImage],
+        smooth_radius: usize,
+        search_radius: i32,
+    ) -> Result<Vec<Motion4Dof>, String> {
+        estimate_stabilization_trajectory(frames, smooth_radius, search_radius)
+    }
+
+    /// Stabilizes camera translation, rotation and scale shake across a frame sequence via FFT 4-DOF trajectory smoothing.
+    ///
+    /// # Arguments
+    /// - `&[Rgba32FImage]` - Input unstable video frames.
+    /// - `usize` - Temporal smoothing window half-radius in frames.
+    /// - `i32` - Inter-frame search radius in pixels.
     ///
     /// # Returns
     /// - `Result<Vec<Rgba32FImage>, String>` - Stabilized frames with smooth 4-DOF camera motion.

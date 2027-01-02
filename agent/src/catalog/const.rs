@@ -202,6 +202,39 @@ pub(crate) const TOOL_VIDEO_SLIP_TRIM: &str = "video.slip_trim";
 pub(crate) const TOOL_VIDEO_SLIDE_TRIM: &str = "video.slide_trim";
 pub(crate) const TOOL_VIDEO_ROLL_TRIM: &str = "video.roll_trim";
 pub(crate) const TOOL_VIDEO_RIPPLE_INSERT: &str = "video.ripple_insert";
+pub(crate) const TOOL_COMP_SAVE: &str = "comp.save";
+pub(crate) const TOOL_COMP_APPLY: &str = "comp.apply";
+pub(crate) const TOOL_COMP_REMOVE: &str = "comp.remove";
+pub(crate) const TOOL_COMP_LIST: &str = "comp.list";
+pub(crate) const TOOL_LAYER_SET_STYLE_VISIBLE: &str = "layer.set_style_visible";
+pub(crate) const TOOL_SELECT_COLOR_RANGE: &str = "select.color_range";
+pub(crate) const TOOL_SELECT_LUMINOSITY_RANGE: &str = "select.luminosity_range";
+pub(crate) const TOOL_SELECT_FOCUS_AREA: &str = "select.focus_area";
+pub(crate) const TOOL_FILTER_HIGH_PASS: &str = "filter.high_pass";
+pub(crate) const TOOL_FILTER_MOTION_BLUR: &str = "filter.motion_blur";
+pub(crate) const TOOL_FILTER_RADIAL_BLUR: &str = "filter.radial_blur";
+pub(crate) const TOOL_FILTER_DISPLACEMENT_MAP: &str = "filter.displacement_map";
+pub(crate) const TOOL_DEVELOP_FUSED_GRADE: &str = "develop.fused_grade";
+pub(crate) const TOOL_DEVELOP_FILM_EMULATION: &str = "develop.film_emulation";
+pub(crate) const TOOL_DEVELOP_ORTON_GLOW: &str = "develop.orton_glow";
+pub(crate) const TOOL_DEVELOP_TILT_SHIFT_BLUR: &str = "develop.tilt_shift_blur";
+pub(crate) const TOOL_DEVELOP_BW_CHANNEL_MIXER: &str = "develop.bw_channel_mixer";
+pub(crate) const TOOL_FORMATS_ENCODE_DNG: &str = "formats.encode_dng";
+pub(crate) const TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE: &str = "formats.encode_tiff_multipage";
+pub(crate) const TOOL_FORMATS_DECODE_TIFF_MULTIPAGE: &str = "formats.decode_tiff_multipage";
+pub(crate) const TOOL_FORMATS_INSPECT_BIGTIFF: &str = "formats.inspect_bigtiff";
+pub(crate) const TOOL_FORMATS_INSPECT_ISOBMFF: &str = "formats.inspect_isobmff";
+pub(crate) const TOOL_ASTRO_STACK_WITH_REJECTION_MAPS: &str = "astro.stack_with_rejection_maps";
+pub(crate) const TOOL_ASTRO_BLEND_NARROWBAND: &str = "astro.blend_narrowband";
+pub(crate) const TOOL_VIDEO_EXPORT_EDL: &str = "video.export_edl";
+pub(crate) const TOOL_VIDEO_IMPORT_EDL: &str = "video.import_edl";
+pub(crate) const TOOL_VIDEO_EXPORT_FCPXML: &str = "video.export_fcpxml";
+pub(crate) const TOOL_VIDEO_DETECT_SCENE_CUTS: &str = "video.detect_scene_cuts";
+pub(crate) const TOOL_VIDEO_DETECT_SILENCE_REGIONS: &str = "video.detect_silence_regions";
+pub(crate) const TOOL_VIDEO_SPLIT_AT_TIMESTAMPS: &str = "video.split_at_timestamps";
+pub(crate) const TOOL_VIDEO_EXTRACT_FILMSTRIP: &str = "video.extract_filmstrip";
+pub(crate) const TOOL_VIDEO_GENERATE_PROXY: &str = "video.generate_proxy";
+pub(crate) const TOOL_VIDEO_APPLY_LAYOUT_PRESET: &str = "video.apply_layout_preset";
 pub(crate) const SCHEMA_EMPTY_OBJECT: &str =
     r#"{"type":"object","properties":{"session_id":{"type":"string"}}}"#;
 pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
@@ -503,7 +536,7 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
     ),
     (
         "SmartFilterKind",
-        r#"{"oneOf":[{"type":"object","required":["gaussian_blur"],"properties":{"gaussian_blur":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["unsharp_mask"],"properties":{"unsharp_mask":{"type":"object","required":["amount","radius","threshold"],"properties":{"amount":{"type":"number","minimum":0,"maximum":5},"radius":{"type":"number","minimum":0.1,"maximum":256},"threshold":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["high_pass"],"properties":{"high_pass":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0.1,"maximum":256}}}}},{"type":"object","required":["motion_blur"],"properties":{"motion_blur":{"type":"object","required":["angle_deg","distance"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"distance":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["radial_blur"],"properties":{"radial_blur":{"type":"object","required":["center","amount","zoom"],"properties":{"center":{"$ref_schema":"Point2"},"amount":{"type":"number","minimum":0,"maximum":100},"zoom":{"type":"boolean"}}}}},{"type":"object","required":["add_noise"],"properties":{"add_noise":{"type":"object","required":["amount","gaussian","monochromatic","seed"],"properties":{"amount":{"type":"number","minimum":0,"maximum":2},"gaussian":{"type":"boolean"},"monochromatic":{"type":"boolean"},"seed":{"type":"integer","minimum":0}}}}},{"type":"object","required":["median"],"properties":{"median":{"type":"object","required":["radius"],"properties":{"radius":{"type":"integer","minimum":1,"maximum":16}}}}},{"type":"object","required":["emboss"],"properties":{"emboss":{"type":"object","required":["angle_deg","height","amount"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"height":{"type":"integer","minimum":1,"maximum":32},"amount":{"type":"number","minimum":0,"maximum":10}}}}}]}"#,
+        r#"{"oneOf":[{"type":"object","required":["gaussian_blur"],"properties":{"gaussian_blur":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["unsharp_mask"],"properties":{"unsharp_mask":{"type":"object","required":["amount","radius","threshold"],"properties":{"amount":{"type":"number","minimum":0,"maximum":5},"radius":{"type":"number","minimum":0.1,"maximum":256},"threshold":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["high_pass"],"properties":{"high_pass":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0.1,"maximum":256}}}}},{"type":"object","required":["motion_blur"],"properties":{"motion_blur":{"type":"object","required":["angle_deg","distance"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"distance":{"type":"number","minimum":0,"maximum":256}}}}},{"type":"object","required":["radial_blur"],"properties":{"radial_blur":{"type":"object","required":["center","amount","zoom"],"properties":{"center":{"$ref_schema":"Point2"},"amount":{"type":"number","minimum":0,"maximum":100},"zoom":{"type":"boolean"}}}}},{"type":"object","required":["add_noise"],"properties":{"add_noise":{"type":"object","required":["amount","gaussian","monochromatic","seed"],"properties":{"amount":{"type":"number","minimum":0,"maximum":2},"gaussian":{"type":"boolean"},"monochromatic":{"type":"boolean"},"seed":{"type":"integer","minimum":0}}}}},{"type":"object","required":["median"],"properties":{"median":{"type":"object","required":["radius"],"properties":{"radius":{"type":"integer","minimum":1,"maximum":16}}}}},{"type":"object","required":["emboss"],"properties":{"emboss":{"type":"object","required":["angle_deg","height","amount"],"properties":{"angle_deg":{"type":"number","minimum":-360,"maximum":360},"height":{"type":"integer","minimum":1,"maximum":32},"amount":{"type":"number","minimum":0,"maximum":10}}}}},{"type":"object","required":["displacement_map"],"properties":{"displacement_map":{"type":"object","required":["scale_x","scale_y","wrap","map_width","map_height","map_rg"],"properties":{"scale_x":{"type":"number","minimum":-512,"maximum":512},"scale_y":{"type":"number","minimum":-512,"maximum":512},"wrap":{"type":"boolean"},"map_width":{"type":"integer","minimum":1,"maximum":4096},"map_height":{"type":"integer","minimum":1,"maximum":4096},"map_rg":{"type":"array","minItems":1,"items":{"$ref_schema":"Point2"}}}}}}]}"#,
     ),
     (
         "SmartFilter",
@@ -650,6 +683,30 @@ pub(crate) const NESTED_SCHEMAS: &[(&str, &str)] = &[
         r#"{"type":"object","properties":{"eq_low":{"$ref_schema":"EqBand"},"eq_mid":{"$ref_schema":"EqBand"},"eq_high":{"$ref_schema":"EqBand"},"compressor":{"$ref_schema":"CompressorSettings"},"limiter":{"$ref_schema":"LimiterSettings"},"noise_gate":{"$ref_schema":"NoiseGateSettings"},"sidechain":{"$ref_schema":"SidechainDucking"}}}"#,
     ),
     (
+        "FilmStock",
+        r#"{"type":"string","enum":["portra_400","velvia_50","kodachrome_64","cinestill_800t","trix_400","ilford_hp5","Portra400","Velvia50","Kodachrome64","Cinestill800T","TriX400","IlfordHp5","portra400","velvia50","kodachrome64","cinestill800_t","tri_x400"]}"#,
+    ),
+    (
+        "DngEncodeOptions",
+        r#"{"type":"object","properties":{"camera_make":{"type":"string"},"camera_model":{"type":"string"},"software":{"type":"string"},"lens_model":{"type":"string"},"datetime":{"type":"string"},"orientation":{"type":"integer","minimum":1,"maximum":8},"baseline_exposure":{"type":"number","minimum":-10,"maximum":10},"as_shot_neutral":{"$ref_schema":"Rgb3"},"color_matrix_1":{"type":"array","minItems":3,"maxItems":3,"items":{"$ref_schema":"Rgb3"}},"calibration_illuminant_1":{"type":"integer","minimum":0,"maximum":255},"iso":{"type":"integer","minimum":0},"exposure_sec":{"type":"number","minimum":0},"f_number":{"type":"number","minimum":0},"focal_length_mm":{"type":"number","minimum":0},"xmp_xml":{"type":"string"}}}"#,
+    ),
+    (
+        "TiffCompression",
+        r#"{"type":"string","enum":["Uncompressed","PackBits","Deflate"]}"#,
+    ),
+    (
+        "NarrowbandPalette",
+        r#"{"type":"string","enum":["ShoHubble","HooBicolor","Foraxx","HaRgbContinuum"]}"#,
+    ),
+    (
+        "NarrowbandOptions",
+        r#"{"type":"object","properties":{"palette":{"$ref_schema":"NarrowbandPalette"},"ha_weight":{"type":"number","minimum":0,"maximum":5},"oiii_weight":{"type":"number","minimum":0,"maximum":5},"sii_weight":{"type":"number","minimum":0,"maximum":5},"continuum_scale":{"type":"number","minimum":0,"maximum":2},"scnr_amount":{"type":"number","minimum":0,"maximum":1},"preserve_star_color":{"type":"boolean"}}}"#,
+    ),
+    (
+        "SplitLayout",
+        r#"{"type":"string","enum":["SideBySide","TopBottom","Grid2x2","PipBottomRight"]}"#,
+    ),
+    (
         "VideoEffectSpec",
         r#"{"oneOf":[{"type":"object","required":["GaussianBlur"],"properties":{"GaussianBlur":{"type":"object","required":["radius"],"properties":{"radius":{"type":"number","minimum":0,"maximum":128}}}}},{"type":"object","required":["MotionBlur"],"properties":{"MotionBlur":{"type":"object","required":["angle_deg","distance_px","samples"],"properties":{"angle_deg":{"type":"number"},"distance_px":{"type":"number","minimum":0},"samples":{"type":"integer","minimum":2,"maximum":64}}}}},{"type":"object","required":["RadialBlur"],"properties":{"RadialBlur":{"type":"object","required":["center_x","center_y","strength","spin","samples"],"properties":{"center_x":{"type":"number","minimum":0,"maximum":1},"center_y":{"type":"number","minimum":0,"maximum":1},"strength":{"type":"number"},"spin":{"type":"boolean"},"samples":{"type":"integer","minimum":2,"maximum":64}}}}},{"type":"object","required":["Bloom"],"properties":{"Bloom":{"type":"object","required":["threshold","radius","intensity"],"properties":{"threshold":{"type":"number","minimum":0},"radius":{"type":"number","minimum":0},"intensity":{"type":"number","minimum":0}}}}},{"type":"object","required":["Halation"],"properties":{"Halation":{"type":"object","required":["threshold","radius","intensity","warmth"],"properties":{"threshold":{"type":"number","minimum":0},"radius":{"type":"number","minimum":0},"intensity":{"type":"number","minimum":0},"warmth":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["Vignette"],"properties":{"Vignette":{"type":"object","required":["amount","midpoint","feather","roundness"],"properties":{"amount":{"type":"number","minimum":-1,"maximum":1},"midpoint":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":1},"roundness":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["ChromaticAberration"],"properties":{"ChromaticAberration":{"type":"object","required":["strength","radial"],"properties":{"strength":{"type":"number","minimum":-0.5,"maximum":0.5},"radial":{"type":"boolean"}}}}},{"type":"object","required":["LensDistortion"],"properties":{"LensDistortion":{"type":"object","required":["k1","k2","zoom"],"properties":{"k1":{"type":"number"},"k2":{"type":"number"},"zoom":{"type":"number","minimum":0.1,"maximum":10}}}}},{"type":"object","required":["DropShadow"],"properties":{"DropShadow":{"type":"object","required":["offset_x","offset_y","blur_radius","color"],"properties":{"offset_x":{"type":"number"},"offset_y":{"type":"number"},"blur_radius":{"type":"number","minimum":0},"color":{"$ref_schema":"Rgba4"}}}}},{"type":"object","required":["CornerPin"],"properties":{"CornerPin":{"type":"object","required":["top_left","top_right","bottom_right","bottom_left"],"properties":{"top_left":{"$ref_schema":"Point2"},"top_right":{"$ref_schema":"Point2"},"bottom_right":{"$ref_schema":"Point2"},"bottom_left":{"$ref_schema":"Point2"}}}}},{"type":"object","required":["Pixelate"],"properties":{"Pixelate":{"type":"object","required":["size"],"properties":{"size":{"type":"integer","minimum":0,"maximum":256}}}}},{"type":"object","required":["Glitch"],"properties":{"Glitch":{"type":"object","required":["amount"],"properties":{"amount":{"type":"number","minimum":0,"maximum":1}}}}},{"type":"object","required":["Stabilizer"],"properties":{"Stabilizer":{"type":"object","properties":{"smooth_radius":{"type":"integer","minimum":1,"maximum":32},"search_radius":{"type":"integer","minimum":1,"maximum":64},"frame_count":{"type":"integer","minimum":2,"maximum":120},"apply":{"type":"boolean"}}}}}]}"#,
     ),
@@ -693,7 +750,7 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         TOOL_AGENT_PLAN_RECIPE,
         "planner",
         "Deterministically plan a validated, executable pipeline.run step array from structured commercial goals and live session telemetry.",
-        r#"{"type":"object","required":["goal"],"properties":{"session_id":{"type":"string"},"goal":{"type":"string","enum":["portrait_retouch","portrait_studio","landscape_enhance","raw_landscape_hdr","astro_stretch","astro_narrowband","astro_planetary","product_cleanup","product_white_bg","color_grade_cinematic","low_light_denoise","hdr_tone_map","video_social_cut","video_cinema_grade","video_shorts_9x16","batch_web_export","print_soft_proof","focus_macro_stack","social_thumbnails"]},"intensity":{"type":"number","minimum":0,"maximum":2},"target_aspect":{"$ref_schema":"AspectString"},"export_path":{"type":"string"},"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"validate":{"type":"boolean"}}}"#,
+        r#"{"type":"object","required":["goal"],"properties":{"session_id":{"type":"string"},"goal":{"type":"string","enum":["portrait_retouch","portrait_studio","landscape_enhance","raw_landscape_hdr","astro_stretch","astro_narrowband","astro_planetary","product_cleanup","product_white_bg","color_grade_cinematic","low_light_denoise","hdr_tone_map","video_social_cut","video_cinema_grade","video_shorts_9x16","batch_web_export","print_soft_proof","focus_macro_stack","social_thumbnails","film_portra_portrait","astro_sho_narrowband","video_auto_jumpcut","video_grid_2x2","raw_to_dng_archive"]},"intensity":{"type":"number","minimum":0,"maximum":2},"target_aspect":{"$ref_schema":"AspectString"},"export_path":{"type":"string"},"inputs":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"output_dir":{"type":"string","minLength":1},"validate":{"type":"boolean"}}}"#,
     ),
     (
         TOOL_BATCH_RUN,
@@ -1664,8 +1721,8 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
     (
         TOOL_FORMATS_EXPORT_ANIMATION,
         "formats",
-        "Encode ordered photo document layers as an Animated GIF or APNG file.",
-        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"format":{"type":"string","enum":["gif","apng"]},"delay_ms":{"type":"integer","minimum":10,"maximum":60000},"delays_ms":{"type":"array","minItems":1,"items":{"type":"integer","minimum":10,"maximum":60000}},"loop_count":{"type":"integer","minimum":0}}}"#,
+        "Encode ordered photo document layers as an Animated GIF, APNG, or Animated WebP file.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"format":{"type":"string","enum":["gif","apng","webp"]},"delay_ms":{"type":"integer","minimum":10,"maximum":60000},"delays_ms":{"type":"array","minItems":1,"items":{"type":"integer","minimum":10,"maximum":60000}},"loop_count":{"type":"integer","minimum":0}}}"#,
     ),
     (
         TOOL_FORMATS_ENCODE_EXR,
@@ -1882,5 +1939,203 @@ pub(crate) const TOOL_SPECS: &[(&str, &str, &str, &str)] = &[
         "video",
         "Ripple-insert a new video clip onto a track, automatically shifting downstream clips forward to preserve timing.",
         r#"{"type":"object","required":["kind","start_sec","duration_sec"],"properties":{"session_id":{"type":"string"},"track_id":{"type":"integer","minimum":1},"name":{"type":"string"},"kind":{"$ref_schema":"ClipKind"},"start_sec":{"type":"number","minimum":0},"source_in_sec":{"type":"number","minimum":0},"duration_sec":{"type":"number","minimum":0.001}}}"#,
+    ),
+    (
+        TOOL_COMP_SAVE,
+        "layer",
+        "Capture current layer visibility, position, and appearance states into a named Photoshop Layer Comp.",
+        r#"{"type":"object","required":["name"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1},"comment":{"type":"string"},"capture_visibility":{"type":"boolean"},"capture_position":{"type":"boolean"},"capture_appearance":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_COMP_APPLY,
+        "layer",
+        "Restore captured layer visibility, position, and appearance states from a saved named Layer Comp.",
+        r#"{"type":"object","required":["name"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_COMP_REMOVE,
+        "layer",
+        "Delete a named Layer Comp from the photo document.",
+        r#"{"type":"object","required":["name"],"properties":{"session_id":{"type":"string"},"name":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_COMP_LIST,
+        "layer",
+        "List all saved Layer Comps in the photo document along with capture flags and entry counts.",
+        SCHEMA_EMPTY_OBJECT,
+    ),
+    (
+        TOOL_LAYER_SET_STYLE_VISIBLE,
+        "layer",
+        "Toggle non-destructive visibility of the active layer's LayerStyle effects without removing them.",
+        r#"{"type":"object","required":["visible"],"properties":{"session_id":{"type":"string"},"visible":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_SELECT_COLOR_RANGE,
+        "selection",
+        "Select pixels by perceptual OKLab color proximity to target_rgb with smooth fuzziness falloff.",
+        r#"{"type":"object","required":["target_rgb"],"properties":{"session_id":{"type":"string"},"target_rgb":{"$ref_schema":"Rgb3"},"fuzziness":{"type":"number","minimum":0,"maximum":1},"op":{"$ref_schema":"SelectionOp"}}}"#,
+    ),
+    (
+        TOOL_SELECT_LUMINOSITY_RANGE,
+        "selection",
+        "Build a smooth trapezoidal shadow/midtone/highlight luminosity selection mask.",
+        r#"{"type":"object","required":["low_start","low_full","high_full","high_end"],"properties":{"session_id":{"type":"string"},"low_start":{"type":"number","minimum":0,"maximum":1},"low_full":{"type":"number","minimum":0,"maximum":1},"high_full":{"type":"number","minimum":0,"maximum":1},"high_end":{"type":"number","minimum":0,"maximum":1},"op":{"$ref_schema":"SelectionOp"}}}"#,
+    ),
+    (
+        TOOL_SELECT_FOCUS_AREA,
+        "selection",
+        "Select sharp in-focus image regions using multi-scale Laplacian and gradient focus energy.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"threshold":{"type":"number","minimum":0,"maximum":1},"feather":{"type":"number","minimum":0,"maximum":64},"op":{"$ref_schema":"SelectionOp"}}}"#,
+    ),
+    (
+        TOOL_FILTER_HIGH_PASS,
+        "layer",
+        "Apply frequency-separation High Pass detail isolation centered at 0.5 to the active layer.",
+        r#"{"type":"object","required":["radius"],"properties":{"session_id":{"type":"string"},"radius":{"type":"number","minimum":0.1,"maximum":256}}}"#,
+    ),
+    (
+        TOOL_FILTER_MOTION_BLUR,
+        "layer",
+        "Apply oriented directional linear Motion Blur to the active layer.",
+        r#"{"type":"object","required":["angle_deg","distance"],"properties":{"session_id":{"type":"string"},"angle_deg":{"type":"number","minimum":-360,"maximum":360},"distance":{"type":"number","minimum":0,"maximum":256}}}"#,
+    ),
+    (
+        TOOL_FILTER_RADIAL_BLUR,
+        "layer",
+        "Apply spin or zoom Radial Blur around normalized center (cx, cy) on the active layer.",
+        r#"{"type":"object","required":["amount"],"properties":{"session_id":{"type":"string"},"center":{"$ref_schema":"Point2"},"amount":{"type":"number","minimum":0,"maximum":100},"zoom":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_FILTER_DISPLACEMENT_MAP,
+        "layer",
+        "Apply a 2-channel UV Displacement Map warp driven by inline map_rg pixels or another photo session.",
+        r#"{"type":"object","required":["scale_x","scale_y"],"properties":{"session_id":{"type":"string"},"scale_x":{"type":"number","minimum":-512,"maximum":512},"scale_y":{"type":"number","minimum":-512,"maximum":512},"wrap":{"type":"boolean"},"map_session_id":{"type":"string","minLength":1},"map_width":{"type":"integer","minimum":1,"maximum":4096},"map_height":{"type":"integer","minimum":1,"maximum":4096},"map_rg":{"type":"array","minItems":1,"items":{"$ref_schema":"Point2"}}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_FUSED_GRADE,
+        "develop",
+        "Execute single-pass fused 4K development combining Adjustments, CameraCalibration, ParametricCurve, ColorGrade, and optional 1D/3D LUT.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"adjustments":{"$ref_schema":"Adjustments"},"calibration":{"$ref_schema":"CameraCalibration"},"curve":{"$ref_schema":"ParametricCurve"},"grade":{"$ref_schema":"ColorGrade"},"lut_cube":{"type":"string"},"lut_path":{"type":"string","minLength":1},"lut_strength":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_FILM_EMULATION,
+        "develop",
+        "Apply calibrated analog film stock emulation (Portra400, Velvia50, Kodachrome64, Cinestill800T with halation, TriX400, IlfordHp5).",
+        r#"{"type":"object","required":["stock"],"properties":{"session_id":{"type":"string"},"stock":{"$ref_schema":"FilmStock"},"strength":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_ORTON_GLOW,
+        "develop",
+        "Apply dreamy Michael Orton highlight bloom with configurable blur radius, blend strength, and glow contrast.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"radius":{"type":"integer","minimum":1,"maximum":64},"strength":{"type":"number","minimum":0,"maximum":1},"contrast":{"type":"number","minimum":0,"maximum":2}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_TILT_SHIFT_BLUR,
+        "develop",
+        "Apply linear tilt-shift variable depth-of-field miniature blur with optional specular bokeh lift.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"center_y":{"type":"number","minimum":0,"maximum":1},"band_width":{"type":"number","minimum":0,"maximum":1},"transition":{"type":"number","minimum":0.01,"maximum":1},"max_radius":{"type":"integer","minimum":0,"maximum":64},"bokeh_boost":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_DEVELOP_BW_CHANNEL_MIXER,
+        "develop",
+        "Convert the active layer to monochrome using a 6-hue [R,Y,G,C,B,M] luminance filter mixer and optional split-tone tint.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"weights":{"type":"array","minItems":6,"maxItems":6,"items":{"type":"number","minimum":-1,"maximum":1}},"tint_hue":{"type":"number","minimum":0,"maximum":360},"tint_sat":{"type":"number","minimum":0,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_ENCODE_DNG,
+        "formats",
+        "Encode the scene-linear photo composite as a spec-compliant 16-bit Linear Adobe DNG 1.4 archival file.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"options":{"$ref_schema":"DngEncodeOptions"},"inherit_source_metadata":{"type":"boolean"}}}"#,
+    ),
+    (
+        TOOL_FORMATS_ENCODE_TIFF_MULTIPAGE,
+        "formats",
+        "Encode document layers or multiple photo sessions into a parallel multi-page TIFF 6.0 file.",
+        r#"{"type":"object","required":["output_path"],"properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1},"source_session_ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"bit_depth":{"type":"string","enum":["Bits8","Bits16","Float32"]},"compression":{"$ref_schema":"TiffCompression"}}}"#,
+    ),
+    (
+        TOOL_FORMATS_DECODE_TIFF_MULTIPAGE,
+        "formats",
+        "Decode all pages of a multi-page TIFF file into layers of one photo session or separate per-page sessions.",
+        r#"{"type":"object","required":["path"],"properties":{"session_id":{"type":"string"},"path":{"type":"string","minLength":1},"mode":{"type":"string","enum":["layers","sessions"]}}}"#,
+    ),
+    (
+        TOOL_FORMATS_INSPECT_BIGTIFF,
+        "formats",
+        "Inspect a BigTIFF (version 43) 64-bit header and IFD directory chain with zero pixel allocation.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_FORMATS_INSPECT_ISOBMFF,
+        "formats",
+        "Inspect AVIF, HEIC, or HEIF ISOBMFF container boxes (ftyp, ispe, pixi, colr, irot, ICC, Exif, XMP) without decoding bitstreams.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_STACK_WITH_REJECTION_MAPS,
+        "astro",
+        "Register and stack all document layers while atomically returning stacked output plus low and high pixel rejection fraction map sessions.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"options":{"$ref_schema":"StackOptions"},"output_session_id":{"type":"string","minLength":1},"low_rejection_session_id":{"type":"string","minLength":1},"high_rejection_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_ASTRO_BLEND_NARROWBAND,
+        "astro",
+        "Combine narrowband Ha, OIII, SII, and optional broadband RGB channels using ShoHubble, HooBicolor, Foraxx, or HaRgbContinuum palettes.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"ha_session_id":{"type":"string","minLength":1},"oiii_session_id":{"type":"string","minLength":1},"sii_session_id":{"type":"string","minLength":1},"rgb_session_id":{"type":"string","minLength":1},"oiii_layer_index":{"type":"integer","minimum":0},"sii_layer_index":{"type":"integer","minimum":0},"rgb_layer_index":{"type":"integer","minimum":0},"options":{"$ref_schema":"NarrowbandOptions"},"output_session_id":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_EXPORT_EDL,
+        "video",
+        "Export the video timeline as a standard CMX 3600 EDL document and optionally write it to a sandboxed file.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_IMPORT_EDL,
+        "video",
+        "Import a CMX 3600 EDL from inline content or a sandboxed file path into a new multi-track video session.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"content":{"type":"string"},"path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_EXPORT_FCPXML,
+        "video",
+        "Export the video timeline as Final Cut Pro FCPXML 1.10 and optionally write it to a sandboxed file.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"output_path":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_DETECT_SCENE_CUTS,
+        "video",
+        "Detect hard editorial scene cuts across an open video timeline or sandboxed video file using histogram and spatial-grid signatures.",
+        r#"{"type":"object","properties":{"session_id":{"type":"string"},"path":{"type":"string","minLength":1},"start_sec":{"type":"number","minimum":0},"end_sec":{"type":"number","minimum":0.01},"sample_fps":{"type":"number","minimum":0.2,"maximum":60},"max_frames":{"type":"integer","minimum":2,"maximum":600},"threshold":{"type":"number","minimum":0.01,"maximum":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_DETECT_SILENCE_REGIONS,
+        "video",
+        "Detect contiguous audio silence spans (start_sec, end_sec) for automated jump-cut editing from PCM samples or a sandboxed media file.",
+        r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"pcm_samples":{"type":"array","minItems":1,"items":{"type":"number"}},"sample_rate":{"type":"integer","minimum":1,"maximum":384000},"channels":{"type":"integer","minimum":1,"maximum":16},"threshold_db":{"type":"number","minimum":-140,"maximum":0},"min_duration_sec":{"type":"number","minimum":0},"bucket_count":{"type":"integer","minimum":16,"maximum":16384}}}"#,
+    ),
+    (
+        TOOL_VIDEO_SPLIT_AT_TIMESTAMPS,
+        "video",
+        "Split a video clip atomically across an array of timeline cut timestamps in one undoable step.",
+        r#"{"type":"object","required":["clip_id","timestamps"],"properties":{"session_id":{"type":"string"},"clip_id":{"type":"integer","minimum":1},"timestamps":{"type":"array","minItems":1,"items":{"type":"number","minimum":0}}}}"#,
+    ),
+    (
+        TOOL_VIDEO_EXTRACT_FILMSTRIP,
+        "video",
+        "Extract evenly distributed timeline filmstrip thumbnails from a sandboxed video file in a single fast FFmpeg pipe pass.",
+        r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1},"count":{"type":"integer","minimum":1,"maximum":256},"thumb_width":{"type":"integer","minimum":16,"maximum":1920},"thumb_height":{"type":"integer","minimum":16,"maximum":1080},"include_base64":{"type":"boolean"},"format":{"type":"string","enum":["png","jpeg"]},"output_dir":{"type":"string","minLength":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_GENERATE_PROXY,
+        "video",
+        "Generate an ultrafast downscaled H.264 editing proxy video file preserving aspect ratio and optionally attach it to a timeline clip.",
+        r#"{"type":"object","required":["input_path","output_path"],"properties":{"session_id":{"type":"string"},"input_path":{"type":"string","minLength":1},"output_path":{"type":"string","minLength":1},"max_width":{"type":"integer","minimum":64,"maximum":1920},"attach_clip_id":{"type":"integer","minimum":1}}}"#,
+    ),
+    (
+        TOOL_VIDEO_APPLY_LAYOUT_PRESET,
+        "video",
+        "Apply a commercial split-screen or Picture-in-Picture layout preset (SideBySide, TopBottom, Grid2x2, PipBottomRight) atomically across clips.",
+        r#"{"type":"object","required":["clip_ids","layout"],"properties":{"session_id":{"type":"string"},"clip_ids":{"type":"array","minItems":1,"items":{"type":"integer","minimum":1}},"layout":{"$ref_schema":"SplitLayout"}}}"#,
     ),
 ];

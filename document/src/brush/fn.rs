@@ -472,52 +472,22 @@ pub(crate) fn apply_flood_fill(
             && (cp[2] - seed_px[2]).abs() <= tolerance
             && (cp[3] - seed_px[3]).abs() <= tolerance
     };
-    let mut mask: Vec<u8> = vec![0; w_usize * h_usize];
-    if contiguous {
-        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-        let sx: usize = seed.0 as usize;
-        let sy: usize = seed.1 as usize;
-        mask[sy * w_usize + sx] = 1;
-        queue.push_back((sx, sy));
-        while let Some((x, y)) = queue.pop_front() {
-            if x > 0 {
-                let ni: usize = y * w_usize + x - 1;
-                if mask[ni] == 0 && matches_seed(src_px[ni]) {
-                    mask[ni] = 1;
-                    queue.push_back((x - 1, y));
-                }
-            }
-            if x + 1 < w_usize {
-                let ni: usize = y * w_usize + x + 1;
-                if mask[ni] == 0 && matches_seed(src_px[ni]) {
-                    mask[ni] = 1;
-                    queue.push_back((x + 1, y));
-                }
-            }
-            if y > 0 {
-                let ni: usize = (y - 1) * w_usize + x;
-                if mask[ni] == 0 && matches_seed(src_px[ni]) {
-                    mask[ni] = 1;
-                    queue.push_back((x, y - 1));
-                }
-            }
-            if y + 1 < h_usize {
-                let ni: usize = (y + 1) * w_usize + x;
-                if mask[ni] == 0 && matches_seed(src_px[ni]) {
-                    mask[ni] = 1;
-                    queue.push_back((x, y + 1));
-                }
-            }
-        }
+    let matches: Vec<bool> = src_px
+        .par_iter()
+        .map(|&px: &[f32; 4]| matches_seed(px))
+        .collect();
+    let mask: Vec<bool> = if contiguous {
+        ImageMath::flood_fill_mask(
+            &matches,
+            w_usize,
+            h_usize,
+            seed.0 as usize,
+            seed.1 as usize,
+            false,
+        )?
     } else {
-        mask.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, slot): (usize, &mut u8)| {
-                if matches_seed(src_px[i]) {
-                    *slot = 1;
-                }
-            });
-    }
+        matches
+    };
     let selection: Option<Arc<[f32]>> = state.get_selection_arc();
     let lock_alpha: bool = state.get_layers()[active].get_lock_alpha();
     let mode: BlendMode = blend.to_core_mode();
@@ -531,7 +501,7 @@ pub(crate) fn apply_flood_fill(
             let row_off: usize = y * w_usize;
             for (x, px) in row.iter_mut().enumerate() {
                 let idx: usize = row_off + x;
-                if mask[idx] == 0 {
+                if !mask[idx] {
                     continue;
                 }
                 let sel: f32 = selection.as_ref().map_or(1.0, |s: &Arc<[f32]>| s[idx]);

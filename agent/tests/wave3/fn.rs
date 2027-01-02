@@ -469,7 +469,7 @@ fn wave3_mcp_2025_completions_tool_annotations_and_openapi_3_1() {
     let tools: &Vec<Value> = list_json["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 204);
+    assert_eq!(tools.len(), 237);
     for t in tools {
         let ann: &Value = &t["annotations"];
         assert!(
@@ -656,7 +656,7 @@ fn wave3_mcp_2025_completions_tool_annotations_and_openapi_3_1() {
     assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
     assert_eq!(spec["info"]["title"].as_str(), Some("Darkroom Studio API"));
     let paths: &Map<String, Value> = spec["paths"].as_object().expect("openapi paths");
-    assert_eq!(paths.len(), 204);
+    assert_eq!(paths.len(), 237);
     assert!(
         paths["/tools/macro.play"]["post"]["requestBody"]["content"]["application/json"]["schema"]
             .is_object()

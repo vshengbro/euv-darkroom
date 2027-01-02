@@ -581,6 +581,36 @@ impl Develop {
                 },
             );
         let valid_depth: Option<&[f32]> = depth_map.filter(|d: &&[f32]| d.len() == n);
+        if valid_depth.is_none() && r_max >= BOKEH_FFT_MIN_RADIUS && wu.min(hu) >= 16 {
+            let (has_non_unit_w, max_val): (bool, f32) = src_rgb
+                .par_iter()
+                .zip(spec_w.par_iter())
+                .fold(
+                    || (false, 0.0_f32),
+                    |(non_unit, peak): (bool, f32), (rgb, &sw): (&[f32; 3], &f32)| {
+                        let p: f32 = rgb[0].max(rgb[1]).max(rgb[2]);
+                        let nu: bool = non_unit || (sw - 1.0).abs() > 1.0e-5;
+                        (nu, peak.max(p))
+                    },
+                )
+                .reduce(
+                    || (false, 0.0_f32),
+                    |(nu0, p0): (bool, f32), (nu1, p1): (bool, f32)| (nu0 || nu1, p0.max(p1)),
+                );
+            if max_val <= BOKEH_FFT_MAX_CHANNEL
+                && bokeh_should_use_fft(wu, hu, r_max, has_non_unit_w)
+                && let Some(fft_raw) = lens_blur_bokeh_fft(
+                    pixels,
+                    &src_rgb,
+                    &spec_w,
+                    (wu, hu),
+                    (r_max, blade_count),
+                    has_non_unit_w,
+                )
+            {
+                return Rgba32FImage::from_raw(w, h, fft_raw).unwrap_or_else(|| image.clone());
+            }
+        }
         let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
         if let Some(depth_slice) = valid_depth {
             let max_dist: f32 = focus.max(1.0 - focus).max(1.0e-3);
@@ -860,6 +890,140 @@ impl Develop {
                     dst[0] = finite_nonnegative(out_r);
                     dst[1] = finite_nonnegative(out_g);
                     dst[2] = finite_nonnegative(out_b);
+                }
+            },
+        );
+        Rgba32FImage::from_raw(w, h, dst_raw).unwrap_or_else(|| image.clone())
+    }
+
+    /// Apply CaptureOne-style perceptual OKLCh skin-tone uniformity pulling uneven portrait skin hues, chroma, and lightness smoothly toward a target skin swatch while leaving non-skin colors untouched.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `[f32; 3]` - Reference skin swatch in linear sRGB.
+    /// - `f32` - Hue uniformity pull strength in `0..=1`.
+    /// - `f32` - Chroma uniformity pull strength in `0..=1`.
+    /// - `f32` - Lightness uniformity pull strength in `0..=1`.
+    /// - `f32` - Hue selection tolerance half-width in degrees (`5..=60`).
+    ///
+    /// # Returns
+    ///
+    /// - `Rgba32FImage` - Skin-uniformized linear RGBA32F image preserving alpha and non-skin pixels with strictly finite outputs.
+    pub fn uniform_skin_tones(
+        image: &Rgba32FImage,
+        target_rgb: [f32; 3],
+        hue_uniformity: f32,
+        chroma_uniformity: f32,
+        lightness_uniformity: f32,
+        tolerance: f32,
+    ) -> Rgba32FImage {
+        let (w, h): (u32, u32) = image.dimensions();
+        if w == 0 || h == 0 {
+            return image.clone();
+        }
+        let hue_u: f32 = if hue_uniformity.is_finite() {
+            hue_uniformity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let chroma_u: f32 = if chroma_uniformity.is_finite() {
+            chroma_uniformity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let luma_u: f32 = if lightness_uniformity.is_finite() {
+            lightness_uniformity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tol: f32 = if tolerance.is_finite() {
+            tolerance.clamp(SKIN_UNIFORM_MIN_TOL, SKIN_UNIFORM_MAX_TOL)
+        } else {
+            SKIN_UNIFORM_DEFAULT_TOL
+        };
+        let clean_target: [f32; 3] = [
+            finite_nonnegative(target_rgb[0]).min(SKIN_UNIFORM_HDR_LIMIT),
+            finite_nonnegative(target_rgb[1]).min(SKIN_UNIFORM_HDR_LIMIT),
+            finite_nonnegative(target_rgb[2]).min(SKIN_UNIFORM_HDR_LIMIT),
+        ];
+        let target_lch: [f32; 3] = ColorMath::linear_to_oklch(clean_target);
+        let inert: bool = (hue_u <= 1.0e-5 && chroma_u <= 1.0e-5 && luma_u <= 1.0e-5)
+            || !target_lch[0].is_finite()
+            || !target_lch[1].is_finite()
+            || !target_lch[2].is_finite()
+            || target_lch[0] <= 1.0e-4
+            || target_lch[1] <= 1.0e-4;
+        if inert {
+            let mut clean: Rgba32FImage = image.clone();
+            sanitize_image_all_nonfinite(&mut clean);
+            return clean;
+        }
+        let n: usize = w as usize * h as usize;
+        let src_px: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..n];
+        let mut dst_raw: Vec<f32> = vec![0.0; n * 4];
+        dst_raw.par_chunks_mut(4096 * 4).enumerate().for_each(
+            |(chunk_idx, dst_chunk): (usize, &mut [f32])| {
+                let base: usize = chunk_idx * 4096;
+                let dst_px: &mut [[f32; 4]] = dst_chunk.as_chunks_mut::<4>().0;
+                let len: usize = dst_px.len();
+                let mut rgb_in: Vec<[f32; 3]> = vec![[0.0; 3]; len];
+                let mut lch_buf: Vec<[f32; 3]> = vec![[0.0; 3]; len];
+                let mut eligible: Vec<u8> = vec![0; len];
+                let mut any_eligible: bool = false;
+                for i in 0..len {
+                    let px: [f32; 4] = src_px[base + i];
+                    let alpha: f32 = sanitize_finite(px[3]);
+                    let r: f32 = sanitize_finite(px[0]);
+                    let g: f32 = sanitize_finite(px[1]);
+                    let b: f32 = sanitize_finite(px[2]);
+                    dst_px[i] = [r, g, b, alpha];
+                    if alpha > 0.0
+                        && r >= 0.0
+                        && g >= 0.0
+                        && b >= 0.0
+                        && r.max(g).max(b) <= SKIN_UNIFORM_HDR_LIMIT
+                    {
+                        rgb_in[i] = [r, g, b];
+                        eligible[i] = 1;
+                        any_eligible = true;
+                    }
+                }
+                if !any_eligible {
+                    return;
+                }
+                ColorMath::linear_to_oklch_batch(&rgb_in, &mut lch_buf);
+                let mut modified: Vec<u8> = vec![0; len];
+                let mut any_modified: bool = false;
+                for i in 0..len {
+                    if eligible[i] == 0 {
+                        continue;
+                    }
+                    let lch: [f32; 3] = lch_buf[i];
+                    let (w_skin, dh): (f32, f32) = skin_uniform_weight(lch, target_lch, tol);
+                    if w_skin <= 1.0e-6 {
+                        continue;
+                    }
+                    let h_out: f32 = (lch[2] + dh * (hue_u * w_skin)).rem_euclid(360.0);
+                    let c_out: f32 =
+                        (lch[1] + (target_lch[1] - lch[1]) * (chroma_u * w_skin)).max(0.0);
+                    let l_out: f32 =
+                        (lch[0] + (target_lch[0] - lch[0]) * (luma_u * w_skin)).clamp(0.0, 1.0);
+                    lch_buf[i] = [l_out, c_out, h_out];
+                    modified[i] = 1;
+                    any_modified = true;
+                }
+                if !any_modified {
+                    return;
+                }
+                ColorMath::oklch_to_linear_batch(&lch_buf, &mut rgb_in);
+                for i in 0..len {
+                    if modified[i] != 0 {
+                        let out_rgb: [f32; 3] = rgb_in[i];
+                        dst_px[i][0] = finite_nonnegative(out_rgb[0]);
+                        dst_px[i][1] = finite_nonnegative(out_rgb[1]);
+                        dst_px[i][2] = finite_nonnegative(out_rgb[2]);
+                    }
                 }
             },
         );

@@ -1395,13 +1395,22 @@ pub(crate) fn compute_layer_style_halos(
 ) -> CachedStyleHalos {
     let eff_alpha: Arc<[f32]> = Arc::from(alpha);
     let mut bytes: usize = eff_alpha.len() * 4;
+    let binary_level: Option<f32> = binary_alpha_level(alpha);
     let drop_shadow: Option<Arc<[f32]>> = style.get_drop_shadow().map(|shadow: DropShadowStyle| {
         let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(alpha, dims, shadow.get_blur_radius()));
         bytes = bytes.saturating_add(plane.len() * 4);
         plane
     });
     let outer_glow: Option<Arc<[f32]>> = style.get_outer_glow().map(|glow: GlowStyle| {
-        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(alpha, dims, glow.get_blur_radius()));
+        let r: u32 = glow.get_blur_radius();
+        let raw: Vec<f32> = if let Some(level) = binary_level
+            && r > 0
+        {
+            edt_outer_glow_plane(alpha, dims, r, level)
+        } else {
+            blur_alpha_plane(alpha, dims, r)
+        };
+        let plane: Arc<[f32]> = Arc::from(raw);
         bytes = bytes.saturating_add(plane.len() * 4);
         plane
     });
@@ -1464,22 +1473,33 @@ pub(crate) fn compute_layer_style_halos(
         plane
     });
     let inner_glow: Option<Arc<[f32]>> = style.get_inner_glow().map(|glow: InnerGlowStyle| {
-        let source_plane: Vec<f32> = if glow.get_source_center() {
-            alpha.to_vec()
+        let r: u32 = glow.get_blur_radius();
+        let raw: Vec<f32> = if let Some(level) = binary_level
+            && r > 0
+        {
+            edt_inner_glow_plane(alpha, dims, r, glow.get_source_center(), level)
         } else {
-            alpha.par_iter().map(|&a: &f32| 1.0 - a).collect()
+            let source_plane: Vec<f32> = if glow.get_source_center() {
+                alpha.to_vec()
+            } else {
+                alpha.par_iter().map(|&a: &f32| 1.0 - a).collect()
+            };
+            blur_alpha_plane(&source_plane, dims, r)
         };
-        let plane: Arc<[f32]> = Arc::from(blur_alpha_plane(
-            &source_plane,
-            dims,
-            glow.get_blur_radius(),
-        ));
+        let plane: Arc<[f32]> = Arc::from(raw);
         bytes = bytes.saturating_add(plane.len() * 4);
         plane
     });
     let bevel_height: Option<Arc<[f32]>> =
         style.get_bevel_emboss().map(|bevel: BevelEmbossStyle| {
-            let h1: Vec<f32> = blur_alpha_plane(alpha, dims, bevel.get_size());
+            let size: u32 = bevel.get_size();
+            let h1: Vec<f32> = if let Some(level) = binary_level
+                && size > 0
+            {
+                edt_bevel_height_plane(alpha, dims, size, bevel.get_inner(), level)
+            } else {
+                blur_alpha_plane(alpha, dims, size)
+            };
             let height_map: Vec<f32> = if bevel.get_soften() > 0 {
                 blur_alpha_plane(&h1, dims, bevel.get_soften())
             } else {
@@ -1966,7 +1986,159 @@ pub(crate) fn render_layer_style_interior_halos(
     }
 }
 
-/// Dilate an alpha plane by any stroke radius in `1..=64` via chained circular expansions.
+/// Checks whether an alpha plane contains at most one distinct positive level (`{0.0, level}`).
+///
+/// # Arguments
+///
+/// - `&[f32]` - Row-major alpha plane.
+///
+/// # Returns
+///
+/// - `Option<f32>` - `Some(0.0)` when empty, `Some(level)` when two-level binary, or `None` when multi-level soft.
+fn binary_alpha_level(alpha: &[f32]) -> Option<f32> {
+    let mut level: Option<f32> = None;
+    for &v in alpha {
+        if v == 0.0 {
+            continue;
+        }
+        match level {
+            None => level = Some(v),
+            Some(prev) if v == prev => {}
+            Some(_) => return None,
+        }
+    }
+    Some(level.unwrap_or(0.0))
+}
+
+/// Computes an O(N) smooth exterior glow distance field from a two-level silhouette via 2D EDT.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Two-level input alpha plane.
+/// - `(u32, u32)` - Plane `(width, height)`.
+/// - `u32` - Positive glow radius in pixels.
+/// - `f32` - Constant foreground alpha level.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Smoothly decaying exterior glow field in `0..=level`.
+fn edt_outer_glow_plane(alpha: &[f32], dims: (u32, u32), radius: u32, level: f32) -> Vec<f32> {
+    let w: usize = dims.0 as usize;
+    let h: usize = dims.1 as usize;
+    if level <= 0.0 || w == 0 || h == 0 {
+        return vec![0.0; alpha.len()];
+    }
+    let fg: Vec<bool> = alpha.par_iter().map(|&v: &f32| v > 0.0).collect();
+    let Ok(dt2) = ImageMath::distance_transform_2d(&fg, w, h) else {
+        return blur_alpha_plane(alpha, dims, radius);
+    };
+    let r_eff: f32 = radius as f32 + 0.5;
+    let r_eff2: f32 = r_eff * r_eff;
+    let inv_r: f32 = 1.0 / r_eff;
+    dt2.into_par_iter()
+        .map(|d2: f32| {
+            if d2 >= r_eff2 {
+                0.0
+            } else {
+                let t: f32 = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
+                level * t * t * (3.0 - 2.0 * t)
+            }
+        })
+        .collect()
+}
+
+/// Computes an O(N) smooth interior glow distance field from a two-level silhouette via 2D EDT.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Two-level input alpha plane.
+/// - `(u32, u32)` - Plane `(width, height)`.
+/// - `u32` - Positive glow radius in pixels.
+/// - `bool` - Glow from interior center when `true`, or inward from boundary edges when `false`.
+/// - `f32` - Constant foreground alpha level.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Smoothly decaying interior glow field in `0..=level`.
+fn edt_inner_glow_plane(
+    alpha: &[f32],
+    dims: (u32, u32),
+    radius: u32,
+    source_center: bool,
+    level: f32,
+) -> Vec<f32> {
+    let w: usize = dims.0 as usize;
+    let h: usize = dims.1 as usize;
+    if level <= 0.0 || w == 0 || h == 0 {
+        return vec![0.0; alpha.len()];
+    }
+    let bg: Vec<bool> = alpha.par_iter().map(|&v: &f32| v <= 0.0).collect();
+    let Ok(dt2) = ImageMath::distance_transform_2d(&bg, w, h) else {
+        let source_plane: Vec<f32> = if source_center {
+            alpha.to_vec()
+        } else {
+            alpha.par_iter().map(|&a: &f32| 1.0 - a).collect()
+        };
+        return blur_alpha_plane(&source_plane, dims, radius);
+    };
+    let r_eff: f32 = radius as f32 + 0.5;
+    let inv_r: f32 = 1.0 / r_eff;
+    dt2.into_par_iter()
+        .map(|d2: f32| {
+            let d: f32 = d2.sqrt();
+            let t: f32 = if source_center {
+                (d * inv_r).clamp(0.0, 1.0)
+            } else {
+                (1.0 - (d - 0.5).max(0.0) * inv_r).clamp(0.0, 1.0)
+            };
+            level * t * t * (3.0 - 2.0 * t)
+        })
+        .collect()
+}
+
+/// Computes an O(N) Euclidean bevel elevation ramp from a two-level silhouette via 2D EDT.
+///
+/// # Arguments
+///
+/// - `&[f32]` - Two-level input alpha plane.
+/// - `(u32, u32)` - Plane `(width, height)`.
+/// - `u32` - Positive bevel slope size in pixels.
+/// - `bool` - Inner bevel when `true`, outer bevel when `false`.
+/// - `f32` - Constant foreground alpha level.
+///
+/// # Returns
+///
+/// - `Vec<f32>` - Normalized bevel height map in `0..=level`.
+fn edt_bevel_height_plane(
+    alpha: &[f32],
+    dims: (u32, u32),
+    size: u32,
+    inner: bool,
+    level: f32,
+) -> Vec<f32> {
+    let w: usize = dims.0 as usize;
+    let h: usize = dims.1 as usize;
+    if level <= 0.0 || w == 0 || h == 0 {
+        return vec![0.0; alpha.len()];
+    }
+    let mask: Vec<bool> = alpha
+        .par_iter()
+        .map(|&v: &f32| if inner { v <= 0.0 } else { v > 0.0 })
+        .collect();
+    let Ok(dt2) = ImageMath::distance_transform_2d(&mask, w, h) else {
+        return blur_alpha_plane(alpha, dims, size);
+    };
+    let inv_s: f32 = 1.0 / (size as f32 + 0.5);
+    dt2.into_par_iter()
+        .map(|d2: f32| {
+            let ramp: f32 = (d2.sqrt() * inv_s).clamp(0.0, 1.0);
+            let h_val: f32 = if inner { ramp } else { 1.0 - ramp };
+            level * h_val
+        })
+        .collect()
+}
+
+/// Dilate an alpha plane by any stroke radius in `1..=64` via O(N) 2D EDT or chained circular expansions.
 ///
 /// # Arguments
 ///
@@ -1978,7 +2150,23 @@ pub(crate) fn render_layer_style_interior_halos(
 ///
 /// - `Option<Vec<f32>>` - Dilated alpha plane when expansion succeeds.
 fn dilate_alpha_radius(alpha: &[f32], dims: (u32, u32), radius: u32) -> Option<Vec<f32>> {
-    let mut remaining: u32 = radius.clamp(1, MAX_STYLE_STROKE);
+    let clamped: u32 = radius.clamp(1, MAX_STYLE_STROKE);
+    if let Some(level) = binary_alpha_level(alpha) {
+        if level <= 0.0 {
+            return None;
+        }
+        let mask: Vec<bool> = alpha.par_iter().map(|&v: &f32| v > 0.0).collect();
+        let out_mask: Vec<bool> =
+            ImageMath::dilate_disk_mask(&mask, dims.0 as usize, dims.1 as usize, clamped as f32)
+                .ok()?;
+        return Some(
+            out_mask
+                .into_par_iter()
+                .map(|v: bool| if v { level } else { 0.0 })
+                .collect(),
+        );
+    }
+    let mut remaining: u32 = clamped;
     let mut current: Vec<f32> = alpha.to_vec();
     while remaining > 0 {
         let step: u32 = remaining.min(32);
@@ -1995,7 +2183,7 @@ fn dilate_alpha_radius(alpha: &[f32], dims: (u32, u32), radius: u32) -> Option<V
     Some(current)
 }
 
-/// Erode an alpha plane by any stroke radius in `1..=64`, returning an all-zero plane if completely eroded.
+/// Erode an alpha plane by any stroke radius in `1..=64` via O(N) 2D EDT or chained circular contractions.
 ///
 /// # Arguments
 ///
@@ -2007,7 +2195,22 @@ fn dilate_alpha_radius(alpha: &[f32], dims: (u32, u32), radius: u32) -> Option<V
 ///
 /// - `Vec<f32>` - Eroded alpha plane.
 fn erode_alpha_radius(alpha: &[f32], dims: (u32, u32), radius: u32) -> Vec<f32> {
-    let mut remaining: u32 = radius.clamp(1, MAX_STYLE_STROKE);
+    let clamped: u32 = radius.clamp(1, MAX_STYLE_STROKE);
+    if let Some(level) = binary_alpha_level(alpha) {
+        if level <= 0.0 {
+            return vec![0.0; alpha.len()];
+        }
+        let mask: Vec<bool> = alpha.par_iter().map(|&v: &f32| v > 0.0).collect();
+        if let Ok(out_mask) =
+            ImageMath::erode_disk_mask(&mask, dims.0 as usize, dims.1 as usize, clamped as f32)
+        {
+            return out_mask
+                .into_par_iter()
+                .map(|v: bool| if v { level } else { 0.0 })
+                .collect();
+        }
+    }
+    let mut remaining: u32 = clamped;
     let mut current: Vec<f32> = alpha.to_vec();
     while remaining > 0 {
         let step: u32 = remaining.min(32);

@@ -761,6 +761,51 @@ impl AgentEngine {
         Ok(())
     }
 
+    /// Validates sandbox session-count and memory budgets atomically for attaching multiple sessions at once.
+    ///
+    /// # Arguments
+    /// - `&[(&str, usize)]` - Pairs of `(session_id, estimated_bytes)` to be created or replaced.
+    ///
+    /// # Returns
+    /// `Result<(), String>` - `Ok(())` when the combined batch fits within sandbox limits.
+    pub(crate) fn check_multi_session_budget(&self, items: &[(&str, usize)]) -> Result<(), String> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut new_count: usize = 0;
+        let mut replaced_bytes: usize = 0;
+        let mut added_bytes: usize = 0;
+        for &(sid, new_bytes) in items {
+            added_bytes = added_bytes.saturating_add(new_bytes);
+            if seen.insert(sid) {
+                match self.get_sessions().get(sid) {
+                    Some(entry) => {
+                        replaced_bytes = replaced_bytes
+                            .saturating_add(sandbox::estimate_payload_bytes(entry.get_payload()));
+                    }
+                    None => {
+                        new_count += 1;
+                    }
+                }
+            }
+        }
+        let max_sessions: usize = self.get_sandbox().get_max_sessions();
+        if self.get_sessions().len().saturating_add(new_count) > max_sessions {
+            return Err(format!(
+                "{ERR_BUDGET_SESSIONS} (max_sessions={max_sessions})"
+            ));
+        }
+        let projected: usize = self
+            .estimated_memory_bytes()
+            .saturating_sub(replaced_bytes)
+            .saturating_add(added_bytes);
+        let max_mem: usize = self.get_sandbox().get_max_memory_bytes();
+        if projected > max_mem {
+            return Err(format!(
+                "{ERR_BUDGET_MEMORY} (projected={projected}, max_memory_bytes={max_mem})"
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates that adding `extra_bytes` of pixel buffers stays within `max_memory_bytes`.
     ///
     /// # Arguments

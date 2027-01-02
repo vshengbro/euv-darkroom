@@ -145,4 +145,15 @@ pub enum VideoEffect {
         /// Linear RGB optical streak color tint (e.g. `[0.25, 0.55, 1.0]` cinema blue).
         tint: [f32; 3],
     },
+    /// DaVinci-style real-time edge-preserving bilateral-grid skin beauty smoother and portrait denoiser.
+    SkinBeautyDenoise {
+        /// Smoothing blend strength in `0.0..=1.0`.
+        strength: f32,
+        /// Bilateral spatial smoothing radius in pixels (`1.0..=32.0`).
+        spatial_sigma: f32,
+        /// Bilateral edge-preservation range threshold (`0.01..=0.5`).
+        range_sigma: f32,
+        /// Skin-tone selectivity in `0.0..=1.0` (`0.0` = full-frame bilateral denoise, `1.0` = skin hues only).
+        skin_protect: f32,
+    },
 }

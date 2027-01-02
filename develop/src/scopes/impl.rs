@@ -970,4 +970,90 @@ impl Develop {
         ];
         Some(ColorSample::from_linear(avg))
     }
+
+    /// Compute a log-normalized CIE 1931 `(x, y)` chromaticity gamut density grid (`x in [0.0, 0.8]`, `y in [0.0, 0.9]`, row `0` = top `y = 0.9`) using `ColorMath::cie_1931_xy_slice`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Rgba32FImage` - Linear RGBA32F input image.
+    /// - `usize` - Square gamut grid side length (`32..=256`).
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<f32>` - Row-major `size * size` log-normalized density values in `[0.0, 1.0]`.
+    pub fn compute_cie_1931_gamut_grid(image: &Rgba32FImage, grid_size: usize) -> Vec<f32> {
+        let size: usize = grid_size.clamp(MIN_VECTOR_SIZE, MAX_VECTOR_SIZE);
+        let grid_len: usize = size * size;
+        let (w, h): (u32, u32) = image.dimensions();
+        let total_px: usize = w as usize * h as usize;
+        if total_px == 0 {
+            return vec![0.0; grid_len];
+        }
+        let pixels: &[[f32; 4]] = &image.as_raw().as_chunks::<4>().0[..total_px];
+        let max_idx: f32 = (size - 1) as f32;
+        let scale_x: f32 = max_idx / CIE_XY_MAX_X;
+        let scale_y: f32 = max_idx / CIE_XY_MAX_Y;
+        let counts: Vec<u32> = pixels
+            .par_chunks(CIE_XY_CHUNK_LEN)
+            .fold(
+                || {
+                    (
+                        vec![0_u32; grid_len],
+                        Vec::<[f32; 3]>::with_capacity(CIE_XY_CHUNK_LEN),
+                        vec![[0.0_f32; 2]; CIE_XY_CHUNK_LEN],
+                    )
+                },
+                |(mut local, mut rgb_buf, mut xy_buf): (Vec<u32>, Vec<[f32; 3]>, Vec<[f32; 2]>),
+                 chunk: &[[f32; 4]]| {
+                    rgb_buf.clear();
+                    for px in chunk {
+                        if !px[3].is_finite()
+                            || px[3] <= 0.0
+                            || !px[0].is_finite()
+                            || !px[1].is_finite()
+                            || !px[2].is_finite()
+                        {
+                            continue;
+                        }
+                        let r: f32 = px[0].max(0.0);
+                        let g: f32 = px[1].max(0.0);
+                        let b: f32 = px[2].max(0.0);
+                        let peak: f32 = r.max(g).max(b);
+                        if peak <= 1.0e-7 {
+                            continue;
+                        }
+                        if peak > CIE_XY_HDR_SCALE_LIMIT {
+                            let inv: f32 = 1.0 / peak;
+                            rgb_buf.push([r * inv, g * inv, b * inv]);
+                        } else {
+                            rgb_buf.push([r, g, b]);
+                        }
+                    }
+                    let count: usize = rgb_buf.len();
+                    if count > 0 {
+                        ColorMath::cie_1931_xy_slice(&rgb_buf[..count], &mut xy_buf[..count]);
+                        for &[cx, cy] in &xy_buf[..count] {
+                            if cx.is_finite() && cy.is_finite() {
+                                let gx: usize = (cx * scale_x + 0.5).clamp(0.0, max_idx) as usize;
+                                let gy: usize =
+                                    (max_idx - cy * scale_y + 0.5).clamp(0.0, max_idx) as usize;
+                                local[gy * size + gx] += 1;
+                            }
+                        }
+                    }
+                    (local, rgb_buf, xy_buf)
+                },
+            )
+            .map(|(local, _, _): (Vec<u32>, Vec<[f32; 3]>, Vec<[f32; 2]>)| local)
+            .reduce(
+                || vec![0_u32; grid_len],
+                |mut a: Vec<u32>, b: Vec<u32>| {
+                    for (da, &sb) in a.iter_mut().zip(b.iter()) {
+                        *da += sb;
+                    }
+                    a
+                },
+            );
+        normalize_scope_grid(&counts)
+    }
 }
