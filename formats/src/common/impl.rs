@@ -11,10 +11,27 @@ impl Default for ExportOptions {
             jpeg_quality: JPEG_QUALITY,
             webp_quality: WEBP_QUALITY_DEFAULT,
             bit_depth: ExportBitDepth::Bits16,
+            png_speed: PngSpeed::Default,
             flatten_alpha: true,
             matte_rgb: [0.0, 0.0, 0.0],
             color_space: WorkingColorSpace::LinearSrgb,
+            xmp_xml: String::new(),
         }
+    }
+}
+
+/// Inherent implementation of [`ExportOptions`].
+impl ExportOptions {
+    /// Attach an [`XmpSidecar`] serialized as UTF-8 RDF/XML for PNG `iTXt` or JPEG `APP1` embedding.
+    ///
+    /// # Arguments
+    /// - `&XmpSidecar` - Structured XMP metadata sidecar to embed.
+    ///
+    /// # Returns
+    /// `Self` - Updated export options with embedded XMP packet.
+    pub fn with_xmp_sidecar(mut self, sidecar: &XmpSidecar) -> Self {
+        self.set_xmp_xml(sidecar.to_xml());
+        self
     }
 }
 
@@ -277,21 +294,7 @@ impl Formats {
                     )
                     .map_err(map_image_error)?;
             }
-            EXT_EXR => {
-                let data: Vec<u8> = image
-                    .as_raw()
-                    .iter()
-                    .flat_map(|value: &f32| value.to_ne_bytes())
-                    .collect();
-                OpenExrEncoder::new(Cursor::new(&mut output))
-                    .write_image(
-                        &data,
-                        image.width(),
-                        image.height(),
-                        ExtendedColorType::Rgba32F,
-                    )
-                    .map_err(map_image_error)?;
-            }
+            EXT_EXR => return encode_exr_parallel(image, false),
             EXT_FITS | EXT_FIT => return encode_fits(image),
             EXT_PDF => return encode_pdf_document(image),
             EXT_SVG => return encode_svg_document(image),
@@ -329,30 +332,40 @@ impl Formats {
         if !(1..=100).contains(&options.get_webp_quality()) {
             return Err(FORMAT_ERROR_WEBP_QUALITY.to_string());
         }
-        let converted: Rgba32FImage = convert_image_space(image, options.get_color_space());
-        let src: &Rgba32FImage = &converted;
+        let converted: Option<Rgba32FImage> =
+            if options.get_color_space() == WorkingColorSpace::LinearSrgb {
+                None
+            } else {
+                Some(convert_image_space(image, options.get_color_space()))
+            };
+        let src: &Rgba32FImage = converted.as_ref().unwrap_or(image);
         let icc: Vec<u8> = build_icc_profile(options.get_color_space());
         let extension: String = normalized_extension(extension);
         let mut output: Vec<u8> = Vec::new();
         match extension.as_str() {
-            EXT_PNG => match options.get_bit_depth() {
-                ExportBitDepth::Bits8 => {
-                    let data: Vec<u8> = to_srgb8(src);
-                    let mut encoder: PngEncoder<&mut Vec<u8>> = PngEncoder::new(&mut output);
-                    let _: bool = encoder.set_icc_profile(icc).is_ok();
-                    encoder
-                        .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba8)
-                        .map_err(map_image_error)?;
+            EXT_PNG => {
+                let is_16bit: bool = options.get_bit_depth() != ExportBitDepth::Bits8;
+                output = if options.get_png_speed() == PngSpeed::Fast {
+                    encode_png_linear_fast(src, is_16bit, Some(icc))?
+                } else {
+                    let (data, color): (Vec<u8>, ExtendedColorType) = if is_16bit {
+                        (to_srgb16(src), ExtendedColorType::Rgba16)
+                    } else {
+                        (to_srgb8(src), ExtendedColorType::Rgba8)
+                    };
+                    encode_png_with_speed(
+                        &data,
+                        src.width(),
+                        src.height(),
+                        color,
+                        Some(icc),
+                        options.get_png_speed(),
+                    )?
+                };
+                if !options.get_xmp_xml().is_empty() {
+                    output = embed_png_xmp(&output, options.get_xmp_xml())?;
                 }
-                ExportBitDepth::Bits16 | ExportBitDepth::Float32 => {
-                    let data: Vec<u8> = to_srgb16(src);
-                    let mut encoder: PngEncoder<&mut Vec<u8>> = PngEncoder::new(&mut output);
-                    let _: bool = encoder.set_icc_profile(icc).is_ok();
-                    encoder
-                        .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba16)
-                        .map_err(map_image_error)?;
-                }
-            },
+            }
             EXT_TIF | EXT_TIFF => match options.get_bit_depth() {
                 ExportBitDepth::Bits8 => {
                     let data: Vec<u8> = to_srgb8(src);
@@ -372,7 +385,7 @@ impl Formats {
                         .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba16)
                         .map_err(map_image_error)?;
                 }
-                ExportBitDepth::Float32 => {
+                ExportBitDepth::Float16 | ExportBitDepth::Float32 => {
                     let data: Vec<u8> = src
                         .as_raw()
                         .iter()
@@ -398,6 +411,9 @@ impl Formats {
                 encoder
                     .encode(&data, src.width(), src.height(), ExtendedColorType::Rgb8)
                     .map_err(map_image_error)?;
+                if !options.get_xmp_xml().is_empty() {
+                    output = embed_jpeg_xmp(&output, options.get_xmp_xml())?;
+                }
             }
             EXT_WEBP => {
                 let mut data: Vec<u8> = to_srgb8(src);
@@ -409,14 +425,10 @@ impl Formats {
                     .map_err(map_image_error)?;
             }
             EXT_EXR => {
-                let data: Vec<u8> = src
-                    .as_raw()
-                    .iter()
-                    .flat_map(|value: &f32| value.to_ne_bytes())
-                    .collect();
-                OpenExrEncoder::new(Cursor::new(&mut output))
-                    .write_image(&data, src.width(), src.height(), ExtendedColorType::Rgba32F)
-                    .map_err(map_image_error)?;
+                return encode_exr_parallel(
+                    src,
+                    options.get_bit_depth() == ExportBitDepth::Float16,
+                );
             }
             EXT_FITS | EXT_FIT => {
                 return encode_fits_with_options(src, options.get_bit_depth(), &BTreeMap::new());
@@ -535,5 +547,50 @@ impl Formats {
                 .ok()?,
         );
         decoder.icc_profile().ok().flatten()
+    }
+
+    /// Extract the highest-resolution embedded JPEG preview from a RAW/TIFF/NEF/CR2/ARW/DNG/RAF file.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Complete RAW file bytes.
+    ///
+    /// # Returns
+    /// `Result<Vec<u8>, String>` - Raw embedded JPEG bytes or an error if none exists.
+    pub fn extract_raw_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        extract_raw_thumbnail_bytes(bytes)
+    }
+
+    /// Extract and decode the best-fitting embedded RAW preview JPEG to oriented linear RGBA32F.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Complete RAW file bytes.
+    /// - `u32` - Minimum preferred long edge in pixels (`0` selects the highest-resolution preview).
+    ///
+    /// # Returns
+    /// `Result<Rgba32FImage, String>` - Oriented linear RGBA32F preview or an error.
+    pub fn decode_raw_thumbnail(bytes: &[u8], max_edge: u32) -> Result<Rgba32FImage, String> {
+        decode_raw_thumbnail_image(bytes, max_edge)
+    }
+
+    /// Extract an embedded Adobe XMP RDF/XML packet from PNG, JPEG, TIFF/RAW, or PSD/PSB bytes.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Encoded image file bytes.
+    ///
+    /// # Returns
+    /// `Option<String>` - Embedded XMP XML text when present.
+    pub fn extract_xmp(bytes: &[u8]) -> Option<String> {
+        extract_xmp_packet(bytes)
+    }
+
+    /// Inspect an ICC v2/v4 profile returning description, white point, CIE 1931 xy primaries, and gamma.
+    ///
+    /// # Arguments
+    /// - `&[u8]` - Raw ICC profile bytes.
+    ///
+    /// # Returns
+    /// `Result<IccProfileInfo, String>` - Parsed profile diagnostics or a validation error.
+    pub fn inspect_icc_profile(bytes: &[u8]) -> Result<IccProfileInfo, String> {
+        inspect_icc_profile(bytes)
     }
 }

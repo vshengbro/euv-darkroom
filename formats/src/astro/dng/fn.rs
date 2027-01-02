@@ -1116,7 +1116,7 @@ fn mild_chroma_denoise(image: &mut Rgba32FImage, strength: f32) {
 ///
 /// # Returns
 /// `Rgba32FImage` - Oriented image.
-fn apply_exif_orientation(image: Rgba32FImage, orientation: u32) -> Rgba32FImage {
+pub(crate) fn apply_exif_orientation(image: Rgba32FImage, orientation: u32) -> Rgba32FImage {
     match orientation {
         2 => imageops::flip_horizontal(&image),
         3 => imageops::rotate180(&image),

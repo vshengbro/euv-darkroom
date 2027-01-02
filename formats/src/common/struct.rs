@@ -4,7 +4,7 @@ use super::*;
 pub struct Formats;
 
 /// Configurable options for professional image export.
-#[derive(Clone, Copy, Data, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Data, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ExportOptions {
     /// JPEG encoder quality in `1..=100`.
     #[get(type(copy))]
@@ -13,9 +13,13 @@ pub struct ExportOptions {
     #[get(type(copy))]
     #[serde(default = "default_webp_quality")]
     pub(crate) webp_quality: u8,
-    /// Target bit depth for formats supporting multiple precisions (PNG, TIFF, FITS, PSD).
+    /// Target bit depth for formats supporting multiple precisions (PNG, TIFF, EXR, FITS, PSD).
     #[get(type(copy))]
     pub(crate) bit_depth: ExportBitDepth,
+    /// PNG lossless compression speed preset (`Fast`, `Default`, or `Best`).
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) png_speed: PngSpeed,
     /// Whether to flatten transparent pixels over `matte_rgb` when exporting RGB-only formats.
     #[get(type(copy))]
     pub(crate) flatten_alpha: bool,
@@ -25,6 +29,9 @@ pub struct ExportOptions {
     /// Output color space primaries converted from working Linear sRGB before encoding.
     #[get(type(copy))]
     pub(crate) color_space: WorkingColorSpace,
+    /// Optional Adobe XMP RDF/XML packet embedded into PNG `iTXt` or JPEG `APP1` when non-empty.
+    #[serde(default)]
+    pub(crate) xmp_xml: String,
 }
 
 /// Configurable parameters for RAW and DNG camera development.

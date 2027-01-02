@@ -7,11 +7,12 @@ mod raw;
 mod roundtrip;
 mod ser;
 mod wave1;
+mod wave2;
 
 use darkroom_formats::{
-    AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, MediaMetadata,
-    PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
-    SerWindow, WorkingColorSpace, XmpSidecar,
+    AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, IccProfileInfo,
+    MediaMetadata, PngSpeed, PsdBlend, PsdLayer, PsdSectionDivider, RawDevelopOptions,
+    RawHighlightMode, RawWhiteBalance, SerWindow, WorkingColorSpace, XmpSidecar,
 };
 use flate2::read::ZlibDecoder;
 use image::{

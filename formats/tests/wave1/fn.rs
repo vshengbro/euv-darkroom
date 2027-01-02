@@ -1056,7 +1056,7 @@ fn psd_psb_supports_8_16_32_bit_export_folder_groups_and_fill_opacity() {
         let expected_bits: u16 = match depth {
             ExportBitDepth::Bits8 => 8,
             ExportBitDepth::Bits16 => 16,
-            ExportBitDepth::Float32 => 32,
+            ExportBitDepth::Float16 | ExportBitDepth::Float32 => 32,
         };
         assert_eq!(u16::from_be_bytes([psd[22], psd[23]]), expected_bits);
         assert_eq!(u16::from_be_bytes([psb[22], psb[23]]), expected_bits);

@@ -11,8 +11,9 @@ mod psd;
 
 pub use {
     astro::SerWindow,
+    color::IccProfileInfo,
     common::{
-        AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats,
+        AnimationFrame, DemosaicAlgorithm, ExportBitDepth, ExportOptions, Formats, PngSpeed,
         RawDevelopOptions, RawHighlightMode, RawWhiteBalance,
     },
     metadata::{MediaMetadata, XmpSidecar},
@@ -34,8 +35,7 @@ pub(crate) use image::{
     codecs::{
         gif::{GifDecoder, GifEncoder, Repeat},
         jpeg::JpegEncoder,
-        openexr::OpenExrEncoder,
-        png::{ApngDecoder, PngDecoder, PngEncoder},
+        png::{ApngDecoder, CompressionType, FilterType, PngDecoder, PngEncoder},
         tiff::TiffEncoder,
         webp::WebPEncoder,
     },
@@ -64,10 +64,10 @@ pub(crate) use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 pub(crate) use {
-    flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder},
+    flate2::{Compress, Compression, FlushCompress, Status, read::ZlibDecoder, write::ZlibEncoder},
     std::{
         borrow::Cow,
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         io::{self, Cursor, Read, Write},
         slice::from_ref,
         str,

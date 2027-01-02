@@ -489,7 +489,29 @@ pub(crate) fn encode_gif_animation(
     Ok(output)
 }
 
-/// Compute standard IEEE 802.3 CRC-32 over a PNG chunk type and data payload.
+/// Return the lazily initialized 256-entry IEEE 802.3 CRC-32 lookup table.
+///
+/// # Returns
+/// `&'static [u32; 256]` - Precomputed CRC-32 table.
+fn png_crc32_table() -> &'static [u32; 256] {
+    PNG_CRC32_TABLE.get_or_init(|| {
+        let mut table: [u32; 256] = [0; 256];
+        for (index, slot) in table.iter_mut().enumerate() {
+            let mut crc: u32 = index as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+            *slot = crc;
+        }
+        table
+    })
+}
+
+/// Compute standard IEEE 802.3 CRC-32 over a PNG chunk type and data payload using a 256-entry LUT.
 ///
 /// # Arguments
 /// - `&[u8; 4]` - Four-byte PNG chunk type.
@@ -498,16 +520,13 @@ pub(crate) fn encode_gif_animation(
 /// # Returns
 /// `u32` - CRC-32 checksum.
 fn png_chunk_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let table: &[u32; 256] = png_crc32_table();
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+    for &byte in chunk_type {
+        crc = table[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    for &byte in data {
+        crc = table[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -949,4 +968,857 @@ pub(crate) fn to_srgb8_rgb_matte(image: &Rgba32FImage, matte: [f32; 3]) -> Vec<u
 /// `Rgba32FImage` - Converted image.
 pub(crate) fn convert_image_space(image: &Rgba32FImage, target: WorkingColorSpace) -> Rgba32FImage {
     WorkingColorSpace::LinearSrgb.convert_image(image, target)
+}
+
+/// Convert a finite IEEE-754 `f32` into half-precision (`f16`) bits using round-to-nearest-even.
+///
+/// Finite HDR values exceeding `±65504.0` clamp to the maximum finite half (`±65504.0`) so EXR
+/// round-trips remain finite.
+///
+/// # Arguments
+/// - `f32` - Linear floating-point channel value.
+///
+/// # Returns
+/// `u16` - IEEE-754 binary16 bit pattern.
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits: u32 = value.to_bits();
+    let sign: u16 = ((bits >> 16) & 0x8000) as u16;
+    let exp: i32 = ((bits >> 23) & 0xFF) as i32;
+    let mant: u32 = bits & 0x007F_FFFF;
+    if exp == 255 {
+        if mant != 0 {
+            return sign | 0x7E00;
+        }
+        return sign | 0x7C00;
+    }
+    let unbiased: i32 = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7BFF;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_mant: u32 = mant | 0x0080_0000;
+        let shift: u32 = (-14 - unbiased + 13) as u32;
+        let half_mant: u32 = full_mant >> shift;
+        let rem_mask: u32 = (1_u32 << shift) - 1;
+        let rem: u32 = full_mant & rem_mask;
+        let halfway: u32 = 1_u32 << (shift - 1);
+        let round_up: bool = rem > halfway || (rem == halfway && (half_mant & 1) != 0);
+        return sign | (half_mant + u32::from(round_up)) as u16;
+    }
+    let half_exp: u32 = ((unbiased + 15) as u32) << 10;
+    let truncated: u32 = mant >> 13;
+    let rem: u32 = mant & 0x1FFF;
+    let round_up: bool = rem > 0x1000 || (rem == 0x1000 && (truncated & 1) != 0);
+    let combined: u32 = half_exp + truncated + u32::from(round_up);
+    if combined >= 0x7C00 {
+        return sign | 0x7BFF;
+    }
+    sign | combined as u16
+}
+
+/// Append one OpenEXR 2.0 header attribute `(name, type, size, value)` to `header`.
+///
+/// # Arguments
+/// - `&mut Vec<u8>` - Destination OpenEXR header buffer.
+/// - `&[u8]` - Null-terminated attribute name.
+/// - `&[u8]` - Null-terminated attribute type name.
+/// - `&[u8]` - Serialized attribute payload.
+///
+/// # Returns
+/// `()` - Appends the attribute bytes in place.
+fn push_exr_attr(header: &mut Vec<u8>, name: &[u8], kind: &[u8], value: &[u8]) {
+    header.extend_from_slice(name);
+    header.extend_from_slice(kind);
+    header.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    header.extend_from_slice(value);
+}
+
+/// Encode one 16-scanline OpenEXR ZIP block with byte separation, delta prediction, and zlib.
+///
+/// # Arguments
+/// - `&[[f32; 4]]` - Complete linear RGBA32F pixel buffer.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Starting scanline index `y0`.
+/// - `usize` - Exclusive ending scanline index `y1`.
+/// - `bool` - True for IEEE-754 `Float16` HALF channels, false for `Float32`.
+///
+/// # Returns
+/// `Result<(i32, Vec<u8>), String>` - Chunk starting `y` and compressed (or raw fallback) bytes.
+fn encode_exr_zip_block(
+    pixels: &[[f32; 4]],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    half_float: bool,
+) -> Result<(i32, Vec<u8>), String> {
+    let sample_bytes: usize = if half_float { 2 } else { 4 };
+    let line_bytes: usize = width * 4 * sample_bytes;
+    let lines: usize = y1 - y0;
+    let raw_len: usize = lines * line_bytes;
+    let mut raw: Vec<u8> = Vec::with_capacity(raw_len);
+    let ch_order: [usize; 4] = [3, 2, 1, 0];
+    for y in y0..y1 {
+        let row: &[[f32; 4]] = &pixels[y * width..(y + 1) * width];
+        for ch in ch_order {
+            if half_float {
+                for px in row {
+                    raw.extend_from_slice(&f32_to_f16_bits(px[ch]).to_le_bytes());
+                }
+            } else {
+                for px in row {
+                    raw.extend_from_slice(&px[ch].to_le_bytes());
+                }
+            }
+        }
+    }
+    let half_len: usize = raw_len.div_ceil(2);
+    let mut pre: Vec<u8> = vec![0; raw_len];
+    let mut t1: usize = 0;
+    let mut t2: usize = half_len;
+    let mut src_idx: usize = 0;
+    while src_idx + 1 < raw_len {
+        pre[t1] = raw[src_idx];
+        pre[t2] = raw[src_idx + 1];
+        t1 += 1;
+        t2 += 1;
+        src_idx += 2;
+    }
+    if src_idx < raw_len {
+        pre[t1] = raw[src_idx];
+    }
+    for i in (1..raw_len).rev() {
+        pre[i] = pre[i].wrapping_sub(pre[i - 1]).wrapping_add(128);
+    }
+    let mut encoder: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(&pre)
+        .map_err(|_| FORMAT_ERROR_EXR.to_string())?;
+    let compressed: Vec<u8> = encoder.finish().map_err(|_| FORMAT_ERROR_EXR.to_string())?;
+    let payload: Vec<u8> = if compressed.len() < raw_len {
+        compressed
+    } else {
+        raw
+    };
+    Ok((y0 as i32, payload))
+}
+
+/// Encode a linear RGBA32F image as a Rayon-parallel ZIP16 OpenEXR 2.0 file (`Float16` or `Float32`).
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Validated linear RGBA32F image.
+/// - `bool` - True to write 16-bit half-float (`HALF`) channels, false for 32-bit `FLOAT`.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Complete OpenEXR 2.0 byte stream or an encoding error.
+pub(crate) fn encode_exr_parallel(
+    image: &Rgba32FImage,
+    half_float: bool,
+) -> Result<Vec<u8>, String> {
+    validate_image(image)?;
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let pixel_type: i32 = if half_float {
+        EXR_PIXEL_HALF
+    } else {
+        EXR_PIXEL_FLOAT
+    };
+    let mut header: Vec<u8> = Vec::with_capacity(512);
+    header.extend_from_slice(EXR_MAGIC);
+    header.extend_from_slice(&EXR_VERSION_SCANLINE.to_le_bytes());
+    let mut chlist: Vec<u8> = Vec::with_capacity(80);
+    for name in EXR_CH_NAMES {
+        chlist.extend_from_slice(name);
+        chlist.extend_from_slice(&pixel_type.to_le_bytes());
+        chlist.extend_from_slice(&[0_u8; 4]);
+        chlist.extend_from_slice(&1_i32.to_le_bytes());
+        chlist.extend_from_slice(&1_i32.to_le_bytes());
+    }
+    chlist.push(0);
+    push_exr_attr(&mut header, EXR_ATTR_CHANNELS, EXR_TYPE_CHLIST, &chlist);
+    push_exr_attr(
+        &mut header,
+        EXR_ATTR_COMPRESSION,
+        EXR_TYPE_COMPRESSION,
+        &[EXR_COMPRESSION_ZIP],
+    );
+    let mut box2i: [u8; 16] = [0; 16];
+    box2i[8..12].copy_from_slice(&((width - 1) as i32).to_le_bytes());
+    box2i[12..16].copy_from_slice(&((height - 1) as i32).to_le_bytes());
+    push_exr_attr(&mut header, EXR_ATTR_DATA_WINDOW, EXR_TYPE_BOX2I, &box2i);
+    push_exr_attr(&mut header, EXR_ATTR_DISPLAY_WINDOW, EXR_TYPE_BOX2I, &box2i);
+    push_exr_attr(&mut header, EXR_ATTR_LINE_ORDER, EXR_TYPE_LINE_ORDER, &[0]);
+    push_exr_attr(
+        &mut header,
+        EXR_ATTR_PIXEL_ASPECT,
+        EXR_TYPE_FLOAT,
+        &1.0_f32.to_le_bytes(),
+    );
+    push_exr_attr(
+        &mut header,
+        EXR_ATTR_SCREEN_CENTER,
+        EXR_TYPE_V2F,
+        &[0_u8; 8],
+    );
+    push_exr_attr(
+        &mut header,
+        EXR_ATTR_SCREEN_WIDTH,
+        EXR_TYPE_FLOAT,
+        &1.0_f32.to_le_bytes(),
+    );
+    header.push(0);
+    let num_chunks: usize = height.div_ceil(EXR_ZIP_LINES);
+    let chunks: Vec<(i32, Vec<u8>)> = (0..num_chunks)
+        .into_par_iter()
+        .map(|chunk_idx: usize| {
+            let y0: usize = chunk_idx * EXR_ZIP_LINES;
+            let y1: usize = (y0 + EXR_ZIP_LINES).min(height);
+            encode_exr_zip_block(pixels, width, y0, y1, half_float)
+        })
+        .collect::<Result<Vec<(i32, Vec<u8>)>, String>>()?;
+    let table_bytes: usize = num_chunks * 8;
+    let payload_total: usize = chunks
+        .iter()
+        .map(|(_, data): &(i32, Vec<u8>)| 8 + data.len())
+        .sum();
+    let mut output: Vec<u8> = Vec::with_capacity(header.len() + table_bytes + payload_total);
+    output.extend_from_slice(&header);
+    let mut cursor_off: u64 = (header.len() + table_bytes) as u64;
+    for (_, data) in &chunks {
+        output.extend_from_slice(&cursor_off.to_le_bytes());
+        cursor_off += (8 + data.len()) as u64;
+    }
+    for (y0, data) in chunks {
+        output.extend_from_slice(&y0.to_le_bytes());
+        output.extend_from_slice(&(data.len() as i32).to_le_bytes());
+        output.extend_from_slice(&data);
+    }
+    Ok(output)
+}
+
+/// Compute an RFC 1950 Adler-32 checksum over one uncompressed strip.
+///
+/// # Arguments
+/// - `&[u8]` - Uncompressed filtered scanline bytes.
+///
+/// # Returns
+/// `u32` - Adler-32 checksum.
+fn adler32_chunk(data: &[u8]) -> u32 {
+    let mut s1: u64 = 1;
+    let mut s2: u64 = 0;
+    for block in data.chunks(ADLER32_NMAX) {
+        for &byte in block {
+            s1 += u64::from(byte);
+            s2 += s1;
+        }
+        s1 %= ADLER32_MOD;
+        s2 %= ADLER32_MOD;
+    }
+    ((s2 << 16) | s1) as u32
+}
+
+/// Combine two adjacent Adler-32 checksums in O(1) modular arithmetic.
+///
+/// # Arguments
+/// - `u32` - Adler-32 of the preceding data prefix.
+/// - `u32` - Adler-32 of the appended slice.
+/// - `usize` - Uncompressed byte length of the appended slice.
+///
+/// # Returns
+/// `u32` - Combined Adler-32 checksum of the concatenated stream.
+fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
+    let rem: u64 = (len2 as u64) % ADLER32_MOD;
+    let s1_a: u64 = u64::from(adler1 & 0xFFFF);
+    let s2_a: u64 = u64::from(adler1 >> 16);
+    let s1_b: u64 = u64::from(adler2 & 0xFFFF);
+    let s2_b: u64 = u64::from(adler2 >> 16);
+    let sum1: u64 = (s1_a + s1_b + ADLER32_MOD - 1) % ADLER32_MOD;
+    let sum2: u64 = (rem * s1_a + s2_a + s2_b + ADLER32_MOD - rem) % ADLER32_MOD;
+    ((sum2 << 16) | sum1) as u32
+}
+
+/// Deflate one horizontal strip of PNG scanlines into a byte-aligned raw RFC 1951 deflate chunk.
+///
+/// # Arguments
+/// - `&[u8]` - Filtered scanline strip bytes.
+/// - `bool` - True for the final strip (emits `BFINAL=1`), false for intermediate `Sync`-flushed strips.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Raw deflate bitstream bytes or an encoding error.
+fn deflate_raw_strip(input: &[u8], is_last: bool) -> Result<Vec<u8>, String> {
+    let mut comp: Compress = Compress::new(Compression::fast(), false);
+    let mut out: Vec<u8> = Vec::with_capacity(input.len() / 2 + 128);
+    let mut scratch: Vec<u8> = vec![0; 65_536];
+    let mut in_pos: usize = 0;
+    while in_pos < input.len() {
+        let before_in: u64 = comp.total_in();
+        let before_out: u64 = comp.total_out();
+        let status: Status = comp
+            .compress(&input[in_pos..], &mut scratch, FlushCompress::None)
+            .map_err(|_| FORMAT_ERROR_APNG.to_string())?;
+        let consumed: usize = (comp.total_in() - before_in) as usize;
+        let produced: usize = (comp.total_out() - before_out) as usize;
+        in_pos += consumed;
+        out.extend_from_slice(&scratch[..produced]);
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+    }
+    let flush: FlushCompress = if is_last {
+        FlushCompress::Finish
+    } else {
+        FlushCompress::Sync
+    };
+    loop {
+        let before_out: u64 = comp.total_out();
+        let status: Status = comp
+            .compress(&[], &mut scratch, flush)
+            .map_err(|_| FORMAT_ERROR_APNG.to_string())?;
+        let produced: usize = (comp.total_out() - before_out) as usize;
+        out.extend_from_slice(&scratch[..produced]);
+        if is_last {
+            if matches!(status, Status::StreamEnd) {
+                break;
+            }
+        } else if produced < scratch.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Convert and `Sub`-filter one horizontal strip directly from linear RGBA32F to PNG scanlines.
+///
+/// # Arguments
+/// - `&[[f32; 4]]` - Complete linear RGBA32F pixel slice.
+/// - `usize` - Image width in pixels.
+/// - `usize` - Starting row index `y0`.
+/// - `usize` - Exclusive ending row index `y1`.
+/// - `bool` - True for 16-bit big-endian sRGB RGBA16, false for 8-bit sRGB RGBA8.
+///
+/// # Returns
+/// `Vec<u8>` - Filtered PNG scanline bytes ready for deflation.
+fn filter_png_sub_strip_linear(
+    pixels: &[[f32; 4]],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    is_16bit: bool,
+) -> Vec<u8> {
+    let bpp: usize = if is_16bit { 8 } else { 4 };
+    let row_bytes: usize = width * bpp;
+    let rows: usize = y1 - y0;
+    let mut filtered: Vec<u8> = Vec::with_capacity(rows * (row_bytes + 1));
+    if is_16bit {
+        let table: &[f64] = srgb_u16_curve_table();
+        let mut be_row: Vec<u8> = vec![0; row_bytes];
+        for y in y0..y1 {
+            let src_row: &[[f32; 4]] = &pixels[y * width..(y + 1) * width];
+            for (dst, px) in be_row.as_chunks_mut::<8>().0.iter_mut().zip(src_row.iter()) {
+                let r: [u8; 2] = linear_to_srgb_u16(px[0], table).to_be_bytes();
+                let g: [u8; 2] = linear_to_srgb_u16(px[1], table).to_be_bytes();
+                let b: [u8; 2] = linear_to_srgb_u16(px[2], table).to_be_bytes();
+                let a: [u8; 2] = quantize_u16(f64::from(px[3].clamp(0.0, 1.0))).to_be_bytes();
+                dst[0] = r[0];
+                dst[1] = r[1];
+                dst[2] = g[0];
+                dst[3] = g[1];
+                dst[4] = b[0];
+                dst[5] = b[1];
+                dst[6] = a[0];
+                dst[7] = a[1];
+            }
+            filtered.push(1);
+            filtered.extend_from_slice(&be_row[..8]);
+            for idx in 8..row_bytes {
+                filtered.push(be_row[idx].wrapping_sub(be_row[idx - 8]));
+            }
+        }
+    } else {
+        let lut: &[u8] = linear_to_srgb_u8_lut();
+        let lut_max: usize = SRGB_U16_LUT_LEN - 1;
+        let mut row_buf: Vec<u8> = vec![0; row_bytes];
+        for y in y0..y1 {
+            let src_row: &[[f32; 4]] = &pixels[y * width..(y + 1) * width];
+            for (dst, px) in row_buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.iter())
+            {
+                dst[0] = fast_srgb8(px[0], lut, lut_max);
+                dst[1] = fast_srgb8(px[1], lut, lut_max);
+                dst[2] = fast_srgb8(px[2], lut, lut_max);
+                dst[3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            filtered.push(1);
+            filtered.extend_from_slice(&row_buf[..4]);
+            for idx in 4..row_bytes {
+                filtered.push(row_buf[idx].wrapping_sub(row_buf[idx - 4]));
+            }
+        }
+    }
+    filtered
+}
+
+/// Encode a linear RGBA32F image directly to a Rayon-parallel RFC 1950/1951 PNG stream (`PngSpeed::Fast`).
+///
+/// Fuses sRGB LUT quantization, PNG `Sub` filtering, Adler-32, and raw deflate per L2-resident
+/// horizontal strip with zero full-image staging buffer.
+///
+/// # Arguments
+/// - `&Rgba32FImage` - Linear RGBA32F image in target color space.
+/// - `bool` - True for 16-bit RGBA16 PNG, false for 8-bit RGBA8 PNG.
+/// - `Option<Vec<u8>>` - Optional ICC profile embedded as `iCCP`.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Complete spec-compliant PNG bytes.
+pub(crate) fn encode_png_linear_fast(
+    image: &Rgba32FImage,
+    is_16bit: bool,
+    icc: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let width: usize = image.width() as usize;
+    let height: usize = image.height() as usize;
+    let pixels: &[[f32; 4]] = image.as_raw().as_chunks::<4>().0;
+    let strip_count: usize = if height >= 64 {
+        PNG_PARALLEL_STRIPS.min(height)
+    } else {
+        1
+    };
+    let rows_per_strip: usize = height.div_ceil(strip_count);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(strip_count);
+    let mut y: usize = 0;
+    while y < height {
+        let end: usize = (y + rows_per_strip).min(height);
+        ranges.push((y, end));
+        y = end;
+    }
+    let last_idx: usize = ranges.len() - 1;
+    let strip_results: Vec<(Vec<u8>, u32, usize)> = ranges
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &(y0, y1)): (usize, &(usize, usize))| {
+            let filtered: Vec<u8> = filter_png_sub_strip_linear(pixels, width, y0, y1, is_16bit);
+            let adler: u32 = adler32_chunk(&filtered);
+            let raw_len: usize = filtered.len();
+            let deflated: Vec<u8> = deflate_raw_strip(&filtered, idx == last_idx)?;
+            Ok((deflated, adler, raw_len))
+        })
+        .collect::<Result<Vec<(Vec<u8>, u32, usize)>, String>>()?;
+    let deflate_total: usize = strip_results
+        .iter()
+        .map(|(buf, _, _): &(Vec<u8>, u32, usize)| buf.len())
+        .sum();
+    let mut idat: Vec<u8> = Vec::with_capacity(2 + deflate_total + 4);
+    idat.extend_from_slice(&PNG_ZLIB_FAST_HEADER);
+    let mut combined_adler: u32 = 1;
+    for (idx, (chunk, adler, raw_len)) in strip_results.into_iter().enumerate() {
+        idat.extend_from_slice(&chunk);
+        combined_adler = if idx == 0 {
+            adler
+        } else {
+            adler32_combine(combined_adler, adler, raw_len)
+        };
+    }
+    idat.extend_from_slice(&combined_adler.to_be_bytes());
+    let mut png: Vec<u8> = Vec::with_capacity(idat.len() + 2048);
+    png.extend_from_slice(PNG_SIGNATURE);
+    let mut ihdr: [u8; 13] = [0; 13];
+    ihdr[0..4].copy_from_slice(&image.width().to_be_bytes());
+    ihdr[4..8].copy_from_slice(&image.height().to_be_bytes());
+    ihdr[8] = if is_16bit { 16 } else { 8 };
+    ihdr[9] = 6;
+    push_png_chunk(&mut png, PNG_CHUNK_IHDR, &ihdr);
+    if let Some(profile) = icc {
+        let mut zenc: ZlibEncoder<Vec<u8>> = ZlibEncoder::new(Vec::new(), Compression::fast());
+        if zenc.write_all(&profile).is_ok()
+            && let Ok(zicc) = zenc.finish()
+        {
+            let mut iccp: Vec<u8> = Vec::with_capacity(PNG_ICCP_NAME.len() + 1 + zicc.len());
+            iccp.extend_from_slice(PNG_ICCP_NAME);
+            iccp.push(0);
+            iccp.extend_from_slice(&zicc);
+            push_png_chunk(&mut png, PNG_CHUNK_ICCP, &iccp);
+        }
+    }
+    push_png_chunk(&mut png, PNG_CHUNK_IDAT, &idat);
+    push_png_chunk(&mut png, PNG_CHUNK_IEND, &[]);
+    Ok(png)
+}
+
+/// Encode PNG pixels using the requested [`PngSpeed`] preset and optional ICC profile.
+///
+/// # Arguments
+/// - `&[u8]` - Packed RGBA8 or RGBA16 pixel bytes.
+/// - `u32` - Image width.
+/// - `u32` - Image height.
+/// - `ExtendedColorType` - PNG pixel color type (`Rgba8` or `Rgba16`).
+/// - `Option<Vec<u8>>` - Optional ICC profile to embed as `iCCP`.
+/// - `PngSpeed` - Compression speed preset.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - Encoded PNG bytes or a codec error.
+pub(crate) fn encode_png_with_speed(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ExtendedColorType,
+    icc: Option<Vec<u8>>,
+    speed: PngSpeed,
+) -> Result<Vec<u8>, String> {
+    let (compression, filter): (CompressionType, FilterType) = match speed {
+        PngSpeed::Fast => (CompressionType::Fast, FilterType::Sub),
+        PngSpeed::Default => (CompressionType::Default, FilterType::Adaptive),
+        PngSpeed::Best => (CompressionType::Best, FilterType::Adaptive),
+    };
+    let mut output: Vec<u8> = Vec::new();
+    let mut encoder: PngEncoder<&mut Vec<u8>> =
+        PngEncoder::new_with_quality(&mut output, compression, filter);
+    if let Some(profile) = icc {
+        let _: bool = encoder.set_icc_profile(profile).is_ok();
+    }
+    encoder
+        .write_image(data, width, height, color)
+        .map_err(map_image_error)?;
+    Ok(output)
+}
+
+/// Embed an Adobe XMP RDF/XML packet as a PNG `iTXt` chunk immediately after `IHDR`.
+///
+/// # Arguments
+/// - `&[u8]` - Valid PNG byte stream.
+/// - `&str` - UTF-8 XMP RDF/XML payload.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - PNG byte stream containing the embedded `iTXt` chunk.
+pub(crate) fn embed_png_xmp(png: &[u8], xmp_xml: &str) -> Result<Vec<u8>, String> {
+    if png.len() < 33 || !png.starts_with(PNG_SIGNATURE) {
+        return Err(FORMAT_ERROR_APNG.to_string());
+    }
+    let ihdr_len: usize = u32::from_be_bytes([png[8], png[9], png[10], png[11]]) as usize;
+    let insert_pos: usize = 8_usize
+        .checked_add(12)
+        .and_then(|v: usize| v.checked_add(ihdr_len))
+        .ok_or_else(|| FORMAT_ERROR_APNG.to_string())?;
+    if insert_pos > png.len() {
+        return Err(FORMAT_ERROR_APNG.to_string());
+    }
+    let mut itxt: Vec<u8> = Vec::with_capacity(PNG_XMP_KEYWORD.len() + 5 + xmp_xml.len());
+    itxt.extend_from_slice(PNG_XMP_KEYWORD);
+    itxt.extend_from_slice(&[0, 0, 0, 0, 0]);
+    itxt.extend_from_slice(xmp_xml.as_bytes());
+    let mut out: Vec<u8> = Vec::with_capacity(png.len() + itxt.len() + 12);
+    out.extend_from_slice(&png[..insert_pos]);
+    push_png_chunk(&mut out, PNG_CHUNK_ITXT, &itxt);
+    out.extend_from_slice(&png[insert_pos..]);
+    Ok(out)
+}
+
+/// Embed an Adobe XMP RDF/XML packet into a JPEG byte stream as an `APP1` segment.
+///
+/// # Arguments
+/// - `&[u8]` - Valid JPEG byte stream starting with SOI (`0xFF 0xD8`).
+/// - `&str` - UTF-8 XMP RDF/XML payload.
+///
+/// # Returns
+/// `Result<Vec<u8>, String>` - JPEG byte stream with `APP1` XMP or an error if over 64KB.
+pub(crate) fn embed_jpeg_xmp(jpeg: &[u8], xmp_xml: &str) -> Result<Vec<u8>, String> {
+    if jpeg.len() < 4 || !jpeg.starts_with(JPEG_SOI_BYTES) {
+        return Err(FORMAT_ERROR_ENCODE.to_string());
+    }
+    let seg_len: usize = 2_usize
+        .checked_add(JPEG_XMP_NS.len())
+        .and_then(|v: usize| v.checked_add(xmp_xml.len()))
+        .ok_or_else(|| FORMAT_ERROR_XMP_LIMIT.to_string())?;
+    if seg_len > usize::from(u16::MAX) {
+        return Err(FORMAT_ERROR_XMP_LIMIT.to_string());
+    }
+    let mut insert_pos: usize = 2;
+    if jpeg.len() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0 {
+        let app0_len: usize = usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        if app0_len >= 2
+            && let Some(end) = 4_usize.checked_add(app0_len)
+            && end <= jpeg.len()
+        {
+            insert_pos = end;
+        }
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(jpeg.len() + seg_len + 2);
+    out.extend_from_slice(&jpeg[..insert_pos]);
+    out.extend_from_slice(JPEG_APP1_BYTES);
+    out.extend_from_slice(&(seg_len as u16).to_be_bytes());
+    out.extend_from_slice(JPEG_XMP_NS);
+    out.extend_from_slice(xmp_xml.as_bytes());
+    out.extend_from_slice(&jpeg[insert_pos..]);
+    Ok(out)
+}
+
+/// Extract an Adobe XMP packet from PNG `iTXt` chunks (uncompressed or zlib-compressed).
+///
+/// # Arguments
+/// - `&[u8]` - Complete PNG byte stream.
+///
+/// # Returns
+/// `Option<String>` - Decoded UTF-8 XMP XML string when present.
+fn extract_png_xmp(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 20 || !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut pos: usize = 8;
+    while pos.checked_add(12)? <= bytes.len() {
+        let len: usize = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let kind: &[u8] = &bytes[pos + 4..pos + 8];
+        let data_start: usize = pos + 8;
+        let data_end: usize = data_start.checked_add(len)?;
+        let next: usize = data_end.checked_add(4)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if kind == PNG_CHUNK_ITXT {
+            let payload: &[u8] = &bytes[data_start..data_end];
+            if payload.len() >= PNG_XMP_KEYWORD.len() + 5
+                && payload.starts_with(PNG_XMP_KEYWORD)
+                && payload[PNG_XMP_KEYWORD.len()] == 0
+            {
+                let rest: &[u8] = &payload[PNG_XMP_KEYWORD.len() + 1..];
+                let comp_flag: u8 = rest[0];
+                let after_flags: &[u8] = &rest[2..];
+                if let Some(lang_nul) = after_flags.iter().position(|&b: &u8| b == 0)
+                    && let Some(after_lang) = after_flags.get(lang_nul + 1..)
+                    && let Some(trans_nul) = after_lang.iter().position(|&b: &u8| b == 0)
+                    && let Some(text_bytes) = after_lang.get(trans_nul + 1..)
+                {
+                    if comp_flag == 0
+                        && let Ok(text) = str::from_utf8(text_bytes)
+                    {
+                        return Some(text.to_string());
+                    }
+                    if comp_flag == 1 {
+                        let mut dec: ZlibDecoder<&[u8]> = ZlibDecoder::new(text_bytes);
+                        let mut inflated: Vec<u8> = Vec::new();
+                        let limit: u64 = (MAX_INPUT_BYTES.min(8 * 1024 * 1024)) as u64;
+                        if dec.by_ref().take(limit).read_to_end(&mut inflated).is_ok()
+                            && let Ok(text) = String::from_utf8(inflated)
+                        {
+                            return Some(text);
+                        }
+                    }
+                }
+            }
+        }
+        if kind == PNG_CHUNK_IEND {
+            break;
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Extract an Adobe XMP packet from JPEG `APP1` segments.
+///
+/// # Arguments
+/// - `&[u8]` - Complete JPEG byte stream.
+///
+/// # Returns
+/// `Option<String>` - Decoded UTF-8 XMP XML string when present.
+fn extract_jpeg_xmp(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 || !bytes.starts_with(JPEG_SOI_BYTES) {
+        return None;
+    }
+    let mut pos: usize = 2;
+    let mut steps: usize = 0;
+    while pos + 4 <= bytes.len() && steps < 256 {
+        steps += 1;
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker: u8 = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if marker == 0x00 || marker == 0x01 {
+            continue;
+        }
+        if (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        let seg_len: usize = usize::from(u16::from_be_bytes(
+            bytes.get(pos..pos + 2)?.try_into().ok()?,
+        ));
+        if seg_len < 2 || pos.checked_add(seg_len)? > bytes.len() {
+            return None;
+        }
+        if marker == 0xE1 {
+            let payload: &[u8] = &bytes[pos + 2..pos + seg_len];
+            if let Some(xml_bytes) = payload.strip_prefix(JPEG_XMP_NS) {
+                return str::from_utf8(xml_bytes).ok().map(str::to_string);
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+/// Read an endian-aware `u16` from TIFF bytes for XMP tag extraction.
+///
+/// # Arguments
+/// - `&[u8]` - TIFF buffer.
+/// - `usize` - Byte offset.
+/// - `bool` - True for little-endian TIFF.
+///
+/// # Returns
+/// `Option<u16>` - Decoded integer if within bounds.
+fn tiff_xmp_u16(bytes: &[u8], off: usize, little: bool) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    })
+}
+
+/// Read an endian-aware `u32` from TIFF bytes for XMP tag extraction.
+///
+/// # Arguments
+/// - `&[u8]` - TIFF buffer.
+/// - `usize` - Byte offset.
+/// - `bool` - True for little-endian TIFF.
+///
+/// # Returns
+/// `Option<u32>` - Decoded integer if within bounds.
+fn tiff_xmp_u32(bytes: &[u8], off: usize, little: bool) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    })
+}
+
+/// Extract an Adobe XMP packet from TIFF/DNG/NEF IFD tag `0x02BC` (700).
+///
+/// # Arguments
+/// - `&[u8]` - Complete TIFF/RAW byte stream.
+///
+/// # Returns
+/// `Option<String>` - Decoded UTF-8 XMP XML string when present.
+fn extract_tiff_xmp(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let little: bool = if &bytes[0..2] == TIFF_LITTLE {
+        true
+    } else if &bytes[0..2] == TIFF_BIG {
+        false
+    } else {
+        return None;
+    };
+    if tiff_xmp_u16(bytes, 2, little)? != 42 {
+        return None;
+    }
+    let ifd_off: usize = tiff_xmp_u32(bytes, 4, little)? as usize;
+    let count: usize = usize::from(tiff_xmp_u16(bytes, ifd_off, little)?).min(256);
+    for idx in 0..count {
+        let entry: usize = ifd_off.checked_add(2)?.checked_add(idx * 12)?;
+        if entry.checked_add(12)? > bytes.len() {
+            return None;
+        }
+        if tiff_xmp_u16(bytes, entry, little)? != TIFF_TAG_XMP {
+            continue;
+        }
+        let len: usize = tiff_xmp_u32(bytes, entry + 4, little)? as usize;
+        if len == 0 || len > 8 * 1024 * 1024 {
+            return None;
+        }
+        let data_off: usize = tiff_xmp_u32(bytes, entry + 8, little)? as usize;
+        let slice: &[u8] = bytes.get(data_off..data_off.checked_add(len)?)?;
+        let trimmed: &[u8] = slice.split(|&b: &u8| b == 0).next().unwrap_or(slice);
+        return str::from_utf8(trimmed).ok().map(str::to_string);
+    }
+    None
+}
+
+/// Extract an Adobe XMP packet from PSD/PSB image resource block `1060` (`0x0424`).
+///
+/// # Arguments
+/// - `&[u8]` - Complete PSD or PSB byte stream.
+///
+/// # Returns
+/// `Option<String>` - Decoded UTF-8 XMP XML string when present.
+fn extract_psd_xmp(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 34 || &bytes[0..4] != PSD_SIGNATURE {
+        return None;
+    }
+    let color_len: usize = u32::from_be_bytes(bytes[26..30].try_into().ok()?) as usize;
+    let res_len_off: usize = 30_usize.checked_add(color_len)?;
+    let res_len: usize = u32::from_be_bytes(
+        bytes
+            .get(res_len_off..res_len_off.checked_add(4)?)?
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let res_start: usize = res_len_off.checked_add(4)?;
+    let res_end: usize = res_start.checked_add(res_len)?;
+    let res: &[u8] = bytes.get(res_start..res_end)?;
+    let mut pos: usize = 0;
+    while pos.checked_add(12)? <= res.len() {
+        if &res[pos..pos + 4] != PSD_RESOURCE_SIGNATURE {
+            break;
+        }
+        let id: u16 = u16::from_be_bytes([res[pos + 4], res[pos + 5]]);
+        let name_len: usize = usize::from(res[pos + 6]);
+        let name_padded: usize = name_len + 1 + usize::from((name_len + 1) % 2 == 1);
+        let size_off: usize = pos.checked_add(6)?.checked_add(name_padded)?;
+        let size: usize = u32::from_be_bytes(
+            res.get(size_off..size_off.checked_add(4)?)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let data_start: usize = size_off.checked_add(4)?;
+        let data_end: usize = data_start.checked_add(size)?;
+        if data_end > res.len() {
+            break;
+        }
+        if id == PSD_XMP_RES_ID {
+            return str::from_utf8(&res[data_start..data_end])
+                .ok()
+                .map(str::to_string);
+        }
+        pos = data_end.checked_add(size % 2)?;
+    }
+    None
+}
+
+/// Extract an embedded Adobe XMP RDF/XML packet from PNG, JPEG, TIFF/RAW, or PSD/PSB bytes.
+///
+/// # Arguments
+/// - `&[u8]` - Encoded image file bytes.
+///
+/// # Returns
+/// `Option<String>` - Embedded XMP XML text when found.
+pub(crate) fn extract_xmp_packet(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return extract_png_xmp(bytes);
+    }
+    if bytes.starts_with(JPEG_SOI_BYTES) {
+        return extract_jpeg_xmp(bytes);
+    }
+    if bytes.starts_with(PSD_SIGNATURE) {
+        return extract_psd_xmp(bytes);
+    }
+    extract_tiff_xmp(bytes)
 }

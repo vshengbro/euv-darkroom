@@ -167,7 +167,7 @@ pub(crate) fn encode_document(
     let depth: u16 = match bit_depth {
         ExportBitDepth::Bits8 => PSD_DEPTH_8,
         ExportBitDepth::Bits16 => PSD_DEPTH_16,
-        ExportBitDepth::Float32 => PSD_DEPTH_32,
+        ExportBitDepth::Float16 | ExportBitDepth::Float32 => PSD_DEPTH_32,
     };
     let encoded_layers: Vec<(Vec<u8>, Vec<Vec<u8>>)> = layers
         .par_iter()

@@ -619,7 +619,9 @@ pub(crate) fn encode_fits_with_options(
     {
         ExportBitDepth::Bits8 => (FITS_BITPIX_U8, FITS_BSCALE_U8, FITS_ZERO, 1),
         ExportBitDepth::Bits16 => (FITS_BITPIX_I16, FITS_BSCALE_U16, FITS_BZERO_U16, 2),
-        ExportBitDepth::Float32 => (FITS_BITPIX_F32, FITS_ONE, FITS_ZERO, 4),
+        ExportBitDepth::Float16 | ExportBitDepth::Float32 => {
+            (FITS_BITPIX_F32, FITS_ONE, FITS_ZERO, 4)
+        }
     };
     let mut output: Vec<u8> = Vec::new();
     output.extend_from_slice(FITS_SIMPLE_CARD);
@@ -664,7 +666,7 @@ pub(crate) fn encode_fits_with_options(
         .par_chunks_exact_mut(plane_bytes)
         .enumerate()
         .for_each(|(channel, dst_plane): (usize, &mut [u8])| match bit_depth {
-            ExportBitDepth::Float32 => {
+            ExportBitDepth::Float16 | ExportBitDepth::Float32 => {
                 dst_plane
                     .par_chunks_exact_mut(4)
                     .zip(pixels.par_iter())
