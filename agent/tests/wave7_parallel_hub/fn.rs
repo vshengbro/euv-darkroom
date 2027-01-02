@@ -261,7 +261,7 @@ fn wave7_parallel_execute_and_map_sessions_8_projects_speedup_and_bit_exact_pari
             "id": format!("denoise_{i}"),
             "tool": "develop.denoise",
             "session_id": sid,
-            "args": {"profile": {"mode": "guided_filter", "luma_strength": 0.4, "chroma_strength": 0.3, "radius": 4}}
+            "args": {"profile": {"method": "guided_filter", "luma_strength": 0.4, "chroma_strength": 0.3, "radius": 4}}
         }));
     }
     let seq_start: Instant = Instant::now();
@@ -925,7 +925,7 @@ fn wave7_async_jobs_non_blocking_concurrent_edit_await_timeout_and_cancel() {
                 "tool": "develop.denoise",
                 "args": {
                     "profile": {
-                        "mode": "guided_filter",
+                        "method": "guided_filter",
                         "luma_strength": 0.25 + (k as f64) * 0.02,
                         "chroma_strength": 0.2,
                         "radius": 4
@@ -1033,7 +1033,7 @@ fn wave7_async_jobs_non_blocking_concurrent_edit_await_timeout_and_cancel() {
                 "tool": "develop.denoise",
                 "args": {
                     "profile": {
-                        "mode": "nlm",
+                        "method": "non_local_means",
                         "luma_strength": 0.4,
                         "chroma_strength": 0.3,
                         "radius": 5
