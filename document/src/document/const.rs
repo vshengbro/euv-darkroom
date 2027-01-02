@@ -17,8 +17,14 @@ pub(crate) const HISTORY_INITIAL: &str = "Initial";
 pub(crate) const LAYER_DEFAULT_NAME: &str = "Layer 1";
 pub(crate) const LAYER_FLATTENED_NAME: &str = "Flattened";
 pub(crate) const ERROR_FEATHER_RADIUS: &str = "feather radius must be finite in 0..=512";
+pub(crate) const ERROR_MASK_DENSITY: &str = "mask density must be finite in 0..=1";
 pub(crate) const ERROR_BLEND_IF: &str = "blend-if stops must be finite and ordered in 0..=1";
 pub(crate) const ERROR_FILL_OPACITY: &str = "fill opacity must be in 0..=1";
+pub(crate) const ERROR_GROUP_MISSING: &str = "layer group not found";
+pub(crate) const ERROR_GROUP_CYCLE: &str = "layer group hierarchy cannot contain cycles";
+pub(crate) const ERROR_GROUP_LAYER_BOUNDS: &str = "group layer index out of bounds";
+pub(crate) const COMPOSITOR_STRIP_LEN: usize = 256;
+pub(crate) const COMPOSITOR_MIN_ROWS: usize = 4;
 pub(crate) const HISTORY_ALIGN: &str = "Align Layers";
 pub(crate) const HISTORY_REPLACE: &str = "Replace Pixels";
 pub(crate) const HISTORY_FILTER: &str = "Filter Layer";
@@ -61,14 +67,52 @@ pub(crate) const HISTORY_LOCK_ALPHA: &str = "Toggle Lock Alpha";
 pub(crate) const HISTORY_LOCK_PIXELS: &str = "Toggle Lock Pixels";
 pub(crate) const HISTORY_BLEND_IF: &str = "Blend-If";
 pub(crate) const HISTORY_GROUP: &str = "Layer Group";
+pub(crate) const HISTORY_UNGROUP: &str = "Ungroup Layers";
+pub(crate) const HISTORY_GROUP_PROPS: &str = "Edit Group Properties";
+pub(crate) const HISTORY_GROUP_EXPAND: &str = "Toggle Group Expanded";
+pub(crate) const HISTORY_GROUP_MASK: &str = "Group Mask";
+pub(crate) const HISTORY_MASK_DENSITY: &str = "Mask Density";
+pub(crate) const HISTORY_MASK_FEATHER: &str = "Mask Feather";
+pub(crate) const HISTORY_MASK_LINKED: &str = "Toggle Mask Link";
 pub(crate) const HISTORY_SPOT_HEAL: &str = "Spot Heal";
 pub(crate) const HISTORY_HEAL: &str = "Healing Brush";
+pub(crate) const HISTORY_CONTENT_AWARE_FILL: &str = "Content-Aware Fill";
 pub(crate) const HISTORY_RETOUCH: &str = "Retouch Stroke";
 pub(crate) const HISTORY_TRANSFORM: &str = "Free Transform";
 pub(crate) const HISTORY_PERSPECTIVE: &str = "Perspective Transform";
 pub(crate) const HISTORY_LIQUIFY: &str = "Liquify";
 pub(crate) const HISTORY_LASSO: &str = "Lasso Selection";
 pub(crate) const ALL_BLENDS: [Blend; 27] = [
+    Blend::Normal,
+    Blend::Dissolve,
+    Blend::Darken,
+    Blend::Multiply,
+    Blend::ColorBurn,
+    Blend::LinearBurn,
+    Blend::DarkerColor,
+    Blend::Lighten,
+    Blend::Screen,
+    Blend::ColorDodge,
+    Blend::LinearDodge,
+    Blend::LighterColor,
+    Blend::Overlay,
+    Blend::SoftLight,
+    Blend::HardLight,
+    Blend::VividLight,
+    Blend::LinearLight,
+    Blend::PinLight,
+    Blend::HardMix,
+    Blend::Difference,
+    Blend::Exclusion,
+    Blend::Subtract,
+    Blend::Divide,
+    Blend::Hue,
+    Blend::Saturation,
+    Blend::Color,
+    Blend::Luminosity,
+];
+pub(crate) const ALL_GROUP_BLENDS: [Blend; 28] = [
+    Blend::PassThrough,
     Blend::Normal,
     Blend::Dissolve,
     Blend::Darken,

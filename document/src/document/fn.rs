@@ -543,36 +543,1360 @@ pub(crate) fn gradient_selection_coverage(
     Ok(coverage)
 }
 
-/// Evaluate Blend-If luminance knockout weight in `[0, 1]`.
+/// Validate one four-stop Blend-If ramp `[black_lo, black_hi, white_lo, white_hi]`.
 ///
 /// # Arguments
 ///
-/// - `Option<[f32; 4]>` - Optional `[black_lo, black_hi, white_lo, white_hi]` stops.
-/// - `[f32; 3]` - Linear RGB triplet.
+/// - `[f32; 4]` - Four ordered ramp thresholds.
+///
+/// # Returns
+///
+/// - `bool` - `true` when finite, within `0..=1`, and non-decreasing.
+pub(crate) fn validate_blend_if_ramp(ramp: [f32; 4]) -> bool {
+    let [b0, b1, w0, w1]: [f32; 4] = ramp;
+    ramp.iter()
+        .all(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+        && b0 <= b1
+        && b1 <= w0
+        && w0 <= w1
+}
+
+/// Evaluate one scalar value against a Blend-If knockout ramp `[b0, b1, w0, w1]`.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Ramp thresholds in `0..=1`.
+/// - `f32` - Normalized sRGB sample value.
 ///
 /// # Returns
 ///
 /// - `f32` - Smooth transparency multiplier in `[0, 1]`.
-pub(crate) fn blend_if_weight(ramp: Option<[f32; 4]>, rgb: [f32; 3]) -> f32 {
-    let Some([b0, b1, w0, w1]) = ramp else {
-        return 1.0;
-    };
-    let luma: f32 = ColorMath::linear_to_srgb(ColorMath::luminance(rgb));
-    let low_w: f32 = if luma <= b0 {
+pub(crate) fn blend_if_ramp_weight(ramp: [f32; 4], val: f32) -> f32 {
+    let [b0, b1, w0, w1]: [f32; 4] = ramp;
+    let low_w: f32 = if val <= b0 {
         if b0 <= 0.0 { 1.0 } else { 0.0 }
-    } else if luma < b1 {
-        (luma - b0) / (b1 - b0).max(1.0e-6)
+    } else if val < b1 {
+        (val - b0) / (b1 - b0).max(1.0e-6)
     } else {
         1.0
     };
-    let high_w: f32 = if luma >= w1 {
+    let high_w: f32 = if val >= w1 {
         if w1 >= 1.0 { 1.0 } else { 0.0 }
-    } else if luma > w0 {
-        (w1 - luma) / (w1 - w0).max(1.0e-6)
+    } else if val > w0 {
+        (w1 - val) / (w1 - w0).max(1.0e-6)
     } else {
         1.0
     };
     (low_w * high_w).clamp(0.0, 1.0)
+}
+
+/// Evaluate complete Source + Underlying Gray/R/G/B Blend-If coverage weight in `[0, 1]`.
+///
+/// # Arguments
+///
+/// - `Option<BlendIfConfig>` - Optional full Blend-If configuration.
+/// - `[f32; 3]` - Source layer linear RGB.
+/// - `[f32; 3]` - Underlying composite linear RGB.
+///
+/// # Returns
+///
+/// - `f32` - Combined transparency multiplier in `[0, 1]`.
+pub(crate) fn blend_if_config_weight(
+    config: Option<BlendIfConfig>,
+    src_rgb: [f32; 3],
+    dst_rgb: [f32; 3],
+) -> f32 {
+    let Some(cfg) = config else {
+        return 1.0;
+    };
+    let identity: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    let mut weight: f32 = 1.0;
+    let gray: BlendIfChannel = cfg.get_gray();
+    if gray.get_this_layer() != identity {
+        let luma: f32 = ColorMath::linear_to_srgb(ColorMath::luminance(src_rgb));
+        weight *= blend_if_ramp_weight(gray.get_this_layer(), luma);
+    }
+    if gray.get_underlying_layer() != identity {
+        let luma: f32 = ColorMath::linear_to_srgb(ColorMath::luminance(dst_rgb));
+        weight *= blend_if_ramp_weight(gray.get_underlying_layer(), luma);
+    }
+    let channels: [BlendIfChannel; 3] = [cfg.get_red(), cfg.get_green(), cfg.get_blue()];
+    for (c, ch) in channels.iter().enumerate() {
+        if ch.get_this_layer() != identity {
+            let s: f32 = ColorMath::linear_to_srgb(src_rgb[c]);
+            weight *= blend_if_ramp_weight(ch.get_this_layer(), s);
+        }
+        if ch.get_underlying_layer() != identity {
+            let d: f32 = ColorMath::linear_to_srgb(dst_rgb[c]);
+            weight *= blend_if_ramp_weight(ch.get_underlying_layer(), d);
+        }
+    }
+    weight.clamp(0.0, 1.0)
+}
+
+/// Apply non-destructive mask density to a raw or feathered mask weight.
+///
+/// # Arguments
+///
+/// - `f32` - Input mask weight in `0..=1`.
+/// - `f32` - Mask density in `0..=1` (`0` = transparent mask, `1` = full mask).
+///
+/// # Returns
+///
+/// - `f32` - Effective mask weight in `0..=1`.
+pub(crate) fn apply_mask_density(mask_val: f32, density: f32) -> f32 {
+    (1.0 - density * (1.0 - mask_val)).clamp(0.0, 1.0)
+}
+
+/// Validate that group IDs are unique, parent references exist, and no ancestry cycle exists.
+///
+/// # Arguments
+///
+/// - `&[LayerGroup]` - All layer groups in a snapshot.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - `Ok(())` when the hierarchy is a valid forest.
+pub(crate) fn validate_group_hierarchy(groups: &[LayerGroup]) -> Result<(), String> {
+    if groups.len() > MAX_LAYERS {
+        return Err(ERROR_LAYER_LIMIT.into());
+    }
+    for (i, group) in groups.iter().enumerate() {
+        if group.get_id() == 0 {
+            return Err(ERROR_GROUP_MISSING.into());
+        }
+        validate_name(group.get_name_ref())?;
+        let opacity: f32 = group.get_opacity();
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(ERROR_OPACITY_RANGE.into());
+        }
+        if groups[..i]
+            .iter()
+            .any(|other: &LayerGroup| other.get_id() == group.get_id())
+        {
+            return Err(ERROR_GROUP_CYCLE.into());
+        }
+    }
+    for group in groups {
+        let mut cursor: Option<u32> = group.get_parent_group_id();
+        let mut depth: usize = 0;
+        while let Some(pid) = cursor {
+            if pid == group.get_id() || depth > groups.len() {
+                return Err(ERROR_GROUP_CYCLE.into());
+            }
+            let Some(parent) = groups.iter().find(|g: &&LayerGroup| g.get_id() == pid) else {
+                return Err(ERROR_GROUP_MISSING.into());
+            };
+            cursor = parent.get_parent_group_id();
+            depth += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the ordered ancestor group index chain `[outermost, ..., innermost]` for a layer.
+///
+/// # Arguments
+///
+/// - `Option<u32>` - Layer's direct `group_id`.
+/// - `&[LayerGroup]` - All groups in the document.
+///
+/// # Returns
+///
+/// - `Vec<usize>` - Indices into `groups` from outermost ancestor to innermost parent.
+fn layer_group_chain(group_id: Option<u32>, groups: &[LayerGroup]) -> Vec<usize> {
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cursor: Option<u32> = group_id;
+    let mut guard: usize = 0;
+    while let Some(gid) = cursor {
+        if guard > groups.len() {
+            break;
+        }
+        let Some(pos) = groups.iter().position(|g: &LayerGroup| g.get_id() == gid) else {
+            break;
+        };
+        if chain.contains(&pos) {
+            break;
+        }
+        chain.push(pos);
+        cursor = groups[pos].get_parent_group_id();
+        guard += 1;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Build an ordered bottom-to-top hierarchical render tree from flat layers and groups.
+///
+/// # Arguments
+///
+/// - `&[Layer]` - Bottom-to-top layers.
+/// - `&[LayerGroup]` - Layer group definitions.
+///
+/// # Returns
+///
+/// - `Vec<RenderNode>` - Root-level render nodes preserving exact stacking order.
+pub(crate) fn build_render_tree(layers: &[Layer], groups: &[LayerGroup]) -> Vec<RenderNode> {
+    if groups.is_empty() {
+        return (0..layers.len()).map(RenderNode::Layer).collect();
+    }
+    let chains: Vec<Vec<usize>> = layers
+        .iter()
+        .map(|layer: &Layer| layer_group_chain(layer.get_group_id(), groups))
+        .collect();
+    build_render_subtree(0, layers.len(), 0, &chains)
+}
+
+/// Recursively partition contiguous layer ranges sharing an ancestor group at depth `level`.
+///
+/// # Arguments
+///
+/// - `usize` - Inclusive start layer index.
+/// - `usize` - Exclusive end layer index.
+/// - `usize` - Current ancestor depth.
+/// - `&[Vec<usize>]` - Precomputed ancestor chains per layer.
+///
+/// # Returns
+///
+/// - `Vec<RenderNode>` - Ordered nodes for this range and depth.
+fn build_render_subtree(
+    start: usize,
+    end: usize,
+    level: usize,
+    chains: &[Vec<usize>],
+) -> Vec<RenderNode> {
+    let mut nodes: Vec<RenderNode> = Vec::new();
+    let mut idx: usize = start;
+    while idx < end {
+        if level >= chains[idx].len() {
+            nodes.push(RenderNode::Layer(idx));
+            idx += 1;
+        } else {
+            let gid: usize = chains[idx][level];
+            let mut run_end: usize = idx + 1;
+            while run_end < end && level < chains[run_end].len() && chains[run_end][level] == gid {
+                run_end += 1;
+            }
+            let children: Vec<RenderNode> = build_render_subtree(idx, run_end, level + 1, chains);
+            nodes.push(RenderNode::Group {
+                group_idx: gid,
+                children,
+            });
+            idx = run_end;
+        }
+    }
+    nodes
+}
+
+/// Compute maximum spatial halo radius required around a dirty rect for visible styles and feathered masks.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&State` - Document state.
+///
+/// # Returns
+///
+/// - `u32` - Pixel padding radius needed around a dirty region.
+pub(crate) fn max_render_halo(nodes: &[RenderNode], state: &State) -> u32 {
+    let mut pad: u32 = 0;
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if !layer.get_visible() || layer.get_opacity() == 0.0 {
+                    continue;
+                }
+                if layer.mask().is_some()
+                    && layer.get_mask_enabled()
+                    && layer.get_mask_feather() > 0.0
+                {
+                    pad = pad.max((layer.get_mask_feather() * 2.0).ceil() as u32 + 2);
+                }
+                if let Some(style) = layer.get_style()
+                    && style.is_active()
+                {
+                    pad = pad.max(style.max_halo_radius().saturating_add(2));
+                }
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if !group.get_visible() || group.get_opacity() == 0.0 {
+                    continue;
+                }
+                pad = pad.max(max_render_halo(children, state));
+            }
+        }
+    }
+    pad
+}
+
+/// Check whether any visible layer in the render tree has an active layer style.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&State` - Document state.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one visible layer requires style rendering.
+pub(crate) fn tree_has_active_styles(nodes: &[RenderNode], state: &State) -> bool {
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if layer.get_visible()
+                    && layer.get_opacity() > 0.0
+                    && layer
+                        .get_style()
+                        .is_some_and(|st: &LayerStyle| st.is_active())
+                {
+                    return true;
+                }
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if group.get_visible()
+                    && group.get_opacity() > 0.0
+                    && tree_has_active_styles(children, state)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Check whether any visible layer in the render tree has a non-destructive feathered mask.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&State` - Document state.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any visible masked layer has `mask_feather > 0`.
+pub(crate) fn tree_has_feathered_masks(nodes: &[RenderNode], state: &State) -> bool {
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if layer.get_visible()
+                    && layer.get_opacity() > 0.0
+                    && layer.mask().is_some()
+                    && layer.get_mask_enabled()
+                    && layer.get_mask_feather() > 0.0
+                {
+                    return true;
+                }
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if group.get_visible()
+                    && group.get_opacity() > 0.0
+                    && tree_has_feathered_masks(children, state)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Hoist per-layer tone curves, feathered masks, and Blend-If configs once for a working rect.
+///
+/// # Arguments
+///
+/// - `&State` - Document state.
+/// - `RenderRect` - Working rectangle in global coordinates.
+/// - `(u32, u32)` - Full document dimensions.
+///
+/// # Returns
+///
+/// - `Vec<PreparedLayer>` - Precomputed per-layer caches indexed by layer index.
+pub(crate) fn prepare_layers_for_rect(
+    state: &State,
+    work: RenderRect,
+    doc_dims: (u32, u32),
+) -> Vec<PreparedLayer> {
+    let doc_w: usize = doc_dims.0 as usize;
+    let ww: usize = work.get_w() as usize;
+    let wh: usize = work.get_h() as usize;
+    let wx: usize = work.get_x() as usize;
+    let wy: usize = work.get_y() as usize;
+    let full_frame: bool = work.get_x() == 0
+        && work.get_y() == 0
+        && work.get_w() == doc_dims.0
+        && work.get_h() == doc_dims.1;
+    state
+        .get_layers()
+        .iter()
+        .map(|layer: &Layer| {
+            let curves: Option<[Tone; 4]> = layer.tone_table();
+            let feathered_mask: Option<Vec<f32>> = if layer.get_visible()
+                && layer.get_mask_enabled()
+                && layer.get_mask_feather() > 0.0
+                && let Some(raw_mask) = layer.mask()
+            {
+                let sub: Vec<f32> = if full_frame {
+                    raw_mask.to_vec()
+                } else {
+                    let mut cropped: Vec<f32> = vec![0.0; ww * wh];
+                    for ly in 0..wh {
+                        let src_off: usize = (wy + ly) * doc_w + wx;
+                        cropped[ly * ww..(ly + 1) * ww]
+                            .copy_from_slice(&raw_mask[src_off..src_off + ww]);
+                    }
+                    cropped
+                };
+                Some(fast_blur_plane(
+                    &sub,
+                    (work.get_w(), work.get_h()),
+                    layer.get_mask_feather(),
+                ))
+            } else {
+                None
+            };
+            let blend_if: Option<BlendIfConfig> = layer
+                .resolved_blend_if()
+                .filter(|cfg: &BlendIfConfig| !cfg.is_identity());
+            let has_style: bool = layer
+                .get_style()
+                .is_some_and(|st: &LayerStyle| st.is_active());
+            PreparedLayer {
+                curves,
+                feathered_mask,
+                blend_if,
+                has_style,
+            }
+        })
+        .collect()
+}
+
+/// Evaluate one layer's effective mask sample at global index `doc_idx` and local region index `local_idx`.
+///
+/// # Arguments
+///
+/// - `&Layer` - Layer owning the mask.
+/// - `&PreparedLayer` - Precomputed feathered mask cache.
+/// - `usize` - Row-major index in the full document.
+/// - `usize` - Row-major index in the working rect.
+///
+/// # Returns
+///
+/// - `f32` - Effective mask weight in `0..=1` incorporating mask density and feather.
+fn effective_mask_sample(
+    layer: &Layer,
+    prep: &PreparedLayer,
+    doc_idx: usize,
+    local_idx: usize,
+) -> f32 {
+    if !layer.get_mask_enabled() {
+        return 1.0;
+    }
+    let raw: f32 = if let Some(feathered) = prep.feathered_mask.as_ref() {
+        feathered[local_idx]
+    } else if let Some(mask) = layer.mask() {
+        mask[doc_idx]
+    } else {
+        return 1.0;
+    };
+    let density: f32 = layer.get_mask_density();
+    if density == 1.0 {
+        raw
+    } else {
+        apply_mask_density(raw, density)
+    }
+}
+
+/// Cross-fade two straight-alpha RGBA pixels in premultiplied space by weight `eff` in `0..=1`.
+///
+/// # Arguments
+///
+/// - `[f32; 4]` - Base straight-alpha RGBA pixel.
+/// - `[f32; 4]` - Target straight-alpha RGBA pixel.
+/// - `f32` - Cross-fade weight in `0..=1`.
+///
+/// # Returns
+///
+/// - `[f32; 4]` - Cross-faded straight-alpha RGBA pixel.
+pub(crate) fn crossfade_straight_rgba(base: [f32; 4], target: [f32; 4], eff: f32) -> [f32; 4] {
+    if eff <= 0.0 {
+        return base;
+    }
+    if eff >= 1.0 {
+        return target;
+    }
+    let inv: f32 = 1.0 - eff;
+    let ba: f32 = base[3].clamp(0.0, 1.0);
+    let ta: f32 = target[3].clamp(0.0, 1.0);
+    let out_a: f32 = ba * inv + ta * eff;
+    if out_a <= 1.0e-7 {
+        return [0.0; 4];
+    }
+    let mut out: [f32; 4] = [0.0, 0.0, 0.0, out_a];
+    for c in 0..3 {
+        out[c] = (base[c] * ba * inv + target[c] * ta * eff) / out_a;
+    }
+    out
+}
+
+/// Composite a render tree into a working rectangle using the L1-cached strip fast-path when no styles are active.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&State` - Document snapshot.
+/// - `&[PreparedLayer]` - Precomputed per-layer caches.
+/// - `RenderRect` - Working rectangle in global coordinates.
+/// - `(u32, u32)` - Full document dimensions.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Rendered straight-alpha linear HDR pixels for `work`.
+pub(crate) fn render_tree_for_rect(
+    nodes: &[RenderNode],
+    state: &State,
+    prepared: &[PreparedLayer],
+    work: RenderRect,
+    doc_dims: (u32, u32),
+) -> Rgba32FImage {
+    let ctx: RenderContext<'_> = RenderContext {
+        state,
+        prepared,
+        work,
+        doc_dims,
+    };
+    if !tree_has_active_styles(nodes, state) {
+        return render_tree_fast_strips(nodes, &ctx);
+    }
+    let ww: usize = work.get_w() as usize;
+    let wh: usize = work.get_h() as usize;
+    let mut output: Rgba32FImage = Rgba32FImage::new(work.get_w(), work.get_h());
+    let mut clip: Vec<f32> = vec![1.0; ww * wh];
+    let mut prev_valid: bool = false;
+    render_nodes_styled(nodes, &ctx, output.as_mut(), &mut clip, &mut prev_valid);
+    output
+}
+
+/// Ultra-fast single-pass row-strip parallel compositor keeping all intermediate state in L1 cache.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree (without active layer styles).
+/// - `&RenderContext<'_>` - Immutable render context.
+///
+/// # Returns
+///
+/// - `Rgba32FImage` - Rendered straight-alpha linear HDR pixels for `work`.
+fn render_tree_fast_strips(nodes: &[RenderNode], ctx: &RenderContext<'_>) -> Rgba32FImage {
+    let ww: usize = ctx.work.get_w() as usize;
+    let mut output: Rgba32FImage = Rgba32FImage::new(ctx.work.get_w(), ctx.work.get_h());
+    output
+        .as_mut()
+        .par_chunks_exact_mut(ww * 4)
+        .enumerate()
+        .with_min_len(COMPOSITOR_MIN_ROWS)
+        .for_each(|(ly, out_row): (usize, &mut [f32])| {
+            let mut sx: usize = 0;
+            while sx < ww {
+                let len: usize = (ww - sx).min(COMPOSITOR_STRIP_LEN);
+                let mut acc: [[f32; 4]; COMPOSITOR_STRIP_LEN] = [[0.0; 4]; COMPOSITOR_STRIP_LEN];
+                let mut clip: [f32; COMPOSITOR_STRIP_LEN] = [1.0; COMPOSITOR_STRIP_LEN];
+                let mut prev_valid: bool = false;
+                eval_nodes_strip(
+                    nodes,
+                    ctx,
+                    (ly, sx, len),
+                    &mut acc,
+                    &mut clip,
+                    &mut prev_valid,
+                );
+                let dst_slice: &mut [f32] = &mut out_row[sx * 4..(sx + len) * 4];
+                for (k, px) in acc[..len].iter().enumerate() {
+                    let off: usize = k * 4;
+                    dst_slice[off] = px[0];
+                    dst_slice[off + 1] = px[1];
+                    dst_slice[off + 2] = px[2];
+                    dst_slice[off + 3] = px[3];
+                }
+                sx += len;
+            }
+        });
+    output
+}
+
+/// Evaluate a slice of render nodes across a horizontal L1-resident strip of up to 256 pixels.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Nodes ordered bottom-to-top.
+/// - `&RenderContext<'_>` - Immutable render context.
+/// - `(usize, usize, usize)` - Strip location `(local_y, start_x, length)`.
+/// - `&mut [[f32; 4]; COMPOSITOR_STRIP_LEN]` - Running straight-alpha strip buffer.
+/// - `&mut [f32; COMPOSITOR_STRIP_LEN]` - Running immediate-base clipping alpha buffer.
+/// - `&mut bool` - Whether the previous sibling established a valid clipping base.
+fn eval_nodes_strip(
+    nodes: &[RenderNode],
+    ctx: &RenderContext<'_>,
+    strip: (usize, usize, usize),
+    acc: &mut [[f32; 4]; COMPOSITOR_STRIP_LEN],
+    clip: &mut [f32; COMPOSITOR_STRIP_LEN],
+    prev_valid: &mut bool,
+) {
+    let state: &State = ctx.state;
+    let prepared: &[PreparedLayer] = ctx.prepared;
+    let work: RenderRect = ctx.work;
+    let doc_dims: (u32, u32) = ctx.doc_dims;
+    let (ly, sx, len): (usize, usize, usize) = strip;
+    let doc_w: usize = doc_dims.0 as usize;
+    let ww: usize = work.get_w() as usize;
+    let gx0: u32 = work.get_x() + sx as u32;
+    let gy: u32 = work.get_y() + ly as u32;
+    let doc_row_base: usize = gy as usize * doc_w + gx0 as usize;
+    let local_row_base: usize = ly * ww + sx;
+    for (node_idx, node) in nodes.iter().enumerate() {
+        let next_may_clip: bool =
+            nodes
+                .get(node_idx + 1)
+                .is_some_and(|next: &RenderNode| match next {
+                    RenderNode::Layer(li) => state.get_layers()[*li].get_clipped(),
+                    RenderNode::Group { group_idx, .. } => {
+                        state.get_groups()[*group_idx].get_clipped()
+                    }
+                });
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if !layer.get_visible() {
+                    *prev_valid = false;
+                    continue;
+                }
+                let clipped: bool = layer.get_clipped() && *prev_valid;
+                let opacity: f32 = layer.get_opacity();
+                let adj_opt: Option<&LayerAdjustment> = layer.get_adjustment();
+                let is_tone_adj: bool =
+                    adj_opt.is_some_and(|adj: &LayerAdjustment| !adj.is_fill_layer());
+                if opacity == 0.0 {
+                    if !is_tone_adj {
+                        clip[..len].fill(0.0);
+                        *prev_valid = true;
+                    } else if !clipped {
+                        *prev_valid = false;
+                    }
+                    continue;
+                }
+                let prep: &PreparedLayer = &prepared[*li];
+                let fill_opacity: f32 = layer.get_fill_opacity();
+                let blend: Blend = layer.get_blend();
+                let core_mode: BlendMode = blend.to_core_mode();
+                let has_mask: bool = layer.get_mask_enabled() && layer.mask().is_some();
+                if let Some(adj) = adj_opt {
+                    if !adj.is_fill_layer() {
+                        for k in 0..len {
+                            let dst: &mut [f32; 4] = &mut acc[k];
+                            if dst[3] <= 0.0 {
+                                continue;
+                            }
+                            let c_w: f32 = if clipped { clip[k] } else { 1.0 };
+                            let m_w: f32 = if has_mask {
+                                effective_mask_sample(
+                                    layer,
+                                    prep,
+                                    doc_row_base + k,
+                                    local_row_base + k,
+                                )
+                            } else {
+                                1.0
+                            };
+                            let eff: f32 = opacity * fill_opacity * m_w * c_w;
+                            if eff <= 0.0 {
+                                continue;
+                            }
+                            let orig: [f32; 3] = [dst[0], dst[1], dst[2]];
+                            let bif: f32 = blend_if_config_weight(prep.blend_if, orig, orig);
+                            let w: f32 = (eff * bif).clamp(0.0, 1.0);
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let adjusted: [f32; 3] = apply_adjustment_rgb(adj, orig);
+                            let blended: [f32; 3] = core_mode.blend_rgb(orig, adjusted);
+                            dst[0] = orig[0] + (blended[0] - orig[0]) * w;
+                            dst[1] = orig[1] + (blended[1] - orig[1]) * w;
+                            dst[2] = orig[2] + (blended[2] - orig[2]) * w;
+                        }
+                        *prev_valid = clipped;
+                        continue;
+                    }
+                    for k in 0..len {
+                        let gx: u32 = gx0 + k as u32;
+                        let fill_px: [f32; 4] = sample_fill_layer(adj, gx, gy, doc_dims);
+                        let c_w: f32 = if clipped { clip[k] } else { 1.0 };
+                        let m_w: f32 = if has_mask {
+                            effective_mask_sample(layer, prep, doc_row_base + k, local_row_base + k)
+                        } else {
+                            1.0
+                        };
+                        let own_alpha: f32 = fill_px[3] * m_w * opacity * c_w;
+                        clip[k] = own_alpha;
+                        let dst: [f32; 4] = acc[k];
+                        let bif: f32 = blend_if_config_weight(
+                            prep.blend_if,
+                            [fill_px[0], fill_px[1], fill_px[2]],
+                            [dst[0], dst[1], dst[2]],
+                        );
+                        let eff: f32 = own_alpha * fill_opacity * bif;
+                        if eff > 0.0 {
+                            acc[k] = core_mode.composite_pixel(
+                                dst,
+                                [fill_px[0], fill_px[1], fill_px[2], eff],
+                                gx,
+                                gy,
+                            );
+                        }
+                    }
+                    *prev_valid = true;
+                    continue;
+                }
+                let raw_strip: &[f32] =
+                    &layer.get_image().as_raw()[doc_row_base * 4..(doc_row_base + len) * 4];
+                let fast_normal: bool = !clipped
+                    && !next_may_clip
+                    && blend == Blend::Normal
+                    && prep.curves.is_none()
+                    && prep.blend_if.is_none()
+                    && !has_mask;
+                if fast_normal {
+                    let eff_op: f32 = opacity * fill_opacity;
+                    for (k, slot) in acc.iter_mut().enumerate().take(len) {
+                        let off: usize = k * 4;
+                        let sa: f32 = (raw_strip[off + 3] * eff_op).clamp(0.0, 1.0);
+                        if sa <= 0.0 {
+                            continue;
+                        }
+                        let sr: f32 = raw_strip[off];
+                        let sg: f32 = raw_strip[off + 1];
+                        let sb: f32 = raw_strip[off + 2];
+                        let dst: [f32; 4] = *slot;
+                        let da: f32 = dst[3].clamp(0.0, 1.0);
+                        if sa >= 1.0 || da <= 0.0 {
+                            *slot = [sr, sg, sb, sa];
+                        } else {
+                            let inv: f32 = 1.0 - sa;
+                            let out_a: f32 = sa + da * inv;
+                            let inv_out: f32 = 1.0 / out_a;
+                            let da_inv: f32 = da * inv;
+                            *slot = [
+                                (sr * sa + dst[0] * da_inv) * inv_out,
+                                (sg * sa + dst[1] * da_inv) * inv_out,
+                                (sb * sa + dst[2] * da_inv) * inv_out,
+                                out_a,
+                            ];
+                        }
+                    }
+                    *prev_valid = true;
+                    continue;
+                }
+                let curves_ref: Option<&[Tone; 4]> = prep.curves.as_ref();
+                let eff_op: f32 = opacity * fill_opacity;
+                for k in 0..len {
+                    let off: usize = k * 4;
+                    let src_px: &[f32] = &raw_strip[off..off + 4];
+                    let c_w: f32 = if clipped { clip[k] } else { 1.0 };
+                    let m_w: f32 = if has_mask {
+                        effective_mask_sample(layer, prep, doc_row_base + k, local_row_base + k)
+                    } else {
+                        1.0
+                    };
+                    let own_alpha: f32 = src_px[3] * m_w * opacity * c_w;
+                    if next_may_clip || clipped {
+                        clip[k] = own_alpha;
+                    }
+                    if own_alpha <= 0.0 {
+                        continue;
+                    }
+                    let [r, g, b]: [f32; 3] = if curves_ref.is_some() {
+                        Tone::rgb(curves_ref, src_px)
+                    } else {
+                        [src_px[0], src_px[1], src_px[2]]
+                    };
+                    let dst: [f32; 4] = acc[k];
+                    let bif: f32 = if prep.blend_if.is_some() {
+                        blend_if_config_weight(prep.blend_if, [r, g, b], [dst[0], dst[1], dst[2]])
+                    } else {
+                        1.0
+                    };
+                    let sa: f32 = if next_may_clip || clipped {
+                        own_alpha * fill_opacity * bif
+                    } else {
+                        src_px[3] * m_w * eff_op * bif
+                    };
+                    if sa > 0.0 {
+                        acc[k] = core_mode.composite_pixel(dst, [r, g, b, sa], gx0 + k as u32, gy);
+                    }
+                }
+                *prev_valid = true;
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if !group.get_visible() {
+                    *prev_valid = false;
+                    continue;
+                }
+                let g_clipped: bool = group.get_clipped() && *prev_valid;
+                let g_op: f32 = group.get_opacity();
+                if g_op == 0.0 {
+                    clip[..len].fill(0.0);
+                    *prev_valid = true;
+                    continue;
+                }
+                let g_mask: Option<&[f32]> =
+                    group.mask().filter(|_: &&[f32]| group.get_mask_enabled());
+                if group.get_blend() == Blend::PassThrough {
+                    if g_op == 1.0 && g_mask.is_none() && !g_clipped {
+                        eval_nodes_strip(children, ctx, strip, acc, clip, prev_valid);
+                    } else {
+                        let mut pt_acc: [[f32; 4]; COMPOSITOR_STRIP_LEN] = *acc;
+                        let mut pt_clip: [f32; COMPOSITOR_STRIP_LEN] = [1.0; COMPOSITOR_STRIP_LEN];
+                        let mut pt_valid: bool = false;
+                        eval_nodes_strip(
+                            children,
+                            ctx,
+                            strip,
+                            &mut pt_acc,
+                            &mut pt_clip,
+                            &mut pt_valid,
+                        );
+                        for k in 0..len {
+                            let c_w: f32 = if g_clipped { clip[k] } else { 1.0 };
+                            let m_w: f32 = g_mask.map_or(1.0, |m: &[f32]| m[doc_row_base + k]);
+                            let eff: f32 = (g_op * m_w * c_w).clamp(0.0, 1.0);
+                            acc[k] = crossfade_straight_rgba(acc[k], pt_acc[k], eff);
+                            clip[k] = pt_acc[k][3] * eff;
+                        }
+                        *prev_valid = true;
+                    }
+                } else {
+                    let mut grp_acc: [[f32; 4]; COMPOSITOR_STRIP_LEN] =
+                        [[0.0; 4]; COMPOSITOR_STRIP_LEN];
+                    let mut grp_clip: [f32; COMPOSITOR_STRIP_LEN] = [1.0; COMPOSITOR_STRIP_LEN];
+                    let mut grp_valid: bool = false;
+                    eval_nodes_strip(
+                        children,
+                        ctx,
+                        strip,
+                        &mut grp_acc,
+                        &mut grp_clip,
+                        &mut grp_valid,
+                    );
+                    let mode: BlendMode = group.get_blend().to_core_mode();
+                    for k in 0..len {
+                        let c_w: f32 = if g_clipped { clip[k] } else { 1.0 };
+                        let m_w: f32 = g_mask.map_or(1.0, |m: &[f32]| m[doc_row_base + k]);
+                        let sa: f32 = grp_acc[k][3] * g_op * m_w * c_w;
+                        clip[k] = sa;
+                        if sa > 0.0 {
+                            acc[k] = mode.composite_pixel(
+                                acc[k],
+                                [grp_acc[k][0], grp_acc[k][1], grp_acc[k][2], sa],
+                                gx0 + k as u32,
+                                gy,
+                            );
+                        }
+                    }
+                    *prev_valid = true;
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate a slice of render nodes across a working rectangle when layer styles are present.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Nodes ordered bottom-to-top.
+/// - `&RenderContext<'_>` - Immutable render context.
+/// - `&mut [f32]` - Destination straight-alpha RGBA canvas slice for `work`.
+/// - `&mut [f32]` - Running clipping coverage plane for `work`.
+/// - `&mut bool` - Whether the previous sibling established a valid clipping base.
+fn render_nodes_styled(
+    nodes: &[RenderNode],
+    ctx: &RenderContext<'_>,
+    canvas: &mut [f32],
+    clip_buf: &mut [f32],
+    prev_valid: &mut bool,
+) {
+    let state: &State = ctx.state;
+    let prepared: &[PreparedLayer] = ctx.prepared;
+    let work: RenderRect = ctx.work;
+    let doc_dims: (u32, u32) = ctx.doc_dims;
+    let ww: usize = work.get_w() as usize;
+    let wh: usize = work.get_h() as usize;
+    let wx: usize = work.get_x() as usize;
+    let wy: usize = work.get_y() as usize;
+    let doc_w: usize = doc_dims.0 as usize;
+    let region_pixels: usize = ww * wh;
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if !layer.get_visible() {
+                    *prev_valid = false;
+                    continue;
+                }
+                let clipped: bool = layer.get_clipped() && *prev_valid;
+                let opacity: f32 = layer.get_opacity();
+                let adj_opt: Option<&LayerAdjustment> = layer.get_adjustment();
+                let is_tone_adj: bool =
+                    adj_opt.is_some_and(|adj: &LayerAdjustment| !adj.is_fill_layer());
+                if opacity == 0.0 {
+                    if !is_tone_adj {
+                        clip_buf.fill(0.0);
+                        *prev_valid = true;
+                    } else if !clipped {
+                        *prev_valid = false;
+                    }
+                    continue;
+                }
+                let prep: &PreparedLayer = &prepared[*li];
+                let blend: Blend = layer.get_blend();
+                let core_mode: BlendMode = blend.to_core_mode();
+                let fill_opacity: f32 = layer.get_fill_opacity();
+                if let Some(adj) = adj_opt
+                    && !adj.is_fill_layer()
+                {
+                    let clip_slice: &[f32] = clip_buf;
+                    canvas.par_chunks_exact_mut(ww * 4).enumerate().for_each(
+                        |(ly, row): (usize, &mut [f32])| {
+                            let gy: usize = wy + ly;
+                            let doc_row: usize = gy * doc_w + wx;
+                            let loc_row: usize = ly * ww;
+                            for lx in 0..ww {
+                                let px: &mut [f32] = &mut row[lx * 4..lx * 4 + 4];
+                                if px[3] <= 0.0 {
+                                    continue;
+                                }
+                                let c_w: f32 = if clipped {
+                                    clip_slice[loc_row + lx]
+                                } else {
+                                    1.0
+                                };
+                                let m_w: f32 =
+                                    effective_mask_sample(layer, prep, doc_row + lx, loc_row + lx);
+                                let eff: f32 = opacity * fill_opacity * m_w * c_w;
+                                if eff <= 0.0 {
+                                    continue;
+                                }
+                                let orig: [f32; 3] = [px[0], px[1], px[2]];
+                                let bif: f32 = blend_if_config_weight(prep.blend_if, orig, orig);
+                                let w: f32 = (eff * bif).clamp(0.0, 1.0);
+                                if w <= 0.0 {
+                                    continue;
+                                }
+                                let adjusted: [f32; 3] = apply_adjustment_rgb(adj, orig);
+                                let blended: [f32; 3] = core_mode.blend_rgb(orig, adjusted);
+                                px[0] = orig[0] + (blended[0] - orig[0]) * w;
+                                px[1] = orig[1] + (blended[1] - orig[1]) * w;
+                                px[2] = orig[2] + (blended[2] - orig[2]) * w;
+                            }
+                        },
+                    );
+                    *prev_valid = clipped;
+                    continue;
+                }
+                let style_opt: Option<&LayerStyle> =
+                    layer.get_style().filter(|_: &&LayerStyle| prep.has_style);
+                let eff_alpha: Vec<f32> = if style_opt.is_some() {
+                    let clip_slice: &[f32] = clip_buf;
+                    let raw: &[f32] = layer.get_image().as_raw();
+                    (0..region_pixels)
+                        .into_par_iter()
+                        .map(|loc: usize| {
+                            let ly: usize = loc / ww;
+                            let lx: usize = loc % ww;
+                            let doc_idx: usize = (wy + ly) * doc_w + (wx + lx);
+                            let src_a: f32 = if let Some(adj) = adj_opt {
+                                sample_fill_layer(adj, (wx + lx) as u32, (wy + ly) as u32, doc_dims)
+                                    [3]
+                            } else {
+                                raw[doc_idx * 4 + 3]
+                            };
+                            let m_w: f32 = effective_mask_sample(layer, prep, doc_idx, loc);
+                            let c_w: f32 = if clipped { clip_slice[loc] } else { 1.0 };
+                            src_a * m_w * opacity * c_w
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(style) = style_opt
+                    && style.has_behind_effects()
+                {
+                    render_layer_style_behind(
+                        canvas,
+                        &eff_alpha,
+                        (work.get_w(), work.get_h()),
+                        (work.get_x(), work.get_y()),
+                        style,
+                    );
+                }
+                let raw: &[f32] = layer.get_image().as_raw();
+                let curves_ref: Option<&[Tone; 4]> = prep.curves.as_ref();
+                canvas
+                    .par_chunks_exact_mut(ww * 4)
+                    .zip(clip_buf.par_chunks_exact_mut(ww))
+                    .enumerate()
+                    .for_each(|(ly, (row, clip_row)): (usize, (&mut [f32], &mut [f32]))| {
+                        let gy: u32 = (wy + ly) as u32;
+                        let doc_row: usize = (wy + ly) * doc_w + wx;
+                        let loc_row: usize = ly * ww;
+                        for lx in 0..ww {
+                            let gx: u32 = (wx + lx) as u32;
+                            let doc_idx: usize = doc_row + lx;
+                            let loc_idx: usize = loc_row + lx;
+                            let (rgb, src_a): ([f32; 3], f32) = if let Some(adj) = adj_opt {
+                                let p: [f32; 4] = sample_fill_layer(adj, gx, gy, doc_dims);
+                                ([p[0], p[1], p[2]], p[3])
+                            } else {
+                                let sp: &[f32] = &raw[doc_idx * 4..doc_idx * 4 + 4];
+                                (Tone::rgb(curves_ref, sp), sp[3])
+                            };
+                            let c_w: f32 = if clipped { clip_row[lx] } else { 1.0 };
+                            let m_w: f32 = effective_mask_sample(layer, prep, doc_idx, loc_idx);
+                            let own_alpha: f32 = src_a * m_w * opacity * c_w;
+                            clip_row[lx] = own_alpha;
+                            if own_alpha <= 0.0 {
+                                continue;
+                            }
+                            let px: &mut [f32] = &mut row[lx * 4..lx * 4 + 4];
+                            let dst: [f32; 4] = [px[0], px[1], px[2], px[3]];
+                            let bif: f32 = blend_if_config_weight(
+                                prep.blend_if,
+                                rgb,
+                                [dst[0], dst[1], dst[2]],
+                            );
+                            let sa: f32 = own_alpha * fill_opacity * bif;
+                            if sa > 0.0 {
+                                let out: [f32; 4] = core_mode.composite_pixel(
+                                    dst,
+                                    [rgb[0], rgb[1], rgb[2], sa],
+                                    gx,
+                                    gy,
+                                );
+                                px.copy_from_slice(&out);
+                            }
+                        }
+                    });
+                if let Some(style) = style_opt
+                    && style.has_interior_effects()
+                {
+                    render_layer_style_interior(
+                        canvas,
+                        &eff_alpha,
+                        (work.get_w(), work.get_h()),
+                        (work.get_x(), work.get_y()),
+                        doc_dims,
+                        style,
+                    );
+                }
+                *prev_valid = true;
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if !group.get_visible() {
+                    *prev_valid = false;
+                    continue;
+                }
+                let g_clipped: bool = group.get_clipped() && *prev_valid;
+                let g_op: f32 = group.get_opacity();
+                if g_op == 0.0 {
+                    clip_buf.fill(0.0);
+                    *prev_valid = true;
+                    continue;
+                }
+                let g_mask: Option<&[f32]> =
+                    group.mask().filter(|_: &&[f32]| group.get_mask_enabled());
+                if group.get_blend() == Blend::PassThrough {
+                    if g_op == 1.0 && g_mask.is_none() && !g_clipped {
+                        render_nodes_styled(children, ctx, canvas, clip_buf, prev_valid);
+                    } else {
+                        let mut pt_canvas: Vec<f32> = canvas.to_vec();
+                        let mut pt_clip: Vec<f32> = vec![1.0; region_pixels];
+                        let mut pt_valid: bool = false;
+                        render_nodes_styled(
+                            children,
+                            ctx,
+                            &mut pt_canvas,
+                            &mut pt_clip,
+                            &mut pt_valid,
+                        );
+                        canvas
+                            .par_chunks_exact_mut(ww * 4)
+                            .zip(clip_buf.par_chunks_exact_mut(ww))
+                            .enumerate()
+                            .for_each(
+                                |(ly, (row, clip_row)): (usize, (&mut [f32], &mut [f32]))| {
+                                    let doc_row: usize = (wy + ly) * doc_w + wx;
+                                    let pt_row: &[f32] = &pt_canvas[ly * ww * 4..(ly + 1) * ww * 4];
+                                    for lx in 0..ww {
+                                        let c_w: f32 = if g_clipped { clip_row[lx] } else { 1.0 };
+                                        let m_w: f32 =
+                                            g_mask.map_or(1.0, |m: &[f32]| m[doc_row + lx]);
+                                        let eff: f32 = (g_op * m_w * c_w).clamp(0.0, 1.0);
+                                        let off: usize = lx * 4;
+                                        let base_px: [f32; 4] =
+                                            [row[off], row[off + 1], row[off + 2], row[off + 3]];
+                                        let pt_px: [f32; 4] = [
+                                            pt_row[off],
+                                            pt_row[off + 1],
+                                            pt_row[off + 2],
+                                            pt_row[off + 3],
+                                        ];
+                                        let out: [f32; 4] =
+                                            crossfade_straight_rgba(base_px, pt_px, eff);
+                                        row[off..off + 4].copy_from_slice(&out);
+                                        clip_row[lx] = pt_px[3] * eff;
+                                    }
+                                },
+                            );
+                        *prev_valid = true;
+                    }
+                } else {
+                    let mut grp_canvas: Vec<f32> = vec![0.0; region_pixels * 4];
+                    let mut grp_clip: Vec<f32> = vec![1.0; region_pixels];
+                    let mut grp_valid: bool = false;
+                    render_nodes_styled(
+                        children,
+                        ctx,
+                        &mut grp_canvas,
+                        &mut grp_clip,
+                        &mut grp_valid,
+                    );
+                    let mode: BlendMode = group.get_blend().to_core_mode();
+                    canvas
+                        .par_chunks_exact_mut(ww * 4)
+                        .zip(clip_buf.par_chunks_exact_mut(ww))
+                        .enumerate()
+                        .for_each(|(ly, (row, clip_row)): (usize, (&mut [f32], &mut [f32]))| {
+                            let gy: u32 = (wy + ly) as u32;
+                            let doc_row: usize = (wy + ly) * doc_w + wx;
+                            let g_row: &[f32] = &grp_canvas[ly * ww * 4..(ly + 1) * ww * 4];
+                            for lx in 0..ww {
+                                let off: usize = lx * 4;
+                                let c_w: f32 = if g_clipped { clip_row[lx] } else { 1.0 };
+                                let m_w: f32 = g_mask.map_or(1.0, |m: &[f32]| m[doc_row + lx]);
+                                let sa: f32 = g_row[off + 3] * g_op * m_w * c_w;
+                                clip_row[lx] = sa;
+                                if sa > 0.0 {
+                                    let dst: [f32; 4] =
+                                        [row[off], row[off + 1], row[off + 2], row[off + 3]];
+                                    let out: [f32; 4] = mode.composite_pixel(
+                                        dst,
+                                        [g_row[off], g_row[off + 1], g_row[off + 2], sa],
+                                        (wx + lx) as u32,
+                                        gy,
+                                    );
+                                    row[off..off + 4].copy_from_slice(&out);
+                                }
+                            }
+                        });
+                    *prev_valid = true;
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate a hierarchical render tree at one pixel index for `sample_composite`, `meter`, and `color_range`.
+///
+/// # Arguments
+///
+/// - `&[RenderNode]` - Hierarchical render tree.
+/// - `&PixelContext<'_>` - Pixel location and precomputed state references.
+/// - `&mut [f32; 4]` - Running straight-alpha pixel accumulator.
+/// - `&mut f32` - Running clipping coverage.
+/// - `&mut bool` - Whether the previous sibling established a valid clipping base.
+pub(crate) fn composite_nodes_at_pixel(
+    nodes: &[RenderNode],
+    ctx: &PixelContext<'_>,
+    result: &mut [f32; 4],
+    previous: &mut f32,
+    prev_valid: &mut bool,
+) {
+    let state: &State = ctx.state;
+    let tables: &[Option<[Tone; 4]>] = ctx.tables;
+    let index: usize = ctx.index;
+    let x: u32 = ctx.x;
+    let y: u32 = ctx.y;
+    let doc_dims: (u32, u32) = ctx.doc_dims;
+    for node in nodes {
+        match node {
+            RenderNode::Layer(li) => {
+                let layer: &Layer = &state.get_layers()[*li];
+                if !layer.get_visible() {
+                    *previous = 1.0;
+                    *prev_valid = false;
+                    continue;
+                }
+                let clipped: bool = layer.get_clipped() && *prev_valid;
+                let opacity: f32 = layer.get_opacity();
+                let adj_opt: Option<&LayerAdjustment> = layer.get_adjustment();
+                let is_tone_adj: bool =
+                    adj_opt.is_some_and(|adj: &LayerAdjustment| !adj.is_fill_layer());
+                if opacity == 0.0 {
+                    if !is_tone_adj {
+                        *previous = 0.0;
+                        *prev_valid = true;
+                    } else if !clipped {
+                        *prev_valid = false;
+                    }
+                    continue;
+                }
+                let mask_val: f32 = layer
+                    .mask()
+                    .filter(|_: &&[f32]| layer.get_mask_enabled())
+                    .map_or(1.0, |v: &[f32]| {
+                        apply_mask_density(v[index], layer.get_mask_density())
+                    });
+                let clip: f32 = if clipped { *previous } else { 1.0 };
+                let bif_cfg: Option<BlendIfConfig> = layer.resolved_blend_if();
+                if let Some(adjustment) = adj_opt {
+                    if adjustment.is_fill_layer() {
+                        let fill_px: [f32; 4] = sample_fill_layer(adjustment, x, y, doc_dims);
+                        let bif: f32 = blend_if_config_weight(
+                            bif_cfg,
+                            [fill_px[0], fill_px[1], fill_px[2]],
+                            [result[0], result[1], result[2]],
+                        );
+                        *previous = fill_px[3] * mask_val * opacity * clip;
+                        *prev_valid = true;
+                        let eff: f32 = *previous * layer.get_fill_opacity() * bif;
+                        if eff > 0.0 {
+                            composite_xy(
+                                result,
+                                [fill_px[0], fill_px[1], fill_px[2], eff],
+                                layer.get_blend(),
+                                x,
+                                y,
+                            );
+                        }
+                        continue;
+                    }
+                    let eff: f32 = opacity * layer.get_fill_opacity() * mask_val * clip;
+                    if eff > 0.0 && result[3] > 0.0 {
+                        let orig: [f32; 3] = [result[0], result[1], result[2]];
+                        let adj: [f32; 3] = apply_adjustment_rgb(adjustment, orig);
+                        let blended: [f32; 3] =
+                            layer.get_blend().to_core_mode().blend_rgb(orig, adj);
+                        let bif: f32 = blend_if_config_weight(bif_cfg, orig, orig);
+                        let w: f32 = (eff * bif).clamp(0.0, 1.0);
+                        for c in 0..3 {
+                            result[c] = orig[c] + (blended[c] - orig[c]) * w;
+                        }
+                    }
+                    *previous = clip;
+                    *prev_valid = clipped;
+                    continue;
+                }
+                let pixel: &[f32] = &layer.get_image().as_raw()[index * 4..index * 4 + 4];
+                let [r, g, b]: [f32; 3] = Tone::rgb(tables[*li].as_ref(), pixel);
+                let bif: f32 =
+                    blend_if_config_weight(bif_cfg, [r, g, b], [result[0], result[1], result[2]]);
+                *previous = pixel[3] * mask_val * opacity * clip;
+                *prev_valid = true;
+                let eff: f32 = *previous * layer.get_fill_opacity() * bif;
+                if eff > 0.0 {
+                    composite_xy(result, [r, g, b, eff], layer.get_blend(), x, y);
+                }
+            }
+            RenderNode::Group {
+                group_idx,
+                children,
+            } => {
+                let group: &LayerGroup = &state.get_groups()[*group_idx];
+                if !group.get_visible() {
+                    *previous = 1.0;
+                    *prev_valid = false;
+                    continue;
+                }
+                let g_clipped: bool = group.get_clipped() && *prev_valid;
+                let g_op: f32 = group.get_opacity();
+                if g_op == 0.0 {
+                    *previous = 0.0;
+                    *prev_valid = true;
+                    continue;
+                }
+                let g_mask: f32 = group
+                    .mask()
+                    .filter(|_: &&[f32]| group.get_mask_enabled())
+                    .map_or(1.0, |m: &[f32]| m[index]);
+                let g_clip: f32 = if g_clipped { *previous } else { 1.0 };
+                if group.get_blend() == Blend::PassThrough {
+                    if g_op == 1.0 && g_mask == 1.0 && !g_clipped {
+                        composite_nodes_at_pixel(children, ctx, result, previous, prev_valid);
+                    } else {
+                        let mut pt_res: [f32; 4] = *result;
+                        let mut pt_prev: f32 = 1.0;
+                        let mut pt_valid: bool = false;
+                        composite_nodes_at_pixel(
+                            children,
+                            ctx,
+                            &mut pt_res,
+                            &mut pt_prev,
+                            &mut pt_valid,
+                        );
+                        let eff: f32 = (g_op * g_mask * g_clip).clamp(0.0, 1.0);
+                        *result = crossfade_straight_rgba(*result, pt_res, eff);
+                        *previous = pt_res[3] * eff;
+                        *prev_valid = true;
+                    }
+                } else {
+                    let mut grp_res: [f32; 4] = [0.0; 4];
+                    let mut grp_prev: f32 = 1.0;
+                    let mut grp_valid: bool = false;
+                    composite_nodes_at_pixel(
+                        children,
+                        ctx,
+                        &mut grp_res,
+                        &mut grp_prev,
+                        &mut grp_valid,
+                    );
+                    let sa: f32 = grp_res[3] * g_op * g_mask * g_clip;
+                    *previous = sa;
+                    *prev_valid = true;
+                    if sa > 0.0 {
+                        composite_xy(
+                            result,
+                            [grp_res[0], grp_res[1], grp_res[2], sa],
+                            group.get_blend(),
+                            x,
+                            y,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Return a concise English history label describing an [`Edit`] operation.
@@ -667,6 +1991,16 @@ pub(crate) fn describe_edit(edit: &Edit) -> String {
         Edit::DeleteChannel(name) => format!("Delete Channel: {name}"),
         Edit::FrequencySeparation(r) => format!("Frequency Separation {r}px"),
         Edit::EdgeRefineSelection(r, _) => format!("Edge Refine Selection {r}px"),
+        Edit::CreateGroup(name, _, _) => format!("Create Group: {name}"),
+        Edit::Ungroup(_) => HISTORY_UNGROUP.to_owned(),
+        Edit::SetGroupProps(_, _) => HISTORY_GROUP_PROPS.to_owned(),
+        Edit::ToggleGroupExpanded(_) => HISTORY_GROUP_EXPAND.to_owned(),
+        Edit::GroupMaskAction(_, _) => HISTORY_GROUP_MASK.to_owned(),
+        Edit::SetMaskDensity(_) => HISTORY_MASK_DENSITY.to_owned(),
+        Edit::SetMaskFeather(_) => HISTORY_MASK_FEATHER.to_owned(),
+        Edit::SetMaskLinked(_) => HISTORY_MASK_LINKED.to_owned(),
+        Edit::SetBlendIfConfig(_) => HISTORY_BLEND_IF.to_owned(),
+        Edit::ContentAwareFill => HISTORY_CONTENT_AWARE_FILL.to_owned(),
     }
 }
 
@@ -683,22 +2017,6 @@ pub(crate) fn composite_xy(out: &mut [f32], src: [f32; 4], mode: Blend, x: u32, 
     let dst: [f32; 4] = [out[0], out[1], out[2], out[3]];
     let res: [f32; 4] = mode.to_core_mode().composite_pixel(dst, src, x, y);
     out.copy_from_slice(&res);
-}
-
-/// Evaluate straight alpha with layer opacity and an optional enabled mask.
-///
-/// # Arguments
-///
-/// - `f32` - Pixel alpha.
-/// - `Option<&[f32]>` - Enabled coverage plane.
-/// - `usize` - Row-major pixel index.
-/// - `f32` - Layer opacity.
-///
-/// # Returns
-///
-/// - `f32` - Coverage before clipping to a lower layer.
-pub(crate) fn layer_alpha(alpha: f32, mask: Option<&[f32]>, index: usize, opacity: f32) -> f32 {
-    alpha * mask.map_or(1.0, |values: &[f32]| values[index]) * opacity
 }
 
 /// Compares shared coverage, taking the constant-time path for snapshots.

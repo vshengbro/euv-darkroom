@@ -1,5 +1,23 @@
 use super::*;
 
+/// Default serde mask density (`1.0`) for legacy v4 payloads.
+///
+/// # Returns
+///
+/// - `f32` - Full mask density `1.0`.
+pub(crate) fn default_mask_density() -> f32 {
+    1.0
+}
+
+/// Default serde mask link state (`true`) for legacy v4 payloads.
+///
+/// # Returns
+///
+/// - `bool` - Linked mask flag `true`.
+pub(crate) fn default_mask_linked() -> bool {
+    true
+}
+
 /// Appends a little-endian unsigned integer to project bytes.
 ///
 /// # Arguments
@@ -75,6 +93,7 @@ pub(crate) fn blend_id(blend: Blend) -> u8 {
         Blend::Saturation => 24,
         Blend::Color => 25,
         Blend::Luminosity => 26,
+        Blend::PassThrough => 27,
     }
 }
 
@@ -116,6 +135,7 @@ pub(crate) fn blend_from_id(id: u8) -> Result<Blend, String> {
         24 => Ok(Blend::Saturation),
         25 => Ok(Blend::Color),
         26 => Ok(Blend::Luminosity),
+        27 => Ok(Blend::PassThrough),
         _ => Err(ERROR_UNKNOWN_BLEND.into()),
     }
 }
@@ -130,15 +150,19 @@ pub(crate) fn blend_from_id(id: u8) -> Result<Blend, String> {
 ///
 /// - `bool` - `true` when any layer or channel uses v4-only features.
 pub(crate) fn requires_v4(state: &State) -> bool {
-    if !state.get_channels().is_empty() {
+    if !state.get_channels().is_empty() || !state.get_groups().is_empty() {
         return true;
     }
     state.get_layers().iter().any(|layer: &Layer| {
         blend_id(layer.get_blend()) >= 12
             || (layer.get_fill_opacity() - 1.0).abs() > 1.0e-6
+            || (layer.get_mask_density() - 1.0).abs() > 1.0e-6
+            || layer.get_mask_feather() > 0.0
+            || !layer.get_mask_linked()
             || layer.get_lock_alpha()
             || layer.get_lock_pixels()
             || layer.get_blend_if().is_some()
+            || layer.get_blend_if_config().is_some()
             || layer.get_group_id().is_some()
             || layer.get_adjustment().is_some()
             || layer.get_style().is_some()

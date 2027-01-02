@@ -368,49 +368,12 @@ pub(crate) fn merge_selection_op(
 ///
 /// - `Vec<f32>` - Box-averaged scalar plane.
 fn box_mean_plane(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    let win: f64 = (radius * 2 + 1) as f64;
-    let r: isize = radius as isize;
     let mut horiz: Vec<f32> = vec![0.0; w * h];
-    horiz
-        .par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let srow: &[f32] = &src[y * w..(y + 1) * w];
-            let mut acc: f64 = 0.0;
-            for dx in -r..=r {
-                let sx: usize = dx.clamp(0, w as isize - 1) as usize;
-                acc += f64::from(srow[sx]);
-            }
-            for (x, slot) in row.iter_mut().enumerate() {
-                *slot = (acc / win) as f32;
-                let leave: usize = (x as isize - r).clamp(0, w as isize - 1) as usize;
-                let enter: usize = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
-                acc += f64::from(srow[enter]) - f64::from(srow[leave]);
-            }
-        });
-    let mut out: Vec<f32> = vec![0.0; w * h];
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, row): (usize, &mut [f32])| {
-            let y0: usize = y.saturating_sub(radius);
-            let y1: usize = (y + radius).min(h - 1);
-            let pad_top: usize = radius.saturating_sub(y);
-            let pad_bot: usize = (y + radius).saturating_sub(h - 1);
-            for (x, slot) in row.iter_mut().enumerate() {
-                let mut acc: f64 = 0.0;
-                if pad_top > 0 {
-                    acc += f64::from(horiz[x]) * pad_top as f64;
-                }
-                for sy in y0..=y1 {
-                    acc += f64::from(horiz[sy * w + x]);
-                }
-                if pad_bot > 0 {
-                    acc += f64::from(horiz[(h - 1) * w + x]) * pad_bot as f64;
-                }
-                *slot = (acc / win) as f32;
-            }
-        });
-    out
+    box_blur_rows_o1(src, &mut horiz, w, h, radius);
+    let trans_in: Vec<f32> = transpose_plane(&horiz, w, h);
+    let mut trans_out: Vec<f32> = vec![0.0; w * h];
+    box_blur_rows_o1(&trans_in, &mut trans_out, h, w, radius);
+    transpose_plane(&trans_out, h, w)
 }
 
 /// Executes one He-Sun-Tang linear-time guided filter pass on scalar plane `p` guided by `guide`.

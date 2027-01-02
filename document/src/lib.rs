@@ -16,10 +16,15 @@ mod transform;
 pub use {
     darkroom_core::{BlendMode, ResampleFilter},
     document::{
-        Blend, ColorScope, CoverageChannel, CoverageStats, Document, Edit, GradientShape, Layer,
-        LightMeter, LightStats, PaintTool, SelectionOp, SelectionSource,
+        Blend, BlendIfChannel, BlendIfConfig, ColorScope, CoverageChannel, CoverageStats, Document,
+        Edit, GradientShape, GroupMaskOp, GroupProps, Layer, LayerGroup, LightMeter, LightStats,
+        PaintTool, SelectionOp, SelectionSource,
     },
-    effects::{DropShadowStyle, GlowStyle, LayerAdjustment, LayerStyle, StrokeStyle},
+    effects::{
+        BevelEmbossStyle, ColorOverlayStyle, DropShadowStyle, GlobalLight, GlowStyle,
+        GradientOverlayStyle, InnerGlowStyle, InnerShadowStyle, LayerAdjustment, LayerStyle,
+        PatternOverlayStyle, SatinStyle, StrokePosition, StrokeStyle,
+    },
     lasso::GradientFillShape,
     retouch::RetouchBrush,
     transform::{CanvasAnchor, LiquifyMode},
@@ -28,11 +33,11 @@ pub use {
 pub(crate) use {
     clone_stamp::*,
     document::{
-        ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_PROJECT_SIZE,
+        ERROR_COVERAGE_DIMENSIONS, ERROR_FILTER_DIMENSIONS, ERROR_MASK_DENSITY, ERROR_PROJECT_SIZE,
         ERROR_RECTANGLE_OVERFLOW, ERROR_TRUNCATED, HISTORY_INITIAL, History, IDENTITY_CURVES,
         MAX_LAYERS, MAX_NAME_BYTES, MAX_PIXELS, MAX_PROJECT_BYTES, MAX_STROKE_POINTS,
         PROJECT_MAGIC, PROJECT_VERSION, PROJECT_VERSION_V4, State, Tone, validate_color,
-        validate_image, validate_name,
+        validate_group_hierarchy, validate_image, validate_name,
     },
     effects::*,
     lasso::*,
@@ -43,7 +48,7 @@ pub(crate) use {
     transform::*,
 };
 
-pub(crate) use lombok_macros::{Data, Getter};
+pub(crate) use lombok_macros::{Data, Getter, New};
 
 use {
     darkroom_core::{ColorMath, Resampler},
@@ -56,8 +61,10 @@ use {
     serde::{Deserialize, Serialize},
     std::{
         collections::{BTreeMap, VecDeque},
-        f32::consts::TAU,
+        f32::consts::{PI, TAU},
         io::{Read, Write},
+        mem::swap,
+        num::{ParseFloatError, ParseIntError},
         sync::Arc,
     },
 };

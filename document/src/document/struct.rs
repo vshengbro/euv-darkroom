@@ -1,5 +1,64 @@
 use super::*;
 
+/// Active working rectangle in global document coordinates for tiled region compositing.
+#[derive(Clone, Copy, Data, Debug)]
+pub(crate) struct RenderRect {
+    /// Global left column.
+    #[get(pub(crate), type(copy))]
+    pub(crate) x: u32,
+    /// Global top row.
+    #[get(pub(crate), type(copy))]
+    pub(crate) y: u32,
+    /// Region width in pixels.
+    #[get(pub(crate), type(copy))]
+    pub(crate) w: u32,
+    /// Region height in pixels.
+    #[get(pub(crate), type(copy))]
+    pub(crate) h: u32,
+}
+
+/// Hoisted per-layer render caches shared across all parallel tiles of one render pass.
+pub(crate) struct PreparedLayer {
+    /// Precomputed tone curves (`None` when identity).
+    pub(crate) curves: Option<[Tone; 4]>,
+    /// Region-cropped feathered mask when `mask_feather > 0`, empty otherwise.
+    pub(crate) feathered_mask: Option<Vec<f32>>,
+    /// Resolved Blend-If configuration (`None` when identity/absent).
+    pub(crate) blend_if: Option<BlendIfConfig>,
+    /// Precomputed whether this layer's style is active.
+    pub(crate) has_style: bool,
+}
+
+/// Shared immutable context passed through recursive hierarchical render passes.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderContext<'a> {
+    /// Document snapshot being composited.
+    pub(crate) state: &'a State,
+    /// Precomputed per-layer caches.
+    pub(crate) prepared: &'a [PreparedLayer],
+    /// Working rectangle in global document coordinates.
+    pub(crate) work: RenderRect,
+    /// Full document dimensions `(width, height)`.
+    pub(crate) doc_dims: (u32, u32),
+}
+
+/// Shared immutable context for single-pixel cached tree evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct PixelContext<'a> {
+    /// Document snapshot being sampled.
+    pub(crate) state: &'a State,
+    /// Precomputed per-layer tone tables.
+    pub(crate) tables: &'a [Option<[Tone; 4]>],
+    /// Row-major pixel index in the full document.
+    pub(crate) index: usize,
+    /// Pixel column.
+    pub(crate) x: u32,
+    /// Pixel row.
+    pub(crate) y: u32,
+    /// Full document dimensions.
+    pub(crate) doc_dims: (u32, u32),
+}
+
 /// Geometry of one stored weight plane, independent of display processing.
 #[derive(Clone, Copy, Debug, Default, Getter, PartialEq)]
 pub struct CoverageStats {
@@ -66,6 +125,116 @@ pub struct LightStats {
     pub(crate) scatter: [f64; 4],
 }
 
+/// Source and underlying ramp stops `[black_lo, black_hi, white_lo, white_hi]` for one Blend-If channel.
+#[derive(Clone, Copy, Data, Debug, Deserialize, New, PartialEq, Serialize)]
+pub struct BlendIfChannel {
+    /// Active-layer knockout ramp `[black_lo, black_hi, white_lo, white_hi]` in `0..=1`.
+    #[get(type(copy))]
+    pub(crate) this_layer: [f32; 4],
+    /// Underlying composite knockout ramp `[black_lo, black_hi, white_lo, white_hi]` in `0..=1`.
+    #[get(type(copy))]
+    pub(crate) underlying_layer: [f32; 4],
+}
+
+/// Complete Photoshop Blend-If configuration across Gray, Red, Green, and Blue channels.
+#[derive(Clone, Copy, Data, Debug, Default, Deserialize, New, PartialEq, Serialize)]
+pub struct BlendIfConfig {
+    /// Luminance (Gray) channel Blend-If ramps.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) gray: BlendIfChannel,
+    /// Red channel Blend-If ramps.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) red: BlendIfChannel,
+    /// Green channel Blend-If ramps.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) green: BlendIfChannel,
+    /// Blue channel Blend-If ramps.
+    #[get(type(copy))]
+    #[serde(default)]
+    pub(crate) blue: BlendIfChannel,
+}
+
+/// Hierarchical folder grouping layers with optional isolation, opacity, clipping, and mask.
+#[derive(Clone, Data, Debug)]
+pub struct LayerGroup {
+    /// Unique positive group identifier.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) id: u32,
+    /// Human-readable group name.
+    #[get(skip)]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) name: String,
+    /// Optional parent group identifier for nested hierarchies.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) parent_group_id: Option<u32>,
+    /// Whether the group and its descendants participate in rendering.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) visible: bool,
+    /// UI disclosure state for layer tree panels.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) expanded: bool,
+    /// Group opacity in the inclusive range `0..=1`.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) opacity: f32,
+    /// Group compositing blend mode (`Blend::PassThrough` or any isolated blend mode).
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) blend: Blend,
+    /// Whether the group output is clipped to the immediate lower sibling's effective alpha.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) clipped: bool,
+    /// Optional linear coverage mask applied to the group output.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) mask: Option<Arc<[f32]>>,
+    /// Bypass flag keeping the stored group mask intact.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) mask_enabled: bool,
+}
+
+/// Partial property update applied atomically by [`Edit::SetGroupProps`].
+#[derive(Clone, Data, Debug, Default, PartialEq)]
+pub struct GroupProps {
+    /// Optional new group name.
+    #[get(skip)]
+    pub(crate) name: Option<String>,
+    /// Optional new parent group identifier (`Some(None)` moves to top level).
+    #[get(type(copy))]
+    pub(crate) parent_group_id: Option<Option<u32>>,
+    /// Optional new visibility flag.
+    #[get(type(copy))]
+    pub(crate) visible: Option<bool>,
+    /// Optional new opacity in `0..=1`.
+    #[get(type(copy))]
+    pub(crate) opacity: Option<f32>,
+    /// Optional new blend mode (`Blend::PassThrough` or isolated mode).
+    #[get(type(copy))]
+    pub(crate) blend: Option<Blend>,
+    /// Optional new clipping flag.
+    #[get(type(copy))]
+    pub(crate) clipped: Option<bool>,
+}
+
 /// A cloned image layer with compositing attributes and shared pixel storage.
 #[derive(Clone, Data, Debug)]
 pub struct Layer {
@@ -109,6 +278,21 @@ pub struct Layer {
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) mask_enabled: bool,
+    /// Non-destructive mask density in `0..=1` (`0` = transparent mask, `1` = full strength).
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) mask_density: f32,
+    /// Non-destructive mask feather radius in `0..=512` evaluated dynamically during rendering.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) mask_feather: f32,
+    /// Whether layer-only transforms move the mask together with layer pixels.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) mask_linked: bool,
     /// Master, red, green and blue curves on equidistant linear input knots.
     #[get(pub(crate), type(copy))]
     #[get_mut(skip)]
@@ -134,18 +318,23 @@ pub struct Layer {
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) blend_if: Option<[f32; 4]>,
+    /// Optional full Source + Underlying Gray/R/G/B Blend-If configuration.
+    #[get(type(copy))]
+    #[get_mut(skip)]
+    #[set(pub(crate))]
+    pub(crate) blend_if_config: Option<BlendIfConfig>,
     /// Optional logical layer group identifier.
     #[get(type(copy))]
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) group_id: Option<u32>,
     /// Optional non-destructive adjustment applied dynamically to the underlying composite.
-    #[get(type(copy))]
+    #[get(skip)]
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) adjustment: Option<LayerAdjustment>,
-    /// Optional non-destructive layer style stack (drop shadow, outer glow, stroke).
-    #[get(type(copy))]
+    /// Optional non-destructive layer style stack (drop shadow, glow, stroke, bevel, overlays).
+    #[get(skip)]
     #[get_mut(skip)]
     #[set(pub(crate))]
     pub(crate) style: Option<LayerStyle>,
@@ -174,6 +363,11 @@ pub(crate) struct State {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) channels: BTreeMap<String, Arc<[f32]>>,
+    /// Hierarchical layer groups referenced by layer `group_id` and nested `parent_group_id`.
+    #[get(pub(crate))]
+    #[get_mut(pub(crate))]
+    #[set(pub(crate))]
+    pub(crate) groups: Vec<LayerGroup>,
 }
 
 /// Bounded undo and redo state snapshots.

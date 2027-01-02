@@ -30,6 +30,40 @@ pub enum Blend {
     Saturation,
     Color,
     Luminosity,
+    PassThrough,
+}
+
+/// Mask operation applied to a hierarchical [`LayerGroup`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupMaskOp {
+    /// Install an all-white mask revealing the entire group.
+    RevealAll,
+    /// Install an all-black mask hiding the entire group.
+    HideAll,
+    /// Convert the current selection into the group mask and clear the selection.
+    RevealSelection,
+    /// Convert the inverse of the current selection into the group mask and clear the selection.
+    HideSelection,
+    /// Toggle whether the stored group mask participates in compositing.
+    Toggle,
+    /// Invert every stored sample (`1 - m`) in the group mask.
+    Invert,
+    /// Delete the stored group mask.
+    Remove,
+}
+
+/// Internal hierarchical render tree node ordered bottom-to-top.
+#[derive(Clone, Debug)]
+pub(crate) enum RenderNode {
+    /// Single raster, fill, or adjustment layer index in `State::layers`.
+    Layer(usize),
+    /// Layer group index in `State::groups` with ordered bottom-to-top children.
+    Group {
+        /// Index of this group in `State::groups`.
+        group_idx: usize,
+        /// Ordered bottom-to-top child layers and nested subgroups.
+        children: Vec<RenderNode>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,4 +265,24 @@ pub enum Edit {
     FrequencySeparation(u32),
     /// Refines the active selection along real image edges using a linear-time guided filter (`radius`, `eps`).
     EdgeRefineSelection(u32, f32),
+    /// Creates a hierarchical layer group `(name, layer_indices, parent_group_id)`.
+    CreateGroup(String, Vec<usize>, Option<u32>),
+    /// Dissolves a layer group, reparenting its direct child layers and subgroups to its parent.
+    Ungroup(u32),
+    /// Updates one or more properties on an existing layer group atomically.
+    SetGroupProps(u32, GroupProps),
+    /// Toggles the UI expansion disclosure flag on an existing layer group.
+    ToggleGroupExpanded(u32),
+    /// Creates, modifies, toggles, inverts, or removes a layer group's coverage mask.
+    GroupMaskAction(u32, GroupMaskOp),
+    /// Sets non-destructive mask density in `0..=1` on the active layer.
+    SetMaskDensity(f32),
+    /// Sets non-destructive mask feather radius in `0..=512` on the active layer.
+    SetMaskFeather(f32),
+    /// Sets whether layer-only geometry transforms move the active layer's mask with its pixels.
+    SetMaskLinked(bool),
+    /// Sets or clears full source + underlying Gray/R/G/B Blend-If configuration on the active layer.
+    SetBlendIfConfig(Option<BlendIfConfig>),
+    /// Fills the current selection on the active layer using randomized PatchMatch synthesis and Poisson blending.
+    ContentAwareFill,
 }
