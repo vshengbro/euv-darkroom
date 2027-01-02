@@ -1098,32 +1098,11 @@ impl AgentEngine {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| current_sid.clone());
-            if step_tool == TOOL_SESSION_CREATE_PHOTO
-                || step_tool == TOOL_SESSION_OPEN_FILE
-                || step_tool == TOOL_DEVELOP_RAW_OPEN
-            {
-                let virtual_sid: String = step_sid
-                    .clone()
-                    .unwrap_or_else(|| format!("{PREFIX_PHOTO_SESSION}dry-{idx}"));
-                session_is_photo.insert(virtual_sid.clone(), true);
-                current_sid = Some(virtual_sid);
-            } else if step_tool == TOOL_VIDEO_CREATE || step_tool == TOOL_VIDEO_OPEN_PROJECT {
-                let virtual_sid: String = step_sid
-                    .clone()
-                    .unwrap_or_else(|| format!("{PREFIX_VIDEO_SESSION}dry-{idx}"));
-                session_is_photo.insert(virtual_sid.clone(), false);
-                current_sid = Some(virtual_sid);
-            } else if let Some(ref sid_str) = step_sid
+            if let Some(ref sid_str) = step_sid
                 && let Some(&is_photo) = session_is_photo.get(sid_str)
             {
-                let expects_video: bool =
-                    step_tool.starts_with(PREFIX_VIDEO_TOOL) && step_tool != TOOL_VIDEO_PROBE;
-                let expects_photo: bool = step_tool.starts_with(PREFIX_LAYER_TOOL)
-                    || step_tool.starts_with(PREFIX_PAINT_TOOL)
-                    || step_tool.starts_with(PREFIX_SELECTION_TOOL)
-                    || step_tool.starts_with(PREFIX_TRANSFORM_TOOL)
-                    || step_tool.starts_with(PREFIX_DEVELOP_TOOL)
-                    || step_tool.starts_with(PREFIX_ASTRO_TOOL);
+                let expects_video: bool = tool_expects_video(step_tool, &step_args);
+                let expects_photo: bool = tool_expects_photo(step_tool, &step_args);
                 if (expects_video && is_photo) || (expects_photo && !is_photo) {
                     return dry_run_failure(
                         idx,
@@ -1131,6 +1110,16 @@ impl AgentEngine {
                         format!("{ERR_DOMAIN_MISMATCH}: {step_tool}"),
                     );
                 }
+            }
+            if let Err(err) = register_dry_run_virtual_sessions(
+                idx,
+                step_tool,
+                &step_args,
+                step_sid.as_deref(),
+                &mut current_sid,
+                &mut session_is_photo,
+            ) {
+                return dry_run_failure(idx, current_sid, err);
             }
             let mut item: Map<String, Value> = Map::new();
             item.insert(KEY_INDEX_FIELD.to_string(), Value::from(idx));

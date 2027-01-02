@@ -79,6 +79,18 @@ pub(crate) fn dispatch_document_pro(
         TOOL_FILTER_MOTION_BLUR => Some(filter_motion_blur(engine, sid, args)),
         TOOL_FILTER_RADIAL_BLUR => Some(filter_radial_blur(engine, sid, args)),
         TOOL_FILTER_DISPLACEMENT_MAP => Some(filter_displacement_map(engine, sid, args)),
+        TOOL_TRANSFORM_PERSPECTIVE_WARP => Some(transform_perspective_warp(engine, sid, args)),
+        TOOL_RETOUCH_CLONE_STAMP_STROKE => Some(retouch_clone_stamp_stroke(engine, sid, args)),
+        TOOL_RETOUCH_HEALING_BRUSH_STROKE => Some(retouch_healing_brush_stroke(engine, sid, args)),
+        TOOL_RETOUCH_FREQUENCY_SEPARATION => Some(retouch_frequency_separation(engine, sid, args)),
+        TOOL_RETOUCH_MATCH_COLOR => Some(retouch_match_color(engine, sid, args)),
+        TOOL_PAINT_GRADIENT_FILL_PRO => Some(paint_gradient_fill_pro(engine, sid, args)),
+        TOOL_FILTER_LENS_BLUR => Some(filter_lens_blur(engine, sid, args)),
+        TOOL_FILTER_MINIMUM => Some(filter_minimum(engine, sid, args)),
+        TOOL_FILTER_MAXIMUM => Some(filter_maximum(engine, sid, args)),
+        TOOL_INSPECT_LAYER_OPAQUE_BOUNDS => Some(inspect_layer_opaque_bounds(engine, sid, args)),
+        TOOL_EXPORT_ARTBOARDS => Some(export_named_regions(engine, sid, args, true)),
+        TOOL_EXPORT_SLICES => Some(export_named_regions(engine, sid, args, false)),
         _ => None,
     }
 }
@@ -1587,6 +1599,461 @@ fn filter_displacement_map(
         out.insert(K_WRAP.to_string(), Value::Bool(wrap));
         out.insert(K_MAP_WIDTH.to_string(), Value::from(map_w));
         out.insert(K_MAP_HEIGHT.to_string(), Value::from(map_h));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Parses a multi-stroke [`StampStrokeConfig`] with ergonomic defaults for optional fields.
+///
+/// # Arguments
+/// - `&Value` - Raw configuration JSON object.
+///
+/// # Returns
+/// `Result<StampStrokeConfig, String>` - Validated stamp brush configuration.
+fn parse_stamp_stroke_config(raw: &Value) -> Result<StampStrokeConfig, String> {
+    let obj: &Map<String, Value> = raw
+        .as_object()
+        .ok_or_else(|| format!("{ERR_INVALID_ARG}: {K_CONFIG}"))?;
+    let mut patched: Map<String, Value> = obj.clone();
+    if !patched.contains_key(K_HARDNESS) {
+        patched.insert(K_HARDNESS.to_string(), Value::from(0.7));
+    }
+    if !patched.contains_key(K_OPACITY) {
+        patched.insert(K_OPACITY.to_string(), Value::from(1.0));
+    }
+    if !patched.contains_key(K_SPACING) {
+        patched.insert(K_SPACING.to_string(), Value::from(0.25));
+    }
+    if !patched.contains_key(K_ALIGNED) {
+        patched.insert(K_ALIGNED.to_string(), Value::Bool(true));
+    }
+    if !patched.contains_key(K_SAMPLE_ALL) {
+        patched.insert(K_SAMPLE_ALL.to_string(), Value::Bool(false));
+    }
+    validation::deserialize_at(&Value::Object(patched), K_CONFIG)
+}
+
+/// Parses multi-stroke polyline coordinates for Clone Stamp or Healing Brush operations.
+///
+/// # Arguments
+/// - `&Value` - Tool arguments containing `strokes`.
+///
+/// # Returns
+/// `Result<Vec<Vec<(f32, f32)>>, String>` - Parsed stroke polylines.
+fn parse_stamp_strokes(args: &Value) -> Result<Vec<Vec<(f32, f32)>>, String> {
+    let raw: &Value = args
+        .get(K_STROKES)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_STROKES}"))?;
+    let list: &Vec<Value> = raw
+        .as_array()
+        .ok_or_else(|| format!("{ERR_INVALID_ARG}: {K_STROKES}"))?;
+    let mut strokes: Vec<Vec<(f32, f32)>> = Vec::with_capacity(list.len());
+    for item in list {
+        strokes.push(parse_points_f32(item)?);
+    }
+    Ok(strokes)
+}
+
+/// Warps the active layer onto a 4-corner quadrilateral via DLT projective homography.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`quad`, optional `filter`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layers summary.
+fn transform_perspective_warp(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_quad: &Value = args
+        .get(K_QUAD)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_QUAD}"))?;
+    let quad: [(f32, f32); 4] = validation::deserialize_at(raw_quad, K_QUAD)?;
+    let filter: ResampleFilter = parse_filter(opt_str(args, K_FILTER));
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::PerspectiveWarp { quad, filter })?;
+        Ok(photo::layers_json(doc))
+    })
+}
+
+/// Applies multi-dab Clone Stamp strokes onto the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`strokes`, `config`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layers summary.
+fn retouch_clone_stamp_stroke(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let strokes: Vec<Vec<(f32, f32)>> = parse_stamp_strokes(args)?;
+    let raw_cfg: &Value = args
+        .get(K_CONFIG)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CONFIG}"))?;
+    let cfg: StampStrokeConfig = parse_stamp_stroke_config(raw_cfg)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::CloneStampStroke(strokes, cfg))?;
+        Ok(photo::layers_json(doc))
+    })
+}
+
+/// Applies multi-dab gradient-domain seamless Healing Brush strokes onto the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`strokes`, `config`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layers summary.
+fn retouch_healing_brush_stroke(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let strokes: Vec<Vec<(f32, f32)>> = parse_stamp_strokes(args)?;
+    let raw_cfg: &Value = args
+        .get(K_CONFIG)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_CONFIG}"))?;
+    let cfg: StampStrokeConfig = parse_stamp_stroke_config(raw_cfg)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::HealingBrushStroke(strokes, cfg))?;
+        Ok(photo::layers_json(doc))
+    })
+}
+
+/// Splits the active layer into lossless Low-Frequency and High-Frequency (`LinearLight`) retouch layers.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `radius`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layers summary.
+fn retouch_frequency_separation(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: u32 = opt_u32(args, K_RADIUS, 4).clamp(1, 64);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::FrequencySeparation(radius))?;
+        Ok(photo::layers_json(doc))
+    })
+}
+
+/// Matches global OKLab color statistics of the active layer to a reference layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`reference_layer`, optional `luminance`, `color_intensity`, `fade`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Match confirmation and active layer index.
+fn retouch_match_color(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let reference_layer: usize = req_u32(args, K_REF_LAYER)? as usize;
+    let luminance: f32 = opt_f32(args, K_LUMINANCE, 1.0);
+    let color_intensity: f32 = opt_f32(args, K_COLOR_INTENSITY, 1.0);
+    let fade: f32 = opt_f32(args, K_FADE, 0.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::MatchColor {
+            reference_layer,
+            luminance,
+            color_intensity,
+            fade,
+        })?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_REF_LAYER.to_string(), Value::from(reference_layer));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Renders a pro multi-stop gradient fill with Linear/OKLab interpolation and optional dithering.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments containing `options` ([`GradientFillOptions`]).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Updated layers summary.
+fn paint_gradient_fill_pro(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw: &Value = args
+        .get(K_OPTIONS)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_OPTIONS}"))?;
+    let obj: &Map<String, Value> = raw
+        .as_object()
+        .ok_or_else(|| format!("{ERR_INVALID_ARG}: {K_OPTIONS}"))?;
+    let mut patched: Map<String, Value> = obj.clone();
+    if !patched.contains_key(K_KIND) {
+        patched.insert(K_KIND.to_string(), Value::String(V_LINEAR.to_string()));
+    }
+    if !patched.contains_key(K_OPACITY) {
+        patched.insert(K_OPACITY.to_string(), Value::from(1.0));
+    }
+    if !patched.contains_key(K_BLEND) {
+        patched.insert(K_BLEND.to_string(), Value::String(V_NORMAL.to_string()));
+    }
+    if !patched.contains_key(K_INTERPOLATION) {
+        patched.insert(
+            K_INTERPOLATION.to_string(),
+            Value::String(V_LINEAR.to_string()),
+        );
+    }
+    if !patched.contains_key(K_DITHER) {
+        patched.insert(K_DITHER.to_string(), Value::Bool(false));
+    }
+    let opts: GradientFillOptions = validation::deserialize_at(&Value::Object(patched), K_OPTIONS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::GradientFillPro(opts))?;
+        Ok(photo::layers_json(doc))
+    })
+}
+
+/// Applies polygonal bokeh Lens Blur with specular highlight lift to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`, `blades`, `rotation_deg`, `specular_brightness`, `specular_threshold`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied lens blur summary.
+fn filter_lens_blur(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: f32 = req_f32(args, K_RADIUS)?;
+    let blades: u32 = opt_u32(args, K_BLADES, 6);
+    let rotation_deg: f32 = opt_f32(args, K_ROTATION_DEG, 0.0);
+    let specular_brightness: f32 = opt_f32(args, K_SPECULAR_BRIGHTNESS, 0.0);
+    let specular_threshold: f32 = opt_f32(args, K_SPECULAR_THRESHOLD, 0.85);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::LensBlur(
+            radius,
+            blades,
+            rotation_deg,
+            specular_brightness,
+            specular_threshold,
+        ))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        out.insert(K_BLADES.to_string(), Value::from(blades));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies rectangular morphological Minimum (erosion) filter to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied filter confirmation.
+fn filter_minimum(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: u32 = req_u32(args, K_RADIUS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::MinimumFilter(radius))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies rectangular morphological Maximum (dilation) filter to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied filter confirmation.
+fn filter_maximum(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: u32 = req_u32(args, K_RADIUS)?;
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        doc.edit(Edit::MaximumFilter(radius))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Computes the tight non-transparent pixel bounding box on a document layer without mutating state.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `layer_index`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Layer index, `has_opaque` flag and optional `bounds`.
+fn inspect_layer_opaque_bounds(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let explicit_idx: Option<usize> = args
+        .get(K_LAYER_INDEX)
+        .and_then(Value::as_u64)
+        .map(|n: u64| n as usize);
+    read_photo(engine, sid, |doc: &Document| {
+        let idx: usize = explicit_idx.unwrap_or_else(|| doc.active());
+        let bounds: Option<(u32, u32, u32, u32)> = doc.layer_opaque_bounds(idx)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_LAYER_INDEX.to_string(), Value::from(idx));
+        out.insert(K_HAS_OPAQUE.to_string(), Value::Bool(bounds.is_some()));
+        let bounds_val: Value = match bounds {
+            Some((x, y, w, h)) => {
+                let mut m: Map<String, Value> = Map::new();
+                m.insert("x".to_string(), Value::from(x));
+                m.insert("y".to_string(), Value::from(y));
+                m.insert(K_WIDTH.to_string(), Value::from(w));
+                m.insert(K_HEIGHT.to_string(), Value::from(h));
+                Value::Object(m)
+            }
+            None => Value::Null,
+        };
+        out.insert(K_BOUNDS.to_string(), bounds_val);
+        Ok(Value::Object(out))
+    })
+}
+
+/// Sanitizes an arbitrary artboard or slice name into a safe traversal-free ASCII filename stem.
+///
+/// # Arguments
+/// - `&str` - Raw artboard or slice label.
+///
+/// # Returns
+/// `String` - Safe filename stem containing only ASCII alphanumeric, `_`, and `-` characters.
+fn sanitize_export_stem(raw: &str) -> String {
+    let mut stem: String = String::with_capacity(raw.len());
+    let mut prev_underscore: bool = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            stem.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !stem.is_empty() {
+            stem.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed: &str = stem.trim_matches('_');
+    if trimmed.is_empty() {
+        V_EXPORT_ITEM_FALLBACK.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Exports all named artboards or slices of a photo document into sanitized sandboxed files.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`output_dir`, optional `format`, `options`).
+/// - `bool` - `true` to export artboards, `false` to export slices.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Output directory, count and per-file metadata.
+fn export_named_regions(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+    is_artboards: bool,
+) -> Result<(Option<String>, u64, Value), String> {
+    let output_dir: &str = req_str(args, K_OUTPUT_DIR)?;
+    let _: PathBuf = engine.get_sandbox().validate_write_path(output_dir)?;
+    let ext: String = opt_str(args, K_FORMAT)
+        .unwrap_or(K_PNG_EXT)
+        .to_ascii_lowercase();
+    let opts: ExportOptions = match args.get(K_OPTIONS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+        None => ExportOptions::default(),
+    };
+    read_photo(engine, sid, |doc: &Document| {
+        let regions: Vec<(String, Rgba32FImage)> = if is_artboards {
+            doc.export_artboards()
+        } else {
+            doc.export_slices()
+        };
+        if regions.is_empty() {
+            let err: &str = if is_artboards {
+                ERR_EMPTY_ARTBOARDS
+            } else {
+                ERR_EMPTY_SLICES
+            };
+            return Err(err.to_string());
+        }
+        let mut used_stems: BTreeSet<String> = BTreeSet::new();
+        let mut planned: Vec<(String, String, Rgba32FImage)> = Vec::with_capacity(regions.len());
+        for (raw_name, img) in regions {
+            let base: String = sanitize_export_stem(&raw_name);
+            let mut candidate: String = base.clone();
+            let mut seq: usize = 2;
+            while !used_stems.insert(candidate.to_ascii_lowercase()) {
+                candidate = format!("{base}_{seq}");
+                seq += 1;
+            }
+            let file_path: PathBuf = Path::new(output_dir).join(format!("{candidate}.{ext}"));
+            let path_str: String = file_path.to_string_lossy().into_owned();
+            let _: PathBuf = engine.get_sandbox().validate_write_path(&path_str)?;
+            planned.push((raw_name, path_str, img));
+        }
+        let _: PathBuf = ensure_sandboxed_dir(engine.get_sandbox(), output_dir)?;
+        let mut files: Vec<Value> = Vec::with_capacity(planned.len());
+        for (name, path_str, img) in planned {
+            let (w, h): (u32, u32) = img.dimensions();
+            let bytes: Vec<u8> = Formats::encode_with_options(&img, &ext, &opts)?;
+            write_sandboxed_file(engine.get_sandbox(), &path_str, &bytes)?;
+            let mut entry: Map<String, Value> = Map::new();
+            entry.insert(K_NAME.to_string(), Value::String(name));
+            entry.insert(K_OUTPUT_PATH.to_string(), Value::String(path_str));
+            entry.insert(K_WIDTH.to_string(), Value::from(w));
+            entry.insert(K_HEIGHT.to_string(), Value::from(h));
+            entry.insert(K_BYTES.to_string(), Value::from(bytes.len()));
+            files.push(Value::Object(entry));
+        }
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_OUTPUT_DIR.to_string(),
+            Value::String(output_dir.to_string()),
+        );
+        out.insert(K_FORMAT.to_string(), Value::String(ext));
+        out.insert(K_COUNT.to_string(), Value::from(files.len()));
+        out.insert(K_FILES.to_string(), Value::Array(files));
         Ok(Value::Object(out))
     })
 }

@@ -82,14 +82,14 @@ fn build_minimal_avif_isobmff(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn wave5_catalog_237_tools_openapi_annotations_and_completions() {
+fn wave5_catalog_276_tools_openapi_annotations_and_completions() {
     let defs: Vec<ToolDefinition> = ToolCatalog::all();
     assert!(
         defs.len() >= 235,
         "expected >= 235 tools, got {}",
         defs.len()
     );
-    assert_eq!(defs.len(), 237);
+    assert_eq!(defs.len(), 276);
     let mut names: BTreeSet<String> = BTreeSet::new();
     for def in &defs {
         assert!(
@@ -178,7 +178,7 @@ fn wave5_catalog_237_tools_openapi_annotations_and_completions() {
     let paths: &Map<String, Value> = openapi.get_result()["paths"]
         .as_object()
         .expect("openapi paths");
-    assert_eq!(paths.len(), 237);
+    assert_eq!(paths.len(), 276);
     let comp_recipes_line: String = McpServer::handle_line(
         &mut engine,
         &json!({

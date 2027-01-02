@@ -1571,8 +1571,16 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
     let loc: StudioLocale = d.extras.locale.get();
     let kf_param_idx: Signal<usize> = Signal::new(0);
     let kf_ease_idx: Signal<usize> = Signal::new(3);
-    let audio_gain: Signal<f32> = Signal::new(1.0);
-    let audio_pan: Signal<f32> = Signal::new(0.0);
+    let init_audio: (f32, f32) = d
+        .extras
+        .video
+        .get_untracked()
+        .get_project()
+        .get_audio_tracks()
+        .first()
+        .map_or((1.0, 0.0), |t: &AudioTrack| (t.get_gain(), t.get_pan()));
+    let audio_gain: Signal<f32> = Signal::new(init_audio.0);
+    let audio_pan: Signal<f32> = Signal::new(init_audio.1);
     let sub_tabs: NodeId = tabs(
         &[
             i18n::tr(loc, i18n::L_VS_TAB_EDIT),
@@ -1685,27 +1693,41 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
         });
         vec![label(&format!("Keyframes: {count}"))]
     });
+    let interchange_preview: NodeId = dynamic(move || {
+        let txt: String = d.extras.video_interchange_preview.get();
+        if txt.is_empty() {
+            Vec::new()
+        } else {
+            vec![label(&txt)]
+        }
+    });
     header_nodes.extend([
-        title(VS_SECTION_TRACKS),
+        title(i18n::tr(loc, VS_SECTION_TRACKS_PAIR)),
         equal_row(vec![
-            button(VS_IMPORT_VIDEO, true, move || import_video_file(d)),
-            button(VS_IMPORT_AUDIO, false, move || import_audio_file(d)),
-            button(VS_OPEN_DVID, false, move || open_dvid_project(d)),
+            button(i18n::tr(loc, VS_IMPORT_VIDEO_PAIR), true, move || {
+                import_video_file(d)
+            }),
+            button(i18n::tr(loc, VS_IMPORT_AUDIO_PAIR), false, move || {
+                import_audio_file(d)
+            }),
+            button(i18n::tr(loc, VS_OPEN_DVID_PAIR), false, move || {
+                open_dvid_project(d)
+            }),
         ]),
         equal_row(vec![
-            button(VS_ADD_VTRACK, false, move || {
+            button(i18n::tr(loc, VS_ADD_VTRACK_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let _: u64 = vs.add_video_track(VS_TRACK_V_NEW.to_owned(), false);
                 d.extras.video.set(vs);
                 d.message(DONE);
             }),
-            button(VS_ADD_ATRACK, false, move || {
+            button(i18n::tr(loc, VS_ADD_ATRACK_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let _: u64 = vs.add_video_track(VS_TRACK_ADJ_NEW.to_owned(), true);
                 d.extras.video.set(vs);
                 d.message(DONE);
             }),
-            button(VS_RIPPLE_DEL, false, move || {
+            button(i18n::tr(loc, VS_RIPPLE_DEL_PAIR), false, move || {
                 let cid: u64 = resolve_selected_clip(d);
                 if cid == 0 {
                     d.message(VS_STATUS_NO_CLIP);
@@ -1723,9 +1745,9 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 }
             }),
         ]),
-        field(title_input, VS_TITLE_HINT),
+        field(title_input, i18n::tr(loc, VS_TITLE_HINT_PAIR)),
         equal_row(vec![
-            button(VS_ADD_SOLID, false, move || {
+            button(i18n::tr(loc, VS_ADD_SOLID_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let tid: u64 = vs
                     .get_project()
@@ -1750,7 +1772,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     refresh_video_frame(d);
                 }
             }),
-            button(VS_ADD_TEXT, false, move || {
+            button(i18n::tr(loc, VS_ADD_TEXT_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let tid: u64 = vs
                     .get_project()
@@ -1774,13 +1796,13 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_ADD_PHOTO_CLIP, false, move || {
+            button(i18n::tr(loc, VS_ADD_PHOTO_PAIR), false, move || {
                 let Some(snap) = d.shot.try_get_untracked() else {
                     return;
                 };
                 run_cancellable_job(
                     d,
-                    VS_ADD_PHOTO_CLIP,
+                    i18n::t_untracked(d, VS_ADD_PHOTO_PAIR),
                     move |_cancel: Arc<AtomicBool>| Ok(snap.doc.render()),
                     move |frame: Rgba32FImage| {
                         let mut vs: VideoSession = d.extras.video.get_untracked();
@@ -1810,7 +1832,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_ADD_GREEN, false, move || {
+            button(i18n::tr(loc, VS_ADD_GREEN_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let tid: u64 = vs.add_video_track(VS_CLIP_GREEN_NAME.to_owned(), false);
                 let clip: VideoClip = VideoClip::with_kind(
@@ -1831,7 +1853,92 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         clip_list,
-        title(VS_SECTION_CLIP),
+        title(i18n::tr(loc, VS_W4_TITLE_HDR)),
+        equal_row(vec![
+            button(i18n::tr(loc, VS_PRESET_LOWER_THIRD), false, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let tid: u64 = vs
+                    .get_project()
+                    .get_video_tracks()
+                    .last()
+                    .map_or(1, |t: &VideoTrack| t.get_id());
+                let start: f64 =
+                    next_free_track_start(&vs, tid, vs.get_project().get_playhead_sec());
+                let headline: String = title_input.get_untracked();
+                if let Ok(cid) = vs.add_title_preset(
+                    tid,
+                    TitlePreset::LowerThird,
+                    headline,
+                    VS_TITLE_SUB_LOWER.to_owned(),
+                    start,
+                    3.0,
+                ) {
+                    d.extras.video_clip.set(cid);
+                    d.extras.video.set(vs);
+                    refresh_video_frame(d);
+                    d.message(DONE);
+                }
+            }),
+            button(i18n::tr(loc, VS_PRESET_END_CRAWL), false, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let tid: u64 = vs
+                    .get_project()
+                    .get_video_tracks()
+                    .last()
+                    .map_or(1, |t: &VideoTrack| t.get_id());
+                let start: f64 =
+                    next_free_track_start(&vs, tid, vs.get_project().get_playhead_sec());
+                let headline: String = title_input.get_untracked();
+                if let Ok(cid) = vs.add_title_preset(
+                    tid,
+                    TitlePreset::EndCrawl,
+                    headline,
+                    VS_TITLE_SUB_CRAWL.to_owned(),
+                    start,
+                    4.0,
+                ) {
+                    d.extras.video_clip.set(cid);
+                    d.extras.video.set(vs);
+                    refresh_video_frame(d);
+                    d.message(DONE);
+                }
+            }),
+        ]),
+        equal_row(vec![
+            button(i18n::tr(loc, VS_EXPORT_EDL_BTN), false, move || {
+                let vs: VideoSession = d.extras.video.get_untracked();
+                let edl: String = vs.get_project().to_edl();
+                let snippet: String = edl.lines().take(3).collect::<Vec<&str>>().join(" | ");
+                let _: bool = d.extras.video_interchange_preview.set(snippet);
+                let msg: &str = i18n::t_untracked(d, VS_EDL_DONE);
+                d.message(msg);
+                show_toast(d, msg, EuvTone::Success);
+            }),
+            button(i18n::tr(loc, VS_EXPORT_FCPXML_BTN), false, move || {
+                let vs: VideoSession = d.extras.video.get_untracked();
+                let xml: String = vs.get_project().to_fcpxml();
+                let snippet: String = xml.lines().take(3).collect::<Vec<&str>>().join(" ");
+                let _: bool = d.extras.video_interchange_preview.set(snippet);
+                let msg: &str = i18n::t_untracked(d, VS_FCPXML_DONE);
+                d.message(msg);
+                show_toast(d, msg, EuvTone::Success);
+            }),
+            button(i18n::tr(loc, VS_EXPORT_CHAPTERS_BTN), false, move || {
+                let vs: VideoSession = d.extras.video.get_untracked();
+                let ch: String = vs.get_project().export_chapters_text();
+                let snippet: String = if ch.trim().is_empty() {
+                    VS_CHAPTERS_EMPTY.to_owned()
+                } else {
+                    ch.lines().take(3).collect::<Vec<&str>>().join(" | ")
+                };
+                let _: bool = d.extras.video_interchange_preview.set(snippet);
+                let msg: &str = i18n::t_untracked(d, VS_CHAPTERS_DONE);
+                d.message(msg);
+                show_toast(d, msg, EuvTone::Success);
+            }),
+        ]),
+        interchange_preview,
+        title(i18n::tr(loc, VS_SECTION_CLIP_PAIR)),
         equal_row(vec![
             button(VS_ASPECT_169, false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
@@ -1855,30 +1962,30 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_SPEED_HALF, false, move || {
+            button(i18n::tr(loc, VS_SPEED_HALF_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_speed(0.5);
                 });
             }),
-            button(VS_SPEED_NORM, false, move || {
+            button(i18n::tr(loc, VS_SPEED_NORM_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_speed(1.0);
                 });
             }),
-            button(VS_SPEED_FAST, false, move || {
+            button(i18n::tr(loc, VS_SPEED_FAST_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_speed(2.0);
                 });
             }),
         ]),
         equal_row(vec![
-            button(VS_REVERSE, false, move || {
+            button(i18n::tr(loc, VS_REVERSE_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     let next: bool = !c.get_reversed();
                     c.set_reversed(next);
                 });
             }),
-            button(VS_FREEZE, false, move || {
+            button(i18n::tr(loc, VS_FREEZE_PAIR), false, move || {
                 let t: f64 = d
                     .extras
                     .video
@@ -1897,48 +2004,48 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
         ]),
         title(i18n::tr(loc, VS_SECTION_TRANS)),
         equal_row(vec![
-            button(VS_TR_CUT, false, move || {
+            button(i18n::tr(loc, VS_TR_CUT_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::None, 0.0);
             }),
-            button(VS_XFADE, false, move || {
+            button(i18n::tr(loc, VS_XFADE_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::Crossfade, 0.5);
             }),
-            button(VS_TR_DISSOLVE, false, move || {
+            button(i18n::tr(loc, VS_TR_DISSOLVE_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::Dissolve, 0.5);
             }),
-            button(VS_TR_DIP_BLACK, false, move || {
+            button(i18n::tr(loc, VS_TR_DIP_BLACK_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::DipBlack, 0.5);
             }),
         ]),
         equal_row(vec![
-            button(VS_TR_DIP_WHITE, false, move || {
+            button(i18n::tr(loc, VS_TR_DIP_WHITE_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::DipWhite, 0.5);
             }),
-            button(VS_WIPE, false, move || {
+            button(i18n::tr(loc, VS_WIPE_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::WipeLeft, 0.5);
             }),
-            button(VS_TR_FEATHER_WIPE, false, move || {
+            button(i18n::tr(loc, VS_TR_FEATHER_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::FeatheredWipe, 0.5);
             }),
-            button(VS_TR_IRIS, false, move || {
+            button(i18n::tr(loc, VS_TR_IRIS_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::IrisCircle, 0.5);
             }),
         ]),
         equal_row(vec![
-            button(VS_TR_CLOCK, false, move || {
+            button(i18n::tr(loc, VS_TR_CLOCK_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::ClockWipe, 0.5);
             }),
-            button(VS_TR_LUMA, false, move || {
+            button(i18n::tr(loc, VS_TR_LUMA_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::LumaMatte, 0.5);
             }),
-            button(VS_TR_PUSH, false, move || {
+            button(i18n::tr(loc, VS_TR_PUSH_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::PushLeft, 0.5);
             }),
-            button(VS_TR_WHIP, false, move || {
+            button(i18n::tr(loc, VS_TR_WHIP_PAIR), false, move || {
                 set_clip_transition(d, TransitionKind::WhipPan, 0.4);
             }),
         ]),
-        button(VS_ZOOM_TR, false, move || {
+        button(i18n::tr(loc, VS_ZOOM_TR_PAIR), false, move || {
             set_clip_transition(d, TransitionKind::ZoomIn, 0.5);
         }),
         title(i18n::tr(loc, VS_SECTION_KEYFRAMES)),
@@ -2002,10 +2109,10 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
         kf_summary,
         title(i18n::tr(loc, VS_SECTION_MARKERS)),
         markers_proxy_card,
-        control(VS_CLIP_SCALE, clip_scale, 0.1, 3.0),
-        control(VS_CLIP_ROT, clip_rot, -180.0, 180.0),
-        control(VS_CLIP_OPACITY, clip_op, 0.0, 1.0),
-        button(VS_APPLY_XFORM, false, move || {
+        control(i18n::tr(loc, VS_CLIP_SCALE_PAIR), clip_scale, 0.1, 3.0),
+        control(i18n::tr(loc, VS_CLIP_ROT_PAIR), clip_rot, -180.0, 180.0),
+        control(i18n::tr(loc, VS_CLIP_OP_PAIR), clip_op, 0.0, 1.0),
+        button(i18n::tr(loc, VS_APPLY_XFORM_PAIR), false, move || {
             let sc: f32 = clip_scale.get_untracked();
             let rot: f32 = clip_rot.get_untracked();
             let op: f32 = clip_op.get_untracked();
@@ -2016,41 +2123,41 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             });
         }),
         equal_row(vec![
-            button(VS_BLEND_NORM, false, move || {
+            button(i18n::tr(loc, VS_BLEND_NORM_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_blend(BlendMode::Normal);
                 });
             }),
-            button(VS_BLEND_SCREEN, false, move || {
+            button(i18n::tr(loc, VS_BLEND_SCREEN_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_blend(BlendMode::Screen);
                 });
             }),
-            button(VS_BLEND_MULT, false, move || {
+            button(i18n::tr(loc, VS_BLEND_MULT_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_blend(BlendMode::Multiply);
                 });
             }),
-            button(VS_BLEND_OVER, false, move || {
+            button(i18n::tr(loc, VS_BLEND_OVER_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_blend(BlendMode::Overlay);
                 });
             }),
-            button(VS_BLEND_ADD, false, move || {
+            button(i18n::tr(loc, VS_BLEND_ADD_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.set_blend(BlendMode::LinearDodge);
                 });
             }),
         ]),
-        title(VS_SECTION_GRADE),
-        control(VS_EXPOSURE, exp, -3.0, 3.0),
-        control(VS_CONTRAST, con, -1.0, 1.0),
-        control(VS_SAT, sat, -1.0, 1.0),
-        control(VS_TEMP_DENOISE, tdn, 0.0, 1.0),
-        control(VS_BLUR, blur, 0.0, 16.0),
-        control(VS_GLITCH, glitch, 0.0, 1.0),
+        title(i18n::tr(loc, VS_SECTION_GRADE_PAIR)),
+        control(i18n::tr(loc, VS_EXPOSURE_PAIR), exp, -3.0, 3.0),
+        control(i18n::tr(loc, VS_CONTRAST_PAIR), con, -1.0, 1.0),
+        control(i18n::tr(loc, VS_SAT_PAIR), sat, -1.0, 1.0),
+        control(i18n::tr(loc, VS_TEMP_DENOISE_PAIR), tdn, 0.0, 1.0),
+        control(i18n::tr(loc, VS_BLUR_PAIR), blur, 0.0, 16.0),
+        control(i18n::tr(loc, VS_GLITCH_PAIR), glitch, 0.0, 1.0),
         equal_row(vec![
-            button(VS_APPLY_GRADE, true, move || {
+            button(i18n::tr(loc, VS_APPLY_GRADE_PAIR), true, move || {
                 let mut g: VideoPsGrade = VideoPsGrade::default();
                 let mut adj: Adjustments = Adjustments::default();
                 adj.set_exposure(exp.get_untracked())
@@ -2064,7 +2171,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     c.set_grade(g);
                 });
             }),
-            button(VS_FILMIC_ACES, false, move || {
+            button(i18n::tr(loc, VS_FILMIC_ACES_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     let mut cg: ColorGrade = ColorGrade::default();
                     cg.set_tone_map(ToneMapOperator::Aces);
@@ -2073,7 +2180,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_DENOISE_GUIDED, false, move || {
+            button(i18n::tr(loc, VS_DENOISE_GUIDED_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     let mut prof: DenoiseProfile = DenoiseProfile::default();
                     prof.set_method(DenoiseMethod::GuidedFilter)
@@ -2082,7 +2189,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     c.get_mut_grade().set_denoise(Some(prof));
                 });
             }),
-            button(VS_PIXELATE, false, move || {
+            button(i18n::tr(loc, VS_PIXELATE_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     let cur: u32 = c.get_grade().get_pixelate_size();
                     c.get_mut_grade()
@@ -2090,9 +2197,9 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 });
             }),
         ]),
-        title(VS_SECTION_MASK),
+        title(i18n::tr(loc, VS_SECTION_MASK_PAIR)),
         equal_row(vec![
-            button(VS_CHROMA_KEY, false, move || {
+            button(i18n::tr(loc, VS_CHROMA_KEY_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let mid: u64 = vs.get_mut_project().allocate_id();
                 d.extras.video.set(vs);
@@ -2111,7 +2218,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     c.get_mut_masks().push(mask);
                 });
             }),
-            button(VS_ELLIPSE_MASK, false, move || {
+            button(i18n::tr(loc, VS_ELLIPSE_MASK_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let mid: u64 = vs.get_mut_project().allocate_id();
                 d.extras.video.set(vs);
@@ -2133,7 +2240,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_RECT_MASK, false, move || {
+            button(i18n::tr(loc, VS_RECT_MASK_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let mid: u64 = vs.get_mut_project().allocate_id();
                 d.extras.video.set(vs);
@@ -2154,7 +2261,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                     c.get_mut_masks().push(mask);
                 });
             }),
-            button(VS_LUMA_MASK, false, move || {
+            button(i18n::tr(loc, VS_LUMA_MASK_PAIR), false, move || {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 let mid: u64 = vs.get_mut_project().allocate_id();
                 d.extras.video.set(vs);
@@ -2174,7 +2281,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_TRACK_NCC, false, move || {
+            button(i18n::tr(loc, VS_TRACK_NCC_PAIR), false, move || {
                 let cid: u64 = resolve_selected_clip(d);
                 if cid == 0 {
                     d.message(VS_STATUS_NO_CLIP);
@@ -2183,7 +2290,7 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                 let mut vs: VideoSession = d.extras.video.get_untracked();
                 run_cancellable_job(
                     d,
-                    VS_TRACK_NCC,
+                    i18n::t_untracked(d, VS_TRACK_NCC_PAIR),
                     move |_cancel: Arc<AtomicBool>| {
                         let frames: Vec<Rgba32FImage> = (0..4)
                             .map(|i: u32| vs.render_frame_at(f64::from(i) * 0.25))
@@ -2209,33 +2316,35 @@ pub(crate) fn video_inspector_panel(d: Desk) -> Vec<NodeId> {
                                 }
                             });
                         d.extras.video.set(latest);
-                        let msg: String = format!("平面跟踪完成 ({count} 关键帧)");
+                        let msg: String = format!("Tracked ({count} kf)");
                         d.message(&msg);
                         show_toast(d, &msg, EuvTone::Success);
                     },
                 );
             }),
-            button(VS_CLEAR_MASKS, false, move || {
+            button(i18n::tr(loc, VS_CLEAR_MASKS_PAIR), false, move || {
                 mutate_selected_clip(d, |c: &mut VideoClip| {
                     c.get_mut_masks().clear();
                 });
             }),
         ]),
-        title(VS_SECTION_EXPORT),
-        button(VS_SAVE_DVID, false, move || save_dvid_project(d)),
+        title(i18n::tr(loc, VS_SECTION_EXPORT_PAIR)),
+        button(i18n::tr(loc, VS_SAVE_DVID_PAIR), false, move || {
+            save_dvid_project(d)
+        }),
         equal_row(vec![
-            button(VS_EXPORT_MP4, false, move || {
+            button(i18n::tr(loc, VS_EXPORT_MP4_PAIR), false, move || {
                 trigger_video_export(d, VideoCodec::H264, VS_EXT_MP4);
             }),
-            button(VS_EXPORT_HEVC, false, move || {
+            button(i18n::tr(loc, VS_EXPORT_HEVC_PAIR), false, move || {
                 trigger_video_export(d, VideoCodec::H265, VS_EXT_MP4);
             }),
         ]),
         equal_row(vec![
-            button(VS_EXPORT_PRORES, false, move || {
+            button(i18n::tr(loc, VS_EXPORT_PRORES_PAIR), false, move || {
                 trigger_video_export(d, VideoCodec::ProRes, VS_EXT_MOV);
             }),
-            button(VS_EXPORT_PNG, false, move || {
+            button(i18n::tr(loc, VS_EXPORT_PNG_PAIR), false, move || {
                 trigger_video_export(d, VideoCodec::PngSequence, VS_EXT_PNG);
             }),
         ]),
@@ -2325,7 +2434,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
         let vs: VideoSession = d.extras.video.get();
         let cid: u64 = resolve_selected_clip(d);
         let Some(clip) = vs.find_clip(cid) else {
-            return vec![label(VS_STATUS_NO_CLIP)];
+            return vec![label(i18n::tr(cur_loc, VS_NO_CLIP_PAIR))];
         };
         let mut nodes: Vec<NodeId> = Vec::new();
         for (idx, fx) in clip.get_effects().iter().enumerate() {
@@ -2346,10 +2455,55 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
     vec![
         title(i18n::tr(loc, VS_SECTION_FX)),
         equal_row(vec![
-            button(VS_FX_GAUSS, false, move || {
+            button(i18n::tr(loc, VS_FX_CHROMAKEY_BTN), false, move || {
+                toggle_video_effect(
+                    d,
+                    VideoEffect::ChromaKey {
+                        key_color: [0.05, 0.90, 0.08],
+                        tolerance: 0.28,
+                        softness: 0.10,
+                        spill_suppress: 0.75,
+                        choke_px: 0.0,
+                        feather_px: 2.0,
+                    },
+                );
+            }),
+            button(i18n::tr(loc, VS_FX_SHOT_MATCH_BTN), true, move || {
+                let mut vs: VideoSession = d.extras.video.get_untracked();
+                let t: f64 = vs.get_project().get_playhead_sec();
+                let ref_photo: Option<Rgba32FImage> = d
+                    .shot
+                    .try_get_untracked()
+                    .map(|snap: Arc<Snapshot>| snap.doc.active_image().clone());
+                run_cancellable_job(
+                    d,
+                    i18n::t_untracked(d, VS_FX_SHOT_MATCH_BTN),
+                    move |_cancel: Arc<AtomicBool>| {
+                        let target: Rgba32FImage = vs.render_frame_at(t)?;
+                        let reference: Rgba32FImage = match ref_photo {
+                            Some(img) => img,
+                            None => vs.render_frame_at(0.0)?,
+                        };
+                        Ok(VideoIo::match_clip_color(&target, &reference, 0.75))
+                    },
+                    move |matched: Rgba32FImage| {
+                        let buf: ImageBuffer = rgba32f_to_buffer(&matched);
+                        let mut cur: VideoSession = d.extras.video.get_untracked();
+                        cur.register_memory_source(VS_SHOT_MATCH_SRC_ID.to_owned(), vec![matched]);
+                        d.extras.video_frame.set(Some(buf));
+                        d.extras.video.set(cur);
+                        let msg: &str = i18n::t_untracked(d, VS_SHOT_MATCH_DONE);
+                        d.message(msg);
+                        show_toast(d, msg, EuvTone::Success);
+                    },
+                );
+            }),
+        ]),
+        equal_row(vec![
+            button(i18n::tr(loc, VS_FX_GAUSS_PAIR), false, move || {
                 toggle_video_effect(d, VideoEffect::GaussianBlur { radius: 4.0 });
             }),
-            button(VS_FX_MOTION, false, move || {
+            button(i18n::tr(loc, VS_FX_MOTION_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::MotionBlur {
@@ -2359,7 +2513,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_RADIAL_Z, false, move || {
+            button(i18n::tr(loc, VS_FX_RADIAL_Z_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::RadialBlur {
@@ -2373,7 +2527,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_FX_RADIAL_S, false, move || {
+            button(i18n::tr(loc, VS_FX_RADIAL_S_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::RadialBlur {
@@ -2385,7 +2539,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_BLOOM, false, move || {
+            button(i18n::tr(loc, VS_FX_BLOOM_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::Bloom {
@@ -2395,7 +2549,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_HALATION, false, move || {
+            button(i18n::tr(loc, VS_FX_HALATION_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::Halation {
@@ -2408,7 +2562,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_FX_VIGNETTE, false, move || {
+            button(i18n::tr(loc, VS_FX_VIGNETTE_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::Vignette {
@@ -2419,7 +2573,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_CA, false, move || {
+            button(i18n::tr(loc, VS_FX_CA_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::ChromaticAberration {
@@ -2428,7 +2582,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_LENS, false, move || {
+            button(i18n::tr(loc, VS_FX_LENS_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::LensDistortion {
@@ -2440,7 +2594,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
             }),
         ]),
         equal_row(vec![
-            button(VS_FX_SHADOW, false, move || {
+            button(i18n::tr(loc, VS_FX_SHADOW_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::DropShadow {
@@ -2451,7 +2605,7 @@ fn video_fx_tab_panel(d: Desk, loc: StudioLocale) -> Vec<NodeId> {
                     },
                 );
             }),
-            button(VS_FX_CORNER, false, move || {
+            button(i18n::tr(loc, VS_FX_CORNER_PAIR), false, move || {
                 toggle_video_effect(
                     d,
                     VideoEffect::CornerPin {
@@ -2643,14 +2797,39 @@ fn video_audio_tab_panel(
                     },
                 ),
             ]),
-            button(
-                i18n::tr(cur_loc, i18n::L_VS_MEASURE_LUFS),
-                true,
-                move || {
+            equal_row(vec![
+                button(
+                    i18n::tr(cur_loc, i18n::L_VS_MEASURE_LUFS),
+                    false,
+                    move || {
+                        let g: f32 = gain_sig.get_untracked().clamp(0.05, 2.0);
+                        run_cancellable_job(
+                            d,
+                            i18n::t_untracked(d, i18n::L_VS_MEASURE_LUFS),
+                            move |_cancel: Arc<AtomicBool>| {
+                                let sr: u32 = 48_000;
+                                let frames: usize = sr as usize;
+                                let mut pcm: Vec<f32> = Vec::with_capacity(frames * 2);
+                                for i in 0..frames {
+                                    let phase: f32 = TAU * 440.0 * (i as f32) / (sr as f32);
+                                    let s: f32 = (phase.sin() * 0.20 * g).clamp(-1.0, 1.0);
+                                    pcm.push(s);
+                                    pcm.push(s);
+                                }
+                                AudioIo::measure_loudness_pcm(&pcm, 2, sr)
+                            },
+                            move |rep: LoudnessReport| {
+                                let _: bool = d.extras.video_lufs.set(Some(rep));
+                                d.message(i18n::t_untracked(d, VS_LUFS_DONE));
+                            },
+                        );
+                    },
+                ),
+                button(i18n::tr(cur_loc, VS_NORM_LUFS_BTN), true, move || {
                     let g: f32 = gain_sig.get_untracked().clamp(0.05, 2.0);
                     run_cancellable_job(
                         d,
-                        i18n::t_untracked(d, i18n::L_VS_MEASURE_LUFS),
+                        i18n::t_untracked(d, VS_NORM_LUFS_BTN),
                         move |_cancel: Arc<AtomicBool>| {
                             let sr: u32 = 48_000;
                             let frames: usize = sr as usize;
@@ -2661,15 +2840,38 @@ fn video_audio_tab_panel(
                                 pcm.push(s);
                                 pcm.push(s);
                             }
-                            AudioIo::measure_loudness_pcm(&pcm, 2, sr)
+                            let norm: Vec<f32> =
+                                AudioIo::normalize_loudness(&pcm, 2, sr, -14.0, -1.0)?;
+                            let before_sq: f64 = pcm
+                                .iter()
+                                .map(|v: &f32| f64::from(*v) * f64::from(*v))
+                                .sum();
+                            let after_sq: f64 = norm
+                                .iter()
+                                .map(|v: &f32| f64::from(*v) * f64::from(*v))
+                                .sum();
+                            let ratio: f32 = if before_sq > 1.0e-12 {
+                                (after_sq / before_sq).sqrt() as f32
+                            } else {
+                                1.0
+                            };
+                            let target_gain: f32 = (g * ratio).clamp(0.05, 2.0);
+                            let rep: LoudnessReport = AudioIo::measure_loudness_pcm(&norm, 2, sr)?;
+                            Ok((rep, target_gain))
                         },
-                        move |rep: LoudnessReport| {
+                        move |(rep, target_gain): (LoudnessReport, f32)| {
+                            let _: bool = gain_sig.set(target_gain);
+                            mutate_primary_audio_track(d, move |t: &mut AudioTrack| {
+                                t.set_gain(target_gain);
+                            });
                             let _: bool = d.extras.video_lufs.set(Some(rep));
-                            d.message(i18n::t_untracked(d, VS_LUFS_DONE));
+                            let msg: &str = i18n::t_untracked(d, VS_NORM_LUFS_DONE);
+                            d.message(msg);
+                            show_toast(d, msg, EuvTone::Success);
                         },
                     );
-                },
-            ),
+                }),
+            ]),
         ];
         if let Some(rep) = lufs {
             nodes.push(row(vec![

@@ -43,6 +43,15 @@ pub(crate) fn dispatch_video_pro(
         TOOL_VIDEO_EXTRACT_FILMSTRIP => Some(video_extract_filmstrip(engine, args)),
         TOOL_VIDEO_GENERATE_PROXY => Some(video_generate_proxy(engine, sid, args)),
         TOOL_VIDEO_APPLY_LAYOUT_PRESET => Some(video_apply_layout_preset(engine, sid, args)),
+        TOOL_VIDEO_ADD_TITLE_PRESET => Some(video_add_title_preset(engine, sid, args)),
+        TOOL_VIDEO_MATCH_CLIP_COLOR => Some(video_match_clip_color(engine, sid, args)),
+        TOOL_VIDEO_NORMALIZE_LOUDNESS => Some(video_normalize_loudness(args)),
+        TOOL_VIDEO_DETECT_BEATS => Some(video_detect_beats(args)),
+        TOOL_VIDEO_EXPORT_CHAPTERS => Some(video_export_chapters(engine, sid, args)),
+        TOOL_VIDEO_INSERT_FREEZE_FRAME => Some(video_insert_freeze_frame(engine, sid, args)),
+        TOOL_VIDEO_REVERSE_CLIP => Some(video_reverse_clip(engine, sid, args)),
+        TOOL_VIDEO_AUDIT_HEALTH => Some(video_audit_health(engine, sid)),
+        TOOL_VIDEO_MIXDOWN_AUDIO => Some(video_mixdown_audio(args)),
         _ => None,
     }
 }
@@ -156,24 +165,54 @@ fn video_set_speed_ramp(
     })
 }
 
-/// Configures full [`AudioEffects`] DSP rack on an audio track or audio clip.
+/// Configures full [`AudioEffects`] DSP rack on an audio track/clip, or runs in-place [`AudioFilter`] DSP on interleaved PCM.
 ///
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
 /// - `Option<&str>` - Optional session ID.
-/// - `&Value` - Arguments (`track_id` or `audio_clip_id`, `effects`).
+/// - `&Value` - Arguments (`track_id`/`audio_clip_id` + `effects`, or `pcm_samples` + `filters`).
 ///
 /// # Returns
-/// `Result<(Option<String>, u64, Value), String>` - Configured DSP effects and generated FFmpeg filters.
+/// `Result<(Option<String>, u64, Value), String>` - Configured DSP effects or before/after PCM loudness telemetry.
 fn video_audio_dsp(
     engine: &mut AgentEngine,
     sid: Option<&str>,
     args: &Value,
 ) -> Result<(Option<String>, u64, Value), String> {
+    if let (Some(raw_pcm), Some(raw_filters)) = (args.get(K_PCM_SAMPLES), args.get(K_FILTERS)) {
+        let mut samples: Vec<f32> = validation::deserialize_at(raw_pcm, K_PCM_SAMPLES)?;
+        let filters: Vec<AudioFilter> = validation::deserialize_at(raw_filters, K_FILTERS)?;
+        let channels: usize = opt_u32(args, K_CHANNELS, 2).max(1) as usize;
+        let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000);
+        let include_pcm: bool = opt_bool(args, K_INCLUDE_PCM, false);
+        let before: LoudnessReport =
+            AudioIo::measure_loudness_pcm(&samples, channels, sample_rate)?;
+        for flt in &filters {
+            flt.process_interleaved(&mut samples, channels, sample_rate);
+        }
+        let after: LoudnessReport = AudioIo::measure_loudness_pcm(&samples, channels, sample_rate)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_SAMPLE_COUNT.to_string(), Value::from(samples.len()));
+        out.insert(K_CHANNELS.to_string(), Value::from(channels));
+        out.insert(K_SAMPLE_RATE.to_string(), Value::from(sample_rate));
+        out.insert(K_COUNT.to_string(), Value::from(filters.len()));
+        out.insert(
+            K_BEFORE.to_string(),
+            to_value(before).unwrap_or(Value::Null),
+        );
+        out.insert(K_AFTER.to_string(), to_value(after).unwrap_or(Value::Null));
+        if include_pcm {
+            out.insert(
+                K_PCM_SAMPLES.to_string(),
+                to_value(&samples).unwrap_or(Value::Null),
+            );
+        }
+        return Ok((None, 0, Value::Object(out)));
+    }
     let track_id_opt: Option<u64> = args.get(K_TRACK_ID).and_then(Value::as_u64);
     let clip_id_opt: Option<u64> = args.get(K_AUDIO_CLIP_ID).and_then(Value::as_u64);
     if track_id_opt.is_none() && clip_id_opt.is_none() {
-        return Err(ERR_NO_AUDIO_TARGET.to_string());
+        return Err(ERR_AUDIO_DSP_ARGS.to_string());
     }
     let raw: &Value = args
         .get(K_EFFECTS)
@@ -1472,4 +1511,388 @@ fn video_apply_layout_preset(
         out.insert(K_CLIP_IDS.to_string(), Value::Array(id_vals));
         Ok(Value::Object(out))
     })
+}
+
+/// Inserts a choreographed commercial motion-graphics [`TitlePreset`] clip onto a video track.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`preset`, `title`, optional `subtitle`, `track_id`, `start_sec`, `duration_sec`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Assigned title `clip_id`, `track_id` and `preset`.
+fn video_add_title_preset(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_preset: &Value = args
+        .get(K_PRESET_VID)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PRESET_VID}"))?;
+    let preset: TitlePreset = validation::deserialize_at(raw_preset, K_PRESET_VID)?;
+    let title: String = req_str(args, K_TITLE_VID)?.to_string();
+    let subtitle: String = opt_str(args, K_SUBTITLE).unwrap_or("").to_string();
+    let start_sec: f64 = req_f64(args, K_START_SEC)?;
+    let duration_sec: f64 = req_f64(args, K_DURATION_SEC)?;
+    let explicit_track: Option<u64> = args.get(K_TRACK_ID).and_then(Value::as_u64);
+    mutate_video(engine, sid, |vs: &mut VideoSession| {
+        let track_id: u64 = match explicit_track {
+            Some(tid) => tid,
+            None => vs
+                .get_project()
+                .get_video_tracks()
+                .first()
+                .map(|t: &VideoTrack| t.get_id())
+                .ok_or_else(|| ERR_NO_TRACK.to_string())?,
+        };
+        let clip_id: u64 =
+            vs.add_title_preset(track_id, preset, title, subtitle, start_sec, duration_sec)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_TRACK_ID.to_string(), Value::from(track_id));
+        out.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+        out.insert(
+            K_PRESET_VID.to_string(),
+            to_value(preset).unwrap_or(Value::Null),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Renders an image from either a photo session or a video session at `time_sec`.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `&str` - Session ID.
+/// - `f64` - Timestamp in seconds when reading from a video session.
+///
+/// # Returns
+/// `Result<Rgba32FImage, String>` - Rendered linear RGBA32F frame.
+fn render_any_session_frame(
+    engine: &mut AgentEngine,
+    session_id: &str,
+    time_sec: f64,
+) -> Result<Rgba32FImage, String> {
+    let entry: &mut SessionEntry = engine
+        .get_mut_sessions()
+        .get_mut(session_id)
+        .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+    match entry.get_mut_payload() {
+        SessionPayload::Photo(doc) => Ok(doc.render()),
+        SessionPayload::Video(vs) => vs.render_frame_at(time_sec),
+    }
+}
+
+/// Matches OKLab color distribution of a photo or video frame against a reference session.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional target session ID.
+/// - `&Value` - Arguments (`reference_session_id`, optional `strength`, `time_sec`, `reference_time_sec`, `output_session_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Matched session ID, dimensions and applied strength.
+fn video_match_clip_color(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let ref_sid: &str = req_str(args, K_REF_SID_VID)?;
+    let strength: f32 = opt_f32(args, K_STRENGTH, 1.0);
+    let time_sec: f64 = opt_f64(args, K_TIME_SEC, 0.0);
+    let ref_time_sec: f64 = opt_f64(args, K_REF_TIME_SEC, 0.0);
+    let output_sid_opt: Option<String> = opt_str(args, K_OUTPUT_SESSION).map(str::to_string);
+    let target_sid: String = engine.resolve_session_id(sid)?;
+    let is_photo: bool = engine.photo_document(&target_sid).is_some();
+    if let Some(ref out_id) = output_sid_opt
+        && (engine.video_session(out_id).is_some() || (out_id == &target_sid && !is_photo))
+    {
+        return Err(ERR_MATCH_COLOR_VIDEO_COLLISION.to_string());
+    }
+    let ref_img: Rgba32FImage = render_any_session_frame(engine, ref_sid, ref_time_sec)?;
+    if is_photo && output_sid_opt.is_none() {
+        return mutate_photo(engine, Some(&target_sid), |doc: &mut Document| {
+            let matched: Rgba32FImage =
+                VideoIo::match_clip_color(doc.active_image(), &ref_img, strength);
+            let (w, h): (u32, u32) = matched.dimensions();
+            doc.edit(Edit::Filter(matched))?;
+            let mut out: Map<String, Value> = Map::new();
+            out.insert(K_WIDTH.to_string(), Value::from(w));
+            out.insert(K_HEIGHT.to_string(), Value::from(h));
+            out.insert(K_STRENGTH.to_string(), Value::from(strength));
+            Ok(Value::Object(out))
+        });
+    }
+    let src_img: Rgba32FImage = render_any_session_frame(engine, &target_sid, time_sec)?;
+    let matched: Rgba32FImage = VideoIo::match_clip_color(&src_img, &ref_img, strength);
+    let (w, h): (u32, u32) = matched.dimensions();
+    let new_doc: Document = Document::new(matched)?;
+    let out_sid: String =
+        output_sid_opt.unwrap_or_else(|| engine.allocate_session_id(PREFIX_PHOTO_SESSION));
+    engine.check_session_budget(&out_sid, sandbox::estimate_document_bytes(&new_doc))?;
+    engine.attach_photo(out_sid.clone(), new_doc);
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(KEY_SESSION_ID.to_string(), Value::String(out_sid.clone()));
+    out.insert(K_WIDTH.to_string(), Value::from(w));
+    out.insert(K_HEIGHT.to_string(), Value::from(h));
+    out.insert(K_STRENGTH.to_string(), Value::from(strength));
+    Ok((Some(out_sid), 0, Value::Object(out)))
+}
+
+/// Normalizes interleaved PCM audio to target EBU R128 integrated LUFS with True-Peak limiting.
+///
+/// # Arguments
+/// - `&Value` - Arguments (`pcm_samples`, optional `channels`, `sample_rate`, `target_lufs`, `ceiling_dbtp`, `include_pcm`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Before/after loudness reports and optional normalized PCM.
+fn video_normalize_loudness(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+    let raw_pcm: &Value = args
+        .get(K_PCM_SAMPLES)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PCM_SAMPLES}"))?;
+    let samples: Vec<f32> = validation::deserialize_at(raw_pcm, K_PCM_SAMPLES)?;
+    let channels: usize = opt_u32(args, K_CHANNELS, 2).max(1) as usize;
+    let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000);
+    let target_lufs: f64 = opt_f64(args, K_TARGET_LUFS, -14.0);
+    let ceiling_dbtp: f64 = opt_f64(args, K_CEILING_DBTP, -1.0);
+    let include_pcm: bool = opt_bool(args, K_INCLUDE_PCM, false);
+    let before: LoudnessReport = AudioIo::measure_loudness_pcm(&samples, channels, sample_rate)?;
+    let normalized: Vec<f32> =
+        AudioIo::normalize_loudness(&samples, channels, sample_rate, target_lufs, ceiling_dbtp)?;
+    let after: LoudnessReport = AudioIo::measure_loudness_pcm(&normalized, channels, sample_rate)?;
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_SAMPLE_COUNT.to_string(), Value::from(normalized.len()));
+    out.insert(K_CHANNELS.to_string(), Value::from(channels));
+    out.insert(K_SAMPLE_RATE.to_string(), Value::from(sample_rate));
+    out.insert(K_TARGET_LUFS.to_string(), Value::from(target_lufs));
+    out.insert(K_CEILING_DBTP.to_string(), Value::from(ceiling_dbtp));
+    out.insert(
+        K_BEFORE.to_string(),
+        to_value(before).unwrap_or(Value::Null),
+    );
+    out.insert(K_AFTER.to_string(), to_value(after).unwrap_or(Value::Null));
+    if include_pcm {
+        out.insert(
+            K_PCM_SAMPLES.to_string(),
+            to_value(&normalized).unwrap_or(Value::Null),
+        );
+    }
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Detects musical beat timestamps and estimated BPM from interleaved PCM audio.
+///
+/// # Arguments
+/// - `&Value` - Arguments (`pcm_samples`, optional `channels`, `sample_rate`, `min_bpm`, `max_bpm`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Beat count, timestamps in seconds and estimated BPM.
+fn video_detect_beats(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+    let raw_pcm: &Value = args
+        .get(K_PCM_SAMPLES)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_PCM_SAMPLES}"))?;
+    let samples: Vec<f32> = validation::deserialize_at(raw_pcm, K_PCM_SAMPLES)?;
+    let channels: u16 = opt_u32(args, K_CHANNELS, 2).clamp(1, 16) as u16;
+    let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000);
+    let min_bpm: f32 = opt_f32(args, K_MIN_BPM, 60.0);
+    let max_bpm: f32 = opt_f32(args, K_MAX_BPM, 200.0);
+    if min_bpm > max_bpm {
+        return Err(ERR_INVALID_BPM_RANGE.to_string());
+    }
+    let beats: Vec<f64> = AudioIo::detect_beats(&samples, sample_rate, channels, min_bpm, max_bpm);
+    let est_bpm: Option<f64> = if beats.len() >= 2 {
+        let mut diffs: Vec<f64> = beats
+            .windows(2)
+            .map(|w: &[f64]| w[1] - w[0])
+            .filter(|&d: &f64| d > 1.0e-3)
+            .collect();
+        diffs.sort_by(f64::total_cmp);
+        diffs.get(diffs.len() / 2).map(|&med: &f64| 60.0 / med)
+    } else {
+        None
+    };
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_BEAT_COUNT.to_string(), Value::from(beats.len()));
+    out.insert(
+        K_BEATS_SEC.to_string(),
+        to_value(&beats).unwrap_or(Value::Null),
+    );
+    out.insert(
+        K_ESTIMATED_BPM.to_string(),
+        est_bpm.map_or(Value::Null, Value::from),
+    );
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Exports timeline markers as text chapters or FFmpeg `FFMETADATA1` metadata with optional file output.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `format`, optional `output_path`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized chapter string, byte length and optional path.
+fn video_export_chapters(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let format: &str = opt_str(args, K_FORMAT).unwrap_or(V_FORMAT_TEXT);
+    let output_path_opt: Option<&str> = opt_str(args, K_OUTPUT_PATH);
+    if let Some(p) = output_path_opt {
+        let _: PathBuf = engine.get_sandbox().validate_write_path(p)?;
+    }
+    read_video(engine, sid, |vs: &VideoSession| {
+        let chapters: String = match format {
+            V_FORMAT_TEXT => vs.get_project().export_chapters_text(),
+            V_FORMAT_FFMPEG => vs.get_project().export_ffmpeg_chapters_metadata(),
+            other => return Err(format!("{ERR_INVALID_ARG}: {other}")),
+        };
+        if let Some(p) = output_path_opt {
+            write_sandboxed_file(engine.get_sandbox(), p, chapters.as_bytes())?;
+        }
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_FORMAT.to_string(), Value::String(format.to_string()));
+        out.insert(K_BYTES.to_string(), Value::from(chapters.len()));
+        out.insert(K_CHAPTERS.to_string(), Value::String(chapters));
+        if let Some(p) = output_path_opt {
+            out.insert(K_OUTPUT_PATH.to_string(), Value::String(p.to_string()));
+        }
+        Ok(Value::Object(out))
+    })
+}
+
+/// Inserts a held freeze-frame clip at `time_sec` for `hold_sec` seconds on an existing video clip.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`clip_id`, `time_sec`, `hold_sec`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Inserted `freeze_clip_id` and updated timeline duration.
+fn video_insert_freeze_frame(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let clip_id: u64 = req_u64(args, K_CLIP_ID)?;
+    let time_sec: f64 = req_f64(args, K_TIME_SEC)?;
+    let hold_sec: f64 = req_f64(args, K_HOLD_SEC)?;
+    mutate_video(engine, sid, |vs: &mut VideoSession| {
+        let freeze_clip_id: u64 = vs.insert_freeze_frame(clip_id, time_sec, hold_sec)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+        out.insert(K_FREEZE_CLIP_ID.to_string(), Value::from(freeze_clip_id));
+        out.insert(
+            K_DURATION_SEC.to_string(),
+            Value::from(vs.get_project().duration_sec()),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Toggles reverse playback direction on a video clip in one undoable operation.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`clip_id`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Clip ID and new `reversed` boolean state.
+fn video_reverse_clip(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let clip_id: u64 = req_u64(args, K_CLIP_ID)?;
+    mutate_video(engine, sid, |vs: &mut VideoSession| {
+        let reversed: bool = vs.reverse_clip(clip_id)?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_CLIP_ID.to_string(), Value::from(clip_id));
+        out.insert(K_REVERSED.to_string(), Value::Bool(reversed));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Audits timeline project health non-destructively prior to export.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized [`ProjectHealthReport`] JSON.
+fn video_audit_health(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    read_video(engine, sid, |vs: &VideoSession| {
+        let report: ProjectHealthReport = vs.get_project().audit_health();
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(
+            K_REPORT.to_string(),
+            to_value(&report).unwrap_or(Value::Null),
+        );
+        Ok(Value::Object(out))
+    })
+}
+
+/// Mixes multiple gain/pan-adjusted interleaved PCM tracks with optional lookahead True-Peak limiting.
+///
+/// # Arguments
+/// - `&Value` - Arguments (`tracks`, optional `channels`, `sample_rate`, `master_limiter`, `include_pcm`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Mixdown loudness report, counts and optional PCM output.
+fn video_mixdown_audio(args: &Value) -> Result<(Option<String>, u64, Value), String> {
+    let raw_tracks: &Vec<Value> = args
+        .get(K_TRACKS)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_TRACKS}"))?;
+    if raw_tracks.is_empty() {
+        return Err(ERR_EMPTY_MIX_TRACKS.to_string());
+    }
+    let channels: usize = opt_u32(args, K_CHANNELS, 2).max(1) as usize;
+    let sample_rate: u32 = opt_u32(args, K_SAMPLE_RATE, 48000);
+    let include_pcm: bool = opt_bool(args, K_INCLUDE_PCM, false);
+    let limiter: Option<AudioLimiter> = match args.get(K_MASTER_LIMITER) {
+        Some(v) => Some(validation::deserialize_with_defaults(v, K_MASTER_LIMITER)?),
+        None => None,
+    };
+    let mut owned: Vec<(Vec<f32>, f32, f32)> = Vec::with_capacity(raw_tracks.len());
+    for (idx, item) in raw_tracks.iter().enumerate() {
+        let raw_pcm: &Value = item
+            .get(K_PCM_SAMPLES)
+            .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_TRACKS}[{idx}].{K_PCM_SAMPLES}"))?;
+        let pcm: Vec<f32> =
+            validation::deserialize_at(raw_pcm, &format!("{K_TRACKS}[{idx}].{K_PCM_SAMPLES}"))?;
+        let gain: f32 = opt_f32(item, K_GAIN, 1.0);
+        let pan: f32 = opt_f32(item, K_PAN, 0.0);
+        owned.push((pcm, gain, pan));
+    }
+    let refs: Vec<(&[f32], f32, f32)> = owned
+        .iter()
+        .map(|(pcm, g, p): &(Vec<f32>, f32, f32)| (pcm.as_slice(), *g, *p))
+        .collect();
+    let mixed: Vec<f32> = AudioIo::mixdown_audio(&refs, channels, sample_rate, limiter)?;
+    let report: LoudnessReport = AudioIo::measure_loudness_pcm(&mixed, channels, sample_rate)?;
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_TRACK_COUNT.to_string(), Value::from(owned.len()));
+    out.insert(K_SAMPLE_COUNT.to_string(), Value::from(mixed.len()));
+    out.insert(K_CHANNELS.to_string(), Value::from(channels));
+    out.insert(K_SAMPLE_RATE.to_string(), Value::from(sample_rate));
+    out.insert(
+        K_REPORT.to_string(),
+        to_value(report).unwrap_or(Value::Null),
+    );
+    if include_pcm {
+        out.insert(
+            K_PCM_SAMPLES.to_string(),
+            to_value(&mixed).unwrap_or(Value::Null),
+        );
+    }
+    Ok((None, 0, Value::Object(out)))
 }

@@ -10,6 +10,8 @@ impl Desk {
     pub(crate) fn create(initial: Arc<Snapshot>) -> Self {
         let (w, h): (u32, u32) = initial.doc.active_image().dimensions();
         let before_img: ImageBuffer = initial.mapped.as_ref().unwrap_or(&initial.buffer).clone();
+        let (ui_bridge, agent_engine): (Arc<Mutex<InMemoryUiBridge>>, Arc<Mutex<AgentEngine>>) =
+            agent_ui::create_live_engine_pair();
         let initial_tab: DocumentTab = DocumentTab {
             title: format!("{} 1", i18n::L_TAB_PREFIX.0),
             snapshot: initial.clone(),
@@ -104,6 +106,15 @@ impl Desk {
                 sub_text: Signal::new(video_studio::VS_DEFAULT_TITLE.to_owned()),
                 sub_preview: Signal::new(String::new()),
                 sub_format: Signal::new(0),
+                ui_bridge: Signal::new(ui_bridge),
+                agent_engine: Signal::new(agent_engine),
+                ui_bridge_badge: Signal::new(None),
+                macro_recording: Signal::new(false),
+                macro_name: Signal::new(agent_ui::AGENT_MACRO_DEFAULT_NAME.to_owned()),
+                film_stock: Signal::new(None),
+                cube_lut_preview: Signal::new(String::new()),
+                video_interchange_preview: Signal::new(String::new()),
+                hydrated_photo_snap: Signal::new(None),
             },
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             #[cfg(not(target_env = "ohos"))]

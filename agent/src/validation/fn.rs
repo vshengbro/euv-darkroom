@@ -127,13 +127,6 @@ fn validate_against_schema_depth(
     let Some(obj) = schema.as_object() else {
         return Ok(());
     };
-    if let Some(variants) = obj
-        .get(SCHEMA_KEY_ONE_OF)
-        .or_else(|| obj.get(SCHEMA_KEY_ANY_OF))
-        .and_then(Value::as_array)
-    {
-        return validate_union_variants(variants, value, path, depth + 1);
-    }
     if let Some(expected_const) = obj.get(SCHEMA_KEY_CONST)
         && value != expected_const
     {
@@ -231,6 +224,13 @@ fn validate_against_schema_depth(
                 }
             }
         }
+    }
+    if let Some(variants) = obj
+        .get(SCHEMA_KEY_ONE_OF)
+        .or_else(|| obj.get(SCHEMA_KEY_ANY_OF))
+        .and_then(Value::as_array)
+    {
+        return validate_union_variants(variants, value, path, depth + 1);
     }
     Ok(())
 }

@@ -502,8 +502,8 @@ fn job_progress_bar(d: Desk) -> NodeId {
             host_style
             Space::Inset(if in_video {
                 Inset::new(None, None, Some(152.0), Some(16.0))
-            } else {
-                Inset::new(None, None, Some(34.0), Some(60.0))
+                } else {
+                    Inset::new(None, None, Some(34.0), Some(60.0))
             })
             Layout::Display(if active { Display::Flex } else { Display::None })
         }

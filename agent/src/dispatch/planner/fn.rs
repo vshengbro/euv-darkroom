@@ -77,6 +77,42 @@ fn plan_recipe(
             );
             dng_args.insert(K_INHERIT_META_PLAN.to_string(), Value::Bool(true));
             steps.push(make_step(TOOL_FORMATS_ENCODE_DNG, Value::Object(dng_args)));
+        } else if goal == GOAL_PRINT_CMYK_PACKAGE {
+            let mut cmyk_args: Map<String, Value> = Map::new();
+            cmyk_args.insert(
+                K_OUTPUT_PATH.to_string(),
+                Value::String(exp_path.to_string()),
+            );
+            cmyk_args.insert(
+                K_BIT_DEPTH.to_string(),
+                Value::String(V_BITS16_PLAN.to_string()),
+            );
+            cmyk_args.insert(
+                K_COMPRESSION_PLAN.to_string(),
+                Value::String(V_DEFLATE_PLAN.to_string()),
+            );
+            steps.push(make_step(
+                TOOL_FORMATS_ENCODE_CMYK_TIFF,
+                Value::Object(cmyk_args),
+            ));
+        } else if goal == GOAL_CINEMA_LUT_AUTHORING {
+            let mut grade: Map<String, Value> = Map::new();
+            grade.insert(K_TONE_MAP.to_string(), Value::String(V_ACES.to_string()));
+            let mut lut_args: Map<String, Value> = Map::new();
+            lut_args.insert(
+                K_TITLE_PLAN.to_string(),
+                Value::String(V_TITLE_CINEMA_LUT.to_string()),
+            );
+            lut_args.insert(K_SIZE.to_string(), Value::from(33));
+            lut_args.insert(K_GRADE.to_string(), Value::Object(grade));
+            lut_args.insert(
+                K_OUTPUT_PATH.to_string(),
+                Value::String(exp_path.to_string()),
+            );
+            steps.push(make_step(
+                TOOL_DEVELOP_EXPORT_CUBE_LUT,
+                Value::Object(lut_args),
+            ));
         } else {
             let mut exp_args: Map<String, Value> = Map::new();
             exp_args.insert(K_PATH.to_string(), Value::String(exp_path.to_string()));
@@ -125,6 +161,8 @@ fn is_video_goal(goal: &str) -> bool {
         || goal == GOAL_VIDEO_SHORTS_9X16
         || goal == GOAL_VIDEO_AUTO_JUMPCUT
         || goal == GOAL_VIDEO_GRID_2X2
+        || goal == GOAL_VIDEO_CHROMA_MASTER
+        || goal == GOAL_VIDEO_BEAT_SYNC_REEL
 }
 
 /// Populates deterministic `steps` and `rationale` for all 19 supported commercial and Wave 1 recipe goals.
@@ -659,6 +697,24 @@ fn build_recipe_steps(
                 steps,
                 rationale,
             );
+        }
+        GOAL_PORTRAIT_PRO_RETOUCH => {
+            plan_portrait_pro_retouch(intensity, steps, rationale);
+        }
+        GOAL_ASTRO_DEEP_SKY_MASTER => {
+            plan_astro_deep_sky_master(intensity, steps, rationale);
+        }
+        GOAL_VIDEO_CHROMA_MASTER => {
+            plan_video_chroma_master(intensity, tel, steps, rationale);
+        }
+        GOAL_VIDEO_BEAT_SYNC_REEL => {
+            plan_video_beat_sync_reel(intensity, target_aspect, tel, steps, rationale);
+        }
+        GOAL_PRINT_CMYK_PACKAGE => {
+            plan_print_cmyk_package(intensity, steps, rationale);
+        }
+        GOAL_CINEMA_LUT_AUTHORING => {
+            plan_cinema_lut_authoring(intensity, steps, rationale);
         }
         _ => return Err(format!("{ERR_UNKNOWN_GOAL}: {goal}")),
     }
@@ -1462,4 +1518,348 @@ fn make_step(tool: &str, args: Value) -> Value {
 /// `f64` - Deterministically rounded value.
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// Emits edge-preserving frequency separation portrait retouching, uniform skin tones and lens blur bokeh steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_portrait_pro_retouch(intensity: f64, steps: &mut Vec<Value>, rationale: &mut Vec<Value>) {
+    let mut fs_args: Map<String, Value> = Map::new();
+    fs_args.insert(K_RADIUS.to_string(), Value::from(4));
+    fs_args.insert(
+        K_SMOOTHING_PLAN.to_string(),
+        Value::from(round3((0.45 * intensity).clamp(0.1, 0.9))),
+    );
+    fs_args.insert(K_TEXTURE_PRESERVE_PLAN.to_string(), Value::from(0.85));
+    fs_args.insert(K_SKIN_PROTECT_PLAN.to_string(), Value::from(0.8));
+    steps.push(make_step(
+        TOOL_DEVELOP_FREQUENCY_SEPARATION_RETOUCH,
+        Value::Object(fs_args),
+    ));
+    let mut skin_args: Map<String, Value> = Map::new();
+    skin_args.insert(
+        K_TARGET_RGB_PLAN.to_string(),
+        Value::Array(vec![
+            Value::from(0.68),
+            Value::from(0.45),
+            Value::from(0.35),
+        ]),
+    );
+    skin_args.insert(
+        K_HUE_UNIFORMITY_PLAN.to_string(),
+        Value::from(round3((0.45 * intensity).clamp(0.05, 0.9))),
+    );
+    skin_args.insert(
+        K_CHROMA_UNIFORMITY_PLAN.to_string(),
+        Value::from(round3((0.35 * intensity).clamp(0.05, 0.9))),
+    );
+    skin_args.insert(
+        K_LIGHTNESS_UNIFORMITY_PLAN.to_string(),
+        Value::from(round3((0.25 * intensity).clamp(0.05, 0.8))),
+    );
+    skin_args.insert(K_TOLERANCE.to_string(), Value::from(24.0));
+    steps.push(make_step(
+        TOOL_DEVELOP_UNIFORM_SKIN_TONES,
+        Value::Object(skin_args),
+    ));
+    let mut bokeh_args: Map<String, Value> = Map::new();
+    bokeh_args.insert(K_FOCUS_DEPTH_PLAN.to_string(), Value::from(0.5));
+    bokeh_args.insert(K_MAX_RADIUS_PLAN.to_string(), Value::from(4));
+    bokeh_args.insert(K_BLADES_PLAN.to_string(), Value::from(6));
+    bokeh_args.insert(
+        K_SPECULAR_BOOST_PLAN.to_string(),
+        Value::from(round3((0.25 * intensity).clamp(0.0, 1.0))),
+    );
+    steps.push(make_step(
+        TOOL_DEVELOP_LENS_BLUR_BOKEH,
+        Value::Object(bokeh_args),
+    ));
+    rationale.push(Value::String(RATIONALE_PORTRAIT_PRO_RETOUCH.to_string()));
+}
+
+/// Emits DBE sky subtraction, Wiener PSF deconvolution, HDRMT core compression and star refinement steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_astro_deep_sky_master(intensity: f64, steps: &mut Vec<Value>, rationale: &mut Vec<Value>) {
+    let mut dbe_opts: Map<String, Value> = Map::new();
+    dbe_opts.insert(
+        K_MODE.to_string(),
+        Value::String(V_SUBTRACTION_PLAN.to_string()),
+    );
+    dbe_opts.insert(K_GRID_COLS_PLAN.to_string(), Value::from(4));
+    dbe_opts.insert(K_GRID_ROWS_PLAN.to_string(), Value::from(4));
+    dbe_opts.insert(K_SAMPLE_RADIUS_PLAN.to_string(), Value::from(3));
+    let mut dbe_args: Map<String, Value> = Map::new();
+    dbe_args.insert(K_OPTIONS.to_string(), Value::Object(dbe_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_EXTRACT_BACKGROUND_DBE,
+        Value::Object(dbe_args),
+    ));
+    let mut w_opts: Map<String, Value> = Map::new();
+    w_opts.insert(K_PSF_SIGMA.to_string(), Value::from(1.3));
+    w_opts.insert(K_NOISE_TO_SIGNAL_PLAN.to_string(), Value::from(0.05));
+    w_opts.insert(K_LUMA_ONLY.to_string(), Value::Bool(true));
+    w_opts.insert(K_CLAMP_NON_NEG_PLAN.to_string(), Value::Bool(true));
+    let mut w_args: Map<String, Value> = Map::new();
+    w_args.insert(K_OPTIONS.to_string(), Value::Object(w_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_DECONVOLVE_WIENER_PSF,
+        Value::Object(w_args),
+    ));
+    let mut hdr_opts: Map<String, Value> = Map::new();
+    hdr_opts.insert(K_LAYERS.to_string(), Value::from(4));
+    hdr_opts.insert(K_ITERATIONS.to_string(), Value::from(1));
+    hdr_opts.insert(
+        K_AMOUNT.to_string(),
+        Value::from(round3((0.55 * intensity).clamp(0.1, 1.0))),
+    );
+    hdr_opts.insert(K_GAMMA_PLAN.to_string(), Value::from(1.2));
+    hdr_opts.insert(K_PRESERVE_HUE_PLAN.to_string(), Value::Bool(true));
+    hdr_opts.insert(K_LIGHTNESS_MASK_PLAN.to_string(), Value::Bool(true));
+    let mut hdr_args: Map<String, Value> = Map::new();
+    hdr_args.insert(K_OPTIONS.to_string(), Value::Object(hdr_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_HDR_MULTISCALE_TRANSFORM,
+        Value::Object(hdr_args),
+    ));
+    let mut sr_opts: Map<String, Value> = Map::new();
+    sr_opts.insert(
+        K_AMOUNT.to_string(),
+        Value::from(round3((0.4 * intensity).clamp(0.05, 0.9))),
+    );
+    sr_opts.insert(K_RADIUS.to_string(), Value::from(2));
+    sr_opts.insert(K_SIGMA.to_string(), Value::from(4.0));
+    sr_opts.insert(K_PRESERVE_NEBULA_PLAN.to_string(), Value::Bool(true));
+    let mut sr_args: Map<String, Value> = Map::new();
+    sr_args.insert(K_OPTIONS.to_string(), Value::Object(sr_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_REDUCE_STARS_MORPH,
+        Value::Object(sr_args),
+    ));
+    let mut rep_opts: Map<String, Value> = Map::new();
+    rep_opts.insert(K_CLIP_THRESHOLD_PLAN.to_string(), Value::from(0.92));
+    rep_opts.insert(
+        K_CHROMA_STRENGTH_PLAN.to_string(),
+        Value::from(round3((0.65 * intensity).clamp(0.1, 1.0))),
+    );
+    rep_opts.insert(
+        K_ROUNDNESS_STRENGTH_PLAN.to_string(),
+        Value::from(round3((0.4 * intensity).clamp(0.0, 1.0))),
+    );
+    let mut rep_args: Map<String, Value> = Map::new();
+    rep_args.insert(K_OPTIONS.to_string(), Value::Object(rep_opts));
+    steps.push(make_step(
+        TOOL_ASTRO_REPAIR_STAR_CORES,
+        Value::Object(rep_args),
+    ));
+    rationale.push(Value::String(RATIONALE_ASTRO_DEEP_SKY_MASTER.to_string()));
+}
+
+/// Emits ChromaKey compositing, SkinBeautyDenoise, LowerThird title preset and project health audit steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&PlannerTelemetry` - Live video timeline telemetry.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_video_chroma_master(
+    intensity: f64,
+    tel: &PlannerTelemetry,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let cid: u64 = tel.get_first_clip_id().unwrap_or(1);
+    let mut ck_body: Map<String, Value> = Map::new();
+    ck_body.insert(
+        K_KEY_COLOR_PLAN.to_string(),
+        Value::Array(vec![Value::from(0.0), Value::from(1.0), Value::from(0.0)]),
+    );
+    ck_body.insert(K_TOLERANCE.to_string(), Value::from(0.28));
+    ck_body.insert(K_SOFTNESS_PLAN.to_string(), Value::from(0.14));
+    ck_body.insert(
+        K_SPILL_SUPPRESS_PLAN.to_string(),
+        Value::from(round3((0.75 * intensity).clamp(0.1, 1.0))),
+    );
+    ck_body.insert(K_CHOKE_PX_PLAN.to_string(), Value::from(0.0));
+    ck_body.insert(K_FEATHER_PX_PLAN.to_string(), Value::from(1.0));
+    let mut ck_wrap: Map<String, Value> = Map::new();
+    ck_wrap.insert(K_CHROMA_KEY_PLAN.to_string(), Value::Object(ck_body));
+    let mut ck_args: Map<String, Value> = Map::new();
+    ck_args.insert(K_CLIP_ID.to_string(), Value::from(cid));
+    ck_args.insert(K_EFFECT_PLAN.to_string(), Value::Object(ck_wrap));
+    steps.push(make_step(TOOL_VIDEO_ADD_EFFECT, Value::Object(ck_args)));
+    let mut sb_body: Map<String, Value> = Map::new();
+    sb_body.insert(
+        K_STRENGTH.to_string(),
+        Value::from(round3((0.4 * intensity).clamp(0.05, 1.0))),
+    );
+    sb_body.insert(K_SPATIAL_SIGMA_PLAN.to_string(), Value::from(4.0));
+    sb_body.insert(K_RANGE_SIGMA_PLAN.to_string(), Value::from(0.08));
+    sb_body.insert(K_SKIN_PROTECT_PLAN.to_string(), Value::from(0.85));
+    let mut sb_wrap: Map<String, Value> = Map::new();
+    sb_wrap.insert(K_SKIN_BEAUTY_PLAN.to_string(), Value::Object(sb_body));
+    let mut sb_args: Map<String, Value> = Map::new();
+    sb_args.insert(K_CLIP_ID.to_string(), Value::from(cid));
+    sb_args.insert(K_EFFECT_PLAN.to_string(), Value::Object(sb_wrap));
+    steps.push(make_step(TOOL_VIDEO_ADD_EFFECT, Value::Object(sb_args)));
+    let mut title_args: Map<String, Value> = Map::new();
+    title_args.insert(
+        K_PRESET_PLAN.to_string(),
+        Value::String(V_LOWER_THIRD_PLAN.to_string()),
+    );
+    title_args.insert(
+        K_TITLE_PLAN.to_string(),
+        Value::String(V_TITLE_CHROMA.to_string()),
+    );
+    title_args.insert(
+        K_SUBTITLE_PLAN.to_string(),
+        Value::String(V_SUBTITLE_CHROMA.to_string()),
+    );
+    title_args.insert(K_START_SEC.to_string(), Value::from(0.25));
+    title_args.insert(K_DURATION_SEC.to_string(), Value::from(1.5));
+    steps.push(make_step(
+        TOOL_VIDEO_ADD_TITLE_PRESET,
+        Value::Object(title_args),
+    ));
+    steps.push(make_step(
+        TOOL_VIDEO_AUDIT_HEALTH,
+        Value::Object(Map::new()),
+    ));
+    rationale.push(Value::String(RATIONALE_VIDEO_CHROMA_MASTER.to_string()));
+}
+
+/// Emits vertical reel reframing, anamorphic highlight streaks, hero title card and health audit steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `Option<&str>` - Optional target aspect ratio override.
+/// - `&PlannerTelemetry` - Live video timeline telemetry.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_video_beat_sync_reel(
+    intensity: f64,
+    target_aspect: Option<&str>,
+    tel: &PlannerTelemetry,
+    steps: &mut Vec<Value>,
+    rationale: &mut Vec<Value>,
+) {
+    let cid: u64 = tel.get_first_clip_id().unwrap_or(1);
+    let mut prop_args: Map<String, Value> = Map::new();
+    prop_args.insert(K_CLIP_ID.to_string(), Value::from(cid));
+    prop_args.insert(
+        K_ASPECT.to_string(),
+        Value::String(target_aspect.unwrap_or(V_9X16).to_string()),
+    );
+    steps.push(make_step(
+        TOOL_VIDEO_SET_CLIP_PROPS,
+        Value::Object(prop_args),
+    ));
+    let mut ana_body: Map<String, Value> = Map::new();
+    ana_body.insert(K_THRESHOLD.to_string(), Value::from(0.75));
+    ana_body.insert(K_LENGTH_PX_PLAN.to_string(), Value::from(24.0));
+    ana_body.insert(
+        K_INTENSITY.to_string(),
+        Value::from(round3((0.45 * intensity).clamp(0.05, 3.0))),
+    );
+    ana_body.insert(
+        K_TINT.to_string(),
+        Value::Array(vec![Value::from(0.25), Value::from(0.55), Value::from(1.0)]),
+    );
+    let mut ana_wrap: Map<String, Value> = Map::new();
+    ana_wrap.insert(K_ANAMORPHIC_PLAN.to_string(), Value::Object(ana_body));
+    let mut ana_args: Map<String, Value> = Map::new();
+    ana_args.insert(K_CLIP_ID.to_string(), Value::from(cid));
+    ana_args.insert(K_EFFECT_PLAN.to_string(), Value::Object(ana_wrap));
+    steps.push(make_step(TOOL_VIDEO_ADD_EFFECT, Value::Object(ana_args)));
+    let mut title_args: Map<String, Value> = Map::new();
+    title_args.insert(
+        K_PRESET_PLAN.to_string(),
+        Value::String(V_CENTERED_CARD_PLAN.to_string()),
+    );
+    title_args.insert(
+        K_TITLE_PLAN.to_string(),
+        Value::String(V_TITLE_REEL.to_string()),
+    );
+    title_args.insert(
+        K_SUBTITLE_PLAN.to_string(),
+        Value::String(V_SUBTITLE_REEL.to_string()),
+    );
+    title_args.insert(K_START_SEC.to_string(), Value::from(0.0));
+    title_args.insert(K_DURATION_SEC.to_string(), Value::from(1.2));
+    steps.push(make_step(
+        TOOL_VIDEO_ADD_TITLE_PRESET,
+        Value::Object(title_args),
+    ));
+    steps.push(make_step(
+        TOOL_VIDEO_AUDIT_HEALTH,
+        Value::Object(Map::new()),
+    ));
+    rationale.push(Value::String(RATIONALE_VIDEO_BEAT_SYNC_REEL.to_string()));
+}
+
+/// Emits CIE 1931 gamut inspection, filmic print gamut shaping and output USM steps.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_print_cmyk_package(intensity: f64, steps: &mut Vec<Value>, rationale: &mut Vec<Value>) {
+    let mut gamut_args: Map<String, Value> = Map::new();
+    gamut_args.insert(K_GRID_SIZE_PLAN.to_string(), Value::from(32));
+    gamut_args.insert(K_INCLUDE_GRID_PLAN.to_string(), Value::Bool(false));
+    steps.push(make_step(
+        TOOL_DEVELOP_CIE_1931_GAMUT,
+        Value::Object(gamut_args),
+    ));
+    let mut grade: Map<String, Value> = Map::new();
+    grade.insert(K_TONE_MAP.to_string(), Value::String(V_FILMIC.to_string()));
+    let mut grade_args: Map<String, Value> = Map::new();
+    grade_args.insert(K_GRADE.to_string(), Value::Object(grade));
+    steps.push(make_step(
+        TOOL_DEVELOP_COLOR_GRADE,
+        Value::Object(grade_args),
+    ));
+    steps.push(make_usm_step(1.5, (0.85 * intensity).clamp(0.1, 2.5), 0.01));
+    rationale.push(Value::String(RATIONALE_PRINT_CMYK_PACKAGE.to_string()));
+}
+
+/// Emits fused ACES cinema grading and CIE 1931 gamut inspection steps prior to 3D `.cube` baking.
+///
+/// # Arguments
+/// - `f64` - Intensity multiplier.
+/// - `&mut Vec<Value>` - Output step list.
+/// - `&mut Vec<Value>` - Output rationale list.
+fn plan_cinema_lut_authoring(intensity: f64, steps: &mut Vec<Value>, rationale: &mut Vec<Value>) {
+    let mut adj: Map<String, Value> = Map::new();
+    adj.insert(
+        K_CONTRAST.to_string(),
+        Value::from(round3((0.16 * intensity).clamp(0.0, 1.0))),
+    );
+    adj.insert(
+        K_VIBRANCE.to_string(),
+        Value::from(round3((0.12 * intensity).clamp(0.0, 1.0))),
+    );
+    let mut grade: Map<String, Value> = Map::new();
+    grade.insert(K_TONE_MAP.to_string(), Value::String(V_ACES.to_string()));
+    let mut fused_args: Map<String, Value> = Map::new();
+    fused_args.insert(K_ADJUSTMENTS.to_string(), Value::Object(adj));
+    fused_args.insert(K_GRADE.to_string(), Value::Object(grade));
+    steps.push(make_step(
+        TOOL_DEVELOP_FUSED_GRADE,
+        Value::Object(fused_args),
+    ));
+    let mut gamut_args: Map<String, Value> = Map::new();
+    gamut_args.insert(K_GRID_SIZE_PLAN.to_string(), Value::from(32));
+    gamut_args.insert(K_INCLUDE_GRID_PLAN.to_string(), Value::Bool(false));
+    steps.push(make_step(
+        TOOL_DEVELOP_CIE_1931_GAMUT,
+        Value::Object(gamut_args),
+    ));
+    rationale.push(Value::String(RATIONALE_CINEMA_LUT_AUTHORING.to_string()));
 }

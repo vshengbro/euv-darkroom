@@ -43,6 +43,14 @@ pub(crate) fn dispatch_develop(
         TOOL_DEVELOP_ORTON_GLOW => Some(develop_orton_glow(engine, sid, args)),
         TOOL_DEVELOP_TILT_SHIFT_BLUR => Some(develop_tilt_shift_blur(engine, sid, args)),
         TOOL_DEVELOP_BW_CHANNEL_MIXER => Some(develop_bw_channel_mixer(engine, sid, args)),
+        TOOL_DEVELOP_EXPORT_CUBE_LUT => Some(develop_export_cube_lut(engine, args)),
+        TOOL_DEVELOP_LENS_BLUR_BOKEH => Some(develop_lens_blur_bokeh(engine, sid, args)),
+        TOOL_DEVELOP_FREQUENCY_SEPARATION_RETOUCH => {
+            Some(develop_frequency_separation_retouch(engine, sid, args))
+        }
+        TOOL_DEVELOP_UNIFORM_SKIN_TONES => Some(develop_uniform_skin_tones(engine, sid, args)),
+        TOOL_DEVELOP_ESTIMATE_HORIZON_ANGLE => Some(develop_estimate_horizon_angle(engine, sid)),
+        TOOL_DEVELOP_CIE_1931_GAMUT => Some(develop_cie_1931_gamut(engine, sid, args)),
         _ => None,
     }
 }
@@ -1085,6 +1093,256 @@ fn develop_bw_channel_mixer(
         out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
         out.insert(K_TINT_HUE.to_string(), Value::from(tint_hue));
         out.insert(K_TINT_SAT.to_string(), Value::from(tint_sat));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Bakes full Develop parameters and optional analog film stock into an Adobe 3D `.cube` LUT.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state carrying sandbox configuration.
+/// - `&Value` - Arguments (`title`, `size`, `adjustments`, `calibration`, `curve`, `grade`, `film_stock`, `film_strength`, `output_path`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Serialized `.cube` text, LUT dimensions and optional output path.
+fn develop_export_cube_lut(
+    engine: &AgentEngine,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let output_path_opt: Option<&str> = opt_str(args, K_OUTPUT_PATH);
+    if let Some(p) = output_path_opt {
+        let _: PathBuf = engine.get_sandbox().validate_write_path(p)?;
+    }
+    let title: &str = opt_str(args, K_TITLE).unwrap_or(V_DEFAULT_LUT_TITLE);
+    let size: usize = opt_u32(args, K_SIZE, 33).clamp(2, 65) as usize;
+    let adjustments: Adjustments = match args.get(K_ADJUSTMENTS) {
+        Some(v) => validation::deserialize_with_defaults(v, K_ADJUSTMENTS)?,
+        None => Adjustments::default(),
+    };
+    let calibration: CameraCalibration = match args.get(K_CALIBRATION) {
+        Some(v) => validation::deserialize_with_defaults(v, K_CALIBRATION)?,
+        None => CameraCalibration::default(),
+    };
+    let curve: ParametricCurve = match args.get(K_CURVE) {
+        Some(v) => validation::deserialize_with_defaults(v, K_CURVE)?,
+        None => ParametricCurve::default(),
+    };
+    let grade: ColorGrade = match args.get(K_GRADE) {
+        Some(v) => validation::deserialize_with_defaults(v, K_GRADE)?,
+        None => ColorGrade::default(),
+    };
+    let film_pair: Option<(FilmStock, f32)> = match opt_str(args, K_FILM_STOCK) {
+        Some(raw) => Some((parse_film_stock(raw)?, opt_f32(args, K_FILM_STRENGTH, 1.0))),
+        None => None,
+    };
+    let lut: CubeLut =
+        Develop::bake_lut_3d(&adjustments, &calibration, &curve, &grade, film_pair, size)?;
+    let cube_text: String = Develop::export_cube_lut(&lut, title);
+    if let Some(p) = output_path_opt {
+        write_sandboxed_file(engine.get_sandbox(), p, cube_text.as_bytes())?;
+    }
+    let mut out: Map<String, Value> = Map::new();
+    out.insert(K_TITLE.to_string(), Value::String(title.to_string()));
+    out.insert(K_SIZE.to_string(), Value::from(size));
+    out.insert(K_BYTES.to_string(), Value::from(cube_text.len()));
+    out.insert(K_CUBE_TEXT.to_string(), Value::String(cube_text));
+    if let Some(p) = output_path_opt {
+        out.insert(K_OUTPUT_PATH.to_string(), Value::String(p.to_string()));
+    }
+    Ok((None, 0, Value::Object(out)))
+}
+
+/// Applies depth-guided polygonal bokeh lens blur to the active photo layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`depth_map`, `depth_session_id`, `focus_depth`, `max_radius`, `blades`, `specular_boost`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied bokeh parameters.
+fn develop_lens_blur_bokeh(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let focus_depth: f32 = opt_f32(args, K_FOCUS_DEPTH, 0.5);
+    let max_radius: u32 = opt_u32(args, K_MAX_RADIUS, 12);
+    let blades: u32 = opt_u32(args, K_BLADES_DEV, 6);
+    let specular_boost: f32 = opt_f32(args, K_SPECULAR_BOOST, 0.25);
+    let depth_opt: Option<Vec<f32>> = if let Some(raw_dm) = args.get(K_DEPTH_MAP) {
+        Some(validation::deserialize_at(raw_dm, K_DEPTH_MAP)?)
+    } else if let Some(depth_sid) = opt_str(args, K_DEPTH_SESSION_ID) {
+        let depth_doc: &Document = engine
+            .photo_document(depth_sid)
+            .ok_or_else(|| ERR_NO_SESSION.to_string())?;
+        let rendered: Rgba32FImage = depth_doc.render();
+        let map: Vec<f32> = rendered
+            .pixels()
+            .map(|p: &Rgba<f32>| (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).clamp(0.0, 1.0))
+            .collect();
+        Some(map)
+    } else {
+        None
+    };
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let (w, h): (u32, u32) = doc.active_image().dimensions();
+        if let Some(ref dm) = depth_opt
+            && dm.len() != (w as usize) * (h as usize)
+        {
+            return Err(ERR_DEPTH_MAP_LEN.to_string());
+        }
+        let out_img: Rgba32FImage = Develop::lens_blur_bokeh(
+            doc.active_image(),
+            depth_opt.as_deref(),
+            focus_depth,
+            max_radius,
+            blades,
+            specular_boost,
+        );
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_FOCUS_DEPTH.to_string(), Value::from(focus_depth));
+        out.insert(K_MAX_RADIUS.to_string(), Value::from(max_radius));
+        out.insert(K_BLADES_DEV.to_string(), Value::from(blades));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Applies single-pass edge-preserving frequency separation portrait retouching to the active layer.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`radius`, `smoothing`, `texture_preserve`, `skin_protect`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied retouch parameters.
+fn develop_frequency_separation_retouch(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let radius: u32 = opt_u32(args, K_RADIUS, 4).clamp(1, 64);
+    let smoothing: f32 = opt_f32(args, K_SMOOTHING, 0.5);
+    let texture_preserve: f32 = opt_f32(args, K_TEXTURE_PRESERVE, 0.85);
+    let skin_protect: f32 = opt_f32(args, K_SKIN_PROTECT, 0.8);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::frequency_separation_retouch(
+            doc.active_image(),
+            radius,
+            smoothing,
+            texture_preserve,
+            skin_protect,
+        );
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_RADIUS.to_string(), Value::from(radius));
+        out.insert(K_SMOOTHING.to_string(), Value::from(smoothing));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Harmonizes portrait skin tones in OKLab toward a target skin RGB within perceptual tolerance.
+///
+/// # Arguments
+/// - `&mut AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (`target_rgb`, `hue_uniformity`, `chroma_uniformity`, `lightness_uniformity`, `tolerance`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Applied skin-tone harmonization summary.
+fn develop_uniform_skin_tones(
+    engine: &mut AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let raw_rgb: &Value = args
+        .get(K_TARGET_RGB_DEV)
+        .ok_or_else(|| format!("{ERR_MISSING_ARG}: {K_TARGET_RGB_DEV}"))?;
+    let target_rgb: [f32; 3] = validation::deserialize_at(raw_rgb, K_TARGET_RGB_DEV)?;
+    let hue_u: f32 = opt_f32(args, K_HUE_UNIFORMITY, 0.5);
+    let chroma_u: f32 = opt_f32(args, K_CHROMA_UNIFORMITY, 0.4);
+    let lightness_u: f32 = opt_f32(args, K_LIGHTNESS_UNIFORMITY, 0.3);
+    let tolerance: f32 = opt_f32(args, K_TOLERANCE, 25.0);
+    mutate_photo(engine, sid, |doc: &mut Document| {
+        let out_img: Rgba32FImage = Develop::uniform_skin_tones(
+            doc.active_image(),
+            target_rgb,
+            hue_u,
+            chroma_u,
+            lightness_u,
+            tolerance,
+        );
+        doc.edit(Edit::Filter(out_img))?;
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ACTIVE.to_string(), Value::from(doc.active()));
+        out.insert(K_TOLERANCE.to_string(), Value::from(tolerance));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Estimates horizon tilt angle in degrees on the rendered photo session without mutating pixels.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Estimated `angle_deg` JSON.
+fn develop_estimate_horizon_angle(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+) -> Result<(Option<String>, u64, Value), String> {
+    read_photo(engine, sid, |doc: &Document| {
+        let rendered: Rgba32FImage = doc.render();
+        let angle_deg: f32 = Develop::estimate_horizon_angle(&rendered);
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_ANGLE_DEG_DEV.to_string(), Value::from(angle_deg));
+        Ok(Value::Object(out))
+    })
+}
+
+/// Computes the 2D CIE 1931 xy chromaticity gamut density grid for the rendered photo session.
+///
+/// # Arguments
+/// - `&AgentEngine` - Engine state.
+/// - `Option<&str>` - Optional session ID.
+/// - `&Value` - Arguments (optional `grid_size`, `include_grid`).
+///
+/// # Returns
+/// `Result<(Option<String>, u64, Value), String>` - Gamut grid statistics and optional flattened cell values.
+fn develop_cie_1931_gamut(
+    engine: &AgentEngine,
+    sid: Option<&str>,
+    args: &Value,
+) -> Result<(Option<String>, u64, Value), String> {
+    let grid_size: usize = opt_u32(args, K_GRID_SIZE, 64).clamp(8, 256) as usize;
+    let include_grid: bool = opt_bool(args, K_INCLUDE_GRID, false);
+    read_photo(engine, sid, |doc: &Document| {
+        let rendered: Rgba32FImage = doc.render();
+        let grid: Vec<f32> = Develop::compute_cie_1931_gamut_grid(&rendered, grid_size);
+        let nonzero: usize = grid.iter().filter(|&&v: &&f32| v > 0.0).count();
+        let max_d: f32 = grid.iter().copied().fold(0.0_f32, f32::max);
+        let sum_d: f64 = grid.iter().map(|&v: &f32| f64::from(v)).sum();
+        let mean_d: f64 = if grid.is_empty() {
+            0.0
+        } else {
+            sum_d / (grid.len() as f64)
+        };
+        let mut out: Map<String, Value> = Map::new();
+        out.insert(K_GRID_SIZE.to_string(), Value::from(grid_size));
+        out.insert(K_NONZERO_CELLS.to_string(), Value::from(nonzero));
+        out.insert(K_MAX_DENSITY.to_string(), Value::from(max_d));
+        out.insert(K_MEAN_DENSITY.to_string(), Value::from(mean_d));
+        if include_grid {
+            out.insert(
+                K_GRID_CELLS.to_string(),
+                to_value(&grid).unwrap_or(Value::Null),
+            );
+        }
         Ok(Value::Object(out))
     })
 }

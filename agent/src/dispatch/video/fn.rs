@@ -810,7 +810,7 @@ fn video_render_frame(
 /// # Arguments
 /// - `&mut AgentEngine` - Engine state.
 /// - `Option<&str>` - Optional session ID.
-/// - `&Value` - Tool arguments (`output_path`, optional `options`).
+/// - `&Value` - Tool arguments (`output_path`, optional `preset`, optional `options`).
 ///
 /// # Returns
 /// `Result<(Option<String>, u64, Value), String>` - Output path and exported frame count.
@@ -822,9 +822,28 @@ fn video_export(
     let output_path: &str = req_str(args, K_OUTPUT_PATH)?;
     let resolved_out: PathBuf = engine.get_sandbox().validate_write_path(output_path)?;
     let resolved_str: String = resolved_out.to_string_lossy().to_string();
-    let opts: VideoExportOptions = match args.get(K_OPTIONS) {
-        Some(v) => validation::deserialize_with_defaults(v, K_OPTIONS)?,
+    let base_opts: VideoExportOptions = match args.get(K_DELIVERY_PRESET) {
+        Some(v) => {
+            let preset: DeliveryPreset = validation::deserialize_at(v, K_DELIVERY_PRESET)?;
+            VideoExportOptions::from_preset(preset)
+        }
         None => VideoExportOptions::default(),
+    };
+    let opts: VideoExportOptions = match args.get(K_OPTIONS) {
+        Some(v) => {
+            if args.get(K_DELIVERY_PRESET).is_some() {
+                let mut merged: Value = to_value(base_opts).unwrap_or(Value::Null);
+                if let (Some(base_map), Some(patch_map)) = (merged.as_object_mut(), v.as_object()) {
+                    for (k, pv) in patch_map {
+                        base_map.insert(k.clone(), pv.clone());
+                    }
+                }
+                validation::deserialize_at(&merged, K_OPTIONS)?
+            } else {
+                validation::deserialize_with_defaults(v, K_OPTIONS)?
+            }
+        }
+        None => base_opts,
     };
     mutate_video(engine, sid, |vs: &mut VideoSession| {
         let frames: usize = VideoIo::export_to_file(vs, &resolved_str, &opts)?;

@@ -62,13 +62,26 @@ impl WebStudio {
         drop(encoder);
         Ok(bytes)
     }
-    /// Returns the full self-describing 92-tool JSON Schema catalog for Web AI Agents.
+    /// Returns the full self-describing 204+ tool JSON Schema catalog for Web AI Agents.
     ///
     /// # Returns
     ///
     /// - `String` - JSON array of all internal Darkroom agent tools.
     pub fn agent_schema(&self) -> String {
         Studio::agent_schema()
+    }
+
+    /// Dispatches an `AgentRequest` JSON payload live against this WebStudio session and bidirectional UI bridge.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - JSON-encoded `AgentRequest` (including `ui.*`, `macro.*`, and atomic `pipeline.run`).
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Serialized `AgentResponse` JSON.
+    pub fn dispatch_agent_json(&mut self, request_json: &str) -> String {
+        self.get_mut_studio().dispatch_agent_json(request_json)
     }
 
     /// Dispatches an `AgentRequest` JSON payload live against this WebStudio session.
@@ -81,7 +94,7 @@ impl WebStudio {
     ///
     /// - `String` - Serialized `AgentResponse` JSON.
     pub fn agent_call(&mut self, request_json: &str) -> String {
-        self.get_mut_studio().dispatch_agent_json(request_json)
+        self.dispatch_agent_json(request_json)
     }
 
     /// Handles a single MCP JSON-RPC 2.0 request line live against this WebStudio session.

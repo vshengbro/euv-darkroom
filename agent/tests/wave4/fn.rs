@@ -71,7 +71,7 @@ fn wave4_catalog_204_tools_openapi_annotations_and_completions() {
         "expected >= 180 tools, got {}",
         defs.len()
     );
-    assert_eq!(defs.len(), 237);
+    assert_eq!(defs.len(), 276);
     let mut names: BTreeSet<String> = BTreeSet::new();
     for def in &defs {
         assert!(
